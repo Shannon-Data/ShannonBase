@@ -164,9 +164,9 @@ class TextGenerator {
 
   void GetModelMetadata();
   void DetectQueryHeadsFromOutputs(const std::vector<std::string> &outputNames);
-  void DetectModelArchitecture(const std::vector<std::string> &inputNames, const std::vector<std::string> &outputNames);
+  bool DetectModelArchitecture(const std::vector<std::string> &inputNames, const std::vector<std::string> &outputNames);
 
-  void InitializeKVCache(int max_seq);
+  bool InitializeKVCache(int max_seq);
   void ClearKVCache();
   KVShapeInfo DetectKVShapeLayout(const std::vector<int64_t> &shape);
   inline void KVCache_Reset() { ClearKVCache(); }

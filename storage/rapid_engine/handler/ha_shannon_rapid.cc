@@ -69,7 +69,11 @@
 #include "sql/sql_optimizer.h"
 #include "sql/sql_partition.h"  // get_part_for_delete, get_parts_for_update
 #include "sql/table.h"
+#include "storage/rapid_engine/dpu/dispatch.h"
 #include "storage/rapid_engine/executor/executor.h"
+#ifdef SHANNONBASE_RAPID_DPU_CUDA
+#include "storage/rapid_engine/dpu/cuda/cuda_backend.h"
+#endif
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
 
 #include "log0log.h" /* log_get_lsn */
@@ -1855,6 +1859,19 @@ static int show_rapid_resource_io_status(THD *, SHOW_VAR *var, char *buffer) {
 
 // Entries point straight at the refreshed struct fields; show_rapid_runtime_status()
 // refreshes them before exposing this array, so no per-metric SHOW_FUNC is needed.
+static int show_rapid_dpu_status(THD *, SHOW_VAR *var, char *buffer) {
+  const auto &dispatcher = ShannonBase::Dpu::DeviceDispatcher::Instance();
+  const auto counters = dispatcher.Counters();
+  var->type = SHOW_CHAR;
+  var->value = buffer;
+  snprintf(buffer, SHOW_VAR_FUNC_BUFF_SIZE,
+           "enabled=%d backends=%zu requests=%llu claimed=%llu executed=%llu failed=%llu",
+           dispatcher.GetPolicy().enabled, dispatcher.BackendCount(),
+           static_cast<unsigned long long>(counters.requests), static_cast<unsigned long long>(counters.claimed),
+           static_cast<unsigned long long>(counters.executed), static_cast<unsigned long long>(counters.failed));
+  return 0;
+}
+
 static SHOW_VAR rapid_runtime_status_variables[] = {
 #define X(f, src) {"rapid_" #f, (char *)&rapid_export_vars.f, SHOW_LONGLONG, SHOW_SCOPE_GLOBAL},
     RAPID_STATUS_VARS(X)
@@ -1867,6 +1884,7 @@ static SHOW_VAR rapid_runtime_status_variables[] = {
     {"rapid_resource_status", (char *)&show_rapid_resource_status, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"rapid_resource_plan", (char *)&show_rapid_resource_plan, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"rapid_resource_io_status", (char *)&show_rapid_resource_io_status, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
+    {"rapid_dpu_status", (char *)&show_rapid_dpu_status, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
 
     {NullS, NullS, SHOW_LONG, SHOW_SCOPE_GLOBAL}};
 
@@ -2391,6 +2409,14 @@ static uint DefaultParallelMaxWorkers() {
 
 // clang-format off
 static uint rapid_parallel_max_workers = DefaultParallelMaxWorkers();
+static bool rapid_dpu_enabled = false;
+static ulonglong rapid_dpu_min_rows = 4096;
+static MYSQL_SYSVAR_BOOL(dpu_enabled, rapid_dpu_enabled, PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+                        "Opt into experimental device reductions (requires a compiled device backend)",
+                        nullptr, nullptr, false);
+static MYSQL_SYSVAR_ULONGLONG(dpu_min_rows, rapid_dpu_min_rows, PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+                             "Minimum dense batch rows for experimental device reductions",
+                             nullptr, nullptr, 4096, 1, 4194304, 0);
 static MYSQL_SYSVAR_UINT(parallel_max_workers, rapid_parallel_max_workers, PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
                         "Process-wide native parallel worker limit; exhausted pipelines execute serially.",
                         nullptr, nullptr, DefaultParallelMaxWorkers(), 1, 1024, 0);
@@ -2738,6 +2764,8 @@ static MYSQL_SYSVAR_BOOL(schema_embedding,
 // keeps its defaults and stops advertising the knob, while a diagnostics build
 // still exposes it so the regression suite can force the conditions it tests.
 static struct SYS_VAR *rapid_system_variables[] = {
+    MYSQL_SYSVAR(dpu_enabled),
+    MYSQL_SYSVAR(dpu_min_rows),
     // Core.
     MYSQL_SYSVAR(memory_size_max),
     MYSQL_SYSVAR(parallel_workers),
@@ -2827,6 +2855,22 @@ static int RapidInitAbort() {
 }
 
 static int Shannonbase_Rapid_Init(MYSQL_PLUGIN p) {
+  auto &device_dispatcher = ShannonBase::Dpu::DeviceDispatcher::Instance();
+#ifdef SHANNONBASE_RAPID_DPU_CUDA
+  if (rapid_dpu_enabled) {
+    auto backend = ShannonBase::Dpu::CreateCudaBackend();
+    if (!backend || !device_dispatcher.RegisterBackend(std::move(backend))) {
+      sql_print_error("Rapid CUDA backend requested but no operational CUDA device is available");
+      return HA_ERR_INITIALIZATION;
+    }
+  }
+#else
+  if (rapid_dpu_enabled) {
+    sql_print_error("Rapid device reductions requested but WITH_RAPID_DPU_CUDA is disabled");
+    return HA_ERR_INITIALIZATION;
+  }
+#endif
+  device_dispatcher.SetPolicy({rapid_dpu_enabled, static_cast<size_t>(rapid_dpu_min_rows)});
   ShannonBase::Executor::Morsel::RegisterParallelThreads();
   ShannonBase::ResMgmt::work_governor().configure_parallel_limit(rapid_parallel_max_workers);
   auto &resource_cfg = ShannonBase::shannon_rpd_engine_cfg;

@@ -176,6 +176,15 @@ struct SelectionView {
   bool Sparse() const { return rows != nullptr && count != 0; }
 };
 
+/** A caller-owned charge against its existing operator reservation. The CUDA
+ * backend charges before allocating and releases after freeing; no new query
+ * grant or eviction may be acquired from these callbacks. */
+struct MemoryCharge {
+  void *context{nullptr};
+  bool (*acquire)(void *, size_t){nullptr};
+  void (*release)(void *){nullptr};
+};
+
 /**
  * A complete, self-describing kernel call.
  *
@@ -189,6 +198,7 @@ struct KernelRequest {
   size_t input_count{0};
   SelectionView selection{};
   ElementType result_type{ElementType::NONE};
+  MemoryCharge memory{};
 };
 
 /**
@@ -201,6 +211,10 @@ struct KernelRequest {
 struct KernelResult {
   void *out{nullptr};
   size_t out_bytes{0};
+  // Optional SQL validity output. MIN/MAX of an all-NULL selection sets this
+  // true; the numeric buffer then contains only a placeholder. COUNT is never
+  // NULL. On rejection or error this flag, like `out`, remains untouched.
+  bool *is_null{nullptr};
 };
 
 }  // namespace Dpu

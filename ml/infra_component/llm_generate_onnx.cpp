@@ -448,7 +448,7 @@ TextGenerator::KVShapeInfo TextGenerator::DetectKVShapeLayout(const std::vector<
   return info;
 }
 
-void TextGenerator::DetectModelArchitecture(const std::vector<std::string> &inputNames,
+bool TextGenerator::DetectModelArchitecture(const std::vector<std::string> &inputNames,
                                             const std::vector<std::string> &outputNames) {
   m_numLayers = 0;
   m_numQueryHeads = 0;
@@ -522,8 +522,10 @@ void TextGenerator::DetectModelArchitecture(const std::vector<std::string> &inpu
 
   // Validation
   if (m_numLayers == 0 || m_numKVHeads == 0 || m_headDim == 0) {
-    assert(false);
+    m_error_string = "[ORT setup] Unsupported decoder architecture: KV layer, head count or head dimension is missing";
+    return false;
   }
+  return true;
 }
 
 void TextGenerator::DetectInputMode(const std::vector<std::string> &inputNames) {
@@ -744,10 +746,11 @@ void TextGenerator::UpdateOpaqueStatesFromOutputs(Ort::IoBinding &binding, const
   }
 }
 
-void TextGenerator::InitializeKVCache(int max_seq) {
+bool TextGenerator::InitializeKVCache(int max_seq) {
   if (m_numLayers == 0 || m_numKVHeads == 0 || m_headDim == 0 ||
       m_cacheDataType == ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED) {
-    return;
+    m_error_string = "[ORT setup] Invalid KV cache dimensions or data type";
+    return false;
   }
 
   switch (m_cacheDataType) {
@@ -761,12 +764,14 @@ void TextGenerator::InitializeKVCache(int max_seq) {
       m_int8Cache.init(m_numLayers, m_numKVHeads, m_headDim, std::max(m_gen_option.max_tokens, max_seq));
       break;
     default:
-      return;
+      m_error_string = "[ORT setup] Unsupported KV cache data type";
+      return false;
   }
 
   DBUG_PRINT("info", ("KV Cache initialized: layers=%ld, heads=%ld, head_dim=%ld, max_seq=%d", m_numLayers,
                       m_numKVHeads, m_headDim, std::max(m_gen_option.max_tokens, max_seq)));
   m_kvCacheInitialized = true;
+  return true;
 }
 
 void TextGenerator::ClearKVCache() {
@@ -1460,11 +1465,14 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
   // the same ONNX inputs/outputs repeatedly.
 
   // 3. detect model architecture + initialize KV Cache
-  if (m_numLayers == 0) DetectModelArchitecture(inputNames, outputNames);
-
+  if ((m_numLayers == 0 || m_numKVHeads == 0 || m_headDim == 0) && !DetectModelArchitecture(inputNames, outputNames)) {
+    result.finish_reason = "error";
+    return result;
+  }
   const int actualMaxSeq = static_cast<int>(inputIds64.size()) + maxNewTokens;
-  if (!m_kvCacheInitialized || GetCurrentCacheMaxSeq() < actualMaxSeq) {
-    InitializeKVCache(actualMaxSeq);
+  if ((!m_kvCacheInitialized || GetCurrentCacheMaxSeq() < actualMaxSeq) && !InitializeKVCache(actualMaxSeq)) {
+    result.finish_reason = "error";
+    return result;
   }
 
   // 4. build up IoBinding
@@ -1680,7 +1688,18 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
     const Ort::Value &logitsTensor = outputValues[logitsTensorIdx];
     auto logitsInfo = logitsTensor.GetTensorTypeAndShapeInfo();
     auto logitsShape = logitsInfo.GetShape();
-    const float *logitsData = logitsTensor.GetTensorData<float>();
+    std::vector<float> convertedLogits;
+    if (logitsShape.empty() || std::any_of(logitsShape.begin(), logitsShape.end(), [](int64_t d) { return d <= 0; })) {
+      m_error_string = "[ORT logits] Empty logits tensor";
+      result.finish_reason = "error";
+      break;
+    }
+    const float *logitsData = OrtRuntime::float_tensor_data(logitsTensor, convertedLogits);
+    if (!logitsData) {
+      m_error_string = "[ORT logits] Expected FP32, FP16 or BF16 tensor output";
+      result.finish_reason = "error";
+      break;
+    }
     int64_t vocabSize = logitsShape.back();
 
     // the last logits slice corresponds to the next token prediction, with shape [vocab_size]. If the logits tensor has

@@ -49,6 +49,7 @@
 #include "sql/table.h"          // empty_record
 
 #include "storage/innobase/include/dict0dd.h"
+#include "storage/rapid_engine/dpu/operator.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
 #include "storage/rapid_engine/imcs/imcs.h"
 #include "storage/rapid_engine/include/rapid_const.h"
@@ -60,6 +61,44 @@
 namespace ShannonBase {
 namespace Executor {
 namespace {
+// COUNT only inspects the NULL bitmap, so a byte view of the first `rows`
+// bytes is sufficient even when the underlying SQL values are wider.
+Dpu::Status TryDeviceCount(const ColumnChunk &chunk, size_t rows, size_t &answer,
+                           ResMgmt::BoundedMemoryResource &memory) {
+  if (!rows || !chunk.valid() || !chunk.get_null_mask()) return Dpu::Status::UNCLAIMED;
+  Dpu::ColumnView column{chunk.data_fast(0), chunk.get_null_mask()->data, rows, 1, Dpu::ElementType::UINT8};
+  Dpu::KernelRequest request;
+  request.kernel = Dpu::KernelId::COUNT_NON_NULL;
+  request.inputs = &column;
+  request.input_count = 1;
+  request.result_type = Dpu::ElementType::UINT64;
+  uint64_t result = 0;
+  const auto status = Dpu::ExecuteWithBudget(request, {&result, sizeof(result)}, memory);
+  if (status == Dpu::Status::OK) answer = result;
+  if (status == Dpu::Status::ERROR) my_error(ER_INTERNAL_ERROR, MYF(0), "Rapid device COUNT failed");
+  return status;
+}
+
+template <class T>
+Dpu::Status TryDeviceMinMax(const ColumnChunk &chunk, size_t rows, bool minimum, T &answer,
+                            ResMgmt::BoundedMemoryResource &memory) {
+  // Unsigned fields and all SQL encodings other than raw LONG/LONGLONG retain
+  // their existing host conversion and comparison path.
+  if (!rows || !chunk.valid() || !chunk.source_field() || chunk.source_field()->is_unsigned() ||
+      chunk.width() != sizeof(T))
+    return Dpu::Status::UNCLAIMED;
+  Dpu::ColumnView column{chunk.data_fast(0), chunk.get_null_mask() ? chunk.get_null_mask()->data : nullptr, rows,
+                         sizeof(T), sizeof(T) == 4 ? Dpu::ElementType::INT32 : Dpu::ElementType::INT64};
+  Dpu::KernelRequest request;
+  request.kernel = minimum ? Dpu::KernelId::MIN : Dpu::KernelId::MAX;
+  request.inputs = &column;
+  request.input_count = 1;
+  request.result_type = column.type;
+  const auto status = Dpu::ExecuteWithBudget(request, {&answer, sizeof(answer)}, memory);
+  if (status == Dpu::Status::ERROR) my_error(ER_INTERNAL_ERROR, MYF(0), "Rapid device MIN/MAX failed");
+  return status;
+}
+
 inline bool IsHashGroupSortKeyType(enum_field_types type) {
   // CHAR/VARCHAR and the temporal family both have a shared definition in Utils;
   // nothing here needs a local list any more.
@@ -2701,7 +2740,10 @@ int VectorizedAggregateIterator::ProcessVectorizedAggregates(const std::pmr::vec
       if (AddReducedBatch(chunk.reduction(), info) != SHANNON_SUCCESS) return kFatalError;
       continue;
     }
-    size_t non_null = ColumnChunkOper::CountNonNull(chunk, row_count);
+    size_t non_null = 0;
+    const auto device_count = TryDeviceCount(chunk, row_count, non_null, m_aux_memory);
+    if (device_count == Dpu::Status::ERROR) return kFatalError;
+    if (device_count == Dpu::Status::UNCLAIMED) non_null = ColumnChunkOper::CountNonNull(chunk, row_count);
 
     switch (info.type) {
       case Item_sum::COUNT_FUNC:
@@ -2813,8 +2855,12 @@ int VectorizedAggregateIterator::ProcessVectorizedAggregates(const std::pmr::vec
               break;
             }
             const auto *data = reinterpret_cast<const int32_t *>(chunk.data_fast(0));
-            const int32_t value = is_min ? Kernels::Min<int32_t>(data, chunk.get_null_mask()->data, row_count)
-                                         : Kernels::Max<int32_t>(data, chunk.get_null_mask()->data, row_count);
+            int32_t value = 0;
+            const auto status = TryDeviceMinMax(chunk, row_count, is_min, value, m_aux_memory);
+            if (status == Dpu::Status::ERROR) return kFatalError;
+            if (status == Dpu::Status::UNCLAIMED)
+              value = is_min ? Kernels::Min<int32_t>(data, chunk.get_null_mask()->data, row_count)
+                             : Kernels::Max<int32_t>(data, chunk.get_null_mask()->data, row_count);
             if (store_reduced_value([&] { return info.source_field->store(static_cast<longlong>(value), false); }))
               return kFatalError;
             fixed_width_simd_candidate = true;
@@ -2825,8 +2871,12 @@ int VectorizedAggregateIterator::ProcessVectorizedAggregates(const std::pmr::vec
               break;
             }
             const auto *data = reinterpret_cast<const int64_t *>(chunk.data_fast(0));
-            const int64_t value = is_min ? Kernels::Min<int64_t>(data, chunk.get_null_mask()->data, row_count)
-                                         : Kernels::Max<int64_t>(data, chunk.get_null_mask()->data, row_count);
+            int64_t value = 0;
+            const auto status = TryDeviceMinMax(chunk, row_count, is_min, value, m_aux_memory);
+            if (status == Dpu::Status::ERROR) return kFatalError;
+            if (status == Dpu::Status::UNCLAIMED)
+              value = is_min ? Kernels::Min<int64_t>(data, chunk.get_null_mask()->data, row_count)
+                             : Kernels::Max<int64_t>(data, chunk.get_null_mask()->data, row_count);
             if (store_reduced_value([&] { return info.source_field->store(static_cast<longlong>(value), false); }))
               return kFatalError;
             fixed_width_simd_candidate = true;
@@ -2945,7 +2995,10 @@ int VectorizedAggregateIterator::ProcessCountAggregates(const std::pmr::vector<s
       count = m_vectorizer.current_batch.row_count;
     } else {
       auto &chunk = m_vectorizer.current_batch.column_chunks[idx];
-      count = ColumnChunkOper::CountNonNull(chunk, m_vectorizer.current_batch.row_count);
+      const auto status = TryDeviceCount(chunk, m_vectorizer.current_batch.row_count, count, m_aux_memory);
+      if (status == Dpu::Status::ERROR) return kFatalError;
+      if (status == Dpu::Status::UNCLAIMED)
+        count = ColumnChunkOper::CountNonNull(chunk, m_vectorizer.current_batch.row_count);
     }
     down_cast<Item_sum_count *>(info.item)->add_value(count);
   }
@@ -3024,9 +3077,13 @@ int VectorizedAggregateIterator::ProcessMinMaxAggregates(const std::pmr::vector<
           break;
         }
         const auto *data = reinterpret_cast<const int32_t *>(chunk.data_fast(0));
-        const int32_t value =
-            is_min ? Kernels::Min<int32_t>(data, chunk.get_null_mask()->data, m_vectorizer.current_batch.row_count)
-                   : Kernels::Max<int32_t>(data, chunk.get_null_mask()->data, m_vectorizer.current_batch.row_count);
+        int32_t value = 0;
+        const auto status = TryDeviceMinMax(chunk, m_vectorizer.current_batch.row_count, is_min, value, m_aux_memory);
+        if (status == Dpu::Status::ERROR) return kFatalError;
+        if (status == Dpu::Status::UNCLAIMED)
+          value = is_min
+                      ? Kernels::Min<int32_t>(data, chunk.get_null_mask()->data, m_vectorizer.current_batch.row_count)
+                      : Kernels::Max<int32_t>(data, chunk.get_null_mask()->data, m_vectorizer.current_batch.row_count);
         if (store_reduced_value([&] { return field->store(static_cast<longlong>(value), false); })) return kFatalError;
       } break;
       case MYSQL_TYPE_LONGLONG: {
@@ -3035,9 +3092,13 @@ int VectorizedAggregateIterator::ProcessMinMaxAggregates(const std::pmr::vector<
           break;
         }
         const auto *data = reinterpret_cast<const int64_t *>(chunk.data_fast(0));
-        const int64_t value =
-            is_min ? Kernels::Min<int64_t>(data, chunk.get_null_mask()->data, m_vectorizer.current_batch.row_count)
-                   : Kernels::Max<int64_t>(data, chunk.get_null_mask()->data, m_vectorizer.current_batch.row_count);
+        int64_t value = 0;
+        const auto status = TryDeviceMinMax(chunk, m_vectorizer.current_batch.row_count, is_min, value, m_aux_memory);
+        if (status == Dpu::Status::ERROR) return kFatalError;
+        if (status == Dpu::Status::UNCLAIMED)
+          value = is_min
+                      ? Kernels::Min<int64_t>(data, chunk.get_null_mask()->data, m_vectorizer.current_batch.row_count)
+                      : Kernels::Max<int64_t>(data, chunk.get_null_mask()->data, m_vectorizer.current_batch.row_count);
         if (store_reduced_value([&] { return field->store(static_cast<longlong>(value), false); })) return kFatalError;
       } break;
       case MYSQL_TYPE_NEWDECIMAL: {

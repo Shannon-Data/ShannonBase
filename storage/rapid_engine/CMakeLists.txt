@@ -212,6 +212,17 @@ SET(SHANNON_DPU_SOURCES
     dpu/host/host_backend.cpp
 )
 
+OPTION(WITH_RAPID_DPU_CUDA "Build the experimental Rapid CUDA reduction backend" OFF)
+IF(WITH_RAPID_DPU_CUDA)
+    ENABLE_LANGUAGE(CUDA)
+    FIND_PACKAGE(CUDAToolkit 12 REQUIRED)
+    ADD_LIBRARY(rapid_dpu_cuda STATIC dpu/cuda/cuda_backend.cu)
+    SET_TARGET_PROPERTIES(rapid_dpu_cuda PROPERTIES
+        CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+    TARGET_INCLUDE_DIRECTORIES(rapid_dpu_cuda PRIVATE ${CMAKE_SOURCE_DIR})
+    TARGET_LINK_LIBRARIES(rapid_dpu_cuda PUBLIC CUDA::cudart)
+ENDIF()
+
 # --- All Rapid sources ---
 SET(SHANNON_RAPID_SOURCES
     handler/ha_shannon_rapid.cc
@@ -265,6 +276,9 @@ SET(SHANNON_RAPID_LIBRARIES
     gomp
     ${ONNXRUNTIME_LIBRARIES}
 )
+IF(WITH_RAPID_DPU_CUDA)
+    LIST(APPEND SHANNON_RAPID_LIBRARIES rapid_dpu_cuda)
+ENDIF()
 
 # --- Add Lakehouse libraries if enabled ---
 IF(WITH_LAKEHOUSE)
@@ -281,6 +295,9 @@ MYSQL_ADD_PLUGIN(shannon_rapid
 )
 
 # --- Target compile definitions and options ---
+IF(WITH_RAPID_DPU_CUDA)
+    TARGET_COMPILE_DEFINITIONS(shannon_rapid PRIVATE SHANNONBASE_RAPID_DPU_CUDA)
+ENDIF()
 # Note: MUTEX_FUTEX/MUTEX_SYS is already defined by innodb.cmake
 # We only need to add Rapid-specific definitions here
 

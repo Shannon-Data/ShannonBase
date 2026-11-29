@@ -25,8 +25,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -60,6 +64,13 @@ class LlmKVCacheTest : public ::testing::TestWithParam<std::string> {
     Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "kv-cache-test");
     Ort::SessionOptions options;
     options.SetIntraOpNumThreads(1);
+    const char *cuda_env = std::getenv("SHANNON_TEST_CUDA");
+    const bool use_cuda = cuda_env != nullptr && std::string(cuda_env) == "1";
+    if (use_cuda) {
+      OrtCUDAProviderOptions cuda_options{};
+      options.AppendExecutionProvider_CUDA(cuda_options);
+      options.EnableProfiling(ORT_TSTR("kv-cache-cuda"));
+    }
     const std::filesystem::path path = std::string(LLM_KV_TEST_MODEL_DIR) + "/" + GetParam() + "_" + dtype + ".onnx";
     Ort::Session session(env, path.c_str(), options);
     auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
@@ -147,6 +158,16 @@ class LlmKVCacheTest : public ::testing::TestWithParam<std::string> {
       EXPECT_EQ(past, cache.seq_len());
       EXPECT_EQ(0, std::memcmp(expectedKey.data(), cache.key_data(0), pastCount * sizeof(T)));
       EXPECT_EQ(0, std::memcmp(expectedValue.data(), cache.value_data(0), pastCount * sizeof(T)));
+    }
+    if (use_cuda) {
+      Ort::AllocatorWithDefaultOptions allocator;
+      auto profile = session.EndProfilingAllocated(allocator);
+      std::ifstream file(profile.get());
+      const std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+      EXPECT_TRUE(std::regex_search(contents, std::regex(R"("provider"\s*:\s*"CUDAExecutionProvider")")));
+      RecordProperty("execution_provider", "CUDAExecutionProvider");
+      file.close();
+      std::filesystem::remove(profile.get());
     }
   }
 };

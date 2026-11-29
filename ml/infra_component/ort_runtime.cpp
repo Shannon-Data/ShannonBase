@@ -28,7 +28,9 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <charconv>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -104,12 +106,31 @@ bool device_node_probe(int &devices) {
   return count > 0;
 }
 
+// NVML describes the hardware even when CUDA_VISIBLE_DEVICES hides it. CUDA
+// provider registration alone does not initialize the device, so check the
+// driver before claiming that a session can use CUDA.
+bool cuda_device_probe(std::string &why) {
+  void *handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+  if (!handle) {
+    why = "CUDA driver library unavailable";
+    return false;
+  }
+  const auto init = reinterpret_cast<int (*)(unsigned int)>(dlsym(handle, "cuInit"));
+  const auto get_count = reinterpret_cast<int (*)(int *)>(dlsym(handle, "cuDeviceGetCount"));
+  int count = 0;
+  const bool ok = init && get_count && init(0) == 0 && get_count(&count) == 0 && count > 0;
+  dlclose(handle);
+  if (!ok) why = "no usable CUDA device (check driver and CUDA_VISIBLE_DEVICES)";
+  return ok;
+}
+
 size_t gpu_min_bytes() {
   const char *env = getenv("SHANNON_ORT_GPU_MIN_BYTES");
   if (env != nullptr && *env != '\0') {
-    char *end = nullptr;
-    unsigned long long v = strtoull(env, &end, 10);
-    if (end != env && v > 0) return static_cast<size_t>(v);
+    const std::string value(env);
+    size_t bytes = 0;
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), bytes);
+    if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && bytes > 0) return bytes;
   }
   return kDefaultGpuMinBytes;
 }
@@ -135,16 +156,22 @@ const Capability &probe() {
 #endif
     c.cpu_tier = detect_cpu_tier();
 
-    const char *ep = getenv("SHANNON_ORT_EP");
-    if (ep != nullptr && std::string(ep) == "cpu") {
-      c.reason = "SHANNON_ORT_EP=cpu";
-    } else if (c.cuda_built) {
+    // The hardware probe runs even when policy disables the GPU: a log that says
+    // "no GPU" on a machine that has one sends operators down the wrong path.
+    if (c.cuda_built) {
       if (!nvml_probe(c.cuda_devices, c.gpu_name, c.reason) && !device_node_probe(c.cuda_devices)) {
         if (c.reason.empty()) c.reason = "no CUDA device visible to this process";
       } else {
         c.cuda_available = true;
         c.reason.clear();
+        c.cuda_usable = cuda_device_probe(c.reason);
       }
+    }
+
+    const char *ep = getenv("SHANNON_ORT_EP");
+    if (ep != nullptr && std::string(ep) == "cpu") {
+      c.cuda_disabled = true;
+      c.reason = "SHANNON_ORT_EP=cpu";
     }
 
     probe_backend(c);
@@ -168,17 +195,31 @@ std::string execute(Ort::SessionOptions &options, const char *tag, size_t model_
 
   if (!cap.cuda_built) {
     why = cap.reason;
+  } else if (cap.cuda_disabled) {
+    why = cap.reason;
   } else if (!cap.cuda_available) {
     why = cap.reason;
-  } else if (model_bytes > 0 && model_bytes < gpu_min_bytes()) {
+  } else if (!cap.cuda_usable) {
+    why = cap.reason;
+  } else if (model_bytes == 0) {
+    why = "model size unknown, keeping the model on the CPU";
+  } else if (model_bytes < gpu_min_bytes()) {
     why = "model smaller than the GPU threshold";
   } else {
 #ifdef SHANNONBASE_ONNX_CUDA_EP
-    OrtCUDAProviderOptions cuda_options{};
-    cuda_options.device_id = 0;
-    cuda_options.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchHeuristic;
-    cuda_options.arena_extend_strategy = 1;  // kSameAsRequested
-    OrtStatus *status = Ort::GetApi().SessionOptionsAppendExecutionProvider_CUDA(*options, &cuda_options);
+    const auto &api = Ort::GetApi();
+    OrtCUDAProviderOptionsV2 *raw_options = nullptr;
+    OrtStatus *status = api.CreateCUDAProviderOptions(&raw_options);
+    std::unique_ptr<OrtCUDAProviderOptionsV2, decltype(api.ReleaseCUDAProviderOptions)> cuda_options(
+        raw_options, api.ReleaseCUDAProviderOptions);
+    if (!status) {
+      // CUDA defaults to TF32 for FP32 GEMM. Keep the CPU path's full FP32
+      // precision unless a separate, explicitly validated mode is introduced.
+      const char *keys[] = {"device_id", "cudnn_conv_algo_search", "arena_extend_strategy", "use_tf32"};
+      const char *values[] = {"0", "HEURISTIC", "kSameAsRequested", "0"};
+      status = api.UpdateCUDAProviderOptions(cuda_options.get(), keys, values, 4);
+    }
+    if (!status) status = api.SessionOptionsAppendExecutionProvider_CUDA_V2(options, cuda_options.get());
     if (status == nullptr) {
       ep = "CUDA";
     } else {
@@ -206,6 +247,8 @@ std::string describe() {
   std::string out = "cpu_tier=" + (cap.cpu_tier.empty() ? std::string("?") : cap.cpu_tier);
   out += cap.cuda_built ? " cuda_built=yes" : " cuda_built=no";
   out += cap.cuda_available ? " cuda_available=yes" : " cuda_available=no";
+  out += cap.cuda_usable ? " cuda_usable=yes" : " cuda_usable=no";
+  if (cap.cuda_disabled) out += " cuda_disabled=yes";
   if (!cap.backend.empty()) out += " backend=" + cap.backend;
   return out;
 }
@@ -215,6 +258,22 @@ size_t file_size(const std::string &path) {
   std::error_code ec;
   auto size = std::filesystem::file_size(path, ec);
   return ec ? 0 : static_cast<size_t>(size);
+}
+
+const float *float_tensor_data(const Ort::Value &tensor, std::vector<float> &converted) {
+  const auto info = tensor.GetTensorTypeAndShapeInfo();
+  const auto type = info.GetElementType();
+  if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) return tensor.GetTensorData<float>();
+  if (type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 && type != ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16) return nullptr;
+  converted.resize(info.GetElementCount());
+  if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+    const auto *data = tensor.GetTensorData<Ort::Float16_t>();
+    for (size_t i = 0; i < converted.size(); ++i) converted[i] = data[i].ToFloat();
+  } else {
+    const auto *data = tensor.GetTensorData<Ort::BFloat16_t>();
+    for (size_t i = 0; i < converted.size(); ++i) converted[i] = data[i].ToFloat();
+  }
+  return converted.data();
 }
 
 }  // namespace OrtRuntime

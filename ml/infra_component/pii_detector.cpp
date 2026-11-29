@@ -54,7 +54,7 @@ PIIDetector::PIIDetector(const std::string &model_path, const std::string &token
 }
 
 bool PIIDetector::InitializeTokenizer() {
-  std::string tokenizer_file = m_tokenizerPath + "tokenizer.json";
+  const auto tokenizer_file = (std::filesystem::path(m_tokenizerPath) / "tokenizer.json").string();
   if (!std::filesystem::exists(tokenizer_file)) return false;
 
   try {
@@ -258,8 +258,14 @@ PIIDetector::DetectionResult PIIDetector::RunNER(const std::string &text) {
 
   if (output_tensors.empty()) return result;
 
-  const float *logits = output_tensors[0].GetTensorData<float>();
   size_t num_labels = m_numLabels > 0 ? m_numLabels : 9;  // BIO PERSON/ORG/LOC/MISC
+  const auto output_shape = output_tensors[0].GetTensorTypeAndShapeInfo().GetShape();
+  if (output_shape.size() != 3 || output_shape[0] != 1 || output_shape[1] != static_cast<int64_t>(seq_len) ||
+      output_shape[2] != static_cast<int64_t>(num_labels))
+    return result;
+  std::vector<float> converted;
+  const float *logits = OrtRuntime::float_tensor_data(output_tensors[0], converted);
+  if (!logits) return result;
 
   // Softmax per token, then argmax.
   std::vector<int> label_ids(seq_len);
