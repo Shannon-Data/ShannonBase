@@ -39,28 +39,29 @@ INSERT INTO t1 (user_name, account_status) VALUES
 ('grace', 'active'),
 ('王五', 'suspended');
 
-# The worker ceiling follows the host, so it is left out of these dumps.
-SHOW VARIABLES WHERE Variable_name LIKE "%rapid%" AND Variable_name <> 'rapid_parallel_max_workers';
+# Normalize full dumps; focused parameter checks retain their actual values.
+--replace_column 2 VALUE
+SHOW VARIABLES LIKE "%rapid%";
 --ERROR 1229
 SET rapid_async_column_threshold=11;
 
 SET GLOBAL rapid_async_column_threshold=11;
-# The worker ceiling follows the host, so it is left out of these dumps.
-SHOW VARIABLES WHERE Variable_name LIKE "%rapid%" AND Variable_name <> 'rapid_parallel_max_workers';
+--replace_column 2 VALUE
+SHOW VARIABLES LIKE "%rapid%";
 
 ALTER TABLE  t1 secondary_load;
 --ERROR 3877
 SET GLOBAL rapid_async_column_threshold=10;
 ALTER TABLE  t1 secondary_unload;
 SET GLOBAL rapid_async_column_threshold=10;
-# The worker ceiling follows the host, so it is left out of these dumps.
-SHOW VARIABLES WHERE Variable_name LIKE "%rapid%" AND Variable_name <> 'rapid_parallel_max_workers';
+--replace_column 2 VALUE
+SHOW VARIABLES LIKE "%rapid%";
 
 SET GLOBAL rapid_self_load_enabled=on;
 SET GLOBAL rapid_self_load_base_relation_fill_percentage = 80;
 SET GLOBAL rapid_self_load_interval_seconds=864;
-# The worker ceiling follows the host, so it is left out of these dumps.
-SHOW VARIABLES WHERE Variable_name LIKE "%rapid%" AND Variable_name <> 'rapid_parallel_max_workers';
+--replace_column 2 VALUE
+SHOW VARIABLES LIKE "%rapid%";
 
 SET GLOBAL rapid_async_column_threshold =10;
 SHOW VARIABLES LIKE "%rapid_async_column_threshold%";

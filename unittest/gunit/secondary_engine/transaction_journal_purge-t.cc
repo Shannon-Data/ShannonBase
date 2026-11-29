@@ -1,8 +1,16 @@
-/* Copyright (c) 2023, Shannon Data AI and/or its affiliates.
+/* Copyright (c) 2019, 2026, Oracle and/or its affiliates.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License, version 2.0,
    as published by the Free Software Foundation.
+
+   This program is designed to work with certain software (including
+   but not limited to OpenSSL) that is licensed under separate terms,
+   as designated in a particular file or component or in included license
+   documentation.  The authors of MySQL hereby grant you an additional
+   permission to link the program and your derivative works with the
+   separately licensed software that they have either included with
+   the program or referenced in the documentation.
 
    This program is distributed in the hope that it will be useful,
    but WITHOUT ANY WARRANTY; without even the implied warranty of
@@ -11,7 +19,10 @@
 
    You should have received a copy of the GNU General Public License
    along with this program; if not, write to the Free Software
-   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA */
+   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+
+   Copyright (c) 2023, Shannon Data AI and/or its affiliates.
+*/
 
 #include <gtest/gtest.h>
 #include <limits>
@@ -27,7 +38,7 @@ TEST(TransactionJournalPurge, PurgeCommittedAndAborted) {
   // Prepare entries for row 1 and row 2 across two transactions
   TransactionJournal::Entry e1;
   e1.row_id = 1;
-  e1.operation = 1; // UPDATE
+  e1.operation = 1;  // UPDATE
   e1.status = TransactionJournal::EntryStatus::ACTIVE;
   e1.txn_id = 100;
   e1.scn = 0;
@@ -53,7 +64,7 @@ TEST(TransactionJournalPurge, PurgeCommittedAndAborted) {
   // Add an aborted transaction
   TransactionJournal::Entry e3;
   e3.row_id = 2;
-  e3.operation = 2; // DELETE
+  e3.operation = 2;  // DELETE
   e3.status = TransactionJournal::EntryStatus::ACTIVE;
   e3.txn_id = 200;
   e3.scn = 0;

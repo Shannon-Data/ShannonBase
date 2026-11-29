@@ -28,9 +28,13 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <string>
+#include <vector>
 
 namespace ShannonBase {
 namespace Dpu {
@@ -109,6 +113,7 @@ class CudaBackend final : public DeviceBackend {
 
   bool Supports(const KernelRequest &request) const override {
     if (!request.inputs || request.input_count != 1 || !request.inputs[0].Usable()) return false;
+
     const auto &column = request.inputs[0];
     if (column.rows > kMaxRows || request.selection.count > kMaxRows ||
         ((request.selection.rows == nullptr) != (request.selection.count == 0)))
@@ -122,8 +127,103 @@ class CudaBackend final : public DeviceBackend {
             column.type == ElementType::INT64 || column.type == ElementType::UINT64);
   }
 
+  DispatchCost EstimateCost(const KernelRequest &request) const override {
+    auto cost = m_cost.Estimate(request);
+    cost.device_ns *= m_slowdown.load(std::memory_order_relaxed);
+    return cost;
+  }
+
+  void ObserveExecution(const KernelRequest &request, double elapsed_ns) override {
+    const auto base = m_cost.Estimate(request);
+    if (base.device_ns <= 0 || !std::isfinite(elapsed_ns)) return;
+
+    const double ratio = elapsed_ns / base.device_ns;
+    double previous = m_slowdown.load(std::memory_order_relaxed);
+    while (!m_slowdown.compare_exchange_weak(previous, std::max({1.0, ratio, previous * 0.98}),
+                                             std::memory_order_relaxed)) {
+    }
+  }
+
+  // Synthetic, bounded startup calibration, only when DPU is enabled. Time the
+  // complete synchronous API and the executor's host kernels on this machine.
+  // Masked profiles retain the fastest CPU and slowest device samples across
+  // zero, mixed and all-NULL inputs, avoiding a favorable NULL-pattern bias.
+  void Calibrate(HostBenchmark benchmark) {
+    constexpr size_t rows = ReductionCostModel::kLargeRows;
+    std::vector<uint64_t> data(rows);
+    std::vector<uint8_t> mask((rows + 7) / 8);
+    std::vector<uint32_t> selection(rows / ReductionCostModel::kSelectionStride);
+
+    for (size_t i = 0; i < rows; ++i) data[i] = i * uint64_t{6364136223846793005} + 1;
+
+    for (auto kernel : {KernelId::COUNT_NON_NULL, KernelId::MIN, KernelId::MAX}) {
+      for (auto type :
+           {ElementType::UINT8, ElementType::INT32, ElementType::UINT32, ElementType::INT64, ElementType::UINT64}) {
+        if ((kernel == KernelId::COUNT_NON_NULL) != (type == ElementType::UINT8)) continue;
+
+        for (bool nullable : {false, true}) {
+          if (kernel == KernelId::COUNT_NON_NULL && !nullable) continue;
+
+          std::array<ReductionSample, 4> samples;
+          for (size_t shape = 0; shape < samples.size(); ++shape) {
+            const size_t count = shape % 2 ? rows : ReductionCostModel::kSmallRows;
+            const bool sparse = shape >= 2;
+
+            for (size_t i = 0; i < count / ReductionCostModel::kSelectionStride; ++i) selection[i] = (i * 7919) % count;
+
+            ColumnView column{data.data(), nullable ? mask.data() : nullptr, count, ElementSize(type), type};
+            KernelRequest request;
+            request.kernel = kernel;
+            request.inputs = &column;
+            request.input_count = 1;
+            request.result_type = kernel == KernelId::COUNT_NON_NULL ? ElementType::UINT64 : type;
+
+            if (sparse) request.selection = {selection.data(), count / ReductionCostModel::kSelectionStride};
+            // Calibration has its own explicit scratch ceiling; it cannot borrow
+            // a query grant or allocate an unbounded device buffer.
+            size_t charged = 0;
+            request.memory = {&charged,
+                              [](void *p, size_t bytes) {
+                                auto &charge = *static_cast<size_t *>(p);
+                                if (charge || bytes > (64U << 20)) return false;
+                                charge = bytes;
+                                return true;
+                              },
+                              [](void *p) { *static_cast<size_t *>(p) = 0; }};
+            ReductionSample sample{std::numeric_limits<double>::max(), 0};
+            uint64_t output = 0;
+            const KernelResult result{&output, sizeof(output)};
+            for (unsigned pattern = 0; pattern < (nullable ? 3U : 1U); ++pattern) {
+              std::fill(mask.begin(), mask.end(), pattern == 2 ? 0xff : 0);
+              if (pattern == 1) {
+                for (size_t i = 0; i < count; ++i) {
+                  if ((i * 37 + 11) % 100 < 10) mask[i / 8] |= 1U << (i % 8);
+                }
+              }
+
+              sample.cpu_ns = std::min(sample.cpu_ns, benchmark(request));
+              if (Execute(request, result) != Status::OK) return;  // Warm up driver/JIT first.
+
+              for (unsigned repeat = 0; repeat < 3; ++repeat) {
+                const auto start = std::chrono::steady_clock::now();
+                if (Execute(request, result) != Status::OK) return;
+
+                sample.device_ns = std::max(
+                    sample.device_ns,
+                    std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count());
+              }
+            }
+            samples[shape] = sample;
+          }
+          m_cost.Calibrate(kernel, type, nullable, samples[0], samples[1], samples[2], samples[3]);
+        }
+      }
+    }
+  }
+
   Status Execute(const KernelRequest &request, const KernelResult &result) override {
     if (!Supports(request)) return Status::UNCLAIMED;
+
     if (!result.out || result.out_bytes < ElementSize(request.result_type) || !request.memory.acquire ||
         !request.memory.release)
       return Status::ERROR;
@@ -131,8 +231,9 @@ class CudaBackend final : public DeviceBackend {
     const auto &column = request.inputs[0];
     const size_t count = request.selection.Sparse() ? request.selection.count : column.rows;
     if (request.selection.Sparse()) {
-      for (size_t i = 0; i < count; ++i)
+      for (size_t i = 0; i < count; ++i) {
         if (request.selection.rows[i] >= column.rows) return Status::ERROR;
+      }
     }
 
     const size_t blocks = std::min<size_t>((count + kThreads - 1) / kThreads, 256);
@@ -247,19 +348,30 @@ class CudaBackend final : public DeviceBackend {
     if (result.is_null) *result.is_null = answer.count == 0;
     return Status::OK;
   }
+  ReductionCostModel m_cost;
+  std::atomic<double> m_slowdown{1.0};
   int m_device;
   std::string m_name;
   Capabilities m_cap;
 };
 }  // namespace
 
-std::unique_ptr<DeviceBackend> CreateCudaBackend(int device) {
+std::unique_ptr<DeviceBackend> CreateCudaBackend(int device, HostBenchmark benchmark) {
   int devices = 0;
   cudaDeviceProp properties{};
   if (cudaGetDeviceCount(&devices) != cudaSuccess || device < 0 || device >= devices ||
-      cudaSetDevice(device) != cudaSuccess || cudaGetDeviceProperties(&properties, device) != cudaSuccess)
+      cudaSetDevice(device) != cudaSuccess || cudaGetDeviceProperties(&properties, device) != cudaSuccess ||
+      cudaFree(nullptr) != cudaSuccess)
     return nullptr;
-  return std::make_unique<CudaBackend>(device, properties);
+  auto backend = std::make_unique<CudaBackend>(device, properties);
+  if (benchmark) {
+    try {
+      backend->Calibrate(benchmark);
+    } catch (const std::bad_alloc &) {
+      // Missing cost profiles refuse automatic offload; CPU startup still works.
+    }
+  }
+  return backend;
 }
 }  // namespace Dpu
 }  // namespace ShannonBase

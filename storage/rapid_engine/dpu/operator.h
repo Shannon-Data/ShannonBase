@@ -24,13 +24,14 @@
    Data processing unit: the backend interface every accelerator implements.
 */
 
-#ifndef SHANNONBASE_DPU_OPERATOR_H
-#define SHANNONBASE_DPU_OPERATOR_H
+#ifndef __SHANNONBASE_DPU_OPERATOR_H__
+#define __SHANNONBASE_DPU_OPERATOR_H__
 
 #include "storage/rapid_engine/dpu/dispatch.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
-namespace ShannonBase::Dpu {
+namespace ShannonBase {
+namespace Dpu {
 /** Borrow an existing operator grant. Destruction order in the backend frees
  * device memory before this charge is returned to the operator. */
 inline Status ExecuteWithBudget(KernelRequest request, const KernelResult &result,
@@ -47,6 +48,7 @@ inline Status ExecuteWithBudget(KernelRequest request, const KernelResult &resul
                     [](void *pointer) { static_cast<Context *>(pointer)->charge.reset(); }};
   return DeviceDispatcher::Instance().Execute(request, result);
 }
-}  // namespace ShannonBase::Dpu
+}  // namespace Dpu
+}  // namespace ShannonBase
 
 #endif

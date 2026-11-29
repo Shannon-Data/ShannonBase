@@ -511,6 +511,19 @@ FOREACH(test ${SERVER_TESTS})
   )
 ENDFOREACH()
 
+# Device discovery and CPU fallback run without CUDA or the server library.
+MYSQL_ADD_EXECUTABLE(rapid_dpu-t
+  secondary_engine/rapid_dpu-t.cc
+  ../../storage/rapid_engine/dpu/dispatch.cpp
+  ../../storage/rapid_engine/dpu/host/host_backend.cpp
+  ../../storage/rapid_engine/dpu/host/cost_calibration.cpp
+  ENABLE_EXPORTS
+  EXCLUDE_FROM_ALL
+  LINK_LIBRARIES gunit_small
+  SKIP_INSTALL
+  ADD_TEST rapid_dpu
+)
+
 # Classifier regression uses real, small ONNX models through the public API.
 FIND_PACKAGE(ONNXRuntime REQUIRED)
 SET_PROPERTY(SOURCE secondary_engine/rapid_ml-t.cc APPEND PROPERTY

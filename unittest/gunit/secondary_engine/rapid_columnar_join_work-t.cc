@@ -1,5 +1,29 @@
-// Copyright (c) 2026, Shannon Data AI and/or its affiliates.
-// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2019, 2026, Oracle and/or its affiliates.
+
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License, version 2.0,
+   as published by the Free Software Foundation.
+
+   This program is designed to work with certain software (including
+   but not limited to OpenSSL) that is licensed under separate terms,
+   as designated in a particular file or component or in included license
+   documentation.  The authors of MySQL hereby grant you an additional
+   permission to link the program and your derivative works with the
+   separately licensed software that they have either included with
+   the program or referenced in the documentation.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License, version 2.0, for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+
+   Copyright (c) 2023, Shannon Data AI and/or its affiliates.
+*/
+
 #include <gtest/gtest.h>
 #include <limits>
 #include "storage/rapid_engine/cost/cost.h"
@@ -36,8 +60,7 @@ TEST(RapidColumnarJoinWork, EmptyAndUnknownEstimates) {
   const auto empty = ColumnarJoinCostEstimator::estimate(0, 2048, 8, 9);
   EXPECT_EQ(0, empty.retained_bytes);
   EXPECT_EQ(0, empty.build_copy_bytes);
-  for (double unknown : {-1.0, std::numeric_limits<double>::infinity(),
-                         std::numeric_limits<double>::quiet_NaN()}) {
+  for (double unknown : {-1.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
     EXPECT_EQ(0, ColumnarJoinCostEstimator::estimate(unknown, 128, 8, 9).retained_bytes);
     EXPECT_EQ(0, ColumnarJoinCostEstimator::estimate(128, unknown, 8, 9).key_bytes);
   }
@@ -75,15 +98,13 @@ TEST(RapidAggregatePlacement, InputNdvReplacesUniformMatchExtrapolation) {
   EXPECT_LT(snapshot.aggregate_first, uniform.aggregate_first);
   EXPECT_FALSE(AggregatePlacementCost::estimate(100000, 10000, 1000, true, 999).valid);
   EXPECT_FALSE(AggregatePlacementCost::estimate(100000, 10000, 1000, true, 100001).valid);
-  EXPECT_FALSE(AggregatePlacementCost::estimate(100000, 10000, 1000, true,
-                                               std::numeric_limits<double>::quiet_NaN()).valid);
+  EXPECT_FALSE(
+      AggregatePlacementCost::estimate(100000, 10000, 1000, true, std::numeric_limits<double>::quiet_NaN()).valid);
 }
 
 TEST(RapidAggregatePlacement, NoReductionAndUncertainEstimatesKeepJoinFirst) {
-  EXPECT_FALSE(AggregatePlacementCost::estimate(1000, 1000, 1000, false)
-                   .push_aggregation());
-  for (double bad : {-1.0, 0.0, std::numeric_limits<double>::infinity(),
-                     std::numeric_limits<double>::quiet_NaN()}) {
+  EXPECT_FALSE(AggregatePlacementCost::estimate(1000, 1000, 1000, false).push_aggregation());
+  for (double bad : {-1.0, 0.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
     EXPECT_FALSE(AggregatePlacementCost::estimate(bad, 100, 10, false).valid);
     EXPECT_FALSE(AggregatePlacementCost::estimate(1000, bad, 10, false).valid);
     EXPECT_FALSE(AggregatePlacementCost::estimate(1000, 100, bad, false).valid);
@@ -94,25 +115,22 @@ TEST(RapidAggregatePlacement, NoReductionAndUncertainEstimatesKeepJoinFirst) {
 
 TEST(RapidAggregatePlacement, RequiresMeaningfulSavingsAtExtremeCardinalities) {
   // At full match rate, 50% as many groups saves only 16.7% on the probe side.
-  EXPECT_FALSE(AggregatePlacementCost::estimate(1000, 1000, 500, false)
-                   .push_aggregation());
-  EXPECT_TRUE(AggregatePlacementCost::estimate(1000, 1000, 500, true)
-                  .push_aggregation());
+  EXPECT_FALSE(AggregatePlacementCost::estimate(1000, 1000, 500, false).push_aggregation());
+  EXPECT_TRUE(AggregatePlacementCost::estimate(1000, 1000, 500, true).push_aggregation());
   const auto huge = AggregatePlacementCost::estimate(
-      std::numeric_limits<double>::max(), std::numeric_limits<double>::max(),
-      std::numeric_limits<double>::max(), true);
+      std::numeric_limits<double>::max(), std::numeric_limits<double>::max(), std::numeric_limits<double>::max(), true);
   EXPECT_TRUE(huge.valid);
   EXPECT_FALSE(huge.push_aggregation());
 }
 
 // Exercise the actual tree rewrite as well as the arithmetic cost policy.
-#include "storage/rapid_engine/imcs/predicate.h"
 #include "sql/item_cmpfunc.h"
 #include "sql/item_sum.h"
 #include "sql/sql_optimizer.h"
+#include "storage/rapid_engine/imcs/predicate.h"
+#include "storage/rapid_engine/optimizer/optimizer.h"
 #include "storage/rapid_engine/optimizer/rules/condition_pushdown.h"
 #include "storage/rapid_engine/optimizer/rules/join_reorder.h"
-#include "storage/rapid_engine/optimizer/optimizer.h"
 #include "unittest/gunit/fake_table.h"
 #include "unittest/gunit/test_utils.h"
 
@@ -146,8 +164,7 @@ class RapidAggregatePlacementRule : public ::testing::Test {
     auto join = std::make_unique<HashJoin>();
     join->join_type = JoinType::INNER;
     join->child_multiplicity[1] = JoinMultiplicity::kAtMostOne;
-    join->join_conditions.push_back(
-        new Item_func_eq(key, new Item_field(build->field[0])));
+    join->join_conditions.push_back(new Item_func_eq(key, new Item_field(build->field[0])));
     join->estimated_rows = joined;
     join->children.push_back(std::move(left));
     join->children.push_back(std::move(right));
@@ -155,8 +172,7 @@ class RapidAggregatePlacementRule : public ::testing::Test {
     agg->strategy = ShannonBase::AggregateStrategy::HASH;
     agg->estimated_rows = groups;
     agg->group_by.push_back(key);
-    agg->aggregates.push_back(
-        new Item_sum_sum(POS(), new Item_field(probe->field[1]), false, nullptr));
+    agg->aggregates.push_back(new Item_sum_sum(POS(), new Item_field(probe->field[1]), false, nullptr));
     agg->children.push_back(std::move(join));
     return agg;
   }
@@ -209,8 +225,7 @@ TEST_F(RapidAggregatePlacementRule, DenseJoinMovesSameAggregateBelowProbe) {
   input_join->children[1]->cost = 30;
   input_join->cost = 400;
   const auto comparison = AggregatePlacementCost::estimate(100000, 100000, 100, false);
-  const double unchanged = std::max(0.0, 400 - 230 -
-      100000 * RapidCostConstants::kHashProbePerRow);
+  const double unchanged = std::max(0.0, 400 - 230 - 100000 * RapidCostConstants::kHashProbePerRow);
   auto *aggregate = plan.get();
   AggregationPushDown().apply(plan);
   ASSERT_EQ(PlanNode::Type::HASH_JOIN, plan->type());
@@ -268,18 +283,14 @@ TEST_F(RapidAggregatePlacementRule, FilterPreservesOnlyProvenUniqueness) {
   filter->children.push_back(std::move(join->children[1]));
   auto outer = std::make_unique<Filter>();
   outer->children.push_back(std::move(filter));
-  EXPECT_EQ(JoinMultiplicity::kUnknown,
-            Utils::prove_at_most_one(outer.get(), join->join_conditions));
+  EXPECT_EQ(JoinMultiplicity::kUnknown, Utils::prove_at_most_one(outer.get(), join->join_conditions));
   build->create_index(build->field[0], HA_NOSAME);
-  EXPECT_EQ(JoinMultiplicity::kAtMostOne,
-            Utils::prove_at_most_one(outer.get(), join->join_conditions));
+  EXPECT_EQ(JoinMultiplicity::kAtMostOne, Utils::prove_at_most_one(outer.get(), join->join_conditions));
   build->key_info[0].flags |= HA_NULL_PART_KEY;
-  EXPECT_EQ(JoinMultiplicity::kUnknown,
-            Utils::prove_at_most_one(outer.get(), join->join_conditions));
+  EXPECT_EQ(JoinMultiplicity::kUnknown, Utils::prove_at_most_one(outer.get(), join->join_conditions));
   build->key_info[0].flags &= ~HA_NULL_PART_KEY;
   join->children[1] = std::move(outer);
-  join->child_multiplicity[1] = Utils::prove_at_most_one(
-      join->children[1].get(), join->join_conditions);
+  join->child_multiplicity[1] = Utils::prove_at_most_one(join->children[1].get(), join->join_conditions);
   AggregationPushDown().apply(plan);
   EXPECT_EQ(PlanNode::Type::HASH_JOIN, plan->type());
 }
@@ -292,18 +303,18 @@ TEST_F(RapidAggregatePlacementRule, EmptyFilterHasNoUniquenessProof) {
 }
 }  // namespace
 
-#include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "sql/opt_trace.h"
+#include "storage/rapid_engine/executor/iterators/iterator.h"
 
 namespace {
 class RapidCardinalityObservation : public ::testing::Test {
  protected:
   void SetUp() override { server.SetUp(); }
   void TearDown() override { server.TearDown(); }
-  template <class F> std::string trace(F body) {
+  template <class F>
+  std::string trace(F body) {
     auto &context = server.thd()->opt_trace;
-    EXPECT_FALSE(context.start(true, false, false, false, -1, 1, 1024 * 1024,
-                               Opt_trace_context::default_features));
+    EXPECT_FALSE(context.start(true, false, false, false, -1, 1, 1024 * 1024, Opt_trace_context::default_features));
     {
       Opt_trace_object root(&context);
       Opt_trace_array steps(&context, "steps");
@@ -355,8 +366,7 @@ TEST_F(RapidCardinalityObservation, EmptyEstimateAndResultHaveFiniteError) {
 }
 
 TEST_F(RapidCardinalityObservation, UnknownEstimateHasNoErrorRatio) {
-  for (double estimate : {-1.0, std::numeric_limits<double>::infinity(),
-                          std::numeric_limits<double>::quiet_NaN()}) {
+  for (double estimate : {-1.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
     ShannonBase::Executor::CardinalityObservation observation(estimate);
     const auto result = trace([&] { observation.Finish(server.thd(), "scan", 8); });
     EXPECT_NE(std::string::npos, result.find("\"estimate_known\": false"));

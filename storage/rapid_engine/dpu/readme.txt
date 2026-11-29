@@ -109,15 +109,41 @@ then refused at run time aborts the query, it does not fall back. The pattern to
 copy is CanUseHashAggregate() / VectorizableAggregateValueExpr(): the executor
 owns the gate and the planner asks.
 
-Policy (dispatch.h DispatchPolicy, to become rapid_dpu_* system variables):
+Cost-based candidate policy (dispatch.h DispatchPolicy):
 
-  enabled   false by default. A device is opted into, never picked up silently.
-  min_rows  4096 by default. A smaller batch costs more in the copy round trip
-            than the kernel saves, so it is refused with refused_small.
+  rapid_dpu_enabled   OFF by default. ON permits a compiled backend to be
+                      discovered; it does not force device execution.
+  rapid_dpu_min_rows  4096 by default. An eligibility floor for dense AND sparse
+                      requests, not a CPU/GPU crossover prediction.
 
-Counters (DispatchCounters) separate requests, claims, the three refusal
-reasons, executed and failed. They are software counters; hardware PMCs stay in
-the perf harness (see executor/iterators/iterator.h VectorizedOperatorStats).
+A usable CUDA device is calibrated at opt-in startup with bounded synthetic
+inputs (4096 and 1048576 source rows, dense and 1/8 sparse). CPU timings use the
+executor's SIMD reductions. GPU timings include allocation/free, copies,
+kernel, synchronization and host finalization. Profiles distinguish each
+operation, element width and bitmap layout. COUNT charges bitmap/selection
+traffic, not the value column. Sparse reductions still charge the full source
+transfer, even when very few rows are selected. Masked profiles conservatively
+retain the fastest CPU and slowest GPU samples across NULL patterns.
+
+Each request compares CPU time against the cheapest supported device's cost,
+including a conservative multiplier for in-flight calls and at least 25 percent
+estimated speedup. Successful dispatch timings increase the device estimate
+when runtime contention exceeds calibration; the slowdown estimate can decay
+on subsequent successful samples. Unknown/invalid cost, a failed calibration,
+no device, or insufficient estimated benefit all leave execution on the CPU.
+No query is offloaded merely to collect a timing sample. These local reduction
+estimates do not plan a fused GPU pipeline or account for resident columns;
+current input views are host memory. External GPU load is observed through
+execution latency, not a separately measured device utilization model.
+
+Counters (DispatchCounters) separate requests, claims, refusal by disabled
+policy, row floor, unsupported capability, and cost, plus executed and failed.
+SHOW GLOBAL STATUS LIKE 'rapid_dpu_status' includes cost_rejected, so an enabled
+backend can be distinguished from one actually used. Counters are software
+metrics; hardware PMCs stay in the perf harness.
+
+The internal cost_based=false policy exists only for explicit component
+benchmarks. SQL configuration cannot bypass cost comparison.
 
 
 4. What can be offloaded

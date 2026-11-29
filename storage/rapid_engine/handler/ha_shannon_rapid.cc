@@ -1865,10 +1865,11 @@ static int show_rapid_dpu_status(THD *, SHOW_VAR *var, char *buffer) {
   var->type = SHOW_CHAR;
   var->value = buffer;
   snprintf(buffer, SHOW_VAR_FUNC_BUFF_SIZE,
-           "enabled=%d backends=%zu requests=%llu claimed=%llu executed=%llu failed=%llu",
+           "enabled=%d backends=%zu requests=%llu claimed=%llu executed=%llu failed=%llu cost_rejected=%llu",
            dispatcher.GetPolicy().enabled, dispatcher.BackendCount(),
            static_cast<unsigned long long>(counters.requests), static_cast<unsigned long long>(counters.claimed),
-           static_cast<unsigned long long>(counters.executed), static_cast<unsigned long long>(counters.failed));
+           static_cast<unsigned long long>(counters.executed), static_cast<unsigned long long>(counters.failed),
+           static_cast<unsigned long long>(counters.refused_cost));
   return 0;
 }
 
@@ -2412,10 +2413,10 @@ static uint rapid_parallel_max_workers = DefaultParallelMaxWorkers();
 static bool rapid_dpu_enabled = false;
 static ulonglong rapid_dpu_min_rows = 4096;
 static MYSQL_SYSVAR_BOOL(dpu_enabled, rapid_dpu_enabled, PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
-                        "Opt into experimental device reductions (requires a compiled device backend)",
+                        "Allow cost-based device reductions when a usable backend is available",
                         nullptr, nullptr, false);
 static MYSQL_SYSVAR_ULONGLONG(dpu_min_rows, rapid_dpu_min_rows, PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
-                             "Minimum dense batch rows for experimental device reductions",
+                             "Minimum candidate rows for cost-based device reductions",
                              nullptr, nullptr, 4096, 1, 4194304, 0);
 static MYSQL_SYSVAR_UINT(parallel_max_workers, rapid_parallel_max_workers, PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
                         "Process-wide native parallel worker limit; exhausted pipelines execute serially.",
@@ -2857,20 +2858,15 @@ static int RapidInitAbort() {
 static int Shannonbase_Rapid_Init(MYSQL_PLUGIN p) {
   auto &device_dispatcher = ShannonBase::Dpu::DeviceDispatcher::Instance();
 #ifdef SHANNONBASE_RAPID_DPU_CUDA
+  // Opt-in opens a candidate path. No usable device or missing cost calibration
+  // keeps execution on the CPU and must not prevent server startup.
   if (rapid_dpu_enabled) {
-    auto backend = ShannonBase::Dpu::CreateCudaBackend();
-    if (!backend || !device_dispatcher.RegisterBackend(std::move(backend))) {
-      sql_print_error("Rapid CUDA backend requested but no operational CUDA device is available");
-      return HA_ERR_INITIALIZATION;
-    }
-  }
-#else
-  if (rapid_dpu_enabled) {
-    sql_print_error("Rapid device reductions requested but WITH_RAPID_DPU_CUDA is disabled");
-    return HA_ERR_INITIALIZATION;
+    static const bool cuda_registered = device_dispatcher.RegisterBackend(
+        ShannonBase::Dpu::CreateCudaBackend(0, ShannonBase::Dpu::BenchmarkHostReduction));
+    (void)cuda_registered;
   }
 #endif
-  device_dispatcher.SetPolicy({rapid_dpu_enabled, static_cast<size_t>(rapid_dpu_min_rows)});
+  device_dispatcher.ConfigureAutomaticPolicy(rapid_dpu_enabled, static_cast<size_t>(rapid_dpu_min_rows));
   ShannonBase::Executor::Morsel::RegisterParallelThreads();
   ShannonBase::ResMgmt::work_governor().configure_parallel_limit(rapid_parallel_max_workers);
   auto &resource_cfg = ShannonBase::shannon_rpd_engine_cfg;

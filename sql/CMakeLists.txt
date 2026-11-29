@@ -1013,6 +1013,10 @@ ADD_LIBRARY(sql_ml STATIC ${ML_SOURCES})
 #gomp required by lightgbm
 TARGET_LINK_LIBRARIES(sql_ml PUBLIC extra::rapidjson _lightgbm gomp ${ONNXRUNTIME_LIBRARIES} ${TOKENIZER_FFI_LIB})
 TARGET_LINK_LIBRARIES(sql_ml PRIVATE CURL::libcurl ${CMAKE_DL_LIBS})
+IF(SHANNON_LIGHTGBM_CUDA)
+  TARGET_COMPILE_DEFINITIONS(sql_ml PRIVATE SHANNONBASE_LIGHTGBM_CUDA)
+  TARGET_LINK_LIBRARIES(sql_ml PRIVATE CUDA::cudart)
+ENDIF()
 # The CUDA EP is compiled in only when the package ships the provider; whether
 # it is actually used is decided per process by ML::OrtRuntime.
 IF(ONNXRUNTIME_HAS_CUDA_PROVIDER)

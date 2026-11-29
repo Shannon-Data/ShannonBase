@@ -34,7 +34,7 @@ namespace ShannonBase {
 namespace Dpu {
 // Returns nullptr when CUDA cannot see an operational device. Link only in
 // builds configured with WITH_RAPID_DPU_CUDA.
-std::unique_ptr<DeviceBackend> CreateCudaBackend(int device = 0);
+std::unique_ptr<DeviceBackend> CreateCudaBackend(int device = 0, HostBenchmark benchmark = nullptr);
 
 }  // namespace Dpu
 }  // namespace ShannonBase

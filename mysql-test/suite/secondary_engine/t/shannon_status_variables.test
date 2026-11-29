@@ -91,7 +91,7 @@ SELECT VARIABLE_NAME AS unexpected_status_variable
                              'rapid_change_propagation_status',
                              'rapid_sys_pool_status', 'rapid_parallel_worker_status',
                              'rapid_resource_status', 'rapid_resource_plan',
-                             'rapid_resource_io_status')
+                             'rapid_resource_io_status', 'rapid_dpu_status')
  ORDER BY VARIABLE_NAME;
 
 --echo #

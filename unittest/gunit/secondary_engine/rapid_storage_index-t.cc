@@ -1,8 +1,16 @@
-/* Copyright (c) 2023, Shannon Data AI and/or its affiliates.
+/* Copyright (c) 2019, 2026, Oracle and/or its affiliates.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License, version 2.0,
    as published by the Free Software Foundation.
+
+   This program is designed to work with certain software (including
+   but not limited to OpenSSL) that is licensed under separate terms,
+   as designated in a particular file or component or in included license
+   documentation.  The authors of MySQL hereby grant you an additional
+   permission to link the program and your derivative works with the
+   separately licensed software that they have either included with
+   the program or referenced in the documentation.
 
    This program is distributed in the hope that it will be useful,
    but WITHOUT ANY WARRANTY; without even the implied warranty of
@@ -11,7 +19,10 @@
 
    You should have received a copy of the GNU General Public License
    along with this program; if not, write to the Free Software
-   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA */
+   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+
+   Copyright (c) 2023, Shannon Data AI and/or its affiliates.
+*/
 
 /**
  * Unit test for the Storage Index (zone map) IMCU-pruning decision.
@@ -412,7 +423,6 @@ TEST(LikePredicateTest, CharDictionaryTrimsOnlyTextPadding) {
 }
 }  // namespace shannon_like_predicate_unittest
 
-
 namespace shannon_dictionary_mask_unittest {
 using namespace ShannonBase::Imcs;
 
@@ -438,8 +448,8 @@ TEST_F(DictionaryMaskTest, AdmitsEqualityButRejectsStringRangesWithBoundMetadata
     EXPECT_EQ(op == PredicateOperator::NOT_EQUAL, mask->at(beta));
     EXPECT_EQ(0, mask->at(0));  // Reserved NULL ID never matches, including NE.
   }
-  for (auto op : {PredicateOperator::LESS_THAN, PredicateOperator::LESS_EQUAL,
-                  PredicateOperator::GREATER_THAN, PredicateOperator::GREATER_EQUAL}) {
+  for (auto op : {PredicateOperator::LESS_THAN, PredicateOperator::LESS_EQUAL, PredicateOperator::GREATER_THAN,
+                  PredicateOperator::GREATER_EQUAL}) {
     Simple_Predicate predicate(0, op, PredicateValue(std::string("alpha")), MYSQL_TYPE_VARCHAR);
     predicate.set_column_name_from_field(&field);
     EXPECT_FALSE(predicate.dictionary_mask(dictionary));
@@ -451,7 +461,9 @@ namespace shannon_dictionary_order_unittest {
 using ShannonBase::Compress::Dictionary;
 TEST(DictionaryOrder, CollationRanksGrowthRecoveryAndStableSnapshots) {
   Dictionary dictionary;
-  auto put = [&](std::string_view text) { return dictionary.store(reinterpret_cast<const uchar *>(text.data()), text.size()); };
+  auto put = [&](std::string_view text) {
+    return dictionary.store(reinterpret_cast<const uchar *>(text.data()), text.size());
+  };
   const auto z = put("z"), a = put("a"), upper = put("A"), accent = put("á"), padded = put("a ");
   const auto empty = put("");
   auto order = dictionary.order_ranks(&my_charset_utf8mb4_0900_ai_ci, false);
@@ -722,8 +734,8 @@ TEST(SharedPredicateBatch, Int32WideBoundsAndFractionalBoundsDoNotNarrow) {
   std::array<uchar, 4> slot{};
   int4store(slot.data(), 0);
   const std::vector<const uchar *> cells{slot.data()};
-  for (const auto &bound : {PredicateValue(int64{2147483648LL}), PredicateValue(int64{-2147483649LL}),
-                            PredicateValue(0.5)}) {
+  for (const auto &bound :
+       {PredicateValue(int64{2147483648LL}), PredicateValue(int64{-2147483649LL}), PredicateValue(0.5)}) {
     Simple_Predicate predicate(0, PredicateOperator::LESS_THAN, bound, MYSQL_TYPE_LONG);
     predicate.field_meta = &field;
     CheckBatch(predicate, cells, cells.size());

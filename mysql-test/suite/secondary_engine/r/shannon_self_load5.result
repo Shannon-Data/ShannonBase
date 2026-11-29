@@ -18,6 +18,7 @@ VARIABLE_NAME
 rapid_bg_queue_size
 rapid_bg_tasks_failed
 rapid_change_propagation_status
+rapid_dpu_status
 rapid_estimated_compressed_size_bytes
 rapid_loaded_tables
 rapid_mempool_capacity_bytes

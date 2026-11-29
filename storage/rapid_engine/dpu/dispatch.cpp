@@ -28,6 +28,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -61,6 +63,7 @@ struct DeviceDispatcher::Impl {
   std::atomic<uint64_t> refused_disabled{0};
   std::atomic<uint64_t> refused_small{0};
   std::atomic<uint64_t> refused_capability{0};
+  std::atomic<uint64_t> refused_cost{0};
   std::atomic<uint64_t> executed{0};
   std::atomic<uint64_t> failed{0};
 };
@@ -78,6 +81,15 @@ DeviceDispatcher::DeviceDispatcher() : m_impl(std::make_unique<Impl>()) {
 }
 
 DeviceDispatcher::~DeviceDispatcher() = default;
+
+void DeviceDispatcher::ConfigureAutomaticPolicy(bool enabled, size_t min_rows) {
+  std::lock_guard<std::mutex> lock(m_impl->mutex);
+  m_impl->policy = DispatchPolicy{};
+  m_impl->policy.min_rows = min_rows;
+  m_impl->policy.enabled =
+      enabled && std::any_of(m_impl->backends.begin(), m_impl->backends.end(),
+                             [](const auto &backend) { return backend->capabilities().kind != BackendKind::HOST; });
+}
 
 void DeviceDispatcher::SetPolicy(const DispatchPolicy &policy) {
   std::lock_guard<std::mutex> lock(m_impl->mutex);
@@ -134,25 +146,57 @@ Status DeviceDispatcher::Execute(const KernelRequest &request, const KernelResul
       m_impl->refused_disabled.fetch_add(1, std::memory_order_relaxed);
       return Status::UNCLAIMED;
     }
+
     const size_t min_rows = m_impl->policy.min_rows;
-    if (!request.selection.Sparse() && RequestRows(request) < min_rows) {
+    if (RequestRows(request) < min_rows) {
       m_impl->refused_small.fetch_add(1, std::memory_order_relaxed);
       return Status::UNCLAIMED;
     }
+
+    bool supported{false};
+    double best_device_ns = std::numeric_limits<double>::infinity();
     for (const auto &backend : m_impl->backends) {
       if (!backend->Supports(request)) continue;
-      claimant = backend.get();
-      break;
+
+      supported = true;
+      if (!m_impl->policy.cost_based) {
+        claimant = backend.get();
+        break;
+      }
+
+      const auto cost = backend->EstimateCost(request);
+      const size_t active = backend->ActiveCalls();
+      if (!cost.PreferDevice(active)) continue;
+
+      const double device_ns = cost.device_ns * (1.0 + static_cast<double>(active));
+      if (device_ns < best_device_ns) {
+        best_device_ns = device_ns;
+        claimant = backend.get();
+      }
     }
+
     if (claimant == nullptr) {
-      m_impl->refused_capability.fetch_add(1, std::memory_order_relaxed);
+      auto &counter = supported ? m_impl->refused_cost : m_impl->refused_capability;
+      counter.fetch_add(1, std::memory_order_relaxed);
       return Status::UNCLAIMED;
     }
+    // Reserve the candidate while still holding the registry lock, so another
+    // dispatcher sees this work in its queue estimate before choosing a device.
+    claimant->m_active_calls.fetch_add(1, std::memory_order_relaxed);
     m_impl->claimed.fetch_add(1, std::memory_order_relaxed);
   }
 
+  struct ActiveCall {
+    std::atomic<size_t> &count;
+    ~ActiveCall() { count.fetch_sub(1, std::memory_order_relaxed); }
+  } active_call{claimant->m_active_calls};
+
+  const auto start = std::chrono::steady_clock::now();
   const Status status = claimant->Execute(request, result);
+  const double elapsed_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
+
   if (status == Status::OK) {
+    claimant->ObserveExecution(request, elapsed_ns);
     m_impl->executed.fetch_add(1, std::memory_order_relaxed);
   } else {
     // UNCLAIMED after a claim and a hard failure are both errors here: the
@@ -170,6 +214,7 @@ DispatchCounters DeviceDispatcher::Counters() const {
   counters.claimed = m_impl->claimed.load(std::memory_order_relaxed);
   counters.refused_disabled = m_impl->refused_disabled.load(std::memory_order_relaxed);
   counters.refused_small = m_impl->refused_small.load(std::memory_order_relaxed);
+  counters.refused_cost = m_impl->refused_cost.load(std::memory_order_relaxed);
   counters.refused_capability = m_impl->refused_capability.load(std::memory_order_relaxed);
   counters.executed = m_impl->executed.load(std::memory_order_relaxed);
   counters.failed = m_impl->failed.load(std::memory_order_relaxed);

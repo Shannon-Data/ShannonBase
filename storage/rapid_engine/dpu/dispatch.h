@@ -37,12 +37,14 @@
 namespace ShannonBase {
 namespace Dpu {
 
-/** Runtime policy. These become the rapid_dpu_* system variables. */
+/** Internal dispatch policy; no SQL configuration is required. */
 struct DispatchPolicy {
-  // Off by default: a device backend is opted into, never picked up silently.
+  // Startup enables dispatch only when an accelerator was discovered.
   bool enabled{false};
-  // Below this many rows the copy round trip costs more than the kernel saves.
+  // Eligibility floor only. Passing it never implies a device is cheaper.
   size_t min_rows{4096};
+  // Explicit benchmark override; SQL users cannot bypass the cost comparison.
+  bool cost_based{true};
 };
 
 /** Software counters only. Device PMCs stay in the perf harness. */
@@ -52,6 +54,7 @@ struct DispatchCounters {
   uint64_t refused_disabled{0};
   uint64_t refused_small{0};
   uint64_t refused_capability{0};
+  uint64_t refused_cost{0};
   uint64_t executed{0};
   uint64_t failed{0};
 };
@@ -59,14 +62,17 @@ struct DispatchCounters {
 /**
  * The single hardware dispatch point.
  *
- * Backends are tried in registration order and the first one that Supports()
- * the request wins. The host backend is always registered and never claims, so
- * UNCLAIMED always means "run the existing host path" and a build without any
- * accelerator behaves exactly as before.
+ * Supported backends compete with the existing CPU path on calibrated cost.
+ * The cheapest backend wins only with sufficient estimated benefit. The host backend is always registered and never
+ * claims, so UNCLAIMED always means "run the existing host path" and a build without any accelerator behaves exactly as
+ * before.
  */
 class DeviceDispatcher {
  public:
   static DeviceDispatcher &Instance();
+
+  /** Enable discovered accelerators with the internal small-batch threshold. */
+  void ConfigureAutomaticPolicy(bool enabled = true, size_t min_rows = 4096);
 
   void SetPolicy(const DispatchPolicy &policy);
   DispatchPolicy GetPolicy() const;

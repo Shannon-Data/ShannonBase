@@ -1,8 +1,16 @@
-/* Copyright (c) 2023, Shannon Data AI and/or its affiliates.
+/* Copyright (c) 2019, 2026, Oracle and/or its affiliates.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License, version 2.0,
    as published by the Free Software Foundation.
+
+   This program is designed to work with certain software (including
+   but not limited to OpenSSL) that is licensed under separate terms,
+   as designated in a particular file or component or in included license
+   documentation.  The authors of MySQL hereby grant you an additional
+   permission to link the program and your derivative works with the
+   separately licensed software that they have either included with
+   the program or referenced in the documentation.
 
    This program is distributed in the hope that it will be useful,
    but WITHOUT ANY WARRANTY; without even the implied warranty of
@@ -11,16 +19,19 @@
 
    You should have received a copy of the GNU General Public License
    along with this program; if not, write to the Free Software
-   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA */
+   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+
+   Copyright (c) 2023, Shannon Data AI and/or its affiliates.
+*/
 
 #include <gtest/gtest.h>
 #include <memory>
 
 #include "storage/rapid_engine/imcs/col0stats.h"
 #include "storage/rapid_engine/imcs/table0meta.h"
-#include "storage/rapid_engine/utils/memory_pool.h"
 #include "storage/rapid_engine/imcs/worker.h"
 #include "storage/rapid_engine/include/rapid_config.h"
+#include "storage/rapid_engine/utils/memory_pool.h"
 
 namespace ShannonBase {
 namespace Imcs {
@@ -65,7 +76,7 @@ TEST(MemoryPoolTest, SubPoolCreation) {
 
   // Test basic allocation that Imcu would use
   size_t allocation_size = 1024;
-  void* ptr = mem_pool->allocate_auto(allocation_size);
+  void *ptr = mem_pool->allocate_auto(allocation_size);
   ASSERT_NE(ptr, nullptr);
 
   // Fill with test data
@@ -73,7 +84,7 @@ TEST(MemoryPoolTest, SubPoolCreation) {
 
   // Verify data
   for (size_t i = 0; i < allocation_size; ++i) {
-    EXPECT_EQ(static_cast<unsigned char*>(ptr)[i], 0xAA);
+    EXPECT_EQ(static_cast<unsigned char *>(ptr)[i], 0xAA);
   }
 
   // Test deallocation

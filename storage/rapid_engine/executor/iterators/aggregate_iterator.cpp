@@ -63,9 +63,9 @@ namespace Executor {
 namespace {
 // COUNT only inspects the NULL bitmap, so a byte view of the first `rows`
 // bytes is sufficient even when the underlying SQL values are wider.
-Dpu::Status TryDeviceCount(const ColumnChunk &chunk, size_t rows, size_t &answer,
-                           ResMgmt::BoundedMemoryResource &memory) {
+Dpu::Status DeviceCount(const ColumnChunk &chunk, size_t rows, size_t &answer, ResMgmt::BoundedMemoryResource &memory) {
   if (!rows || !chunk.valid() || !chunk.get_null_mask()) return Dpu::Status::UNCLAIMED;
+
   Dpu::ColumnView column{chunk.data_fast(0), chunk.get_null_mask()->data, rows, 1, Dpu::ElementType::UINT8};
   Dpu::KernelRequest request;
   request.kernel = Dpu::KernelId::COUNT_NON_NULL;
@@ -74,26 +74,31 @@ Dpu::Status TryDeviceCount(const ColumnChunk &chunk, size_t rows, size_t &answer
   request.result_type = Dpu::ElementType::UINT64;
   uint64_t result = 0;
   const auto status = Dpu::ExecuteWithBudget(request, {&result, sizeof(result)}, memory);
+
   if (status == Dpu::Status::OK) answer = result;
+
   if (status == Dpu::Status::ERROR) my_error(ER_INTERNAL_ERROR, MYF(0), "Rapid device COUNT failed");
   return status;
 }
 
 template <class T>
-Dpu::Status TryDeviceMinMax(const ColumnChunk &chunk, size_t rows, bool minimum, T &answer,
-                            ResMgmt::BoundedMemoryResource &memory) {
+Dpu::Status DeviceMinMax(const ColumnChunk &chunk, size_t rows, bool minimum, T &answer,
+                         ResMgmt::BoundedMemoryResource &memory) {
   // Unsigned fields and all SQL encodings other than raw LONG/LONGLONG retain
   // their existing host conversion and comparison path.
   if (!rows || !chunk.valid() || !chunk.source_field() || chunk.source_field()->is_unsigned() ||
       chunk.width() != sizeof(T))
     return Dpu::Status::UNCLAIMED;
+
   Dpu::ColumnView column{chunk.data_fast(0), chunk.get_null_mask() ? chunk.get_null_mask()->data : nullptr, rows,
                          sizeof(T), sizeof(T) == 4 ? Dpu::ElementType::INT32 : Dpu::ElementType::INT64};
   Dpu::KernelRequest request;
+
   request.kernel = minimum ? Dpu::KernelId::MIN : Dpu::KernelId::MAX;
   request.inputs = &column;
   request.input_count = 1;
   request.result_type = column.type;
+
   const auto status = Dpu::ExecuteWithBudget(request, {&answer, sizeof(answer)}, memory);
   if (status == Dpu::Status::ERROR) my_error(ER_INTERNAL_ERROR, MYF(0), "Rapid device MIN/MAX failed");
   return status;
@@ -284,17 +289,20 @@ void VectorizedAggregateIterator::GrowHashBudget() {
   if (m_hash_spilled || m_hash_growth_exhausted || m_evict_requested || m_hash_arena == nullptr ||
       m_hash_memory_limit == 0)
     return;
+
   const size_t used = m_hash_arena->memory.used_bytes();
   // Grow at half, not three quarters: a single new group inserts its index node,
   // key and state in one step, and a container doubling can ask for more than the
   // remaining quarter. Growing early keeps growth off the bad_alloc path, where
   // the update has already been partially applied and can only be rolled back.
   if (used < m_hash_memory_limit / 2) return;
+
   const size_t current = m_memory_reservation.bytes();
   if (current == 0) {
     m_hash_growth_exhausted = true;
     return;
   }
+
   const size_t want = current > SIZE_MAX / 2 ? current : current * 2;
   size_t granted = current;
   // The governor may allocate STL metadata while collecting eviction victims.
@@ -305,6 +313,7 @@ void VectorizedAggregateIterator::GrowHashBudget() {
       })) {
     granted = m_memory_reservation.bytes();
   }
+
   if (granted <= current) {
     m_hash_growth_exhausted = true;
     return;
@@ -322,6 +331,7 @@ size_t VectorizedAggregateIterator::Evict(size_t target) {
   // Flushing is only safe in the input loop. Record the requested reduction;
   // the next row/batch boundary spills existing states and returns the grant.
   if (m_strategy != AggregateStrategy::HASH) return SHANNON_SUCCESS;
+
   m_evict_requested = true;
   m_evict_target = std::max(m_evict_target, target);
   if (m_hash_groups_built) {
@@ -331,6 +341,7 @@ size_t VectorizedAggregateIterator::Evict(size_t target) {
     ReclaimHashBudget();
     return before - m_memory_reservation.bytes();
   }
+
   return SHANNON_SUCCESS;
 }
 
@@ -345,6 +356,7 @@ void VectorizedAggregateIterator::ReclaimHashBudget() {
   const size_t minimum = live > (SIZE_MAX / 2 - slack) ? current : (live + slack) * 2;
   const size_t retained = std::min(current, std::max({ResMgmt::system_memory_limits().operation, minimum, 2 * slack}));
   const size_t released = std::min(m_evict_target, current - retained);
+
   if (released != 0) {
     const size_t next = current - released;
     m_hash_memory_limit = std::min(m_hash_memory_limit, next / 2);
@@ -365,16 +377,21 @@ int VectorizedAggregateIterator::HandleHashMemoryPressure(size_t packed_row_capa
         m_memory_reservation.bytes() > ResMgmt::system_memory_limits().operation)
       Evict(SIZE_MAX);
   });
+
   if (!m_evict_requested) return SHANNON_SUCCESS;
+
   if (m_hash_spilled) {
     // Between input batches there is no live rebuild arena; a later pressure
     // request can still recover unused grant after the initial spill.
     if (m_hash_arena == nullptr) ReclaimHashBudget();
     return SHANNON_SUCCESS;
   }
+
   if (m_hash_arena == nullptr) return SHANNON_SUCCESS;
+
   DBUG_SIGNAL_WAIT_FOR(thd(), "rapid_pause_hash_before_reclaim", "rapid_hash_before_reclaim_ready",
                        "rapid_hash_before_reclaim_continue");
+
   if (!m_hash_arena->groups.empty()) return BeginHashSpill(packed_row_capacity, false);
   ReclaimHashBudget();
   return SHANNON_SUCCESS;
@@ -383,6 +400,7 @@ int VectorizedAggregateIterator::HandleHashMemoryPressure(size_t packed_row_capa
 std::unique_ptr<VectorizedAggregateIterator::HashArena> VectorizedAggregateIterator::CreateHashArena() {
   ResMgmt::BoundedMemoryResource::Reservation charge;
   if (!charge.try_acquire(&m_aux_memory, sizeof(HashArena))) return nullptr;
+
   return std::unique_ptr<HashArena>(new (std::nothrow) HashArena(m_hash_memory_limit, std::move(charge)));
 }
 
@@ -394,6 +412,7 @@ bool VectorizedAggregateIterator::SaveNextGroupRow() {
     m_first_row_next_grp.length(0);
     return AllocationError("Rapid aggregate next group row allocation failed");
   }
+
   return false;
 }
 
@@ -405,15 +424,19 @@ bool VectorizedAggregateIterator::InitImpl() {
   m_evict_target = 0;
   m_hash_growth_exhausted = false;
   m_scaled_aggregate = true;
+
   DBUG_EXECUTE_IF("rapid_disable_scaled_aggregate", { m_scaled_aggregate = false; });
+
   if (!m_memory_reservation) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid query memory reservation exhausted");
     return true;
   }
+
   DBUG_EXECUTE_IF("rapid_iterator_bad_alloc", {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid iterator allocation failure");
     return true;
   });
+
   // Identical initialization to original AggregateIterator
   ut_a(!m_join->tmp_table_param.precomputed_group_by);
 
@@ -433,6 +456,7 @@ bool VectorizedAggregateIterator::InitImpl() {
   if (!PrepareBudgetedString(&m_first_row_this_grp, &m_first_row_this_storage, ComputeRowSizeUpperBound(m_tables)) ||
       !PrepareBudgetedString(&m_first_row_next_grp, &m_first_row_next_storage, ComputeRowSizeUpperBound(m_tables)))
     return AllocationError("Rapid aggregate representative row buffers allocation failed");
+
   if (m_source->Init()) return true;
 
   // Probe : does the source implement BatchReadable?
@@ -2741,7 +2765,7 @@ int VectorizedAggregateIterator::ProcessVectorizedAggregates(const std::pmr::vec
       continue;
     }
     size_t non_null = 0;
-    const auto device_count = TryDeviceCount(chunk, row_count, non_null, m_aux_memory);
+    const auto device_count = DeviceCount(chunk, row_count, non_null, m_aux_memory);
     if (device_count == Dpu::Status::ERROR) return kFatalError;
     if (device_count == Dpu::Status::UNCLAIMED) non_null = ColumnChunkOper::CountNonNull(chunk, row_count);
 
@@ -2856,7 +2880,7 @@ int VectorizedAggregateIterator::ProcessVectorizedAggregates(const std::pmr::vec
             }
             const auto *data = reinterpret_cast<const int32_t *>(chunk.data_fast(0));
             int32_t value = 0;
-            const auto status = TryDeviceMinMax(chunk, row_count, is_min, value, m_aux_memory);
+            const auto status = DeviceMinMax(chunk, row_count, is_min, value, m_aux_memory);
             if (status == Dpu::Status::ERROR) return kFatalError;
             if (status == Dpu::Status::UNCLAIMED)
               value = is_min ? Kernels::Min<int32_t>(data, chunk.get_null_mask()->data, row_count)
@@ -2872,7 +2896,7 @@ int VectorizedAggregateIterator::ProcessVectorizedAggregates(const std::pmr::vec
             }
             const auto *data = reinterpret_cast<const int64_t *>(chunk.data_fast(0));
             int64_t value = 0;
-            const auto status = TryDeviceMinMax(chunk, row_count, is_min, value, m_aux_memory);
+            const auto status = DeviceMinMax(chunk, row_count, is_min, value, m_aux_memory);
             if (status == Dpu::Status::ERROR) return kFatalError;
             if (status == Dpu::Status::UNCLAIMED)
               value = is_min ? Kernels::Min<int64_t>(data, chunk.get_null_mask()->data, row_count)
@@ -2995,7 +3019,7 @@ int VectorizedAggregateIterator::ProcessCountAggregates(const std::pmr::vector<s
       count = m_vectorizer.current_batch.row_count;
     } else {
       auto &chunk = m_vectorizer.current_batch.column_chunks[idx];
-      const auto status = TryDeviceCount(chunk, m_vectorizer.current_batch.row_count, count, m_aux_memory);
+      const auto status = DeviceCount(chunk, m_vectorizer.current_batch.row_count, count, m_aux_memory);
       if (status == Dpu::Status::ERROR) return kFatalError;
       if (status == Dpu::Status::UNCLAIMED)
         count = ColumnChunkOper::CountNonNull(chunk, m_vectorizer.current_batch.row_count);
@@ -3078,7 +3102,7 @@ int VectorizedAggregateIterator::ProcessMinMaxAggregates(const std::pmr::vector<
         }
         const auto *data = reinterpret_cast<const int32_t *>(chunk.data_fast(0));
         int32_t value = 0;
-        const auto status = TryDeviceMinMax(chunk, m_vectorizer.current_batch.row_count, is_min, value, m_aux_memory);
+        const auto status = DeviceMinMax(chunk, m_vectorizer.current_batch.row_count, is_min, value, m_aux_memory);
         if (status == Dpu::Status::ERROR) return kFatalError;
         if (status == Dpu::Status::UNCLAIMED)
           value = is_min
@@ -3093,7 +3117,7 @@ int VectorizedAggregateIterator::ProcessMinMaxAggregates(const std::pmr::vector<
         }
         const auto *data = reinterpret_cast<const int64_t *>(chunk.data_fast(0));
         int64_t value = 0;
-        const auto status = TryDeviceMinMax(chunk, m_vectorizer.current_batch.row_count, is_min, value, m_aux_memory);
+        const auto status = DeviceMinMax(chunk, m_vectorizer.current_batch.row_count, is_min, value, m_aux_memory);
         if (status == Dpu::Status::ERROR) return kFatalError;
         if (status == Dpu::Status::UNCLAIMED)
           value = is_min

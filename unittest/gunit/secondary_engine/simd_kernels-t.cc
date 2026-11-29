@@ -1,5 +1,27 @@
-/**
-   Copyright (c) 2023, 2024, Shannon Data AI and/or its affiliates.
+/* Copyright (c) 2019, 2026, Oracle and/or its affiliates.
+
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License, version 2.0,
+   as published by the Free Software Foundation.
+
+   This program is designed to work with certain software (including
+   but not limited to OpenSSL) that is licensed under separate terms,
+   as designated in a particular file or component or in included license
+   documentation.  The authors of MySQL hereby grant you an additional
+   permission to link the program and your derivative works with the
+   separately licensed software that they have either included with
+   the program or referenced in the documentation.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License, version 2.0, for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+
+   Copyright (c) 2023, Shannon Data AI and/or its affiliates.
 
    Differential tests for the hand-written kernels in utils/SIMD_Impl.h.
 
@@ -168,8 +190,8 @@ void CheckCountNonNull(const char *name, CountFn count_fn) {
 template <typename T>
 void CheckAgainstAllIsas(const char *name) {
   using SumFn = T (*)(const T *, const uint8_t *, size_t);
-  CheckAggregates<T>(name, static_cast<SumFn>(&Utils::SIMD::sum<T>),
-                     static_cast<SumFn>(&Utils::SIMD::min<T>), static_cast<SumFn>(&Utils::SIMD::max<T>));
+  CheckAggregates<T>(name, static_cast<SumFn>(&Utils::SIMD::sum<T>), static_cast<SumFn>(&Utils::SIMD::min<T>),
+                     static_cast<SumFn>(&Utils::SIMD::max<T>));
 }
 
 // ---------------------------------------------------------------------------
@@ -178,8 +200,7 @@ void CheckAgainstAllIsas(const char *name) {
 
 template <typename T, typename FilterFn>
 void CheckFilter(const char *name, FilterFn filter_fn) {
-  const CompareOp ops[] = {CompareOp::EQ, CompareOp::NE, CompareOp::LT,
-                           CompareOp::LE, CompareOp::GT, CompareOp::GE};
+  const CompareOp ops[] = {CompareOp::EQ, CompareOp::NE, CompareOp::LT, CompareOp::LE, CompareOp::GT, CompareOp::GE};
   for (size_t rows : kSizes) {
     auto values = MakeValues<T>(rows);
     const T *data = values.empty() ? nullptr : values.data();
@@ -202,8 +223,7 @@ void CheckFilter(const char *name, FilterFn filter_fn) {
           }
           std::vector<size_t> actual;
           filter_fn(data, m, rows, target, op, actual);
-          EXPECT_EQ(actual, expected) << name << " rows=" << rows << " pattern=" << int(pattern)
-                                      << " op=" << int(op);
+          EXPECT_EQ(actual, expected) << name << " rows=" << rows << " pattern=" << int(pattern) << " op=" << int(op);
         }
       }
     }
@@ -249,14 +269,14 @@ TEST(SimdKernels, CountNonNullMatchesScalarReference) {
 }
 
 TEST(SimdKernels, FilterCompareMatchesScalarReference) {
-  CheckFilter<int32_t>("int32", [](const int32_t *d, const uint8_t *m, size_t r, int32_t v, CompareOp op,
-                                   std::vector<size_t> &out) {
-    Utils::SIMD::filter_compare_int32(d, m, r, v, op, out);
-  });
-  CheckFilter<int64_t>("int64", [](const int64_t *d, const uint8_t *m, size_t r, int64_t v, CompareOp op,
-                                   std::vector<size_t> &out) {
-    Utils::SIMD::filter_compare_int64(d, m, r, v, op, out);
-  });
+  CheckFilter<int32_t>(
+      "int32", [](const int32_t *d, const uint8_t *m, size_t r, int32_t v, CompareOp op, std::vector<size_t> &out) {
+        Utils::SIMD::filter_compare_int32(d, m, r, v, op, out);
+      });
+  CheckFilter<int64_t>(
+      "int64", [](const int64_t *d, const uint8_t *m, size_t r, int64_t v, CompareOp op, std::vector<size_t> &out) {
+        Utils::SIMD::filter_compare_int64(d, m, r, v, op, out);
+      });
 }
 
 // A bitmap whose padding bits are set must behave exactly like one whose
@@ -345,8 +365,8 @@ size_t CallBitmapCompare(const std::vector<const unsigned char *> &cells, size_t
 }
 
 template <typename T>
-size_t CallBitmapRange(const std::vector<const unsigned char *> &cells, size_t rows, T lower, T upper,
-                       bool is_unsigned, bool negate, uint8_t *bits) {
+size_t CallBitmapRange(const std::vector<const unsigned char *> &cells, size_t rows, T lower, T upper, bool is_unsigned,
+                       bool negate, uint8_t *bits) {
   if constexpr (std::is_same_v<T, int32_t>)
     return Utils::SIMD::filter_range_int32_bitmap(cells.data(), rows, lower, upper, is_unsigned, negate, bits);
   else
@@ -355,8 +375,7 @@ size_t CallBitmapRange(const std::vector<const unsigned char *> &cells, size_t r
 
 template <typename T>
 void CheckGatheredCompare(const char *name, bool is_unsigned) {
-  const CompareOp ops[] = {CompareOp::EQ, CompareOp::NE, CompareOp::LT,
-                           CompareOp::LE, CompareOp::GT, CompareOp::GE};
+  const CompareOp ops[] = {CompareOp::EQ, CompareOp::NE, CompareOp::LT, CompareOp::LE, CompareOp::GT, CompareOp::GE};
   for (size_t rows : {size_t{1}, size_t{7}, size_t{64}, size_t{65}, size_t{173}}) {
     std::vector<T> raw(rows);
     std::vector<const unsigned char *> cells(rows, nullptr);
@@ -379,12 +398,11 @@ void CheckGatheredCompare(const char *name, bool is_unsigned) {
       for (size_t i = 0; i < rows; ++i) {
         const bool hit =
             cells[i] != nullptr &&
-            (is_unsigned
-                 ? RefCompareUnsigned(static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(raw[i])),
-                                      static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(bound)), op)
-                 : RefCompareSigned(raw[i], bound, op));
-        EXPECT_EQ(BitAt(bits.data(), i), hit) << name << " rows=" << rows << " unsigned=" << is_unsigned
-                                              << " op=" << int(op);
+            (is_unsigned ? RefCompareUnsigned(static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(raw[i])),
+                                              static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(bound)), op)
+                         : RefCompareSigned(raw[i], bound, op));
+        EXPECT_EQ(BitAt(bits.data(), i), hit)
+            << name << " rows=" << rows << " unsigned=" << is_unsigned << " op=" << int(op);
         expected_count += hit ? 1u : 0u;
       }
       EXPECT_EQ(matched, expected_count) << name << " count rows=" << rows << " op=" << int(op);
@@ -413,13 +431,13 @@ void CheckGatheredRange(const char *name, bool is_unsigned, bool negate) {
     size_t expected_count = 0;
     for (size_t i = 0; i < rows; ++i) {
       const bool inside =
-          is_unsigned ? (RefCompareUnsigned(static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(raw[i])),
-                                            static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(lower)),
-                                            CompareOp::GE) &&
-                         RefCompareUnsigned(static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(raw[i])),
-                                            static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(upper)),
-                                            CompareOp::LE))
-                      : (raw[i] >= lower && raw[i] <= upper);
+          is_unsigned
+              ? (RefCompareUnsigned(static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(raw[i])),
+                                    static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(lower)),
+                                    CompareOp::GE) &&
+                 RefCompareUnsigned(static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(raw[i])),
+                                    static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(upper)), CompareOp::LE))
+              : (raw[i] >= lower && raw[i] <= upper);
       const bool hit = cells[i] != nullptr && (negate ? !inside : inside);
       EXPECT_EQ(BitAt(bits.data(), i), hit)
           << name << " rows=" << rows << " unsigned=" << is_unsigned << " negate=" << negate;
@@ -564,10 +582,11 @@ TEST(SimdGatheredFilters, OrderedNaNComparisonsAgreeWithScalarAndSseBackends) {
     for (size_t row = 0; row < rows; ++row)
       cells[row] = row % 11 == 10 ? nullptr : reinterpret_cast<const unsigned char *>(&values[row % values.size()]);
     std::vector<uint8_t> bits((rows + 7) / 8, 0);
-    for (auto bounds : {std::pair{0.0, 1.0}, std::pair{1.0, 0.0},
-                        std::pair{std::numeric_limits<double>::quiet_NaN(), 1.0},
-                        std::pair{0.0, std::numeric_limits<double>::quiet_NaN()}}) {
-      Utils::SIMD::filter_range_double_bitmap(cells.data(), rows, bounds.first, bounds.second, true, decode, bits.data());
+    for (auto bounds :
+         {std::pair{0.0, 1.0}, std::pair{1.0, 0.0}, std::pair{std::numeric_limits<double>::quiet_NaN(), 1.0},
+          std::pair{0.0, std::numeric_limits<double>::quiet_NaN()}}) {
+      Utils::SIMD::filter_range_double_bitmap(cells.data(), rows, bounds.first, bounds.second, true, decode,
+                                              bits.data());
       for (size_t row = 0; row < rows; ++row) {
         const double value = values[row % values.size()];
         EXPECT_EQ(cells[row] != nullptr && (value < bounds.first || value > bounds.second), BitAt(bits.data(), row));
@@ -621,16 +640,19 @@ void BenchAggregates(const char *name, size_t rows, int reps) {
 
     const double scalar =
         TimeNsPerRow(rows, reps, [&] { return static_cast<double>(Utils::SIMD::sum_generic<T>(data, m, rows)); });
-    const double sum = TimeNsPerRow(rows, reps, [&] { return static_cast<double>(Utils::SIMD::sum<T>(data, m, rows)); });
-    const double min = TimeNsPerRow(rows, reps, [&] { return static_cast<double>(Utils::SIMD::min<T>(data, m, rows)); });
-    const double max = TimeNsPerRow(rows, reps, [&] { return static_cast<double>(Utils::SIMD::max<T>(data, m, rows)); });
+    const double sum =
+        TimeNsPerRow(rows, reps, [&] { return static_cast<double>(Utils::SIMD::sum<T>(data, m, rows)); });
+    const double min =
+        TimeNsPerRow(rows, reps, [&] { return static_cast<double>(Utils::SIMD::min<T>(data, m, rows)); });
+    const double max =
+        TimeNsPerRow(rows, reps, [&] { return static_cast<double>(Utils::SIMD::max<T>(data, m, rows)); });
 
     EXPECT_TRUE(Same(Utils::SIMD::sum<T>(data, m, rows), RefSum(data, m, rows))) << name << " sum " << pattern.label;
     EXPECT_TRUE(Same(Utils::SIMD::min<T>(data, m, rows), RefMin(data, m, rows))) << name << " min " << pattern.label;
     EXPECT_TRUE(Same(Utils::SIMD::max<T>(data, m, rows), RefMax(data, m, rows))) << name << " max " << pattern.label;
 
-    printf("  %-7s %-9s  sum scalar %6.3f vector %6.3f (x%5.2f)  min %6.3f  max %6.3f  ns/row\n", name,
-           pattern.label, scalar, sum, scalar / sum, min, max);
+    printf("  %-7s %-9s  sum scalar %6.3f vector %6.3f (x%5.2f)  min %6.3f  max %6.3f  ns/row\n", name, pattern.label,
+           scalar, sum, scalar / sum, min, max);
   }
 }
 
@@ -671,8 +693,9 @@ void BenchCountAndFilter(size_t rows, int reps) {
     out.clear();
     return static_cast<double>(Utils::SIMD::filter_compare_int64(i64.data(), mask.data(), rows, 0, CompareOp::LT, out));
   });
-  printf("  filter     half null  eq scalar %6.3f vector %6.3f (x%5.2f)  lt32 %6.3f  lt64 %6.3f (scalar %6.3f) ns/row\n",
-         eq_scalar, eq_vector, eq_scalar / eq_vector, lt32, lt64, lt_scalar);
+  printf(
+      "  filter     half null  eq scalar %6.3f vector %6.3f (x%5.2f)  lt32 %6.3f  lt64 %6.3f (scalar %6.3f) ns/row\n",
+      eq_scalar, eq_vector, eq_scalar / eq_vector, lt32, lt64, lt_scalar);
 }
 
 TEST(Microbenchmarks, SimdNullMaskPath) {

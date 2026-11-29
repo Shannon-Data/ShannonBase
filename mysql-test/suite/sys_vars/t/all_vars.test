@@ -21,7 +21,7 @@ if (`SELECT @@have_dynamic_loading = 'YES' AND LENGTH('$SEMISYNC_SOURCE_PLUGIN')
 
 #
 # This test verifies that *all* system variables are tested
-# by the sys_vars suite. For every system variable
+# by sys_vars or Rapid's secondary_engine suite. For every system variable
 # there must be a <variable_name>_basic.test file.
 #
 
@@ -32,7 +32,9 @@ if (`SELECT @@have_dynamic_loading = 'YES' AND LENGTH('$SEMISYNC_SOURCE_PLUGIN')
 perl;
   use File::Basename;
   my $dirname=dirname($ENV{MYSQLTEST_FILE});
-  my @all_tests=<$dirname/*_basic{,_32,_64}.test>;
+  my $rapid_dir="$dirname/../../secondary_engine/t";
+  my @all_tests=(<$dirname/*_basic{,_32,_64}.test>,
+                 <$rapid_dir/rapid_*_basic{,_32,_64}.test>);
   open(F, '>', "$ENV{MYSQLTEST_VARDIR}/tmp/sys_vars.all_vars.txt") or die;
   binmode F;
   print F join "\n", sort map { s/_basic(_32|_64)?\.test$//; basename $_ } @all_tests;

@@ -1091,6 +1091,10 @@ The following options may be given as the first argument:
  innodb_flush_log_at_trx_commit=1 and
  binlog_order_commits=ON. Unload all loaded tables to stop
  propagation before changing this mode.
+ --rapid-dpu-enabled Allow cost-based device reductions when a usable backend
+ is available
+ --rapid-dpu-min-rows=# 
+ Minimum candidate rows for cost-based device reductions
  --rapid-gc-interval-scn[=#] 
  Initiates a garbage collection cycle when the difference
  between the current SystemChange Number (SCN) and the
@@ -2038,6 +2042,8 @@ range-alloc-block-size 4096
 range-optimizer-max-mem-size 8388608
 rapid-async-column-threshold 16
 rapid-change-propagation-mode CAPTURE
+rapid-dpu-enabled FALSE
+rapid-dpu-min-rows 4096
 rapid-gc-interval-scn 1000000
 rapid-materialize-spill-size-max 8589934592
 rapid-max-purger-timeout 30
