@@ -159,7 +159,9 @@ Status DeviceDispatcher::Execute(const KernelRequest &request, const KernelResul
     // caller was told this backend would run the kernel.
     m_impl->failed.fetch_add(1, std::memory_order_relaxed);
   }
-  return status;
+  // A claimant may already have changed the output. Never expose UNCLAIMED
+  // here: callers interpret it as permission to retry on the host.
+  return status == Status::OK ? Status::OK : Status::ERROR;
 }
 
 DispatchCounters DeviceDispatcher::Counters() const {

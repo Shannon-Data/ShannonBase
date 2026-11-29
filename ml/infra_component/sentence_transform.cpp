@@ -82,8 +82,9 @@ void build_onnx(MiniLMEmbedding::Model &m) {
     m.output_names.emplace_back(m.session->GetOutputNameAllocated(i, allocator).get());
 
   try {
-    auto input_info = m.session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo();
-    auto shape = input_info.GetShape();
+    // TensorTypeAndShapeInfo borrows storage owned by TypeInfo.
+    auto input_type = m.session->GetInputTypeInfo(0);
+    auto shape = input_type.GetTensorTypeAndShapeInfo().GetShape();
     if (shape.size() == 2 && shape[1] > 0) m.max_seq_len = static_cast<size_t>(shape[1]);
   } catch (const Ort::Exception &) {
   }
@@ -294,7 +295,7 @@ STATUS_T MiniLMEmbedding::RunInference(const std::vector<int64_t> &input_ids,
   if (!m_model || !m_model->session || m_model->input_names.empty()) return STATUS_T::ERROR_MODEL_NOT_INIT;
 
   const size_t sequenceLength = input_ids.size();
-  if (sequenceLength == 0) return STATUS_T::ERROR_INVALID_INPUT;
+  if (sequenceLength == 0 || attention_mask.size() != sequenceLength) return STATUS_T::ERROR_INVALID_INPUT;
 
   std::array<int64_t, 2> inputShape = {1, static_cast<int64_t>(sequenceLength)};
 
@@ -342,10 +343,14 @@ STATUS_T MiniLMEmbedding::RunInference(const std::vector<int64_t> &input_ids,
   if (outputTensors.empty()) return STATUS_T::ERROR_OUTPUT_TENSOR_EMPTY;
 
   Ort::Value &lastHiddenState = outputTensors[0];
-  const float *outputData = lastHiddenState.GetTensorMutableData<float>();
   auto outputShape = lastHiddenState.GetTensorTypeAndShapeInfo().GetShape();
 
-  if (outputShape.size() != 3 || outputShape[0] != 1) return STATUS_T::ERROR_OUTPUT_SHAPE_INVALID;
+  if (outputShape.size() != 3 || outputShape[0] != 1 || outputShape[1] != static_cast<int64_t>(sequenceLength) ||
+      outputShape[2] <= 0)
+    return STATUS_T::ERROR_OUTPUT_SHAPE_INVALID;
+  std::vector<float> converted;
+  const float *outputData = OrtRuntime::float_tensor_data(lastHiddenState, converted);
+  if (!outputData) return STATUS_T::ERROR_OUTPUT_SHAPE_INVALID;
 
   const size_t embeddingDimension = outputShape.back();
   embeded_res.resize(embeddingDimension, 0.0f);

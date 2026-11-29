@@ -102,6 +102,8 @@ if(SHANNONBASE_HAVE_WNO_UNTERMINATED_STRING_INIT)
 endif()
 
 add_subdirectory(extra/jerryscript/)
+# These static libraries also feed the shared server unittest library.
+set_target_properties(jerry-core jerry-port jerry-ext PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 IF(WIN32)
   # Load policies. This is needed in order to parse the wmic version check.

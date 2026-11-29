@@ -27,6 +27,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 #include "onnxruntime_cxx_api.h"
 
@@ -38,6 +39,8 @@ namespace OrtRuntime {
 struct Capability {
   bool cuda_built{false};      // SHANNONBASE_ONNX_CUDA_EP
   bool cuda_available{false};  // driver + device present
+  bool cuda_usable{false};     // CUDA driver can enumerate a visible device
+  bool cuda_disabled{false};   // SHANNON_ORT_EP=cpu, hardware may still be present
   int cuda_devices{0};
   std::string gpu_name;
   std::string cpu_tier;  // x86-64-v3 / v8.2 / ...
@@ -57,6 +60,11 @@ std::string describe();
 
 // Size of a model file, 0 when it cannot be read.
 size_t file_size(const std::string &path);
+
+// Host-resident floating tensor output. FP16/BF16 outputs are widened into
+// `converted`; FP32 returns the tensor's own storage. Both owners must outlive
+// the returned view. Unsupported element types return nullptr.
+const float *float_tensor_data(const Ort::Value &tensor, std::vector<float> &converted);
 
 }  // namespace OrtRuntime
 }  // namespace ML

@@ -30,6 +30,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -1279,6 +1280,16 @@ int Utils::ML_train(std::string &task_mode, uint data_type, const void *training
   // native phase boundaries and between boosting iterations; a single LightGBM
   // kernel remains cooperative rather than being interrupted from another thread.
   if (interrupted()) return HA_ERR_QUERY_INTERRUPTED;
+  // Explicit server opt-in; CPU remains LightGBM's default. Keep the effective
+  // parameters in task_mode so the persisted model metadata records the device.
+  if (const char *device = std::getenv("SHANNON_ML_DEVICE"); device && *device) {
+    const std::string selected(device);
+    if (selected != "cpu" && selected != "cuda") {
+      my_error(ER_ML_FAIL, MYF(0), "SHANNON_ML_DEVICE must be cpu or cuda");
+      return HA_ERR_GENERIC;
+    }
+    task_mode += " device_type=" + selected;
+  }
   DatasetHandle train_dataset_handler{nullptr};
   BoosterHandle booster{nullptr};
   int finished{0};
