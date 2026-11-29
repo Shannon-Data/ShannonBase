@@ -1,0 +1,10 @@
+SELECT @@GLOBAL.rapid_dpu_min_rows;
+@@GLOBAL.rapid_dpu_min_rows
+4096
+SET GLOBAL rapid_dpu_min_rows = 1;
+ERROR HY000: Variable 'rapid_dpu_min_rows' is a read only variable
+SET SESSION rapid_dpu_min_rows = 1;
+ERROR HY000: Variable 'rapid_dpu_min_rows' is a read only variable
+SELECT @@GLOBAL.rapid_dpu_min_rows;
+@@GLOBAL.rapid_dpu_min_rows
+4096

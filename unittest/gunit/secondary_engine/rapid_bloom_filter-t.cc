@@ -23,6 +23,7 @@
 
    Copyright (c) 2023, Shannon Data AI and/or its affiliates.
 */
+
 #include <gtest/gtest.h>
 #include <memory_resource>
 #include <random>
@@ -79,17 +80,17 @@ TEST(RapidBloomFilter, AllocationFailureIsOptional) {
 TEST(RapidBloomPolicy, EffectiveResourcesAndQueuedWorkReduceAllowance) {
   using ShannonBase::Optimizer::Utils::RuntimeBloomPolicy;
   constexpr size_t mib = 1024 * 1024;
-  const auto idle = RuntimeBloomPolicy::choose(64*mib, 16*mib, 512*mib, 32*mib, 64*mib, 1, false);
-  const auto busy = RuntimeBloomPolicy::choose(64*mib, 16*mib, 512*mib, 32*mib, 64*mib, 8, true);
+  const auto idle = RuntimeBloomPolicy::choose(64 * mib, 16 * mib, 512 * mib, 32 * mib, 64 * mib, 1, false);
+  const auto busy = RuntimeBloomPolicy::choose(64 * mib, 16 * mib, 512 * mib, 32 * mib, 64 * mib, 8, true);
   EXPECT_GT(idle.max_bytes, busy.max_bytes);
   EXPECT_LT(idle.min_reject_percent, busy.min_reject_percent);
-  const auto full = RuntimeBloomPolicy::choose(64*mib, 16*mib, 512*mib, 512*mib, 64*mib, 1, false);
+  const auto full = RuntimeBloomPolicy::choose(64 * mib, 16 * mib, 512 * mib, 512 * mib, 64 * mib, 1, false);
   EXPECT_EQ(0U, full.max_bytes);
-  const auto reserved = RuntimeBloomPolicy::choose(64*mib, 16*mib, 512*mib, 32*mib, 512*mib, 1, false);
+  const auto reserved = RuntimeBloomPolicy::choose(64 * mib, 16 * mib, 512 * mib, 32 * mib, 512 * mib, 1, false);
   EXPECT_EQ(0U, reserved.max_bytes);
-  const auto exhausted = RuntimeBloomPolicy::choose(64*mib, 64*mib, 512*mib, 32*mib, 64*mib, 1, false);
+  const auto exhausted = RuntimeBloomPolicy::choose(64 * mib, 64 * mib, 512 * mib, 32 * mib, 64 * mib, 1, false);
   EXPECT_EQ(0U, exhausted.max_bytes);
-  const auto unknown = RuntimeBloomPolicy::choose(64*mib, 16*mib, 0, 0, 0, 1, false);
+  const auto unknown = RuntimeBloomPolicy::choose(64 * mib, 16 * mib, 0, 0, 0, 1, false);
   EXPECT_EQ(0U, unknown.max_bytes);
 }
 
@@ -104,7 +105,7 @@ TEST(RapidBloomPolicy, ScanPlacementRecoversWithHysteresis) {
   EXPECT_TRUE(choose(false, 4096, 3072));
 
   bool active = true;
-  active = choose(active, 4096, 819);   // Initial 20% rejection: local only.
+  active = choose(active, 4096, 819);  // Initial 20% rejection: local only.
   EXPECT_FALSE(active);
   active = choose(active, 4096, 2457);  // 60% must not oscillate placement.
   EXPECT_FALSE(active);

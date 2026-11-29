@@ -1,0 +1,10 @@
+SELECT @@GLOBAL.rapid_dpu_enabled;
+@@GLOBAL.rapid_dpu_enabled
+0
+SET GLOBAL rapid_dpu_enabled = ON;
+ERROR HY000: Variable 'rapid_dpu_enabled' is a read only variable
+SET SESSION rapid_dpu_enabled = ON;
+ERROR HY000: Variable 'rapid_dpu_enabled' is a read only variable
+SELECT @@GLOBAL.rapid_dpu_enabled;
+@@GLOBAL.rapid_dpu_enabled
+0

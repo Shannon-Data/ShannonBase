@@ -14,9 +14,12 @@ SET @saved_rapid_schema_embedding = @@GLOBAL.rapid_schema_embedding;
 --enable_query_log
 set global rapid_schema_embedding=ON;
 --disable_warnings
+# Normalize full dumps; focused parameter checks retain their actual values.
+--replace_column 2 VALUE
 SHOW  VARIABLES like "%rapid%";
 --let $old_rapid_parallel_load = `SELECT @@GLOBAL.rapid_parallel_load_max`
 SET GLOBAL rapid_parallel_load_max=10;
+--replace_column 2 VALUE
 SHOW VARIABLES like "%rapid%";
 
 SET USE_SECONDARY_ENGINE = FORCED;
@@ -203,6 +206,7 @@ if ($restore_value == '')
 }
 --eval SET GLOBAL rapid_parallel_load_max = $restore_value
 set global rapid_schema_embedding=OFF;
+--replace_column 2 VALUE
 SHOW  VARIABLES like "%rapid%";
 --disable_query_log
 SET GLOBAL rapid_schema_embedding = @saved_rapid_schema_embedding;

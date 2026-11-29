@@ -27,10 +27,11 @@
 #ifndef __SHANNONBASE_DPU_BACKEND_H__
 #define __SHANNONBASE_DPU_BACKEND_H__
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
-#include "storage/rapid_engine/dpu/kernel.h"
+#include "storage/rapid_engine/dpu/cost_model.h"
 
 namespace ShannonBase {
 namespace Dpu {
@@ -81,6 +82,11 @@ class DeviceBackend {
    */
   virtual bool Supports(const KernelRequest &request) const = 0;
 
+  /** End-to-end elapsed-time estimate. An uncalibrated backend stays on CPU. */
+  virtual DispatchCost EstimateCost(const KernelRequest &) const { return {}; }
+  virtual void ObserveExecution(const KernelRequest &, double) {}
+  size_t ActiveCalls() const { return m_active_calls.load(std::memory_order_relaxed); }
+
   /** Fill `result` completely, or return UNCLAIMED and leave it untouched. */
   virtual Status Execute(const KernelRequest &request, const KernelResult &result) = 0;
 
@@ -97,6 +103,10 @@ class DeviceBackend {
   virtual bool CopyIn(void *device_memory, const void *host_memory, size_t bytes) = 0;
   virtual bool CopyOut(void *host_memory, const void *device_memory, size_t bytes) = 0;
   virtual bool Synchronize() = 0;
+
+ private:
+  friend class DeviceDispatcher;
+  std::atomic<size_t> m_active_calls{0};
 };
 
 }  // namespace Dpu

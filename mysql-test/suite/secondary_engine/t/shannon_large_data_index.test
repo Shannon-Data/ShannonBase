@@ -48,6 +48,8 @@ select sum(S_ACCTBAL) from SUPPLIER;
 SET @saved_rapid_schema_embedding = @@GLOBAL.rapid_schema_embedding;
 --enable_query_log
 set global rapid_schema_embedding=ON;
+# Normalize full dumps; focused parameter checks retain their actual values.
+--replace_column 2 VALUE
 show variables like "%rapid%";
 alter table SUPPLIER secondary_engine RAPID;
 alter table SUPPLIER SECONDARY_LOAD;

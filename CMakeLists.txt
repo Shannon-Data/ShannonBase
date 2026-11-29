@@ -23,10 +23,89 @@
 
 MESSAGE(STATUS "Running cmake version ${CMAKE_VERSION}")
 
+# Called after LightGBM initializes C/C++, before it decides USE_CUDA.
+# Keep both the device probe and its configuration logic in this project file.
+macro(SHANNON_DETECT_CUDA)
+  string(TOUPPER "${USE_CUDA}" _shannon_cuda_mode)
+  if(NOT _shannon_cuda_mode MATCHES "^(AUTO|ON|OFF|TRUE|FALSE|1|0|YES|NO)$")
+    message(FATAL_ERROR "USE_CUDA must be AUTO, ON or OFF")
+  endif()
+
+  set(SHANNON_CUDA_AVAILABLE OFF CACHE INTERNAL "Usable CUDA device on the build host" FORCE)
+  set(_shannon_cuda_reason "disabled by USE_CUDA")
+  if(NOT _shannon_cuda_mode MATCHES "^(OFF|FALSE|0|NO)$")
+    set(_shannon_cuda_reason "CUDA compiler unavailable")
+    include(CheckLanguage)
+    if(NOT CMAKE_CUDA_COMPILER)
+      unset(CMAKE_CUDA_COMPILER CACHE)
+    endif()
+    set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}")
+    check_language(CUDA)
+    if(CMAKE_CUDA_COMPILER)
+      set(_shannon_cuda_reason "CUDA Toolkit unavailable")
+      find_package(CUDAToolkit 11 QUIET GLOBAL)
+      if(CUDAToolkit_FOUND AND CMAKE_CROSSCOMPILING)
+        set(_shannon_cuda_reason "cross-compiling; device probe skipped")
+      endif()
+      if(CUDAToolkit_FOUND AND NOT CMAKE_CROSSCOMPILING)
+        unset(_shannon_cuda_run CACHE)
+        unset(_shannon_cuda_compiled CACHE)
+        set(_shannon_cuda_reason "no operational CUDA device")
+        try_run(_shannon_cuda_run _shannon_cuda_compiled
+          SOURCE_FROM_CONTENT cuda_device.cpp [=[
+            /* Copyright (c) 2026, Shannon Data AI and/or its affiliates.
+               SPDX-License-Identifier: GPL-2.0-only */
+
+            #include <cuda_runtime_api.h>
+
+            #include <cstdio>
+
+            int main() {
+              int devices = 0;
+              if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0 || cudaFree(nullptr) != cudaSuccess) return 1;
+              std::printf("SHANNON_CUDA_DEVICES=%d\n", devices);
+              return 0;
+            }
+          ]=]
+          LINK_LIBRARIES CUDA::cudart
+          RUN_OUTPUT_VARIABLE _shannon_cuda_output)
+        if(NOT _shannon_cuda_compiled)
+          set(_shannon_cuda_reason "CUDA device probe did not compile")
+        endif()
+        if(_shannon_cuda_compiled AND "${_shannon_cuda_run}" STREQUAL "0")
+          set(_shannon_cuda_reason "CUDA runtime device probe succeeded")
+          set(SHANNON_CUDA_AVAILABLE ON CACHE INTERNAL "Usable CUDA device on the build host" FORCE)
+        endif()
+      endif()
+    endif()
+  endif()
+
+  # Preserve AUTO in the cache so a reconfigure probes again; only the subproject
+  # sees the resolved boolean. Explicit ON also supports GPU cross-builds and
+  # build machines without a device; runtime selection still checks availability.
+  if(_shannon_cuda_mode STREQUAL "AUTO")
+    set(USE_CUDA "${SHANNON_CUDA_AVAILABLE}")
+  endif()
+  set(SHANNON_LIGHTGBM_CUDA "${USE_CUDA}" CACHE INTERNAL "LightGBM CUDA support compiled into ShannonBase" FORCE)
+  message(STATUS "Shannon CUDA: usable build-host device=${SHANNON_CUDA_AVAILABLE}, LightGBM CUDA=${USE_CUDA} (${_shannon_cuda_mode})")
+  message(STATUS "Shannon CUDA probe: ${_shannon_cuda_reason}")
+endmacro()
+
 #for rapid engine.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(BUILD_STATIC_LIB ON CACHE BOOL "Build LightGBM static lib")
+set(USE_CUDA AUTO CACHE STRING "LightGBM CUDA training support: AUTO, ON or OFF")
+set_property(CACHE USE_CUDA PROPERTY TYPE STRING)
+set_property(CACHE USE_CUDA PROPERTY STRINGS AUTO ON OFF)
+set(_SHANNON_LIGHTGBM_PROJECT_INCLUDE "${CMAKE_PROJECT_lightgbm_INCLUDE}")
+# The build-directory hook only invokes the macro in LightGBM's project scope.
+set(_SHANNON_CUDA_HOOK "${CMAKE_BINARY_DIR}/CMakeFiles/shannon_cuda_hook.cmake")
+file(WRITE "${_SHANNON_CUDA_HOOK}" "SHANNON_DETECT_CUDA()\n")
+list(APPEND CMAKE_PROJECT_lightgbm_INCLUDE "${_SHANNON_CUDA_HOOK}")
 add_subdirectory(extra/lightgbm/)
+set(CMAKE_PROJECT_lightgbm_INCLUDE "${_SHANNON_LIGHTGBM_PROJECT_INCLUDE}")
+unset(_SHANNON_LIGHTGBM_PROJECT_INCLUDE)
+unset(_SHANNON_CUDA_HOOK)
 set(CMAKE_POSITION_INDEPENDENT_CODE OFF) 
 unset(BUILD_STATIC_LIB CACHE)
 

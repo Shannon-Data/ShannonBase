@@ -1,0 +1,7 @@
+# DPU settings permit candidates; both are global startup-only options.
+SELECT @@GLOBAL.rapid_dpu_enabled;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET GLOBAL rapid_dpu_enabled = ON;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET SESSION rapid_dpu_enabled = ON;
+SELECT @@GLOBAL.rapid_dpu_enabled;

@@ -1,21 +1,45 @@
-// Copyright (c) 2026, Shannon Data AI and/or its affiliates.
-// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2019, 2026, Oracle and/or its affiliates.
+
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License, version 2.0,
+   as published by the Free Software Foundation.
+
+   This program is designed to work with certain software (including
+   but not limited to OpenSSL) that is licensed under separate terms,
+   as designated in a particular file or component or in included license
+   documentation.  The authors of MySQL hereby grant you an additional
+   permission to link the program and your derivative works with the
+   separately licensed software that they have either included with
+   the program or referenced in the documentation.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License, version 2.0, for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+
+   Copyright (c) 2023, Shannon Data AI and/or its affiliates.
+*/
+
 #include <gtest/gtest.h>
 #include "scope_guard.h"
-#include "sql/iterators/timing_iterator.h"
 #include "sql/item_cmpfunc.h"
+#include "sql/iterators/timing_iterator.h"
 #include "sql/join_optimizer/access_path.h"
 #include "sql/partition_info.h"
+#include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/cost/cost.h"
 #include "storage/rapid_engine/executor/iterators/nested_loop_iterator.h"
-#include "storage/rapid_engine/monitor/rapid_monitor.h"
-#include "storage/rapid_engine/utils/memory_pool.h"
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/include/rapid_table_info.h"
+#include "storage/rapid_engine/monitor/rapid_monitor.h"
+#include "storage/rapid_engine/utils/memory_pool.h"
 #include "unittest/gunit/fake_table.h"
-#include "unittest/gunit/test_utils.h"
 #include "unittest/gunit/temptable/mock_field_varstring.h"
-#include "storage/rapid_engine/compress/dictionary/dictionary.h"
+#include "unittest/gunit/test_utils.h"
 
 namespace {
 using ShannonBase::Executor::ColumnChunk;
@@ -210,12 +234,13 @@ TEST_F(RapidNestedLoop, BatchReinitAndErrorsEndTheActiveInnerPfsBatch) {
     size_t row_calls = 0;
     BatchPfsState pfs;
     Prealloced_array<TABLE *, 4> tables(PSI_NOT_INSTRUMENTED), outer(PSI_NOT_INSTRUMENTED), inner(PSI_NOT_INSTRUMENTED);
-    tables.push_back(left.get()); tables.push_back(right.get());
-    outer.push_back(left.get()); inner.push_back(right.get());
+    tables.push_back(left.get());
+    tables.push_back(right.get());
+    outer.push_back(left.get());
+    inner.push_back(right.get());
     ShannonBase::Executor::detail::BatchNestedLoop loop(
         server.thd(), NewIterator<BatchDataRows>(server.thd(), server.thd()->mem_root, left.get(), &row_calls),
-        NewIterator<BatchDataRows>(server.thd(), server.thd()->mem_root, right.get(), &row_calls,
-                                   left->field[0], &pfs),
+        NewIterator<BatchDataRows>(server.thd(), server.thd()->mem_root, right.get(), &row_calls, left->field[0], &pfs),
         JoinType::INNER, true, tables, outer, inner, 256 * 1024);
     ASSERT_FALSE(loop.Init());
     auto chunks = Chunks(1);
@@ -246,8 +271,10 @@ TEST_F(RapidNestedLoop, BatchReinitAndErrorsEndTheActiveInnerPfsBatch) {
 TEST_F(RapidNestedLoop, NativeFallbackPreservesOuterJoinUnlockState) {
   size_t unlocks = 0;
   Prealloced_array<TABLE *, 4> tables(PSI_NOT_INSTRUMENTED), outer(PSI_NOT_INSTRUMENTED), inner(PSI_NOT_INSTRUMENTED);
-  tables.push_back(left.get()); tables.push_back(right.get());
-  outer.push_back(left.get()); inner.push_back(right.get());
+  tables.push_back(left.get());
+  tables.push_back(right.get());
+  outer.push_back(left.get());
+  inner.push_back(right.get());
   ShannonBase::Executor::detail::BatchNestedLoop loop(
       server.thd(), NewIterator<DataRows>(server.thd(), server.thd()->mem_root, left.get()),
       NewIterator<DataRows>(server.thd(), server.thd()->mem_root, right.get(), left->field[0], &unlocks),
@@ -274,11 +301,13 @@ TEST_F(RapidNestedLoop, RuntimeFallbackDoesNotInitializeTheOuterInputTwice) {
   BatchPfsState state;
   state.supports_batches = false;
   Prealloced_array<TABLE *, 4> tables(PSI_NOT_INSTRUMENTED), outer(PSI_NOT_INSTRUMENTED), inner(PSI_NOT_INSTRUMENTED);
-  tables.push_back(left.get()); tables.push_back(right.get());
-  outer.push_back(left.get()); inner.push_back(right.get());
+  tables.push_back(left.get());
+  tables.push_back(right.get());
+  outer.push_back(left.get());
+  inner.push_back(right.get());
   ShannonBase::Executor::detail::BatchNestedLoop loop(
-      server.thd(), NewIterator<BatchDataRows>(server.thd(), server.thd()->mem_root, left.get(), &row_calls,
-                                              nullptr, &state),
+      server.thd(),
+      NewIterator<BatchDataRows>(server.thd(), server.thd()->mem_root, left.get(), &row_calls, nullptr, &state),
       NewIterator<BatchDataRows>(server.thd(), server.thd()->mem_root, right.get(), &row_calls, left->field[0]),
       JoinType::INNER, false, tables, outer, inner, 256 * 1024);
   for (size_t execution = 1; execution <= 2; ++execution) {
@@ -341,8 +370,10 @@ TEST_F(RapidNestedLoop, BatchKernelNeverCallsScalarChildrenAndPreservesJoinTypes
 TEST_F(RapidNestedLoop, BatchKernelRebindsReorderedAndProjectedOutputAcrossCalls) {
   size_t calls = 0;
   Prealloced_array<TABLE *, 4> tables(PSI_NOT_INSTRUMENTED), outer(PSI_NOT_INSTRUMENTED), inner(PSI_NOT_INSTRUMENTED);
-  tables.push_back(left.get()); tables.push_back(right.get());
-  outer.push_back(left.get()); inner.push_back(right.get());
+  tables.push_back(left.get());
+  tables.push_back(right.get());
+  outer.push_back(left.get());
+  inner.push_back(right.get());
   ShannonBase::Executor::detail::BatchNestedLoop loop(
       server.thd(), NewIterator<BatchDataRows>(server.thd(), server.thd()->mem_root, left.get(), &calls),
       NewIterator<BatchDataRows>(server.thd(), server.thd()->mem_root, right.get(), &calls, left->field[0]),
@@ -510,11 +541,11 @@ TEST_F(RapidNestedLoop, FinalPartialBatchIsCountedOnce) {
 #include "sql/filesort.h"
 #include "sql/sql_optimizer.h"
 #include "sql/temp_table_param.h"
-#include "storage/rapid_engine/executor/iterators/sort_iterator.h"
 #include "storage/rapid_engine/executor/iterators/hash_join_iterator.h"
-#include "storage/rapid_engine/executor/iterators/stream_iterator.h"
-#include "storage/rapid_engine/executor/iterators/materialize_iterator.h"
 #include "storage/rapid_engine/executor/iterators/limit_iterator.h"
+#include "storage/rapid_engine/executor/iterators/materialize_iterator.h"
+#include "storage/rapid_engine/executor/iterators/sort_iterator.h"
+#include "storage/rapid_engine/executor/iterators/stream_iterator.h"
 #include "unittest/gunit/parsertest.h"
 
 namespace {
@@ -522,16 +553,29 @@ using namespace ShannonBase::Executor;
 class PipelineRows final : public RowIterator, public BatchReadable {
  public:
   PipelineRows(THD *thd, TABLE *left, TABLE *right, size_t count, size_t *row_calls, size_t *init_calls = nullptr)
-      : RowIterator(thd), m_left(left), m_right(right), m_count(count), m_row_calls(row_calls), m_init_calls(init_calls) {}
-  bool Init() override { m_position = 0; if (m_init_calls) ++*m_init_calls; return false; }
+      : RowIterator(thd),
+        m_left(left),
+        m_right(right),
+        m_count(count),
+        m_row_calls(row_calls),
+        m_init_calls(init_calls) {}
+  bool Init() override {
+    m_position = 0;
+    if (m_init_calls) ++*m_init_calls;
+    return false;
+  }
   int Read() override {
     ++*m_row_calls;
     if (m_position == m_count) return -1;
-    m_left->field[0]->store(static_cast<longlong>(m_position+1), false);
-    if (m_position % 17 == 0) m_left->field[0]->set_null(); else m_left->field[0]->set_notnull();
-    m_right->field[0]->store(static_cast<longlong>(m_count-m_position), false);
+    m_left->field[0]->store(static_cast<longlong>(m_position + 1), false);
+    if (m_position % 17 == 0)
+      m_left->field[0]->set_null();
+    else
+      m_left->field[0]->set_notnull();
+    m_right->field[0]->store(static_cast<longlong>(m_count - m_position), false);
     m_right->field[0]->set_notnull();
-    ++m_position; return 0;
+    ++m_position;
+    return 0;
   }
   int ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) override {
     rows = 0;
@@ -539,17 +583,19 @@ class PipelineRows final : public RowIterator, public BatchReadable {
       for (auto &chunk : chunks) {
         if (!chunk.valid()) continue;
         const bool left = chunk.source_field() == m_left->field[0];
-        const int32_t value = left ? m_position+1 : m_count-m_position;
+        const int32_t value = left ? m_position + 1 : m_count - m_position;
         const bool is_null = left && m_position % 17 == 0;
         if (!chunk.add(reinterpret_cast<const uchar *>(&value), sizeof(value), is_null)) return 1;
       }
-      ++rows; ++m_position;
+      ++rows;
+      ++m_position;
     }
     return m_position == m_count ? HA_ERR_END_OF_FILE : 0;
   }
   bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &, size_t, size_t) override { return true; }
   void SetNullRowFlag(bool) override {}
   void UnlockRow() override {}
+
  private:
   TABLE *m_left, *m_right;
   size_t m_count, m_position{0}, *m_row_calls, *m_init_calls;
@@ -558,32 +604,48 @@ class RapidBatchPipeline : public ::testing::Test {
  protected:
   void SetUp() override {
     server.SetUp();
-    left = std::make_unique<Fake_TABLE>(1, true); right = std::make_unique<Fake_TABLE>(1, true);
+    left = std::make_unique<Fake_TABLE>(1, true);
+    right = std::make_unique<Fake_TABLE>(1, true);
     for (TABLE *table : {left.get(), right.get()}) {
-      bitmap_set_all(table->read_set); bitmap_set_all(table->write_set);
+      bitmap_set_all(table->read_set);
+      bitmap_set_all(table->write_set);
     }
     ShannonBase::Utils::MemoryPool::Config config(128 * 1024 * 1024);
-    config.small_pool_ratio = 0; config.auto_defragmentation = false;
+    config.small_pool_ratio = 0;
+    config.auto_defragmentation = false;
     pool = std::make_shared<ShannonBase::Utils::MemoryPool>(config);
     ASSERT_TRUE(ShannonBase::ResMgmt::initialize_system_pool(pool));
   }
   void TearDown() override {
-    ShannonBase::ResMgmt::shutdown_system_pool(); pool.reset(); right.reset(); left.reset(); server.TearDown();
+    ShannonBase::ResMgmt::shutdown_system_pool();
+    pool.reset();
+    right.reset();
+    left.reset();
+    server.TearDown();
   }
-  Prealloced_array<TABLE *,4> Tables() {
-    Prealloced_array<TABLE *,4> tables(PSI_NOT_INSTRUMENTED); tables.push_back(left.get()); tables.push_back(right.get());
+  Prealloced_array<TABLE *, 4> Tables() {
+    Prealloced_array<TABLE *, 4> tables(PSI_NOT_INSTRUMENTED);
+    tables.push_back(left.get());
+    tables.push_back(right.get());
     return tables;
   }
   unique_ptr_destroy_only<RowIterator> Source(size_t count, size_t *calls, size_t *inits = nullptr) {
-    return NewIterator<PipelineRows>(server.thd(), server.thd()->mem_root, left.get(), right.get(), count, calls, inits);
+    return NewIterator<PipelineRows>(server.thd(), server.thd()->mem_root, left.get(), right.get(), count, calls,
+                                     inits);
   }
   std::pmr::vector<ColumnChunk> Chunks(size_t capacity) {
-    std::pmr::vector<ColumnChunk> result; result.emplace_back(left->field[0],capacity); result.emplace_back(right->field[0],capacity);
+    std::pmr::vector<ColumnChunk> result;
+    result.emplace_back(left->field[0], capacity);
+    result.emplace_back(right->field[0], capacity);
     return result;
   }
-  static int32_t Value(const ColumnChunk &chunk, size_t row) { int32_t value; memcpy(&value, chunk.data_fast(row),sizeof(value)); return value; }
+  static int32_t Value(const ColumnChunk &chunk, size_t row) {
+    int32_t value;
+    memcpy(&value, chunk.data_fast(row), sizeof(value));
+    return value;
+  }
   my_testing::Server_initializer server;
-  std::unique_ptr<Fake_TABLE> left,right;
+  std::unique_ptr<Fake_TABLE> left, right;
   std::shared_ptr<ShannonBase::Utils::MemoryPool> pool;
 };
 
@@ -593,8 +655,14 @@ class EvictAfterSelectedRead final : public RowIterator, public BatchReadable {
  public:
   EvictAfterSelectedRead(THD *thd, unique_ptr_destroy_only<RowIterator> source, VectorizedHashJoinIterator **owner)
       : RowIterator(thd), m_source(std::move(source)), m_owner(owner) {}
-  bool Init() override { m_requested = false; return m_source->Init(); }
-  int Read() override { ADD_FAILURE() << "Unexpected scalar read"; return 1; }
+  bool Init() override {
+    m_requested = false;
+    return m_source->Init();
+  }
+  int Read() override {
+    ADD_FAILURE() << "Unexpected scalar read";
+    return 1;
+  }
   int ReadBatch(std::pmr::vector<ColumnChunk> &, size_t, size_t &) override {
     ADD_FAILURE() << "Unexpected dense read";
     return 1;
@@ -615,6 +683,7 @@ class EvictAfterSelectedRead final : public RowIterator, public BatchReadable {
   std::shared_ptr<ShannonBase::Compress::Dictionary> Dictionary(const Field *field) const override {
     return dynamic_cast<BatchReadable *>(m_source->real_iterator())->Dictionary(field);
   }
+
  private:
   unique_ptr_destroy_only<RowIterator> m_source;
   VectorizedHashJoinIterator **m_owner;
@@ -652,33 +721,49 @@ TEST_F(RapidBatchPipeline, PartitionedInputsKeepNativeLookupAndJoinSelection) {
 }
 
 TEST_F(RapidBatchPipeline, SortGathersJoinedColumnsWithCollidingFieldIndices) {
-  ORDER order{}; order.item_initial = new Item_field(right->field[0]); order.direction = ORDER_ASC;
-  Mem_root_array<TABLE *> tables(server.thd()->mem_root); tables.push_back(left.get()); tables.push_back(right.get());
+  ORDER order{};
+  order.item_initial = new Item_field(right->field[0]);
+  order.direction = ORDER_ASC;
+  Mem_root_array<TABLE *> tables(server.thd()->mem_root);
+  tables.push_back(left.get());
+  tables.push_back(right.get());
   Filesort filesort(server.thd(), std::move(tables), false, &order, HA_POS_ERROR, false, false, false);
   size_t row_calls = 0;
-  VectorizedSortIterator sort(server.thd(), &filesort, Source(40,&row_calls),
-      pack_rows::TableCollection(Tables(),false,0,0),2*1024*1024,nullptr);
-  ASSERT_FALSE(sort.Init()); ASSERT_TRUE(sort.SupportsBatchRead());
-  auto chunks = Chunks(8); size_t rows = 0;
-  ASSERT_EQ(0,sort.ReadBatch(chunks,8,rows)); ASSERT_EQ(8U,rows);
-  for(size_t row=0;row<rows;++row) EXPECT_EQ(row+1,Value(chunks[1],row));
-  ASSERT_FALSE(sort.PushbackBatchTail(chunks,2,rows));
-  ASSERT_EQ(0,sort.Read()); EXPECT_EQ(3,right->field[0]->val_int());
-  left->field[0]->store(999,false); right->field[0]->store(999,false);
-  for(auto &chunk:chunks) chunk.clear();
-  ASSERT_EQ(0,sort.ReadBatch(chunks,6,rows)); ASSERT_EQ(6U,rows);
-  for(size_t row=0;row<rows;++row) EXPECT_EQ(row+4,Value(chunks[1],row));
-  EXPECT_EQ(0U,row_calls);
+  VectorizedSortIterator sort(server.thd(), &filesort, Source(40, &row_calls),
+                              pack_rows::TableCollection(Tables(), false, 0, 0), 2 * 1024 * 1024, nullptr);
+  ASSERT_FALSE(sort.Init());
+  ASSERT_TRUE(sort.SupportsBatchRead());
+  auto chunks = Chunks(8);
+  size_t rows = 0;
+  ASSERT_EQ(0, sort.ReadBatch(chunks, 8, rows));
+  ASSERT_EQ(8U, rows);
+  for (size_t row = 0; row < rows; ++row) EXPECT_EQ(row + 1, Value(chunks[1], row));
+  ASSERT_FALSE(sort.PushbackBatchTail(chunks, 2, rows));
+  ASSERT_EQ(0, sort.Read());
+  EXPECT_EQ(3, right->field[0]->val_int());
+  left->field[0]->store(999, false);
+  right->field[0]->store(999, false);
+  for (auto &chunk : chunks) chunk.clear();
+  ASSERT_EQ(0, sort.ReadBatch(chunks, 6, rows));
+  ASSERT_EQ(6U, rows);
+  for (size_t row = 0; row < rows; ++row) EXPECT_EQ(row + 4, Value(chunks[1], row));
+  EXPECT_EQ(0U, row_calls);
 }
 TEST_F(RapidBatchPipeline, SpilledSortHonorsLimitInBatchOutput) {
-  ORDER order{}; order.item_initial = new Item_field(right->field[0]); order.direction = ORDER_ASC;
-  Mem_root_array<TABLE *> tables(server.thd()->mem_root); tables.push_back(left.get()); tables.push_back(right.get());
+  ORDER order{};
+  order.item_initial = new Item_field(right->field[0]);
+  order.direction = ORDER_ASC;
+  Mem_root_array<TABLE *> tables(server.thd()->mem_root);
+  tables.push_back(left.get());
+  tables.push_back(right.get());
   Filesort filesort(server.thd(), std::move(tables), false, &order, 1000, false, false, false);
   size_t row_calls = 0;
   VectorizedSortIterator sort(server.thd(), &filesort, Source(4000, &row_calls),
-      pack_rows::TableCollection(Tables(), false, 0, 0), 64 * 1024, nullptr);
-  ASSERT_FALSE(sort.Init()); ASSERT_TRUE(sort.SupportsBatchRead());
-  auto chunks = Chunks(16); size_t total = 0;
+                              pack_rows::TableCollection(Tables(), false, 0, 0), 64 * 1024, nullptr);
+  ASSERT_FALSE(sort.Init());
+  ASSERT_TRUE(sort.SupportsBatchRead());
+  auto chunks = Chunks(16);
+  size_t total = 0;
   for (;;) {
     for (auto &chunk : chunks) chunk.clear();
     size_t rows = 0;
@@ -688,7 +773,9 @@ TEST_F(RapidBatchPipeline, SpilledSortHonorsLimitInBatchOutput) {
     total += rows;
     if (result == HA_ERR_END_OF_FILE) break;
   }
-  EXPECT_EQ(1000U, total); EXPECT_EQ(-1, sort.Read()); EXPECT_EQ(0U, row_calls);
+  EXPECT_EQ(1000U, total);
+  EXPECT_EQ(-1, sort.Read());
+  EXPECT_EQ(0U, row_calls);
 }
 
 TEST_F(RapidBatchPipeline, SortConsumesSelectionWithoutCompactingFilterColumns) {
@@ -703,8 +790,8 @@ TEST_F(RapidBatchPipeline, SortConsumesSelectionWithoutCompactingFilterColumns) 
     Item *condition = new Item_func_lt(new Item_field(right->field[0]), new Item_int(3000));
     ASSERT_FALSE(condition->fix_fields(server.thd(), &condition));
     size_t row_calls = 0;
-    auto filter = NewIterator<VectorizedFilterIterator>(server.thd(), server.thd()->mem_root,
-                                                        Source(4000, &row_calls), condition);
+    auto filter = NewIterator<VectorizedFilterIterator>(server.thd(), server.thd()->mem_root, Source(4000, &row_calls),
+                                                        condition);
     auto *filter_stats = down_cast<VectorizedFilterIterator *>(filter->real_iterator());
     VectorizedSortIterator sort(server.thd(), &filesort, std::move(filter),
                                 pack_rows::TableCollection(Tables(), false, 0, 0), budget, nullptr);
@@ -780,12 +867,12 @@ TEST_F(RapidBatchPipeline, ArithmeticResidualConsumesSelectionWithoutRestoringFi
     size_t row_calls = 0;
     Item *first = new Item_func_gt(new Item_field(right->field[0]), new Item_int(100));
     ASSERT_FALSE(first->fix_fields(server.thd(), &first));
-    auto source = NewIterator<VectorizedFilterIterator>(server.thd(), server.thd()->mem_root,
-                                                        Source(1000, &row_calls), first);
-    Item *condition = decimal
-        ? static_cast<Item *>(new Item_func_gt(new Item_field(left->field[0]), new Item_decimal(20.5)))
-        : new Item_func_lt(new Item_func_mul(new Item_field(left->field[0]), new Item_int(2)),
-                           new Item_field(right->field[0]));
+    auto source =
+        NewIterator<VectorizedFilterIterator>(server.thd(), server.thd()->mem_root, Source(1000, &row_calls), first);
+    Item *condition =
+        decimal ? static_cast<Item *>(new Item_func_gt(new Item_field(left->field[0]), new Item_decimal(20.5)))
+                : new Item_func_lt(new Item_func_mul(new Item_field(left->field[0]), new Item_int(2)),
+                                   new Item_field(right->field[0]));
     ASSERT_FALSE(condition->fix_fields(server.thd(), &condition));
     VectorizedFilterIterator filter(server.thd(), std::move(source), condition);
     for (size_t execution = 0; execution < 2; ++execution) {
@@ -794,8 +881,7 @@ TEST_F(RapidBatchPipeline, ArithmeticResidualConsumesSelectionWithoutRestoringFi
       std::pmr::vector<uint32_t> selection;
       std::vector<int32_t> actual, expected;
       for (int32_t value = 1; value <= 900; ++value)
-        if ((value - 1) % 17 != 0 && (decimal ? value > 20.5 : value * 2 < 1001 - value))
-          expected.push_back(value);
+        if ((value - 1) % 17 != 0 && (decimal ? value > 20.5 : value * 2 < 1001 - value)) expected.push_back(value);
       for (;;) {
         for (auto &chunk : chunks) chunk.clear();
         size_t rows = 0;
@@ -820,8 +906,8 @@ TEST_F(RapidBatchPipeline, DecimalExpressionMatchesMysqlWithoutWritingSourceFiel
   Field_new_decimal discount(my_decimal_precision_to_length(15, 2, false), true, "discount", 2, false);
   Fake_TABLE table(&price, &discount);
   bitmap_set_all(table.write_set);
-  Item *expression = new Item_func_mul(new Item_field(&price),
-      new Item_func_minus(new Item_int(1), new Item_field(&discount)));
+  Item *expression =
+      new Item_func_mul(new Item_field(&price), new Item_func_minus(new Item_int(1), new Item_field(&discount)));
   ASSERT_FALSE(expression->fix_fields(server.thd(), &expression));
   Field_new_decimal output(my_decimal_precision_to_length(expression->decimal_precision(), expression->decimals, false),
                            true, "output", expression->decimals, false);
@@ -867,13 +953,14 @@ TEST_F(RapidBatchPipeline, DecimalExpressionMatchesMysqlWithoutWritingSourceFiel
 }
 
 TEST_F(RapidBatchPipeline, IntegerExpressionOverflowFallsBackWithoutDiagnosticsOrMutation) {
-  Item *expression = new Item_func_mul(new Item_field(left->field[0]),
-                                      new Item_int(std::numeric_limits<longlong>::max()));
+  Item *expression =
+      new Item_func_mul(new Item_field(left->field[0]), new Item_int(std::numeric_limits<longlong>::max()));
   ASSERT_FALSE(expression->fix_fields(server.thd(), &expression));
   VectorizedExpression program(std::pmr::get_default_resource());
   ASSERT_TRUE(program.Compile(expression));
   auto chunks = Chunks(2);
-  for (int32_t value : {1, 2}) ASSERT_TRUE(chunks[0].add(reinterpret_cast<const uchar *>(&value), sizeof(value), false));
+  for (int32_t value : {1, 2})
+    ASSERT_TRUE(chunks[0].add(reinterpret_cast<const uchar *>(&value), sizeof(value), false));
   left->field[0]->store(123, false);
   EXPECT_FALSE(program.Evaluate(chunks, 2));
   EXPECT_FALSE(server.thd()->is_error());
@@ -920,10 +1007,10 @@ TEST_F(RapidBatchPipeline, HashJoinConsumesSelectionsOnBothInputsWithoutCompacti
     Item *probe_condition = new Item_func_gt(new Item_field(right->field[0]), new Item_int(10));
     ASSERT_FALSE(build_condition->fix_fields(server.thd(), &build_condition));
     ASSERT_FALSE(probe_condition->fix_fields(server.thd(), &probe_condition));
-    auto build = NewIterator<VectorizedFilterIterator>(server.thd(), server.thd()->mem_root,
-                                                       Source(40, &row_calls), build_condition);
-    auto probe = NewIterator<VectorizedFilterIterator>(server.thd(), server.thd()->mem_root,
-                                                       Source(40, &row_calls), probe_condition);
+    auto build = NewIterator<VectorizedFilterIterator>(server.thd(), server.thd()->mem_root, Source(40, &row_calls),
+                                                       build_condition);
+    auto probe = NewIterator<VectorizedFilterIterator>(server.thd(), server.thd()->mem_root, Source(40, &row_calls),
+                                                       probe_condition);
     auto *build_stats = down_cast<VectorizedFilterIterator *>(build->real_iterator());
     auto *probe_stats = down_cast<VectorizedFilterIterator *>(probe->real_iterator());
     VectorizedHashJoinIterator *owner = nullptr;
@@ -969,7 +1056,8 @@ TEST_F(RapidBatchPipeline, HashJoinRowReadReplaysPushedBatchTail) {
     right->pos_in_table_list->set_tableno(1);
     size_t row_calls = 0;
     VectorizedHashJoinIterator *owner = nullptr;
-    auto input = NewIterator<EvictAfterSelectedRead>(server.thd(), server.thd()->mem_root, Source(40, &row_calls), &owner);
+    auto input =
+        NewIterator<EvictAfterSelectedRead>(server.thd(), server.thd()->mem_root, Source(40, &row_calls), &owner);
     auto *eq = new Item_func_eq(new Item_field(left->field[0]), new Item_field(right->field[0]));
     eq->set_cmp_func();
     std::vector<HashJoinCondition> conditions{HashJoinCondition(eq, server.thd()->mem_root)};
@@ -1013,50 +1101,69 @@ TEST_F(RapidBatchPipeline, MaterializationSpillsColumnsAndRewindsWithoutReadingS
 #if RAPID_INSTRUMENTATION
   const auto before = ShannonBase::RapidMonitor::rapid_counters.query_vectorized_materialize_batch_rows_total.load();
 #endif
-  size_t row_calls=0, init_calls=0;
-  VectorizedMaterializeIterator materialize(server.thd(),Source(4000,&row_calls,&init_calls),left.get(),16*1024);
-  for(int execution=0;execution<2;++execution) {
+  size_t row_calls = 0, init_calls = 0;
+  VectorizedMaterializeIterator materialize(server.thd(), Source(4000, &row_calls, &init_calls), left.get(), 16 * 1024);
+  for (int execution = 0; execution < 2; ++execution) {
     ASSERT_FALSE(materialize.Init());
-    std::pmr::vector<ColumnChunk> chunks; chunks.emplace_back(left->field[0],31);
-    size_t total=0;
-    for(;;) {
-      chunks[0].clear(); size_t rows=0;
-      const int result=materialize.ReadBatch(chunks,31,rows);
-      ASSERT_TRUE(result==0 || result==HA_ERR_END_OF_FILE);
-      for(size_t row=0;row<rows;++row) {
-        EXPECT_EQ((total+row)%17==0,chunks[0].nullable_fast(row));
-        if(!chunks[0].nullable_fast(row)) {
-          EXPECT_EQ(total+row+1,Value(chunks[0],row));
+    std::pmr::vector<ColumnChunk> chunks;
+    chunks.emplace_back(left->field[0], 31);
+    size_t total = 0;
+    for (;;) {
+      chunks[0].clear();
+      size_t rows = 0;
+      const int result = materialize.ReadBatch(chunks, 31, rows);
+      ASSERT_TRUE(result == 0 || result == HA_ERR_END_OF_FILE);
+      for (size_t row = 0; row < rows; ++row) {
+        EXPECT_EQ((total + row) % 17 == 0, chunks[0].nullable_fast(row));
+        if (!chunks[0].nullable_fast(row)) {
+          EXPECT_EQ(total + row + 1, Value(chunks[0], row));
         }
       }
-      total+=rows; if(result==HA_ERR_END_OF_FILE) break;
+      total += rows;
+      if (result == HA_ERR_END_OF_FILE) break;
     }
-    EXPECT_EQ(4000U,total);
+    EXPECT_EQ(4000U, total);
   }
-  EXPECT_EQ(0U,row_calls); EXPECT_EQ(1U,init_calls);
+  EXPECT_EQ(0U, row_calls);
+  EXPECT_EQ(1U, init_calls);
 #if RAPID_INSTRUMENTATION
-  EXPECT_EQ(8000U, ShannonBase::RapidMonitor::rapid_counters.query_vectorized_materialize_batch_rows_total.load() - before);
+  EXPECT_EQ(8000U,
+            ShannonBase::RapidMonitor::rapid_counters.query_vectorized_materialize_batch_rows_total.load() - before);
 #endif
 }
 TEST_F(RapidBatchPipeline, PureProjectionRemapsChunksAndPreservesPushback) {
-  Query_block *block=parse(&server,"SELECT 1",0); JOIN join(server.thd(),block);
+  Query_block *block = parse(&server, "SELECT 1", 0);
+  JOIN join(server.thd(), block);
   block->join = &join;
-  auto target=std::make_unique<Fake_TABLE>(1,true);
-  bitmap_set_all(target->read_set); bitmap_set_all(target->write_set);
+  auto target = std::make_unique<Fake_TABLE>(1, true);
+  bitmap_set_all(target->read_set);
+  bitmap_set_all(target->write_set);
   Temp_table_param param(server.thd()->mem_root);
-  Func_ptr_array copies(server.thd()->mem_root); copies.push_back(Func_ptr(new Item_field(left->field[0]),target->field[0]));
-  param.items_to_copy=&copies;
-  ASSERT_TRUE(VectorizedStreamIterator::CanVectorize(&param,target.get(),false));
-  size_t calls=0;
-  VectorizedStreamIterator stream(server.thd(),Source(40,&calls),&param,target.get(),false,&join,-1,Tables(),256*1024);
-  ASSERT_FALSE(stream.Init()); ASSERT_TRUE(stream.SupportsBatchRead());
-  std::pmr::vector<ColumnChunk> chunks; chunks.emplace_back(target->field[0],8); size_t rows=0;
-  ASSERT_EQ(0,stream.ReadBatch(chunks,8,rows)); ASSERT_EQ(8U,rows);
-  EXPECT_TRUE(chunks[0].nullable_fast(0)); EXPECT_EQ(3,Value(chunks[0],2));
-  ASSERT_FALSE(stream.PushbackBatchTail(chunks,3,rows));
-  ASSERT_EQ(0,stream.Read()); EXPECT_EQ(4,target->field[0]->val_int());
-  chunks[0].clear(); ASSERT_EQ(0,stream.ReadBatch(chunks,8,rows)); ASSERT_EQ(4U,rows);
-  EXPECT_EQ(5,Value(chunks[0],0)); EXPECT_EQ(8,Value(chunks[0],3)); EXPECT_EQ(0U,calls);
+  Func_ptr_array copies(server.thd()->mem_root);
+  copies.push_back(Func_ptr(new Item_field(left->field[0]), target->field[0]));
+  param.items_to_copy = &copies;
+  ASSERT_TRUE(VectorizedStreamIterator::CanVectorize(&param, target.get(), false));
+  size_t calls = 0;
+  VectorizedStreamIterator stream(server.thd(), Source(40, &calls), &param, target.get(), false, &join, -1, Tables(),
+                                  256 * 1024);
+  ASSERT_FALSE(stream.Init());
+  ASSERT_TRUE(stream.SupportsBatchRead());
+  std::pmr::vector<ColumnChunk> chunks;
+  chunks.emplace_back(target->field[0], 8);
+  size_t rows = 0;
+  ASSERT_EQ(0, stream.ReadBatch(chunks, 8, rows));
+  ASSERT_EQ(8U, rows);
+  EXPECT_TRUE(chunks[0].nullable_fast(0));
+  EXPECT_EQ(3, Value(chunks[0], 2));
+  ASSERT_FALSE(stream.PushbackBatchTail(chunks, 3, rows));
+  ASSERT_EQ(0, stream.Read());
+  EXPECT_EQ(4, target->field[0]->val_int());
+  chunks[0].clear();
+  ASSERT_EQ(0, stream.ReadBatch(chunks, 8, rows));
+  ASSERT_EQ(4U, rows);
+  EXPECT_EQ(5, Value(chunks[0], 0));
+  EXPECT_EQ(8, Value(chunks[0], 3));
+  EXPECT_EQ(0U, calls);
 }
 TEST_F(RapidBatchPipeline, ProjectionRowReadsUseTheBatchCoreAndReinitialize) {
   Query_block *block = parse(&server, "SELECT 1", 0);
@@ -1113,7 +1220,12 @@ class DictionaryBatchRows final : public RowIterator, public ShannonBase::Execut
     return 1;
   }
   bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &, size_t, size_t) override { return true; }
-  void SetNullRowFlag(bool value) override { if (value) m_field->table->set_null_row(); else m_field->table->reset_null_row(); }
+  void SetNullRowFlag(bool value) override {
+    if (value)
+      m_field->table->set_null_row();
+    else
+      m_field->table->reset_null_row();
+  }
   void UnlockRow() override {}
   bool SupportsBatchRead() const override { return true; }
   std::shared_ptr<ShannonBase::Compress::Dictionary> Dictionary(const Field *field) const override {
@@ -1131,7 +1243,8 @@ class DictionaryBatchRows final : public RowIterator, public ShannonBase::Execut
           if (!chunk.add(reinterpret_cast<const uchar *>(&key), sizeof(key), false)) return 1;
         } else if (chunk.source_field() == m_field) {
           if (!chunk.add(is_null ? nullptr : reinterpret_cast<const uchar *>(&m_ids[index]),
-                         is_null ? 0 : sizeof(uint32_t), is_null)) return 1;
+                         is_null ? 0 : sizeof(uint32_t), is_null))
+            return 1;
         } else {
           return 1;
         }
@@ -1168,10 +1281,10 @@ TEST_F(RapidBatchPipeline, HashJoinKeepsDictionaryPayloadsAcrossSpillPushbackAnd
     size_t row_calls = 0;
     VectorizedHashJoinIterator *owner = nullptr;
     auto build = NewIterator<DictionaryBatchRows>(server.thd(), server.thd()->mem_root, &build_value, &row_calls,
-                                                 &build_key, count, false);
+                                                  &build_key, count, false);
     auto input = NewIterator<EvictAfterSelectedRead>(server.thd(), server.thd()->mem_root, std::move(build), &owner);
     auto probe = NewIterator<DictionaryBatchRows>(server.thd(), server.thd()->mem_root, &probe_value, &row_calls,
-                                                 &probe_key, count, true);
+                                                  &probe_key, count, true);
     auto *eq = new Item_func_eq(new Item_field(&build_key), new Item_field(&probe_key));
     eq->set_cmp_func();
     std::vector<HashJoinCondition> conditions{HashJoinCondition(eq, server.thd()->mem_root)};
@@ -1179,8 +1292,8 @@ TEST_F(RapidBatchPipeline, HashJoinKeepsDictionaryPayloadsAcrossSpillPushbackAnd
     Prealloced_array<TABLE *, 4> build_tables(PSI_NOT_INSTRUMENTED), probe_tables(PSI_NOT_INSTRUMENTED);
     build_tables.push_back(&build_table);
     probe_tables.push_back(&probe_table);
-    VectorizedHashJoinIterator join(server.thd(), std::move(input), build_tables, count, std::move(probe),
-                                    probe_tables, false, 0, 1024 * 1024, conditions, false, JoinType::INNER, extra,
+    VectorizedHashJoinIterator join(server.thd(), std::move(input), build_tables, count, std::move(probe), probe_tables,
+                                    false, 0, 1024 * 1024, conditions, false, JoinType::INNER, extra,
                                     HashJoinInput::kBuild, false, nullptr, count);
     if (spill) owner = &join;
     for (size_t execution = 0; execution < 2; ++execution) {
@@ -1347,8 +1460,8 @@ TEST_F(RapidBatchPipeline, LimitOffsetsAcrossBatchBoundariesAndPastEnd) {
     SCOPED_TRACE(offset);
     size_t calls = 0;
     ha_rows skipped = 0;
-    VectorizedLimitIterator limit(server.thd(), Source(4000, &calls), offset + 17, offset, &skipped,
-                                   Tables(), 256 * 1024);
+    VectorizedLimitIterator limit(server.thd(), Source(4000, &calls), offset + 17, offset, &skipped, Tables(),
+                                  256 * 1024);
     ASSERT_FALSE(limit.Init());
     auto chunks = Chunks(31);
     size_t total = 0, rows = 0;

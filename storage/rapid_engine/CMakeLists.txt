@@ -210,6 +210,7 @@ SET(SHANNON_ML
 SET(SHANNON_DPU_SOURCES
     dpu/dispatch.cpp
     dpu/host/host_backend.cpp
+    dpu/host/cost_calibration.cpp
 )
 
 OPTION(WITH_RAPID_DPU_CUDA "Build the experimental Rapid CUDA reduction backend" OFF)

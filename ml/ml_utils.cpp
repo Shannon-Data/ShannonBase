@@ -30,11 +30,14 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <unordered_map>
+
+#ifdef SHANNONBASE_LIGHTGBM_CUDA
+#include <cuda_runtime_api.h>
+#endif
 
 #include "include/my_inttypes.h"
 
@@ -1280,16 +1283,15 @@ int Utils::ML_train(std::string &task_mode, uint data_type, const void *training
   // native phase boundaries and between boosting iterations; a single LightGBM
   // kernel remains cooperative rather than being interrupted from another thread.
   if (interrupted()) return HA_ERR_QUERY_INTERRUPTED;
-  // Explicit server opt-in; CPU remains LightGBM's default. Keep the effective
-  // parameters in task_mode so the persisted model metadata records the device.
-  if (const char *device = std::getenv("SHANNON_ML_DEVICE"); device && *device) {
-    const std::string selected(device);
-    if (selected != "cpu" && selected != "cuda") {
-      my_error(ER_ML_FAIL, MYF(0), "SHANNON_ML_DEVICE must be cpu or cuda");
-      return HA_ERR_GENERIC;
-    }
-    task_mode += " device_type=" + selected;
-  }
+  // CMake selects compiled CUDA support. Recheck device visibility because the
+  // binary may run on a different host; persist the effective training device.
+  const char *training_device = "cpu";
+#ifdef SHANNONBASE_LIGHTGBM_CUDA
+  int cuda_devices = 0;
+  if (cudaGetDeviceCount(&cuda_devices) == cudaSuccess && cuda_devices > 0 && cudaFree(nullptr) == cudaSuccess)
+    training_device = "cuda";
+#endif
+  task_mode += std::string(" device_type=") + training_device;
   DatasetHandle train_dataset_handler{nullptr};
   BoosterHandle booster{nullptr};
   int finished{0};

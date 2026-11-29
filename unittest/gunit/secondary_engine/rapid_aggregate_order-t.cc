@@ -1,8 +1,32 @@
-// Copyright (c) 2026, Shannon Data AI and/or its affiliates.
-// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2019, 2026, Oracle and/or its affiliates.
+
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License, version 2.0,
+   as published by the Free Software Foundation.
+
+   This program is designed to work with certain software (including
+   but not limited to OpenSSL) that is licensed under separate terms,
+   as designated in a particular file or component or in included license
+   documentation.  The authors of MySQL hereby grant you an additional
+   permission to link the program and your derivative works with the
+   separately licensed software that they have either included with
+   the program or referenced in the documentation.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License, version 2.0, for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+
+   Copyright (c) 2023, Shannon Data AI and/or its affiliates.
+*/
+
 #include <gtest/gtest.h>
-#include <limits>
 #include <array>
+#include <limits>
 #include <string>
 #include "sql-common/my_decimal.h"
 #include "storage/rapid_engine/utils/decimal64.h"
@@ -95,8 +119,8 @@ TEST(RapidPackedDecimal, MinimumScaledIntegerAndNegativeOverflowAreExact) {
   const __int128 minimum = -maximum - 1;
   const std::string minimum_text = "-170141183460469231731687303715884105728";
   my_decimal expected, actual;
-  ASSERT_EQ(E_DEC_OK, str2my_decimal(E_DEC_FATAL_ERROR, minimum_text.data(), minimum_text.size(),
-                                     &my_charset_latin1, &expected));
+  ASSERT_EQ(E_DEC_OK,
+            str2my_decimal(E_DEC_FATAL_ERROR, minimum_text.data(), minimum_text.size(), &my_charset_latin1, &expected));
   std::array<uchar, 64> packed{};
   ASSERT_EQ(E_DEC_OK, my_decimal2binary(E_DEC_FATAL_ERROR, &expected, packed.data(), 39, 0));
   __int128 decoded{0};
@@ -109,8 +133,8 @@ TEST(RapidPackedDecimal, MinimumScaledIntegerAndNegativeOverflowAreExact) {
   ASSERT_FALSE(sum.AddScaled(-1, 0));
   EXPECT_FALSE(sum.scaled());
   const std::string below_minimum = "-170141183460469231731687303715884105729";
-  ASSERT_EQ(E_DEC_OK, str2my_decimal(E_DEC_FATAL_ERROR, below_minimum.data(), below_minimum.size(),
-                                     &my_charset_latin1, &expected));
+  ASSERT_EQ(E_DEC_OK, str2my_decimal(E_DEC_FATAL_ERROR, below_minimum.data(), below_minimum.size(), &my_charset_latin1,
+                                     &expected));
   ASSERT_FALSE(sum.Get(&actual));
   EXPECT_EQ(0, my_decimal_cmp(&actual, &expected));
 }
@@ -120,8 +144,7 @@ TEST(RapidPackedDecimal, MatchesMysqlEncodingAtEverySupportedPrecisionAndScale) 
   for (unsigned precision = 1; precision <= 18; ++precision) {
     power *= 10;
     for (unsigned scale = 0; scale <= precision; ++scale) {
-      for (int64_t expected : {int64_t{0}, int64_t{1}, int64_t{-1}, power - 1, 1 - power,
-                               power / 3, -power / 3}) {
+      for (int64_t expected : {int64_t{0}, int64_t{1}, int64_t{-1}, power - 1, 1 - power, power / 3, -power / 3}) {
         std::string text = std::to_string(expected < 0 ? -expected : expected);
         if (text.size() <= scale) text.insert(0, scale + 1 - text.size(), '0');
         if (scale) text.insert(text.size() - scale, 1, '.');
@@ -172,8 +195,7 @@ TEST(RapidAggregateOrder, FewGroupsStayInMemoryAtLargeInputCardinality) {
 }
 
 TEST(RapidAggregateOrder, InvalidStatisticsCannotSelectStreaming) {
-  for (double rows : {-1.0, 0.0, std::numeric_limits<double>::infinity(),
-                      std::numeric_limits<double>::quiet_NaN()})
+  for (double rows : {-1.0, 0.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
     EXPECT_FALSE(AggregateOrderEstimator::estimate(rows, 1, 41, 320, 1024).prefer_ordered(.003, .003, 1));
   EXPECT_FALSE(AggregateOrderEstimator::estimate(10, 11, 41, 320, 1024).valid);
 }

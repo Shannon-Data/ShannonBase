@@ -1,0 +1,7 @@
+# DPU settings permit candidates; both are global startup-only options.
+SELECT @@GLOBAL.rapid_dpu_min_rows;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET GLOBAL rapid_dpu_min_rows = 1;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET SESSION rapid_dpu_min_rows = 1;
+SELECT @@GLOBAL.rapid_dpu_min_rows;

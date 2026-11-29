@@ -90,7 +90,7 @@ WHERE VARIABLE_NAME LIKE 'rapid%'
 'rapid_change_propagation_status',
 'rapid_sys_pool_status', 'rapid_parallel_worker_status',
 'rapid_resource_status', 'rapid_resource_plan',
-'rapid_resource_io_status')
+'rapid_resource_io_status', 'rapid_dpu_status')
 ORDER BY VARIABLE_NAME;
 unexpected_status_variable
 #
