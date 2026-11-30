@@ -49,11 +49,9 @@ source locks may temporarily block writes to the table being recovered.
 manifest's bound binlog file/offset and prefix digest, which also protects the
 GTID events in that prefix; there is no standalone persisted GTID-set field or
 GTID-minus-SCN calculation. Disabling binlog does not disable InnoDB redo.
-If an unlogged TP commit survives source crash recovery but every AP revocation
-write was lost, a valid old checkpoint and replayable logs cannot detect the
-missing change. That window remains outside the current safety guarantee.
-Only changes actually lost by TP crash recovery may also be omitted by AP
-without creating a TP/AP discrepancy.
+After replay, recovery scans the primary and compares the represented fields
+at a stable source cut. This check detects a surviving unlogged commit even
+when every revocation record was lost.
 
 Recovery jobs serialize through a per-table mutex and recheck loaded state
 after acquiring it. They also recheck revocation after source MDL acquisition,
@@ -154,9 +152,8 @@ The table remains unloaded; ON queries use the primary and FORCED queries fail.
 Run `ALTER TABLE db.table SECONDARY_LOAD` to rebuild it from the primary and start
 a new recovery epoch. Pending recovery fencing remains until that explicit load.
 This does not reject primary commits. Ordinary unsupported/missing checkpoint
-fallback remains unchanged. If all revocation writes failed before a crash,
-absence of a marker cannot reveal that failure; a primary durable witness or
-full source-state verification is required to close that separate window.
+fallback remains unchanged. The prepublication row comparison also covers a crash that loses all
+revocation writes.
 
 ## Recovery lifecycle and failure decisions
 
@@ -181,11 +178,11 @@ of partial old AP data and fresh TP rows inside one table.
 
 | Condition | Current action |
 | --- | --- |
-| Compatible native generation and supported committed-binlog replay succeed | Attach propagation; publish restored AP; schedule a new checkpoint |
+| Compatible native generation and supported committed-binlog replay succeed | Verify recovered rows against the primary, attach propagation, publish AP and schedule a new checkpoint |
 | Missing/corrupt/incompatible image, unsupported replay or required log purged | Discard the partial table and old recovery epoch; reload from TP |
 | Revoked eligibility or error inspecting it | Warning; leave AP unloaded; explicit user SECONDARY_LOAD |
 | Requested FULL validation fails or no implementation is installed | Warning; leave AP unloaded; explicit user SECONDARY_LOAD |
-| Unlogged TP commit and every revocation write lost, with FAST selected | Not detectable from the old valid image alone; FAST does not certify this case |
+| Unlogged TP commit and every revocation write lost | Compare recovered rows with the primary and leave AP unpublished on mismatch |
 
 Revocation first fences memory, then attempts provider invalidation and local
 markers under the table directory and the separate `rapid_taint` tree. An
@@ -277,15 +274,15 @@ it is not a claim of zero parsing, zero copies or a complete process RAM clone.
 CU I/O/allocation exceptions become error returns. Corrupt or incomplete
 generations are not published; ordinary native restore failures retain the
 existing source-reload fallback, while revoked eligibility uses manual load.
-The selected table generation is restored as a unit, not assembled from pieces
-of different generations. Default FAST does not add full source-row validation.
+The selected table generation is restored as a unit. Native recovery validates
+the resulting source rows before publication.
 
 The default provider is local storage. OCI/S3 SDK integration, cluster provisioning
 and distributed failover are not supplied by these changes. A custom provider's
 publish success must mean a complete recoverable generation has been durably
 committed; an unreliable acknowledgement cannot be made safe by an SCN counter.
-These AP progress fields also cannot certify an unlogged primary commit after all
-revocation writes failed: that separate primary-witness gap remains open.
+Recovery uses the source row comparison to cover unlogged primary commits when
+revocation evidence is absent.
 
 Reference behavior: [HeatWave Cluster Data Recovery](https://docs.oracle.com/en-us/iaas/mysql-database/doc/heatwave-cluster-failure-recovery.html)
 and [rpd_tables](https://dev.mysql.com/doc/heatwave/en/mys-hw-rpd-tables-table.html).
@@ -349,43 +346,28 @@ recovery of twelve tables across two schemas, exceeding the eight-worker limit,
 and validates every table's data after native crash recovery. Protocol unit tests
 cover metadata watermarks, corruption/truncation, live revocation and epoch reset.
 
-For this release, **TP/AP consistency is an explicit product precondition**.
-Together with checkpoint validation, committed-log replay and refusal of known
-eligibility failures, this is the agreed closure condition for the release's
-recovery contract. The full TP/AP comparison remains an extension interface for
-a later release. It is not executed, and assuming consistency is not evidence
-that an unlogged surviving TP commit was automatically detected. Periodic
-metadata adds protection once STALE is durable; if all revocation writes fail
-and a crash precedes the next metadata write, no new durable evidence exists.
-Tests of persisted STALE must not be described as closing that combined window.
+## Source validation before publication
 
-## Optional full source validation interface
+Native recovery restores and replays the checkpoint under source MDL, then
+scans InnoDB and looks up each source row by its primary key in the restored
+table. It compares all represented columns, including NULLs and binary
+values. A count of visible Rapid rows detects rows missing from the primary.
+Recovery uses the configured synchronization timeout as a cooperative
+validation deadline. Mismatches and incomplete validation leave the table
+unpublished and require explicit SECONDARY_LOAD.
 
-This version defaults to FAST under the TP/AP consistency precondition above.
-It validates native storage generations and
-replays available committed binlog history, without scanning all TP rows to
-compare them with AP. FAST skips the source validator even if one is registered;
-it does not prove coverage of an unlogged source commit when every revocation
-write failed. Manual SECONDARY_LOAD rebuilds a fresh consistent source snapshot.
+The check reads the primary table while recovery holds the source write fence.
+Recovery duration and the impact on source writes depend on table size and
+lookup cost. The restored native generation is reused after successful
+validation.
 
-[source_validation.h](source_validation.h) reserves a FULL verification policy
-and SourceRecoveryValidator interface. Install the policy with
-SourceRecoveryValidation::install before starting recovery workers; each job
-retains a policy snapshot. A caller may also pass a policy directly to the
-RecoveryJob constructor for a specific table. The hook runs after native restore/index rebuild and
-binlog replay, before AP registration and propagation attach, under the existing
-source MDL. It receives the THD, primary TABLE, recovered table, selected manifest
-and a cooperative deadline based on rapid_query_sync_timeout_ms. Implementations
-must be safe for concurrent recovery of different tables and must not retain
-context pointers, mutate TP, publish AP or force additional source flushes.
-
-A future full verification implementation must compare every represented field
-including NULL and binary values, primary-key identity, and missing/extra rows
-at that stable source cut. Counts, sampling, checksums without a complete source
-read, or binlog/SCN validation alone cannot certify that unlogged commits were
-covered. Its TP I/O, recovery duration and source-write lock cost must be measured
-before enabling it. Source rows are read for validation; AP still loads its
-native generation rather than converting TP rows into a replacement AP table.
+[source_validation.h](source_validation.h) also supports a custom FULL
+validator. Install a policy with SourceRecoveryValidation::install before
+starting recovery workers or pass a policy directly to RecoveryJob. Each job
+keeps its policy snapshot. The validator receives the THD, primary TABLE,
+unpublished Rapid table, chosen manifest and cooperative deadline. It must
+support concurrent recovery of different tables and keep these pointers
+within the call.
 
 FULL permits publication only after VERIFIED. Missing implementations, SKIPPED,
 exceptions, incomplete checks and expired deadlines become UNAVAILABLE;

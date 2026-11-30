@@ -682,7 +682,7 @@ class Imcu : public MemoryObject {
    * @param min_active_scn: minimum active SCN
    * @return number of bytes reclaimed
    */
-  size_t garbage_collect(uint64 min_active_scn);
+  size_t garbage_collect(uint64 min_active_scn, uint64_t source_trx_limit = UINT64_MAX);
 
   // Finalize / undo all per-column before-images and row-journal entries for a
   // primary transaction. Called by TransactionCoordinator.

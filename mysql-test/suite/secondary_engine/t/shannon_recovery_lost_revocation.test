@@ -1,0 +1,26 @@
+# Leave the old checkpoint eligible on disk even though the primary commits
+# a change with no binlog event. The restart must detect the mismatch by reading
+# the primary before publishing the recovered image.
+--let $shannon_storage_layer_case = baseline
+--source suite/secondary_engine/include/shannon_storage_layer.inc
+--let $state_file = $datadir/rapid_snapshots/sh_storage_recovery/t/table_state.checkpoint
+--disable_query_log
+CALL mtr.add_suppression("Rapid could not durably revoke fast recovery");
+CALL mtr.add_suppression("Rapid COPY_INFO could not enqueue row change");
+CALL mtr.add_suppression("Rapid row notification failed");
+SET GLOBAL debug='+d,rapid_checkpoint_store_invalidate_error,rapid_taint_marker_primary_error,rapid_taint_marker_alternate_error,rapid_table_state_write_error';
+SET sql_log_bin=OFF;
+UPDATE t SET v=11 WHERE id=1;
+SET sql_log_bin=ON;
+--let $no_revocation = `SELECT LOAD_FILE('$datadir/rapid_snapshots/sh_storage_recovery/t/reload_required') IS NULL AND LOAD_FILE('$datadir/rapid_taint/sh_storage_recovery/t/reload_required') IS NULL AND COALESCE(ORD(SUBSTRING(LOAD_FILE('$state_file'),39,1)),0)=0`
+if ($no_revocation != 1) {
+  --die The old checkpoint must have no durable revocation record
+}
+--enable_query_log
+--let $storage_restart_debug = --rapid-change-propagation-mode=CAPTURE
+--let $storage_expected = 1:11,2:20,3:30
+--let $shannon_storage_layer_case = manual_load
+--source suite/secondary_engine/include/shannon_storage_layer.inc
+--let $grep_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $grep_pattern = sh_storage_recovery.t.*full source validation failed
+--source include/wait_for_pattern_in_file.inc

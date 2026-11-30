@@ -195,6 +195,22 @@ TEST_F(RapidSystemPoolTest, ColumnMoveAndGrowthReturnPooledStorage) {
   EXPECT_EQ(0u, system_pool_stats().used);
 }
 
+TEST(RapidResourcesTest, HashSpillFilesShareStatementQuotaAndReleaseOnClose) {
+  constexpr size_t gib = size_t{1024} * 1024 * 1024;
+  if (SIZE_MAX / gib < 16) GTEST_SKIP();
+  int query = 0, other_query = 0;
+  HashSpillQuota other(&other_query);
+  EXPECT_TRUE(other.reserve_write(8 * gib));
+  {
+    HashSpillQuota build(&query), aggregate(&query);
+    EXPECT_TRUE(build.reserve_write(5 * gib));
+    EXPECT_TRUE(aggregate.reserve_write(3 * gib));
+    EXPECT_FALSE(aggregate.reserve_write(1));
+  }
+  HashSpillQuota next(&query);
+  EXPECT_TRUE(next.reserve_write(8 * gib));
+}
+
 TEST(RapidResourcesTest, SpillDevicesHaveIndependentDepthAndMoveOnlyOwnership) {
   IoDepthGovernor governor;
   auto first = governor.acquire(1, 1, std::chrono::milliseconds(0), [] { return false; });

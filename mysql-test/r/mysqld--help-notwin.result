@@ -1099,6 +1099,12 @@ The following options may be given as the first argument:
  Initiates a garbage collection cycle when the difference
  between the current SystemChange Number (SCN) and the
  last recorded GC SCN exceeds this threshold value.
+ --rapid-hash-spill-size-max[=#] 
+ Maximum live hash join and aggregate spill bytes per
+ Rapid statement.
+ --rapid-hash-spill-size-total[=#] 
+ Total live hash join and aggregate spill bytes across
+ Rapid statements.
  --rapid-materialize-spill-size-max[=#] 
  Maximum live temporary column spool bytes per Rapid
  materialization.
@@ -2043,8 +2049,10 @@ range-optimizer-max-mem-size 8388608
 rapid-async-column-threshold 16
 rapid-change-propagation-mode CAPTURE
 rapid-dpu-enabled FALSE
-rapid-dpu-min-rows 4096
+rapid-dpu-min-rows 1024
 rapid-gc-interval-scn 1000000
+rapid-hash-spill-size-max 8589934592
+rapid-hash-spill-size-total 17179869184
 rapid-materialize-spill-size-max 8589934592
 rapid-max-purger-timeout 30
 rapid-memory-size-max 2147483648

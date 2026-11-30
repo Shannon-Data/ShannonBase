@@ -35,9 +35,47 @@
 
 #include <gtest/gtest.h>
 
+#ifdef SHANNONBASE_RAPID_DPU_CUDA
+#include "storage/rapid_engine/dpu/cuda/cuda_backend.h"
+#endif
+
 namespace ShannonBase {
 namespace Dpu {
 namespace {
+#ifdef SHANNONBASE_RAPID_DPU_CUDA
+TEST(RapidDpuCuda, CountBudgetAndRecoveryAfterCopyError) {
+  auto backend = CreateCudaBackend();
+  if (!backend) GTEST_SKIP() << "Requires a CUDA device";
+
+  constexpr size_t rows = 4096;
+  std::vector<uint8_t> values(rows), bitmap(rows / 8);
+  bitmap.front() = 1;
+  ColumnView column{values.data(), bitmap.data(), rows, 1, ElementType::UINT8};
+  size_t limit = bitmap.size() + 16 * sizeof(uint64_t);
+  KernelRequest request{KernelId::COUNT_NON_NULL, &column, 1, {}, ElementType::UINT64};
+  request.memory = {&limit, [](void *p, size_t bytes) { return bytes <= *static_cast<size_t *>(p); }, [](void *) {}};
+  uint64_t answer = 99;
+  bool is_null = true;
+  KernelResult result{&answer, sizeof(answer), &is_null};
+  --limit;
+  EXPECT_EQ(Status::DECLINED_BUDGET, backend->Execute(request, result));
+  EXPECT_EQ(99U, answer);
+  EXPECT_TRUE(is_null);
+  ++limit;
+
+  for (bool copy_in : {true, false}) {
+    if (copy_in) {
+      ASSERT_FALSE(backend->CopyIn(nullptr, &answer, sizeof(answer)));
+    } else {
+      ASSERT_FALSE(backend->CopyOut(&answer, nullptr, sizeof(answer)));
+    }
+    ASSERT_EQ(Status::OK, backend->Execute(request, result));
+    EXPECT_EQ(rows - 1, answer);
+    EXPECT_FALSE(is_null);
+  }
+}
+#endif
+
 class TestBackend final : public DeviceBackend {
  public:
   TestBackend() { m_capabilities.kind = BackendKind::OTHER; }
@@ -52,6 +90,7 @@ class TestBackend final : public DeviceBackend {
     ++calls;
     entered.store(true);
     while (hold.load()) std::this_thread::yield();
+    if (decline != Status::OK) return decline;
     const uint64_t rows = request.inputs[0].rows;
     std::memcpy(result.out, &rows, sizeof(rows));
     return fail ? Status::ERROR : Status::OK;
@@ -66,6 +105,7 @@ class TestBackend final : public DeviceBackend {
   std::atomic<unsigned> calls{0}, observations{0};
   std::atomic<bool> entered{false}, hold{false};
   bool fail{false};
+  Status decline{Status::OK};
 
  private:
   Capabilities m_capabilities;
@@ -96,10 +136,10 @@ TEST(RapidDpu, AutomaticDiscoveryAndCpuFallback) {
   ASSERT_TRUE(dispatcher.RegisterBackend(std::move(backend)));
   dispatcher.ConfigureAutomaticPolicy();
   EXPECT_TRUE(dispatcher.GetPolicy().enabled);
-  ASSERT_EQ(4096U, dispatcher.GetPolicy().min_rows);
+  ASSERT_EQ(kDefaultDeviceMinRows, dispatcher.GetPolicy().min_rows);
 
   // Small batches and unsupported operations preserve the host output buffer.
-  column.rows = 4095;
+  column.rows = kDefaultDeviceMinRows - 1;
   EXPECT_EQ(Status::UNCLAIMED, dispatcher.Execute(request, result));
   EXPECT_EQ(99U, answer);
   EXPECT_EQ(0U, device->calls.load());
@@ -133,7 +173,7 @@ TEST(RapidDpu, AutomaticDiscoveryAndCpuFallback) {
   dispatcher.SetPolicy({false, 1});
   dispatcher.ConfigureAutomaticPolicy();
   EXPECT_TRUE(dispatcher.GetPolicy().enabled);
-  EXPECT_EQ(4096U, dispatcher.GetPolicy().min_rows);
+  EXPECT_EQ(kDefaultDeviceMinRows, dispatcher.GetPolicy().min_rows);
   EXPECT_EQ(2U, dispatcher.BackendCount());
 
   // A claimed kernel error must still fail instead of retrying partial output.
@@ -143,6 +183,23 @@ TEST(RapidDpu, AutomaticDiscoveryAndCpuFallback) {
   EXPECT_EQ(1U, dispatcher.Counters().failed);
   EXPECT_EQ(0U, device->ActiveCalls());
   device->fail = false;
+
+  answer = 99;
+  bool is_null = true;
+  result.is_null = &is_null;
+  for (auto reason : {Status::DECLINED_BUDGET, Status::DECLINED_MEMORY, Status::DECLINED_DEVICE}) {
+    device->decline = reason;
+    EXPECT_EQ(Status::UNCLAIMED, dispatcher.Execute(request, result));
+    EXPECT_EQ(99U, answer);
+    EXPECT_TRUE(is_null);
+  }
+  EXPECT_EQ(3U, dispatcher.Counters().declined);
+  EXPECT_EQ(1U, dispatcher.Counters().declined_budget);
+  EXPECT_EQ(1U, dispatcher.Counters().declined_memory);
+  EXPECT_EQ(1U, dispatcher.Counters().declined_device);
+  EXPECT_EQ(1U, dispatcher.Counters().failed);
+  EXPECT_EQ(0U, device->ActiveCalls());
+  device->decline = Status::OK;
 
   // Cost includes calls already dispatched to this backend. A marginally
   // profitable operation stays on CPU while another call occupies the device.
@@ -183,6 +240,16 @@ TEST(RapidDpu, AutomaticDiscoveryAndCpuFallback) {
   EXPECT_FALSE(dispatcher.GetPolicy().enabled);
   EXPECT_EQ(Status::UNCLAIMED, dispatcher.Execute(request, result));
 }
+TEST(RapidDpuCost, ContentionFadesWithoutSuccessfulDispatches) {
+  DeviceSlowdown slowdown;
+  const auto start = DeviceSlowdown::Clock::time_point{};
+  const DispatchCost base{150, 100};
+  slowdown.observe(4.0, start);
+  EXPECT_FALSE((DispatchCost{base.cpu_ns, base.device_ns * slowdown.factor(start)}.PreferDevice()));
+  const auto later = start + std::chrono::seconds(30);
+  EXPECT_TRUE((DispatchCost{base.cpu_ns, base.device_ns * slowdown.factor(later)}.PreferDevice()));
+}
+
 TEST(RapidDpuCost, ConservativeEstimatesAndLoad) {
   EXPECT_FALSE((DispatchCost{}).PreferDevice());
   EXPECT_FALSE((DispatchCost{100, 200}).PreferDevice());

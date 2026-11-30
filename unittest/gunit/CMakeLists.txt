@@ -524,6 +524,11 @@ MYSQL_ADD_EXECUTABLE(rapid_dpu-t
   ADD_TEST rapid_dpu
 )
 
+IF(TARGET rapid_dpu_cuda)
+  TARGET_LINK_LIBRARIES(rapid_dpu-t rapid_dpu_cuda)
+  TARGET_COMPILE_DEFINITIONS(rapid_dpu-t PRIVATE SHANNONBASE_RAPID_DPU_CUDA)
+ENDIF()
+
 # Classifier regression uses real, small ONNX models through the public API.
 FIND_PACKAGE(ONNXRuntime REQUIRED)
 SET_PROPERTY(SOURCE secondary_engine/rapid_ml-t.cc APPEND PROPERTY

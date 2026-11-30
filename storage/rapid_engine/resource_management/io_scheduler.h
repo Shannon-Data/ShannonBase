@@ -34,6 +34,8 @@
 #include <mutex>
 #include <utility>
 
+#include "storage/rapid_engine/resource_management/res_mgmt.h"
+
 class THD;
 namespace ShannonBase {
 namespace ResMgmt {
@@ -142,6 +144,18 @@ class SpillIoScope {
   IoDepthGovernor::Lease m_lease;
   bool m_allowed{true};
 };
+// Every live hash spill file retains its reservation until after close.
+class HashSpillQuota {
+ public:
+  explicit HashSpillQuota(const void *query) : m_query(query) {}
+  bool reserve_write(size_t bytes);
+
+ private:
+  const void *m_query;
+  MemoryBudget::Reservation m_reservation;
+  size_t m_written{0};
+};
+
 IoDepthGovernor::Snapshot spill_io_snapshot();
 }  // namespace ResMgmt
 }  // namespace ShannonBase

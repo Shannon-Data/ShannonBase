@@ -714,17 +714,10 @@ bool TransactionCoordinator::is_transaction_active(Transaction::ID txn_id) const
 void TransactionCoordinator::update_min_active_scn() {
   // Caller holds m_txns_mutex exclusively.
   //
-  // Rapid publication SCN and InnoDB ReadView are deliberately NOT treated as
-  // the same clock. Therefore an arbitrary Rapid snapshot_scn is not a safe
-  // purge boundary for an active primary ReadView. Until we plumb InnoDB's
-  // native purge low-limit into Rapid, CAPTURE retains all MVCC history while
-  // any SQL ReadView is active. COMMITTED_BINLOG uses exact published SCNs.
+  // CAPTURE checks the primary ReadView horizon separately at purge time.
+  // COMMITTED_BINLOG readers select versions by their exact published SCN.
   const bool committed =
       Populate::configured_change_propagation_mode.load() == Populate::CopyInfoMode::COMMITTED_BINLOG;
-  if (!committed && !m_active_snapshots.empty()) {
-    Transaction::VersionManager::instance().set_min_active_scn(0);
-    return;
-  }
 
   uint64_t min_scn = get_current_scn();
   for (const auto &[owner, scn] : m_scn_pins) min_scn = std::min(min_scn, scn);
@@ -770,13 +763,10 @@ TransactionCoordinator::Statistics TransactionCoordinator::get_statistics() cons
   return stats;
 }
 
-uint64_t TransactionCoordinator::get_gc_safe_scn() const {
-  // Include primary-only RR snapshots that have not entered Rapid yet. A view
-  // opened after this check cannot need already-finalized source history.
-  if (Populate::configured_change_propagation_mode.load() != Populate::CopyInfoMode::COMMITTED_BINLOG && trx_sys &&
-      trx_sys->mvcc && trx_sys->mvcc->size() != 0)
-    return 0;
-  return get_min_active_scn();
+uint64_t TransactionCoordinator::get_gc_source_trx_limit() const {
+  if (Populate::configured_change_propagation_mode.load() == Populate::CopyInfoMode::COMMITTED_BINLOG)
+    return UINT64_MAX;
+  return trx_sys && trx_sys->mvcc ? trx_sys->mvcc->oldest_visible_trx_id() : 0;
 }
 
 void TransactionCoordinator::observe_commit_scn(uint64_t commit_scn) {
@@ -1026,7 +1016,7 @@ ShannonBase::OPER_TYPE TransactionJournal::get_row_state_at_scn(
   return ShannonBase::OPER_TYPE::OPER_NONE;
 }
 
-size_t TransactionJournal::purge(uint64_t min_active_scn, size_t limit) {
+size_t TransactionJournal::purge(uint64_t min_active_scn, size_t limit, uint64_t source_trx_limit) {
   size_t purged = 0;
   size_t aborted_removed = 0;
   for (size_t s = 0; s < NUM_JOURNAL_SHARDS && purged < limit; ++s) {
@@ -1056,8 +1046,9 @@ size_t TransactionJournal::purge(uint64_t min_active_scn, size_t limit) {
           continue;
         }
 
-        const bool committed = current->status == COMMITTED;
-        const bool below_floor = committed && current->scn < min_active_scn;
+        const bool visible_to_all =
+            current->status == COMMITTED && (current->txn_id == 0 || current->txn_id < source_trx_limit);
+        const bool below_floor = visible_to_all && current->scn < min_active_scn;
         if (purged < limit && below_floor && found_floor) {
           // found_floor implies prev_kept != nullptr: it is only set on an
           // entry this loop kept.
@@ -1072,7 +1063,7 @@ size_t TransactionJournal::purge(uint64_t min_active_scn, size_t limit) {
           continue;
         }
 
-        if (committed && current->scn <= min_active_scn) found_floor = true;
+        if (visible_to_all && current->scn <= min_active_scn) found_floor = true;
         prev_kept = current;
         current = current->prev;
       }
@@ -1084,6 +1075,7 @@ size_t TransactionJournal::purge(uint64_t min_active_scn, size_t limit) {
 
       if (head == nullptr ||
           (purged < limit && head->prev == nullptr && head->status == COMMITTED && head->scn < min_active_scn &&
+           (head->txn_id == 0 || head->txn_id < source_trx_limit) &&
            (static_cast<ShannonBase::OPER_TYPE>(head->operation) == ShannonBase::OPER_TYPE::OPER_INSERT ||
             static_cast<ShannonBase::OPER_TYPE>(head->operation) == ShannonBase::OPER_TYPE::OPER_DELETE))) {
         if (head) {

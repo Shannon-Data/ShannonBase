@@ -45,6 +45,7 @@ uint64_t HostReduction(const KernelRequest &request) {
                                      ? Utils::SIMD::min(data, column.null_mask, column.rows)
                                      : Utils::SIMD::max(data, column.null_mask, column.rows));
   }
+
   uint64_t count = 0;
   T value{};
   for (size_t i = 0; i < request.selection.count; ++i) {
@@ -56,6 +57,7 @@ uint64_t HostReduction(const KernelRequest &request) {
     }
     ++count;
   }
+
   return request.kernel == KernelId::COUNT_NON_NULL ? count : static_cast<uint64_t>(value);
 }
 }  // namespace
@@ -94,10 +96,12 @@ double BenchmarkHostReduction(const KernelRequest &request) {
 
   for (unsigned sample = 0; sample < 3; ++sample) {
     const auto start = Clock::now();
+
     for (unsigned repeat = 0; repeat < 8; ++repeat) {
       std::atomic_signal_fence(std::memory_order_seq_cst);
       sink = reduce(request);
     }
+
     best = std::min(best, std::chrono::duration<double, std::nano>(Clock::now() - start).count() / 8);
   }
 

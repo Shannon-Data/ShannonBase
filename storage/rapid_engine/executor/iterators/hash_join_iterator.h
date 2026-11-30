@@ -35,6 +35,7 @@
 #include <mutex>
 #include <vector>
 #include "storage/rapid_engine/optimizer/runtime_bloom_filter.h"
+#include "storage/rapid_engine/resource_management/io_scheduler.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 #include "sql/iterators/basic_row_iterators.h"
@@ -313,7 +314,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // partition in probe order, every run is already ordinal-sorted, so a k-way merge over the runs restores exact probe
   // order -- which is the whole reason this path cannot use an ordinary unordered spill.
   struct SpillFile {
-    explicit SpillFile(ResMgmt::MemoryBudget::Reservation memory = {});
+    SpillFile(const void *query, ResMgmt::MemoryBudget::Reservation memory);
     ~SpillFile();
     SpillFile(const SpillFile &) = delete;
     SpillFile &operator=(const SpillFile &) = delete;
@@ -322,6 +323,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
     bool RewindForRead();
 
     ResMgmt::MemoryBudget::Reservation memory;
+    ResMgmt::HashSpillQuota quota;
     static constexpr size_t kIoBufferBytes = 4096;
     std::array<char, kIoBufferBytes> buffer;
     std::FILE *file{nullptr};
@@ -360,6 +362,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   bool PrepareInputWorkspace();
   bool WriteSpillRaw(SpillFile *file, const void *data, size_t length);
   bool WriteSpillRow(SpillFile *file, const std::pmr::vector<ColumnChunk> &chunks, size_t row_idx);
+  bool ReadSpillRaw(SpillFile *file, void *data, size_t length, size_t *read);
   bool ReadSpillRow(SpillFile *file, std::pmr::vector<ColumnChunk> &chunks, bool *eof);
 
   bool ResetHashTable(double expected_rows);

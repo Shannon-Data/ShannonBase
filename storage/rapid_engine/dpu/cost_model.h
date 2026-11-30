@@ -29,7 +29,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <mutex>
 
 #include "storage/rapid_engine/dpu/kernel.h"
 
@@ -45,6 +47,35 @@ struct DispatchCost {
     return std::isfinite(cpu_ns) && std::isfinite(device_ns) && cpu_ns > 0 && device_ns > 0 &&
            device_ns * (1.0 + static_cast<double>(active_calls)) * 1.25 < cpu_ns;
   }
+};
+
+// Runtime contention fades even when the cost gate sends every request to the CPU.
+class DeviceSlowdown {
+ public:
+  using Clock = std::chrono::steady_clock;
+
+  double factor(Clock::time_point now) const {
+    std::lock_guard lock(m_mutex);
+    return factor_at(now);
+  }
+
+  void observe(double ratio, Clock::time_point now) {
+    if (!std::isfinite(ratio)) return;
+    std::lock_guard lock(m_mutex);
+    now = std::max(now, m_last_sample);
+    m_factor = std::max({1.0, ratio, factor_at(now) * 0.98});
+    m_last_sample = now;
+  }
+
+ private:
+  double factor_at(Clock::time_point now) const {
+    const double seconds = std::chrono::duration<double>(std::max(now, m_last_sample) - m_last_sample).count();
+    return 1.0 + (m_factor - 1.0) * std::exp2(-seconds / 5.0);
+  }
+
+  mutable std::mutex m_mutex;
+  double m_factor{1.0};
+  Clock::time_point m_last_sample{};
 };
 
 // The callback benchmarks the SAME CPU SIMD kernels as the executor. CUDA is

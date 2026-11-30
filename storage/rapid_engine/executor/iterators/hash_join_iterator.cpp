@@ -722,8 +722,8 @@ bool VectorizedHashJoinIterator::BuildMemoryWouldExceed(size_t additional_bytes)
 }
 
 // Ordered external spill
-VectorizedHashJoinIterator::SpillFile::SpillFile(ResMgmt::MemoryBudget::Reservation grant)
-    : memory(std::move(grant)), file(Utils::Util::create_spill_file("rpdhj")) {
+VectorizedHashJoinIterator::SpillFile::SpillFile(const void *query, ResMgmt::MemoryBudget::Reservation grant)
+    : memory(std::move(grant)), quota(query), file(Utils::Util::create_spill_file("rpdhj")) {
   // Use owned, charged buffering rather than an unaccounted libc buffer per run.
   if (file && std::setvbuf(file, buffer.data(), _IOFBF, buffer.size()) != 0) {
     Utils::Util::close_spill_file(file);
@@ -751,7 +751,7 @@ std::unique_ptr<VectorizedHashJoinIterator::SpillFile> VectorizedHashJoinIterato
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join exhausted its spill workspace");
     return nullptr;
   }
-  auto file = std::unique_ptr<SpillFile>(new (std::nothrow) SpillFile(std::move(memory)));
+  auto file = std::unique_ptr<SpillFile>(new (std::nothrow) SpillFile(thd(), std::move(memory)));
   if (!file) AllocationError("Rapid hash join spill descriptor allocation failed");
   return file;
 }
@@ -785,6 +785,10 @@ bool VectorizedHashJoinIterator::WriteSpillRaw(SpillFile *file, const void *data
 
   ResMgmt::SpillIoScope io(thd(), file->file);
   if (!io) return true;
+  if (!file->quota.reserve_write(length)) {
+    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash spill disk quota exhausted");
+    return true;
+  }
   if (std::fwrite(data, 1, length, file->file) != length) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join could not write its spill file");
     return true;
@@ -822,6 +826,14 @@ bool VectorizedHashJoinIterator::WriteSpillRow(SpillFile *file, const std::pmr::
   return false;
 }
 
+bool VectorizedHashJoinIterator::ReadSpillRaw(SpillFile *file, void *data, size_t length, size_t *read) {
+  if (CheckCancelled()) return true;
+  ResMgmt::SpillIoScope io(thd(), file->file);
+  if (!io) return true;
+  *read = std::fread(data, 1, length, file->file);
+  return false;
+}
+
 bool VectorizedHashJoinIterator::ReadSpillRow(SpillFile *file, std::pmr::vector<ColumnChunk> &chunks, bool *eof) {
   ut_a(eof != nullptr);
   *eof = false;
@@ -835,22 +847,13 @@ bool VectorizedHashJoinIterator::ReadSpillRow(SpillFile *file, std::pmr::vector<
   const size_t row_bytes = SerializedRowBytes(chunks);
   if (AllocateJoinAux([&] { m_spill_row_buffer.resize(std::max(m_spill_row_buffer.size(), row_bytes)); })) return true;
 
-  // One read for the whole row; the first byte is read alone only to tell a
-  // clean EOF apart from a truncated record.
-  uint8_t first{0};
-  const size_t head = std::fread(&first, 1, 1, file->file);
-  if (head == 0) {
-    if (std::feof(file->file)) {
-      *eof = true;
-      return false;
-    }
-    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join read a truncated spill record");
-    return true;
+  size_t read = 0;
+  if (ReadSpillRaw(file, m_spill_row_buffer.data(), row_bytes, &read)) return true;
+  if (read == 0 && std::feof(file->file)) {
+    *eof = true;
+    return false;
   }
-
-  m_spill_row_buffer[0] = first;
-
-  if (row_bytes > 1 && std::fread(m_spill_row_buffer.data() + 1, 1, row_bytes - 1, file->file) != row_bytes - 1) {
+  if (read != row_bytes) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join read a truncated spill record");
     return true;
   }
@@ -2090,7 +2093,8 @@ bool VectorizedHashJoinIterator::ReadProbePartitionBatch(SpillFile *probe_file) 
 
   for (size_t i = 0; i < m_batch_size; ++i) {
     uint64_t ordinal{0};
-    const size_t read = std::fread(&ordinal, 1, sizeof(ordinal), probe_file->file);
+    size_t read = 0;
+    if (ReadSpillRaw(probe_file, &ordinal, sizeof(ordinal), &read)) return true;
     if (read == 0 && std::feof(probe_file->file)) break;
     if (read != sizeof(ordinal)) {
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join read a truncated spill record");
@@ -2148,8 +2152,9 @@ int VectorizedHashJoinIterator::StreamProbePartition(SpillFile *probe_file, Spil
       if (AllocateJoinAux([&] { m_block_prev_flags.assign(m_curr_probe_size, 0); })) return 1;
       // The flag stream is written in partition order by the previous pass and
       // read back in the same order here, so the byte counts line up exactly.
-      if (in_flags != nullptr &&
-          std::fread(m_block_prev_flags.data(), 1, m_curr_probe_size, in_flags->file) != m_curr_probe_size) {
+      size_t read = m_curr_probe_size;
+      if (in_flags && ReadSpillRaw(in_flags, m_block_prev_flags.data(), m_curr_probe_size, &read)) return 1;
+      if (read != m_curr_probe_size) {
         my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join read a truncated spill record");
         return 1;
       }
@@ -2224,8 +2229,9 @@ int VectorizedHashJoinIterator::EmitUnmatchedProbeRows(SpillFile *probe_file, Sp
     if (m_curr_probe_size == 0) break;
 
     if (AllocateJoinAux([&] { m_block_prev_flags.assign(m_curr_probe_size, 0); })) return 1;
-    if (flags != nullptr &&
-        std::fread(m_block_prev_flags.data(), 1, m_curr_probe_size, flags->file) != m_curr_probe_size) {
+    size_t read = m_curr_probe_size;
+    if (flags && ReadSpillRaw(flags, m_block_prev_flags.data(), m_curr_probe_size, &read)) return 1;
+    if (read != m_curr_probe_size) {
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join read a truncated spill record");
       return 1;
     }
@@ -2402,7 +2408,8 @@ int VectorizedHashJoinIterator::RepartitionAndProcess(SpillFile *build_file, Spi
   if (probe_file->RewindForRead()) return 1;
   for (;;) {
     uint64_t ordinal = 0;
-    const size_t read = std::fread(&ordinal, 1, sizeof(ordinal), probe_file->file);
+    size_t read = 0;
+    if (ReadSpillRaw(probe_file, &ordinal, sizeof(ordinal), &read)) return 1;
     if (read == 0 && std::feof(probe_file->file)) break;
     if (read != sizeof(ordinal)) {
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join read a truncated spill record");
@@ -2488,7 +2495,8 @@ bool VectorizedHashJoinIterator::RefillMergeHead(MergeHead *head) {
 
   head->valid = false;
   uint64_t ordinal{0};
-  const size_t read = std::fread(&ordinal, 1, sizeof(ordinal), head->run->file);
+  size_t read = 0;
+  if (ReadSpillRaw(head->run, &ordinal, sizeof(ordinal), &read)) return true;
   if (read == 0 && std::feof(head->run->file)) return false;  // run exhausted
   if (read != sizeof(ordinal)) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join read a truncated spill record");
@@ -2496,7 +2504,8 @@ bool VectorizedHashJoinIterator::RefillMergeHead(MergeHead *head) {
   }
 
   uint8_t null_complemented{0};
-  if (std::fread(&null_complemented, 1, sizeof(null_complemented), head->run->file) != sizeof(null_complemented)) {
+  if (ReadSpillRaw(head->run, &null_complemented, sizeof(null_complemented), &read)) return true;
+  if (read != sizeof(null_complemented)) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join read a truncated spill record");
     return true;
   }

@@ -76,17 +76,20 @@ struct SourceValidationPolicy {
     // FAST deliberately avoids even calling a registered full-scan validator.
     if (mode == SourceValidationMode::FAST) return SourceValidationResult::SKIPPED;
     if (!validator || std::chrono::steady_clock::now() >= context.deadline) return SourceValidationResult::UNAVAILABLE;
-    const SourceValidationResult result = validator->validate(context);
-    if (std::chrono::steady_clock::now() >= context.deadline) return SourceValidationResult::UNAVAILABLE;
-    if (result != SourceValidationResult::VERIFIED && result != SourceValidationResult::MISMATCH)
+    try {
+      const auto result = validator->validate(context);
+      if (std::chrono::steady_clock::now() >= context.deadline) return SourceValidationResult::UNAVAILABLE;
+      if (result == SourceValidationResult::VERIFIED || result == SourceValidationResult::MISMATCH) return result;
+    } catch (...) {
       return SourceValidationResult::UNAVAILABLE;
-    return result;
+    }
+    return SourceValidationResult::UNAVAILABLE;
   }
 };
 
 /** Configure before recovery workers start; each job keeps an immutable policy
  * snapshot. Validators must support concurrent calls for different tables.
- * No built-in FULL validator or SQL mode switch is supplied in this version.
+ * The recovery job uses its built-in row comparison for the default policy.
  */
 class SourceRecoveryValidation {
  public:

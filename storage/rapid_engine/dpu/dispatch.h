@@ -37,12 +37,14 @@
 namespace ShannonBase {
 namespace Dpu {
 
+inline constexpr size_t kDefaultDeviceMinRows = 1024;
+
 /** Internal dispatch policy; no SQL configuration is required. */
 struct DispatchPolicy {
   // Startup enables dispatch only when an accelerator was discovered.
   bool enabled{false};
   // Eligibility floor only. Passing it never implies a device is cheaper.
-  size_t min_rows{4096};
+  size_t min_rows{kDefaultDeviceMinRows};
   // Explicit benchmark override; SQL users cannot bypass the cost comparison.
   bool cost_based{true};
 };
@@ -57,6 +59,8 @@ struct DispatchCounters {
   uint64_t refused_cost{0};
   uint64_t executed{0};
   uint64_t failed{0};
+  uint64_t declined{0};
+  uint64_t declined_budget{0}, declined_memory{0}, declined_device{0};
 };
 
 /**
@@ -72,7 +76,7 @@ class DeviceDispatcher {
   static DeviceDispatcher &Instance();
 
   /** Enable discovered accelerators with the internal small-batch threshold. */
-  void ConfigureAutomaticPolicy(bool enabled = true, size_t min_rows = 4096);
+  void ConfigureAutomaticPolicy(bool enabled = true, size_t min_rows = kDefaultDeviceMinRows);
 
   void SetPolicy(const DispatchPolicy &policy);
   DispatchPolicy GetPolicy() const;

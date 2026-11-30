@@ -1217,7 +1217,7 @@ bool Imcu::rollback_transaction(Transaction::ID txn_id) {
   return ok;
 }
 
-size_t Imcu::garbage_collect(uint64 min_active_scn) {
+size_t Imcu::garbage_collect(uint64 min_active_scn, uint64_t source_trx_limit) {
   const auto start = std::chrono::steady_clock::now();
   auto &cfg = shannon_rpd_engine_cfg;
   ulonglong min_versions, batch_size;
@@ -1236,9 +1236,9 @@ size_t Imcu::garbage_collect(uint64 min_active_scn) {
 
   const size_t limit = static_cast<size_t>(std::min<ulonglong>(batch_size, SIZE_MAX));
   size_t purged = 0;
-  if (m_header.txn_journal) purged = m_header.txn_journal->purge(min_active_scn, limit);
+  if (m_header.txn_journal) purged = m_header.txn_journal->purge(min_active_scn, limit, source_trx_limit);
   for (auto &[column, cu] : m_column_units)
-    if (cu && purged < limit) purged += cu->purge_versions(nullptr, min_active_scn, limit - purged);
+    if (cu && purged < limit) purged += cu->purge_versions(nullptr, min_active_scn, limit - purged, source_trx_limit);
 
   // Reclaimed varlen blocks have a different unit from MVCC versions.
   for (auto &[column, cu] : m_column_units)

@@ -1383,7 +1383,9 @@ void Table::update_statistics(bool force) {
 
 size_t Table::garbage_collect(uint64 min_active_scn) {
   // A queued task's retention watermark may be stale by the time it runs.
-  min_active_scn = std::min(min_active_scn, TransactionCoordinator::instance().get_gc_safe_scn());
+  const auto &coordinator = TransactionCoordinator::instance();
+  min_active_scn = std::min(min_active_scn, coordinator.get_gc_safe_scn());
+  const uint64_t source_trx_limit = coordinator.get_gc_source_trx_limit();
   size_t total_freed = 0;
 
   // 1. Snapshot the IMCU list under a shared lock to avoid data race with compact().
@@ -1403,7 +1405,7 @@ size_t Table::garbage_collect(uint64 min_active_scn) {
     auto unpin = create_scope_guard([&] { imcu->release_reader(); });
     {
       std::unique_lock mutation_lock(imcu->mutation_mutex());
-      total_freed += imcu->garbage_collect(min_active_scn);
+      total_freed += imcu->garbage_collect(min_active_scn, source_trx_limit);
     }
   }
 

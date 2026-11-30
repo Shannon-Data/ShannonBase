@@ -1864,12 +1864,16 @@ static int show_rapid_dpu_status(THD *, SHOW_VAR *var, char *buffer) {
   const auto counters = dispatcher.Counters();
   var->type = SHOW_CHAR;
   var->value = buffer;
-  snprintf(buffer, SHOW_VAR_FUNC_BUFF_SIZE,
-           "enabled=%d backends=%zu requests=%llu claimed=%llu executed=%llu failed=%llu cost_rejected=%llu",
-           dispatcher.GetPolicy().enabled, dispatcher.BackendCount(),
-           static_cast<unsigned long long>(counters.requests), static_cast<unsigned long long>(counters.claimed),
-           static_cast<unsigned long long>(counters.executed), static_cast<unsigned long long>(counters.failed),
-           static_cast<unsigned long long>(counters.refused_cost));
+  snprintf(
+      buffer, SHOW_VAR_FUNC_BUFF_SIZE,
+      "enabled=%d backends=%zu requests=%llu claimed=%llu executed=%llu failed=%llu cost_rejected=%llu declined=%llu "
+      "declined_budget=%llu declined_memory=%llu declined_device=%llu",
+      dispatcher.GetPolicy().enabled, dispatcher.BackendCount(), static_cast<unsigned long long>(counters.requests),
+      static_cast<unsigned long long>(counters.claimed), static_cast<unsigned long long>(counters.executed),
+      static_cast<unsigned long long>(counters.failed), static_cast<unsigned long long>(counters.refused_cost),
+      static_cast<unsigned long long>(counters.declined), static_cast<unsigned long long>(counters.declined_budget),
+      static_cast<unsigned long long>(counters.declined_memory),
+      static_cast<unsigned long long>(counters.declined_device));
   return 0;
 }
 
@@ -2411,13 +2415,13 @@ static uint DefaultParallelMaxWorkers() {
 // clang-format off
 static uint rapid_parallel_max_workers = DefaultParallelMaxWorkers();
 static bool rapid_dpu_enabled = false;
-static ulonglong rapid_dpu_min_rows = 4096;
+static ulonglong rapid_dpu_min_rows = ShannonBase::Dpu::kDefaultDeviceMinRows;
 static MYSQL_SYSVAR_BOOL(dpu_enabled, rapid_dpu_enabled, PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
                         "Allow cost-based device reductions when a usable backend is available",
                         nullptr, nullptr, false);
 static MYSQL_SYSVAR_ULONGLONG(dpu_min_rows, rapid_dpu_min_rows, PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
                              "Minimum candidate rows for cost-based device reductions",
-                             nullptr, nullptr, 4096, 1, 4194304, 0);
+                             nullptr, nullptr, ShannonBase::Dpu::kDefaultDeviceMinRows, 1, 4194304, 0);
 static MYSQL_SYSVAR_UINT(parallel_max_workers, rapid_parallel_max_workers, PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
                         "Process-wide native parallel worker limit; exhausted pipelines execute serially.",
                         nullptr, nullptr, DefaultParallelMaxWorkers(), 1, 1024, 0);
@@ -2468,6 +2472,17 @@ static MYSQL_SYSVAR_ULONGLONG(window_spill_size_max,
                               "Maximum live temporary file bytes per Rapid window operator.",
                               nullptr, nullptr, 8ULL * 1024 * 1024 * 1024,
                               1024 * 1024, ULLONG_MAX, 0);
+
+static MYSQL_SYSVAR_ULONGLONG(hash_spill_size_max,
+                              ShannonBase::shannon_rpd_engine_cfg.hash_spill_size_max,
+                              PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
+                              "Maximum live hash join and aggregate spill bytes per Rapid statement.",
+                              nullptr, nullptr, 8ULL * 1024 * 1024 * 1024, 1024, SIZE_MAX, 0);
+static MYSQL_SYSVAR_ULONGLONG(hash_spill_size_total,
+                              ShannonBase::shannon_rpd_engine_cfg.hash_spill_size_total,
+                              PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
+                              "Total live hash join and aggregate spill bytes across Rapid statements.",
+                              nullptr, nullptr, 16ULL * 1024 * 1024 * 1024, 1024, SIZE_MAX, 0);
 
 static MYSQL_SYSVAR_ULONGLONG(sort_spill_size_max,
                               ShannonBase::shannon_rpd_engine_cfg.sort_spill_size_max,
@@ -2786,6 +2801,8 @@ static struct SYS_VAR *rapid_system_variables[] = {
     MYSQL_SYSVAR(resource_sync_group),
     MYSQL_SYSVAR(resource_maint_group),
     MYSQL_SYSVAR(resource_maint_user_group),
+    MYSQL_SYSVAR(hash_spill_size_max),
+    MYSQL_SYSVAR(hash_spill_size_total),
     MYSQL_SYSVAR(sort_spill_size_max),
     MYSQL_SYSVAR(materialize_spill_size_max),
     MYSQL_SYSVAR(window_spill_size_max),

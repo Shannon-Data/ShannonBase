@@ -71,6 +71,10 @@ class MVCC {
   @param view           Preallocated view, owned by the caller */
   void clone_oldest_view(ReadView *view);
 
+  /** A committed creator with an id below this bound is visible to all
+  current and future views, independent of other engines' commit clocks. */
+  trx_id_t oldest_visible_trx_id() const;
+
   /**
   @return the number of active views */
   ulint size() const;
