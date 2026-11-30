@@ -88,15 +88,19 @@ static std::vector<float> generate_synthetic_labels(const std::vector<double> &d
 
   // Compute per-feature mean and standard deviation
   std::vector<double> feat_mean(n_features, 0.0), feat_std(n_features, 0.0);
-  for (size_t s = 0; s < n_samples; ++s)
-    for (size_t f = 0; f < n_features; ++f) feat_mean[f] += data[s * n_features + f];
+  for (size_t s = 0; s < n_samples; ++s) {
+    for (size_t f = 0; f < n_features; ++f) {
+      feat_mean[f] += data[s * n_features + f];
+    }
+  }
   for (auto &m : feat_mean) m /= static_cast<double>(n_samples);
 
-  for (size_t s = 0; s < n_samples; ++s)
+  for (size_t s = 0; s < n_samples; ++s) {
     for (size_t f = 0; f < n_features; ++f) {
       double diff = data[s * n_features + f] - feat_mean[f];
       feat_std[f] += diff * diff;
     }
+  }
   for (size_t f = 0; f < n_features; ++f) {
     feat_std[f] = std::sqrt(feat_std[f] / static_cast<double>(n_samples));
     if (feat_std[f] < 1e-9) feat_std[f] = 1e-9;  // avoid division by zero
@@ -105,8 +109,9 @@ static std::vector<float> generate_synthetic_labels(const std::vector<double> &d
   // Per-sample mean absolute z-score
   std::vector<double> scores(n_samples, 0.0);
   for (size_t s = 0; s < n_samples; ++s) {
-    for (size_t f = 0; f < n_features; ++f)
+    for (size_t f = 0; f < n_features; ++f) {
       scores[s] += std::abs((data[s * n_features + f] - feat_mean[f]) / feat_std[f]);
+    }
     scores[s] /= static_cast<double>(n_features);
   }
 
@@ -274,7 +279,8 @@ int ML_anomaly_detection::train(THD *, Json_wrapper &model_object, Json_wrapper 
     return HA_ERR_GENERIC;
   }
 
-  auto source_table_ptr = Utils::open_table_by_name(m_sch_name, m_table_name, TL_READ);
+  TableGuard source_table(Utils::open_table_by_name(m_sch_name, m_table_name, TL_READ));
+  auto *source_table_ptr = source_table.get();
   if (!source_table_ptr) {
     std::ostringstream err;
     err << m_sch_name << "." << m_table_name << " open failed for ML";
@@ -283,16 +289,10 @@ int ML_anomaly_detection::train(THD *, Json_wrapper &model_object, Json_wrapper 
   }
 
   // Validate table size (10 GB, 100M rows, 1017 columns)
-  if (Utils::validate_table_size(source_table_ptr)) {
-    Utils::close_table(source_table_ptr);
-    return HA_ERR_GENERIC;
-  }
+  if (Utils::validate_table_size(source_table_ptr)) return HA_ERR_GENERIC;
 
   // Validate target not text (for semi-supervised)
-  if (!m_target_name.empty() && Utils::validate_target_not_text(source_table_ptr, m_target_name)) {
-    Utils::close_table(source_table_ptr);
-    return HA_ERR_GENERIC;
-  }
+  if (!m_target_name.empty() && Utils::validate_target_not_text(source_table_ptr, m_target_name)) return HA_ERR_GENERIC;
 
   // Parse exclude_column_list for read_data
   std::vector<std::string> include_cols, exclude_cols;
@@ -309,16 +309,22 @@ int ML_anomaly_detection::train(THD *, Json_wrapper &model_object, Json_wrapper 
   std::string target_name = semisupervised ? m_target_name : "";
   auto n_sample = Utils::read_data(source_table_ptr, train_data, features_name, target_name, label_data, n_class,
                                    txt2num_dict, &include_cols, &exclude_cols);
-  Utils::close_table(source_table_ptr);
 
   if (n_sample == 0 || features_name.empty()) {
     std::ostringstream err;
     err << "No data read from " << m_sch_name << "." << m_table_name;
-    my_error(ER_ML_FAIL, MYF(0), err.str().c_str());
+    if (!current_thd->is_error()) my_error(ER_ML_FAIL, MYF(0), err.str().c_str());
+
     return HA_ERR_GENERIC;
   }
 
   auto n_feature = features_name.size();
+
+  if (semisupervised &&
+      std::any_of(label_data.begin(), label_data.end(), [](float v) { return v != 0.0f && v != 1.0f; })) {
+    my_error(ER_ML_FAIL, MYF(0), "Anomaly training labels must be 0 or 1");
+    return HA_ERR_GENERIC;
+  }
 
   // Generate synthetic labels for unsupervised training
   std::vector<float> synthetic_labels;
@@ -467,7 +473,8 @@ double ML_anomaly_detection::score(THD *, std::string &sch_tb_name, std::string 
   std::string schema_name, table_name;
   split_sch_table(sch_tb_name, schema_name, table_name);
 
-  auto source_table_ptr = Utils::open_table_by_name(schema_name, table_name, TL_READ);
+  TableGuard source_table(Utils::open_table_by_name(schema_name, table_name, TL_READ));
+  auto *source_table_ptr = source_table.get();
   if (!source_table_ptr) {
     std::ostringstream err;
     err << sch_tb_name << " open failed for ML";
@@ -479,15 +486,15 @@ double ML_anomaly_detection::score(THD *, std::string &sch_tb_name, std::string 
   std::vector<float> label_data;
   std::vector<std::string> features_name;
   int n_class{0};
-  txt2numeric_map_t txt2numeric;
-  auto n_sample =
-      Utils::read_data(source_table_ptr, test_data, features_name, target_name, label_data, n_class, txt2numeric);
-  Utils::close_table(source_table_ptr);
-  if (!n_sample) return 0.0;
+  auto n_sample = Utils::read_evaluation_data(source_table_ptr, test_data, features_name, target_name, label_data,
+                                              n_class, model_handle);
+  if (!n_sample) {
+    if (!current_thd->is_error()) my_error(ER_ML_FAIL, MYF(0), "ML evaluation input is empty");
+    return 0.0;
+  }
 
   // Validate labels: anomaly detection ground-truth must be 0 or 1
-  auto bad_it = std::find_if(label_data.begin(), label_data.end(),
-                             [](float v) { return static_cast<int>(v) != 0 && static_cast<int>(v) != 1; });
+  auto bad_it = std::find_if(label_data.begin(), label_data.end(), [](float v) { return v != 0.0f && v != 1.0f; });
   if (bad_it != label_data.end()) {
     std::ostringstream err;
     err << "Column '" << target_name << "' in " << sch_tb_name << " must contain only 0 (normal) or 1 (anomaly)";

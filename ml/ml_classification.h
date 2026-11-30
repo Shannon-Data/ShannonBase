@@ -123,9 +123,9 @@ class ML_classification : public ML_algorithm {
                                     const std::vector<std::string> &columns_to_explain, const std::string &target_value,
                                     std::vector<double> &importance);
 
-  void calculate_prediction_shap(BoosterHandle booster, size_t n_sample, size_t n_features,
-                                 const std::vector<double> &train_data, const std::vector<std::string> &feature_names,
-                                 const std::vector<float> &label_data, int n_class, Json_object *result_obj);
+  int calculate_prediction_shap(const Prepared_model_ptr &model, size_t n_sample, size_t n_features,
+                                const std::vector<double> &train_data, const std::vector<std::string> &feature_names,
+                                const std::vector<float> &label_data, Json_object *result_obj);
 
   int update_model_explanation_in_catalog(THD *thd, const std::string &model_handle,
                                           const std::string &explanation_json);

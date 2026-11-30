@@ -144,7 +144,7 @@ using ScopedJsonObject = ScopedResource<Json_object, JsonObjectDeleter>;
 
 int ML_regression::train(THD *thd, Json_wrapper &model_object, Json_wrapper &model_metadata) {
   assert(thd);
-  std::string user_name(thd->security_context()->user().str);
+  const std::string user_name = current_model_owner();
 
   std::vector<std::string> include_cols, exclude_cols, model_list, exclude_model_list;
   std::string optimization_metric, notes;
@@ -160,7 +160,8 @@ int ML_regression::train(THD *thd, Json_wrapper &model_object, Json_wrapper &mod
     return HA_ERR_GENERIC;
   }
 
-  auto source_table_ptr = Utils::open_table_by_name(m_sch_name, m_table_name, TL_READ);
+  TableGuard source_table(Utils::open_table_by_name(m_sch_name, m_table_name, TL_READ));
+  auto *source_table_ptr = source_table.get();
   if (!source_table_ptr) {
     std::ostringstream err;
     err << m_sch_name << "." << m_table_name << " open failed for ML";
@@ -169,27 +170,27 @@ int ML_regression::train(THD *thd, Json_wrapper &model_object, Json_wrapper &mod
   }
 
   // Validate table size limits
-  if (Utils::validate_table_size(source_table_ptr)) {
-    Utils::close_table(source_table_ptr);
-    return HA_ERR_GENERIC;
-  }
+  if (Utils::validate_table_size(source_table_ptr)) return HA_ERR_GENERIC;
 
   // Validate target not text
-  if (Utils::validate_target_not_text(source_table_ptr, m_target_name)) {
-    Utils::close_table(source_table_ptr);
-    return HA_ERR_GENERIC;
-  }
+  if (Utils::validate_target_not_text(source_table_ptr, m_target_name)) return HA_ERR_GENERIC;
 
   std::vector<double> train_data;
   std::vector<float> label_data;
   std::vector<std::string> features_name, target_names;
   Utils::splitString(m_target_name, ',', target_names);
-  assert(target_names.size() == 1);
+  if (target_names.size() != 1 || target_names[0].empty()) {
+    my_error(ER_ML_FAIL, MYF(0), "ML training requires one target column");
+    return HA_ERR_GENERIC;
+  }
   int n_class{0};
   txt2numeric_map_t txt2num_dict;
   auto n_sample = Utils::read_data(source_table_ptr, train_data, features_name, target_names[0], label_data, n_class,
                                    txt2num_dict, &include_cols, &exclude_cols);
-  Utils::close_table(source_table_ptr);
+  if (!n_sample || current_thd->is_error()) {
+    if (!current_thd->is_error()) my_error(ER_ML_FAIL, MYF(0), "ML training input is empty");
+    return HA_ERR_GENERIC;
+  }
 
   auto n_feature = features_name.size();
   std::ostringstream oss;
@@ -304,9 +305,12 @@ double ML_regression::score(THD *, std::string &sch_tb_name, std::string &target
   std::vector<float> label_data;
   std::vector<std::string> features_name;
   int n_class{0};
-  txt2numeric_map_t txt2numeric;
-  auto n_sample = Utils::read_data(tg.get(), test_data, features_name, target_name, label_data, n_class, txt2numeric);
-  if (!n_sample) return 0.0;
+  auto n_sample =
+      Utils::read_evaluation_data(tg.get(), test_data, features_name, target_name, label_data, n_class, model_handle);
+  if (!n_sample) {
+    if (!current_thd->is_error()) my_error(ER_ML_FAIL, MYF(0), "ML evaluation input is empty");
+    return 0.0;
+  }
 
   std::vector<double> predictions;
   if (Utils::model_predict(C_API_PREDICT_NORMAL, model_handle, n_sample, features_name.size(), test_data, predictions))
@@ -480,7 +484,7 @@ int ML_regression::update_model_explanation_in_catalog(THD *thd, const std::stri
                                                        const std::string &explanation_json) {
   if (!thd) thd = current_thd;
 
-  std::string user_name(thd->security_context()->user().str);
+  const std::string user_name = current_model_owner();
   std::string sys_schema_name = "ML_SCHEMA_" + user_name;
 
   TABLE *cat_table_ptr = Utils::open_table_by_name(sys_schema_name, "MODEL_CATALOG", TL_WRITE);
@@ -570,7 +574,7 @@ int ML_regression::explain(THD *thd, std::string &sch_tb_name, std::string &targ
   std::vector<std::string> features_name;
   int n_class{0};
   auto n_sample = Utils::read_data(source_table_ptr, train_data, features_name, target_column_name, label_data, n_class,
-                                   txt2numeric);
+                                   txt2numeric, nullptr, nullptr, false, &model_meta);
   if (!n_sample) {
     my_error(ER_ML_FAIL, MYF(0), "ML_EXPLAIN(regression): failed to read data from table");
     return HA_ERR_GENERIC;
@@ -631,15 +635,11 @@ int ML_regression::explain(THD *thd, std::string &sch_tb_name, std::string &targ
   }
 
   ScopedJsonObject explanation_obj = ScopedJsonObject(new (std::nothrow) Json_object());
-  if (!explanation_obj) {
-    return HA_ERR_GENERIC;
-  }
+  if (!explanation_obj) return HA_ERR_GENERIC;
 
   // Normalize importance values to [0, 1] sum = 1
   Json_object *importance_obj = new (std::nothrow) Json_object();
-  if (!importance_obj) {
-    return HA_ERR_GENERIC;
-  }
+  if (!importance_obj) return HA_ERR_GENERIC;
 
   double sum_importance = 0.0;
   for (size_t i = 0; i < n_features; ++i) sum_importance += std::abs(feature_importance[i]);
@@ -653,9 +653,7 @@ int ML_regression::explain(THD *thd, std::string &sch_tb_name, std::string &targ
     switch (pred_explainer_type) {
       case MODEL_PREDICTION_EXP_T::PREDICT_SHAP: {
         ScopedJsonObject pred_explanation_obj = ScopedJsonObject(new (std::nothrow) Json_object());
-        if (!pred_explanation_obj) {
-          return HA_ERR_GENERIC;
-        }
+        if (!pred_explanation_obj) return HA_ERR_GENERIC;
         calculate_prediction_shap(booster, n_sample, n_features, train_data, features_name, label_data,
                                   pred_explanation_obj.get());
         explanation_obj->add_alias("prediction_shap", pred_explanation_obj.release());
@@ -665,9 +663,7 @@ int ML_regression::explain(THD *thd, std::string &sch_tb_name, std::string &targ
         calculate_permutation_importance(booster, n_sample, n_features, train_data, label_data, pred_importance);
 
         ScopedJsonObject pred_perm_obj = ScopedJsonObject(new (std::nothrow) Json_object());
-        if (!pred_perm_obj) {
-          return HA_ERR_GENERIC;
-        }
+        if (!pred_perm_obj) return HA_ERR_GENERIC;
 
         double sum = 0.0;
         for (auto v : pred_importance) sum += std::abs(v);
@@ -847,23 +843,17 @@ int ML_regression::explain_row(THD * /*thd*/, Json_wrapper &exp_row, std::string
 
   // ml_results sub-object
   ScopedJsonObject ml_results(new (std::nothrow) Json_object());
-  if (!ml_results) {
-    return HA_ERR_GENERIC;
-  }
+  if (!ml_results) return HA_ERR_GENERIC;
 
   ml_results->add_alias("notes", new (std::nothrow) Json_string(notes_str));
 
   ScopedJsonObject predictions_obj(new (std::nothrow) Json_object());
-  if (!predictions_obj) {
-    return HA_ERR_GENERIC;
-  }
+  if (!predictions_obj) return HA_ERR_GENERIC;
   predictions_obj->add_alias(target_name, new (std::nothrow) Json_double(baseline_pred));
   ml_results->add_alias(ML_KEYWORDS::predictions, predictions_obj.get());
 
   ScopedJsonObject attributions_obj(new (std::nothrow) Json_object());
-  if (!attributions_obj) {
-    return HA_ERR_GENERIC;
-  }
+  if (!attributions_obj) return HA_ERR_GENERIC;
   for (const size_t i : selected_features) {
     attributions_obj->add_alias(feature_names[i], new (std::nothrow) Json_double(attributions[i]));
     root_obj->add_alias(feature_names[i] + "_attribution", new (std::nothrow) Json_double(attributions[i]));

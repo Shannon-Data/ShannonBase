@@ -282,7 +282,8 @@ int ML_classification::train(THD * /*thd*/, Json_wrapper &model_object, Json_wra
     return HA_ERR_GENERIC;
   }
 
-  auto source_table_ptr = Utils::open_table_by_name(m_sch_name, m_table_name, TL_READ);
+  TableGuard source_table(Utils::open_table_by_name(m_sch_name, m_table_name, TL_READ));
+  auto *source_table_ptr = source_table.get();
   if (!source_table_ptr) {
     std::ostringstream err;
     err << m_sch_name << "." << m_table_name << " open failed for ML";
@@ -291,27 +292,29 @@ int ML_classification::train(THD * /*thd*/, Json_wrapper &model_object, Json_wra
   }
 
   // Validate table size limits
-  if (Utils::validate_table_size(source_table_ptr)) {
-    Utils::close_table(source_table_ptr);
-    return HA_ERR_GENERIC;
-  }
+  if (Utils::validate_table_size(source_table_ptr)) return HA_ERR_GENERIC;
 
   // Validate target is not text type
-  if (Utils::validate_target_not_text(source_table_ptr, m_target_name)) {
-    Utils::close_table(source_table_ptr);
-    return HA_ERR_GENERIC;
-  }
+  if (Utils::validate_target_not_text(source_table_ptr, m_target_name)) return HA_ERR_GENERIC;
 
   std::vector<double> train_data;
   std::vector<float> label_data;
   std::vector<std::string> features_name, target_names;
   Utils::splitString(m_target_name, ',', target_names);
-  assert(target_names.size() == 1);
+  if (target_names.size() != 1 || target_names[0].empty()) {
+    my_error(ER_ML_FAIL, MYF(0), "ML training requires one target column");
+    return HA_ERR_GENERIC;
+  }
+
   int n_class{0};
   txt2numeric_map_t txt2num_dict;
   auto n_sample = Utils::read_data(source_table_ptr, train_data, features_name, target_names[0], label_data, n_class,
-                                   txt2num_dict, &include_cols, &exclude_cols);
-  Utils::close_table(source_table_ptr);
+                                   txt2num_dict, &include_cols, &exclude_cols, true);
+
+  if (!n_sample || current_thd->is_error()) {
+    if (!current_thd->is_error()) my_error(ER_ML_FAIL, MYF(0), "ML training input is empty");
+    return HA_ERR_GENERIC;
+  }
 
   auto n_feature = features_name.size();
   std::ostringstream oss;
@@ -426,7 +429,8 @@ double ML_classification::score(THD * /*thd*/, std::string &sch_tb_name, std::st
   std::string schema_name, table_name;
   split_sch_table(sch_tb_name, schema_name, table_name);
 
-  auto source_table_ptr = Utils::open_table_by_name(schema_name, table_name, TL_READ);
+  TableGuard source_table(Utils::open_table_by_name(schema_name, table_name, TL_READ));
+  auto *source_table_ptr = source_table.get();
   if (!source_table_ptr) {
     std::ostringstream err;
     err << sch_tb_name << " open failed for ML";
@@ -438,11 +442,12 @@ double ML_classification::score(THD * /*thd*/, std::string &sch_tb_name, std::st
   std::vector<float> label_data;
   std::vector<std::string> features_name;
   int n_class{0};
-  txt2numeric_map_t txt2numeric;
-  auto n_sample =
-      Utils::read_data(source_table_ptr, test_data, features_name, target_name, label_data, n_class, txt2numeric);
-  Utils::close_table(source_table_ptr);
-  if (!n_sample) return 0.0;
+  auto n_sample = Utils::read_evaluation_data(source_table_ptr, test_data, features_name, target_name, label_data,
+                                              n_class, model_handle, true);
+  if (!n_sample) {
+    if (!current_thd->is_error()) my_error(ER_ML_FAIL, MYF(0), "ML evaluation input is empty");
+    return 0.0;
+  }
 
   std::vector<double> predictions;
   if (Utils::model_predict(C_API_PREDICT_NORMAL, model_handle, n_sample, features_name.size(), test_data, predictions))
@@ -451,7 +456,9 @@ double ML_classification::score(THD * /*thd*/, std::string &sch_tb_name, std::st
   // model_predict() hands back the positive-class probability for a binary
   // model, but the arg-max class index for a multiclass one. Metrics that need
   // a score rather than a label are therefore binary-only.
-  const bool is_binary = (n_class <= 2);
+  const auto model = Utils::get_prepared_model(model_handle);
+  if (!model) return 0.0;
+  const bool is_binary = model->num_class == 1;
 
   // Plain F1/PRECISION/RECALL mean average='binary' on a two-class problem;
   // there is no positive class to single out beyond that, so a multiclass
@@ -606,8 +613,8 @@ int ML_classification::explain(THD *thd, std::string &sch_tb_name, std::string &
   std::vector<float> label_data;
   std::vector<std::string> features_name;
   int n_class{0};
-  auto n_sample =
-      Utils::read_data(source_table_ptr, train_data, features_name, target_name, label_data, n_class, txt2numeric);
+  auto n_sample = Utils::read_data(source_table_ptr, train_data, features_name, target_name, label_data, n_class,
+                                   txt2numeric, nullptr, nullptr, true, &model_meta);
   if (!n_sample) {
     my_error(ER_ML_FAIL, MYF(0), "Failed to read data for ML_EXPLAIN");
     return HA_ERR_GENERIC;
@@ -632,29 +639,24 @@ int ML_classification::explain(THD *thd, std::string &sch_tb_name, std::string &
     case MODEL_PREDICTION_EXP_T::MODEL_FAST_SHAP: {
       explanation_type_str = (model_explainer_type == MODEL_PREDICTION_EXP_T::MODEL_SHAP) ? "shap" : "fast_shap";
 
-      // Get number of classes for SHAP output layout
-      int n_class_shap = 0;
-      LGBM_BoosterGetNumClasses(booster, &n_class_shap);
-      if (n_class_shap < 1) n_class_shap = 1;
-      if (n_class_shap == 2) n_class_shap = 1;  // binary: single class in SHAP output
-
-      size_t shap_out_size = (n_features + 1) * n_class_shap;  // +1 for bias term
-      std::vector<double> shap_out(shap_out_size * n_sample);
-      int64_t out_len = 0;
-
-      if (LGBM_BoosterPredictForMat(booster, train_data.data(), C_API_DTYPE_FLOAT64, n_sample, n_features, 1,
-                                    C_API_PREDICT_CONTRIB, 0, -1, "", &out_len, shap_out.data())) {
+      std::vector<double> shap_out;
+      if (Utils::ML_predict_batch(model, train_data.data(), n_sample, n_features, C_API_PREDICT_CONTRIB, shap_out)) {
         my_error(ER_ML_FAIL, MYF(0), "SHAP prediction failed");
         return HA_ERR_GENERIC;
       }
+      const size_t class_stride = n_features + 1;
+      const size_t classes = model->num_class;
+      const size_t row_stride = class_stride * classes;
+      if (shap_out.size() != row_stride * n_sample) return HA_ERR_GENERIC;
 
-      // Average absolute SHAP values across samples per feature
-      for (size_t f = 0; f < n_features; f++) {
+      for (size_t f = 0; f < n_features; ++f) {
         double sum = 0.0;
-        for (size_t s = 0; s < static_cast<size_t>(n_sample); s++) {
-          sum += std::abs(shap_out[s * shap_out_size + f * n_class_shap]);
+        for (size_t row = 0; row < static_cast<size_t>(n_sample); ++row) {
+          for (size_t cls = 0; cls < classes; ++cls) {
+            sum += std::abs(shap_out[row * row_stride + cls * class_stride + f]);
+          }
         }
-        feature_importance[f] = sum / static_cast<double>(n_sample);
+        feature_importance[f] = sum / (static_cast<double>(n_sample) * classes);
       }
       break;
     }
@@ -682,14 +684,10 @@ int ML_classification::explain(THD *thd, std::string &sch_tb_name, std::string &
 
   // Build model explanation JSON object
   ScopedJsonObject explanation_obj(new (std::nothrow) Json_object());
-  if (!explanation_obj) {
-    return HA_ERR_GENERIC;
-  }
+  if (!explanation_obj) return HA_ERR_GENERIC;
 
   ScopedJsonObject importance_obj(new (std::nothrow) Json_object());
-  if (!importance_obj) {
-    return HA_ERR_GENERIC;
-  }
+  if (!importance_obj) return HA_ERR_GENERIC;
 
   double sum_importance = 0.0;
   for (size_t i = 0; i < n_features; i++) sum_importance += std::abs(feature_importance[i]);
@@ -705,11 +703,13 @@ int ML_classification::explain(THD *thd, std::string &sch_tb_name, std::string &
     switch (pred_explainer_type) {
       case MODEL_PREDICTION_EXP_T::PREDICT_SHAP: {
         ScopedJsonObject pred_explanation_obj(new (std::nothrow) Json_object());
-        if (!pred_explanation_obj) {
+        if (!pred_explanation_obj) return HA_ERR_GENERIC;
+
+        if (calculate_prediction_shap(model, n_sample, n_features, train_data, features_name, label_data,
+                                      pred_explanation_obj.get())) {
+          my_error(ER_ML_FAIL, MYF(0), "Per-row SHAP prediction failed");
           return HA_ERR_GENERIC;
         }
-        calculate_prediction_shap(booster, n_sample, n_features, train_data, features_name, label_data, n_class,
-                                  pred_explanation_obj.get());
         explanation_obj->add_alias("prediction_shap", pred_explanation_obj.release());
       } break;
       case MODEL_PREDICTION_EXP_T::PREDICT_PERMUTATION_IMPORTANCE: {
@@ -718,9 +718,7 @@ int ML_classification::explain(THD *thd, std::string &sch_tb_name, std::string &
         calculate_permutation_importance(booster, n_sample, n_features, train_data, label_data, pred_importance);
 
         ScopedJsonObject pred_perm_obj(new (std::nothrow) Json_object());
-        if (!pred_perm_obj) {
-          return HA_ERR_GENERIC;
-        }
+        if (!pred_perm_obj) return HA_ERR_GENERIC;
 
         double sum = 0.0;
         for (auto v : pred_importance) sum += std::abs(v);
@@ -945,7 +943,7 @@ int ML_classification::explain_row(THD * /*thd*/, Json_wrapper &exp_row, std::st
   LGBM_BoosterGetNumClasses(booster, &n_class_booster);
   if (n_class_booster < 1) n_class_booster = 1;
   // LightGBM binary outputs a single probability; multiclass outputs n_class probs
-  size_t n_pred_out = (n_class_booster <= 2) ? 1 : static_cast<size_t>(n_class_booster);
+  size_t n_pred_out = static_cast<size_t>(n_class_booster);
 
   std::vector<double> baseline_out(n_pred_out);
   int64_t out_len = 0;
@@ -970,21 +968,14 @@ int ML_classification::explain_row(THD * /*thd*/, Json_wrapper &exp_row, std::st
     // Binary layout  : (n_features + 1) values [f0..fn-1, bias]
     // Multiclass layout: (n_features + 1) * n_class values, class-major
     case MODEL_PREDICTION_EXP_T::PREDICT_SHAP: {
-      int n_class_shap = (n_class_booster <= 2) ? 1 : n_class_booster;
-      size_t shap_out_size = (n_features + 1) * static_cast<size_t>(n_class_shap);
-      std::vector<double> shap_out(shap_out_size);
-      if (LGBM_BoosterPredictForMat(booster, feature_vec.data(), C_API_DTYPE_FLOAT64, 1, n_features, 1,
-                                    C_API_PREDICT_CONTRIB, 0, -1, "", &out_len, shap_out.data())) {
+      std::vector<double> shap_out;
+      if (Utils::ML_predict_batch(model, feature_vec.data(), 1, n_features, C_API_PREDICT_CONTRIB, shap_out) ||
+          shap_out.size() != (n_features + 1) * n_pred_out) {
         my_error(ER_ML_FAIL, MYF(0), "ML_EXPLAIN_ROW(classification): SHAP prediction failed");
         return HA_ERR_GENERIC;
       }
-      // For binary (n_class_shap=1): shap_out[f] is the SHAP value for feature f.
-      // For multiclass: shap_out[f * n_class_shap + predicted_class] is the value.
-      for (size_t f = 0; f < n_features; ++f) {
-        size_t idx =
-            (n_class_shap == 1) ? f : (f * static_cast<size_t>(n_class_shap) + static_cast<size_t>(predicted_class));
-        attributions[f] = shap_out[idx];
-      }
+      const size_t class_offset = n_pred_out == 1 ? 0 : predicted_class * (n_features + 1);
+      for (size_t f = 0; f < n_features; ++f) attributions[f] = shap_out[class_offset + f];
     } break;
 
     // attribution[f] = P(predicted_class | x) - P(predicted_class | x with x[f]=0)
@@ -1195,50 +1186,40 @@ void ML_classification::calculate_partial_dependence(BoosterHandle booster, size
   }
 }
 
-void ML_classification::calculate_prediction_shap(BoosterHandle booster, size_t n_sample, size_t n_features,
-                                                  const std::vector<double> &train_data,
-                                                  const std::vector<std::string> &feature_names,
-                                                  const std::vector<float> &label_data, int n_class,
-                                                  Json_object *result_obj) {
-  size_t max_samples = std::min(n_sample, (size_t)10);
+int ML_classification::calculate_prediction_shap(const Prepared_model_ptr &model, size_t n_sample, size_t n_features,
+                                                 const std::vector<double> &train_data,
+                                                 const std::vector<std::string> &feature_names,
+                                                 const std::vector<float> &label_data, Json_object *result_obj) {
+  const size_t samples = std::min<size_t>(n_sample, 10);
+  const size_t class_stride = n_features + 1;
+  const size_t row_stride = class_stride * model->num_class;
+  std::vector<double> values;
+  if (Utils::ML_predict_batch(model, train_data.data(), samples, n_features, C_API_PREDICT_CONTRIB, values) ||
+      values.size() != samples * row_stride)
+    return HA_ERR_GENERIC;
 
-  // SHAP output layout:
-  // - Binary: (n_features + 1) values per sample: [shap_f0, shap_f1, ..., shap_f{n-1}, bias]
-  // - Multiclass: (n_features + 1) * num_class values per sample
-  int64_t num_class_shap = (n_class <= 2) ? 1 : n_class;
-  size_t shap_per_sample = (n_features + 1) * num_class_shap;
-
-  for (size_t i = 0; i < max_samples; i++) {
-    std::vector<double> sample_data(train_data.begin() + i * n_features, train_data.begin() + (i + 1) * n_features);
-    std::vector<double> shap_values(shap_per_sample);
-    int64_t out_len = 0;
-
-    if (!LGBM_BoosterPredictForMat(booster, sample_data.data(), C_API_DTYPE_FLOAT64, 1, n_features, 1,
-                                   C_API_PREDICT_CONTRIB, 0, -1, "", &out_len, shap_values.data())) {
-      Json_object *sample_obj = new (std::nothrow) Json_object();
-      if (sample_obj) {
-        sample_obj->add_alias("actual", new (std::nothrow) Json_double(label_data[i]));
-        Json_object *shap_obj = new (std::nothrow) Json_object();
-        if (shap_obj) {
-          for (size_t f = 0; f < n_features; f++) {
-            // Binary: index f (since output is [f0, f1, ..., fn-1, bias])
-            // Multiclass: index f * num_class_shap (taking class 0)
-            double shap_val = shap_values[f * num_class_shap];
-            shap_obj->add_alias(feature_names[f], new (std::nothrow) Json_double(shap_val));
-          }
-          sample_obj->add_alias("shap_values", shap_obj);
-        }
-        result_obj->add_alias("sample_" + std::to_string(i), sample_obj);
-      }
+  for (size_t i = 0; i < samples; ++i) {
+    // The table explanation exposes the contributions for class 0.
+    Json_object_ptr sample(new (std::nothrow) Json_object());
+    Json_object_ptr contributions(new (std::nothrow) Json_object());
+    if (!sample || !contributions) return HA_ERR_GENERIC;
+    for (size_t f = 0; f < n_features; ++f) {
+      if (contributions->add_alias(feature_names[f], new (std::nothrow) Json_double(values[i * row_stride + f])))
+        return HA_ERR_GENERIC;
     }
+    if (sample->add_alias("actual", new (std::nothrow) Json_double(label_data[i])) ||
+        sample->add_alias("shap_values", std::move(contributions)) ||
+        result_obj->add_alias("sample_" + std::to_string(i), std::move(sample)))
+      return HA_ERR_GENERIC;
   }
+  return 0;
 }
 
 int ML_classification::update_model_explanation_in_catalog(THD *thd, const std::string &model_handle,
                                                            const std::string &explanation_json) {
   if (!thd) thd = current_thd;
 
-  std::string user_name(thd->security_context()->user().str);
+  const std::string user_name = current_model_owner();
   std::string sys_schema_name = "ML_SCHEMA_" + user_name;
   TABLE *cat_table_ptr = Utils::open_table_by_name(sys_schema_name, "MODEL_CATALOG", TL_WRITE);
   if (!cat_table_ptr) return HA_ERR_GENERIC;
@@ -1283,7 +1264,8 @@ int ML_classification::predict_table(THD * /*thd*/, std::string &sch_tb_name, st
   std::string schema_name, table_name;
   split_sch_table(sch_tb_name, schema_name, table_name);
 
-  auto in_table_ptr = Utils::open_table_by_name(schema_name, table_name, TL_READ);
+  TableGuard input_table(Utils::open_table_by_name(schema_name, table_name, TL_READ));
+  auto *in_table_ptr = input_table.get();
   if (!in_table_ptr) {
     err << sch_tb_name << " open failed for ML";
     my_error(ER_ML_FAIL, MYF(0), err.str().c_str());
@@ -1293,7 +1275,6 @@ int ML_classification::predict_table(THD * /*thd*/, std::string &sch_tb_name, st
   if (remove_seen) {
     // TODO: remove the intersection of the input table and the train table.
   }
-  Utils::close_table(in_table_ptr);
 
   std::string out_schema_name, out_table_name;
   split_sch_table(out_sch_tb_name, out_schema_name, out_table_name);

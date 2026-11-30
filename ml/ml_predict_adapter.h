@@ -114,10 +114,10 @@ class PredictAdapter {
         continue;
       }
 
-      // A NULL cell used to be encoded as the text "0", which matters when a
-      // categorical column also has a "0" category, so keep that value.
-      const char *text_ptr{"0"};
-      size_t text_len{1};
+      // A NULL cell used to be encoded as the text "null", which matters when a
+      // categorical column also has a "null" category, so keep that value.
+      const char *text_ptr{"null"};
+      size_t text_len{4};
       String buffer;
       if (!is_null) {
         buffer.set_charset(field->charset());

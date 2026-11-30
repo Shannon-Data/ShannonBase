@@ -26,6 +26,9 @@
 
 #include "ml_recommendation.h"
 
+#include "sql/current_thd.h"
+#include "sql/sql_class.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -183,7 +186,8 @@ int ML_recommendation::train(THD *, Json_wrapper &model_object, Json_wrapper &mo
     return HA_ERR_GENERIC;
   }
 
-  auto source_table_ptr = Utils::open_table_by_name(m_sch_name, m_table_name, TL_READ);
+  TableGuard source_table(Utils::open_table_by_name(m_sch_name, m_table_name, TL_READ));
+  auto *source_table_ptr = source_table.get();
   if (!source_table_ptr) {
     std::ostringstream err;
     err << m_sch_name << "." << m_table_name << " open failed for ML";
@@ -192,10 +196,7 @@ int ML_recommendation::train(THD *, Json_wrapper &model_object, Json_wrapper &mo
   }
 
   // Validate table size limits
-  if (Utils::validate_table_size(source_table_ptr)) {
-    Utils::close_table(source_table_ptr);
-    return HA_ERR_GENERIC;
-  }
+  if (Utils::validate_table_size(source_table_ptr)) return HA_ERR_GENERIC;
 
   // Validate users and items columns are string types
   for (auto index = 0u; index < source_table_ptr->s->fields; index++) {
@@ -207,7 +208,6 @@ int ML_recommendation::train(THD *, Json_wrapper &model_object, Json_wrapper &mo
         std::ostringstream err;
         err << col_name << ": users and items columns must be string type";
         my_error(ER_ML_FAIL, MYF(0), err.str().c_str());
-        Utils::close_table(source_table_ptr);
         return HA_ERR_GENERIC;
       }
     }
@@ -221,10 +221,9 @@ int ML_recommendation::train(THD *, Json_wrapper &model_object, Json_wrapper &mo
   std::string target = has_target ? target_names[0] : "";
   auto n_sample = Utils::read_data(source_table_ptr, train_data, features_name, target, label_data, n_class,
                                    txt2num_dict, &include_cols, &exclude_cols);
-  Utils::close_table(source_table_ptr);
 
   if (n_sample == 0) {
-    my_error(ER_ML_FAIL, MYF(0), "no data read from training table");
+    if (!current_thd->is_error()) my_error(ER_ML_FAIL, MYF(0), "no data read from training table");
     return HA_ERR_GENERIC;
   }
 
@@ -334,11 +333,11 @@ double ML_recommendation::score(THD *, std::string &sch_tb_name, std::string &ta
   std::string strkey;
   if (!option.empty() && Utils::parse_json(option, option_keys, strkey, 0)) return 0.0;
 
-  // FIX: correct string split
   std::string schema_name, table_name;
   split_sch_table(sch_tb_name, schema_name, table_name);
 
-  auto source_table_ptr = Utils::open_table_by_name(schema_name, table_name, TL_READ);
+  TableGuard source_table(Utils::open_table_by_name(schema_name, table_name, TL_READ));
+  auto *source_table_ptr = source_table.get();
   if (!source_table_ptr) {
     std::ostringstream err;
     err << sch_tb_name << " open failed for ML";
@@ -350,11 +349,12 @@ double ML_recommendation::score(THD *, std::string &sch_tb_name, std::string &ta
   std::vector<float> label_data;
   std::vector<std::string> features_name;
   int n_class{0};
-  txt2numeric_map_t txt2numeric;
-  auto n_sample =
-      Utils::read_data(source_table_ptr, test_data, features_name, target_name, label_data, n_class, txt2numeric);
-  Utils::close_table(source_table_ptr);
-  if (!n_sample) return 0.0;
+  auto n_sample = Utils::read_evaluation_data(source_table_ptr, test_data, features_name, target_name, label_data,
+                                              n_class, model_handle);
+  if (!n_sample) {
+    if (!current_thd->is_error()) my_error(ER_ML_FAIL, MYF(0), "ML evaluation input is empty");
+    return 0.0;
+  }
 
   std::vector<double> predictions;
   if (Utils::model_predict(C_API_PREDICT_NORMAL, model_handle, n_sample, features_name.size(), test_data, predictions))
@@ -378,10 +378,8 @@ double ML_recommendation::score(THD *, std::string &sch_tb_name, std::string &ta
     case (int)ML_recommendation::SCORE_METRIC_T::NDCG_AT_K:
     case (int)ML_recommendation::SCORE_METRIC_T::PRECISION_AT_K:
     case (int)ML_recommendation::SCORE_METRIC_T::RECALL_AT_K:
-      // TODO: ranking metrics require per-user top-K item lists.
-      // Needs user/item grouping logic beyond per-row prediction.
-      score_val = 0.0;
-      break;
+      my_error(ER_ML_FAIL, MYF(0), "Recommendation ranking metrics are not supported");
+      return 0.0;
     default:
       break;
   }

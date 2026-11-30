@@ -1,0 +1,79 @@
+DROP DATABASE IF EXISTS ML_SCHEMA_root;
+SET NAMES utf8mb4;
+CREATE DATABASE ml_topic_test;
+USE ml_topic_test;
+CREATE TABLE training (description TEXT CHARACTER SET utf8mb4);
+INSERT INTO training VALUES ('Galaxy. Galaxy. Galaxy. Common.'), ('Harbor. Harbor. Common. Zfish.'),
+('Space station launch. Common.'),
+('星际飞船'), (NULL);
+SET @topic = 'topic_round_trip';
+CALL sys.ML_TRAIN('ml_topic_test.training', NULL,
+JSON_OBJECT('task','topic_modeling','document_column','description'), @topic);
+SELECT JSON_UNQUOTE(MODEL_METADATA->'$.document_column') AS document_column,
+JSON_EXTRACT(MODEL_METADATA, '$.n_rows') AS learned_documents
+FROM ML_SCHEMA_root.MODEL_CATALOG WHERE MODEL_HANDLE = @topic;
+document_column	learned_documents
+description	4
+SELECT JSON_LENGTH(JSON_EXTRACT(CONVERT(MODEL_OBJECT USING utf8mb4), '$.weights')) > 0 AS has_weights
+FROM ML_SCHEMA_root.MODEL_OBJECT_CATALOG WHERE MODEL_HANDLE = @topic;
+has_weights
+1
+SET @bad_topic = 'topic_invalid';
+CALL sys.ML_TRAIN('ml_topic_test.training', NULL, JSON_OBJECT('task','topic_modeling'), @bad_topic);
+ERROR HY000: ML operation failed. Topic modeling requires a text document_column.
+CALL sys.ML_TRAIN('ml_topic_test.training', 'description',
+JSON_OBJECT('task','topic_modeling','document_column','description'), @bad_topic);
+ERROR HY000: ML operation failed. Topic modeling requires a NULL target column.
+CALL sys.ML_TRAIN('ml_topic_test.training', NULL,
+JSON_OBJECT('task','topic_modeling','document_column','description','model_list',JSON_ARRAY('x')),
+@bad_topic);
+ERROR HY000: ML operation failed. Unsupported topic modeling training option.
+DROP TABLE training;
+CREATE TABLE documents (id INT, description TEXT CHARACTER SET utf8mb4);
+INSERT INTO documents VALUES (1, 'GALAXY galaxy'), (2, 'space station launch'),
+(3, 'unseen'), (4, NULL), (5, '星际飞船'), (6, 'common. zfish.');
+CALL sys.ML_PREDICT_TABLE('ml_topic_test.documents', @topic, 'ml_topic_test.unloaded', NULL);
+ERROR HY000: ML operation failed. topic_round_trip has not been loaded.
+CALL sys.ML_MODEL_LOAD(@topic, NULL);
+SELECT JSON_EXTRACT(sys.ML_PREDICT_ROW(JSON_OBJECT('description','GALAXY'), @topic, JSON_OBJECT('topk',1)),
+'$.ml_results.predictions.tags') AS row_tags;
+row_tags
+["galaxy"]
+SELECT sys.ML_PREDICT_ROW(JSON_ARRAY('galaxy'), @topic, NULL);
+ERROR HY000: ML operation failed. Topic prediction requires a JSON object.
+CREATE TABLE empty_documents LIKE documents;
+CALL sys.ML_PREDICT_TABLE('ml_topic_test.empty_documents', @topic, 'ml_topic_test.bad_topk', JSON_OBJECT('topk',0));
+ERROR HY000: ML operation failed. Topic prediction topk must be a positive integer.
+CALL sys.ML_PREDICT_TABLE('ml_topic_test.empty_documents', @topic, 'ml_topic_test.empty_tags', NULL);
+SELECT COUNT(*) AS empty_output_rows FROM empty_tags;
+empty_output_rows
+0
+CALL sys.ML_PREDICT_TABLE('ml_topic_test.documents', @topic, 'ml_topic_test.tags', JSON_OBJECT('topk',1));
+SELECT id, ml_results->'$.predictions.tags' AS tags FROM tags WHERE id IN (1,3,4,6) ORDER BY id;
+id	tags
+1	["galaxy"]
+3	[]
+4	[]
+6	["zfish"]
+SELECT COUNT(*) = 6 AND MAX(JSON_LENGTH(ml_results->'$.predictions.tags')) = 1 AS all_rows_and_topk FROM tags;
+all_rows_and_topk
+1
+CALL sys.ML_PREDICT_TABLE('ml_topic_test.documents', @topic, 'ml_topic_test.more_tags', NULL);
+SELECT JSON_CONTAINS(ml_results->'$.predictions.tags', JSON_QUOTE('space station')) AS has_phrase
+FROM more_tags WHERE id = 2;
+has_phrase
+1
+SELECT JSON_CONTAINS(ml_results->'$.predictions.tags', JSON_QUOTE('星际')) AS has_unicode_phrase
+FROM more_tags WHERE id = 5;
+has_unicode_phrase
+1
+CALL sys.ML_MODEL_UNLOAD(@topic);
+CALL sys.ML_MODEL_LOAD(@topic, NULL);
+CALL sys.ML_PREDICT_TABLE('ml_topic_test.documents', @topic, 'ml_topic_test.reloaded', JSON_OBJECT('topk',1));
+SELECT COUNT(*) = 6 AND SUM(tags.ml_results = reloaded.ml_results) = 6 AS same_after_reload
+FROM tags JOIN reloaded USING (id);
+same_after_reload
+1
+CALL sys.ML_MODEL_UNLOAD(@topic);
+DROP DATABASE ml_topic_test;
+DROP DATABASE ML_SCHEMA_root;

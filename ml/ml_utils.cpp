@@ -32,6 +32,7 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
 
@@ -40,9 +41,11 @@
 #endif
 
 #include "include/my_inttypes.h"
+#include "mysql/strings/dtoa.h"
 
 #include "decimal.h"
 #include "sql-common/json_dom.h"
+#include "sql/auth/auth_common.h"
 #include "sql/binlog.h"
 #include "sql/current_thd.h"
 #include "sql/dd/cache/dictionary_client.h"
@@ -63,6 +66,9 @@
 
 namespace ShannonBase {
 namespace ML {
+namespace {
+const std::string model_label_key(1, '\0');
+}
 // clang-format off
 std::map<std::string, ML_TASK_TYPE_T, std::less<>> OPT_TASKS_MAP = {
     {"", ML_TASK_TYPE_T::UNKNOWN},
@@ -152,16 +158,12 @@ int Utils::splitString(const std::string &str, char delimiter, std::vector<std::
   return 0;
 }
 std::string Utils::read_file(std::string &file_path) {
-  if (check_valid_path(file_path.c_str(), file_path.length())) {
-    return "";
-  }
+  if (check_valid_path(file_path.c_str(), file_path.length())) return "";
 
   // Sized read: a model file can be gigabytes, and reading it through an
   // ostringstream would keep two copies alive at once.
   std::ifstream file(file_path.c_str(), std::ios::binary | std::ios::ate);
-  if (!file) {
-    return "";
-  }
+  if (!file) return "";
   const std::streamsize size = file.tellg();
   if (size <= 0) return "";
   std::string content(static_cast<size_t>(size), '\0');
@@ -198,21 +200,16 @@ int Utils::parse_json(Json_wrapper &options, OPTION_VALUE_T &option_value, std::
       options.get_boolean() ? option_value[key].push_back("true") : option_value[key].push_back("false");
     } break;
     case enum_json_type::J_DECIMAL: {
-      int length = DECIMAL_MAX_STR_LENGTH + 1;
-      auto buffer = std::unique_ptr<char[]>(new char[length + 10]);
-      char *ptr = buffer.get() + length;
-
-      my_decimal m;
-      std::string decimal_str;
-      if (options.get_decimal_data(&m)) return true; /* purecov: inspected */
-      decimal2string(&m, ptr, &length);
-      decimal_str = ptr;
-      option_value[key].push_back(decimal_str);
+      my_decimal value;
+      String buffer;
+      if (options.get_decimal_data(&value) || my_decimal2string(E_DEC_FATAL_ERROR, &value, &buffer)) return 1;
+      option_value[key].emplace_back(buffer.ptr(), buffer.length());
       break;
     }
     case enum_json_type::J_DOUBLE: {
-      auto double_value = std::to_string(options.get_double());
-      option_value[key].push_back(double_value);
+      char buffer[64];
+      const size_t len = my_gcvt(options.get_double(), MY_GCVT_ARG_DOUBLE, sizeof(buffer) - 1, buffer, nullptr);
+      option_value[key].emplace_back(buffer, len);
       break;
     }
     case enum_json_type::J_INT: {
@@ -533,6 +530,15 @@ handler *Utils::get_secondary_handler(TABLE *source_table_ptr) {
 }
 
 int Utils::get_txt2num_dict(Json_wrapper &model_meta, txt2numeric_map_t &txt2num_dict) {
+  auto labels = model_meta.lookup({"class_labels", sizeof("class_labels") - 1});
+  if (!labels.empty() && labels.type() == enum_json_type::J_ARRAY) {
+    auto &classes = txt2num_dict[model_label_key];
+    for (size_t i = 0; i < labels.length(); ++i) {
+      auto label = labels[i];
+      if (label.type() != enum_json_type::J_STRING) return HA_ERR_GENERIC;
+      classes.emplace(label.get_data(), label.get_data_length());
+    }
+  }
   MYSQL_LEX_CSTRING lex_key;
   lex_key.str = ML_KEYWORDS::txt2num_dict;
   lex_key.length = strlen(lex_key.str);
@@ -559,127 +565,239 @@ int Utils::get_txt2num_dict(Json_wrapper &model_meta, txt2numeric_map_t &txt2num
 
 // return the # of rows read from table successfully. otherwise, 0.
 // a new param, check_condition needed? std::function<void(double)> ? to check the data must satisfy the the condition.
+int Utils::read_evaluation_data(TABLE *table, std::vector<double> &data, std::vector<std::string> &features,
+                                std::string &target, std::vector<float> &labels, int &n_class,
+                                std::string &model_handle, bool classification) {
+  Json_wrapper meta;
+  if (read_model_content(model_handle, meta)) {
+    if (!current_thd->is_error()) my_error(ER_ML_FAIL, MYF(0), "Cannot read model metadata");
+    return 0;
+  }
+  txt2numeric_map_t dictionary;
+  return read_data(table, data, features, target, labels, n_class, dictionary, nullptr, nullptr, classification, &meta);
+}
+
 int Utils::read_data(TABLE *table, std::vector<double> &train_data, std::vector<std::string> &features_name,
                      std::string &label_name, std::vector<float> &label_data, int &n_class,
                      txt2numeric_map_t &txt2numeric_dict, const std::vector<std::string> *include_cols,
-                     const std::vector<std::string> *exclude_cols) {
+                     const std::vector<std::string> *exclude_cols, bool classification, Json_wrapper *model_meta) {
   THD *thd = current_thd;
-  auto n_read{0u};
-  auto share = ShannonBase::shannon_loaded_tables->get(table->s->db.str, table->s->table_name.str);
-  if (!share) {
-    std::ostringstream err;
-    err << table->s->db.str << "." << table->s->table_name.str << " NOT loaded into rapid engine for ML";
-    my_error(ER_ML_FAIL, MYF(0), err.str().c_str());
+  const auto fail = [thd](const char *message) {
+    if (!thd->is_error()) my_error(ER_ML_FAIL, MYF(0), message);
     return 0;
-  }
+  };
+  if (!ShannonBase::shannon_loaded_tables->get(table->s->db.str, table->s->table_name.str))
+    return fail("ML input table is not loaded into Rapid");
 
-  txt2numeric_map_t txt2numeric;
-  for (auto field_id = 0u; field_id < table->s->fields; field_id++) {
-    Field *field_ptr = *(table->field + field_id);
-    if (field_ptr->is_flag_set(NOT_SECONDARY_FLAG)) continue;
-    std::string col_name(field_ptr->field_name);
-    if (include_cols && !include_cols->empty()) {
-      if (std::find(include_cols->begin(), include_cols->end(), col_name) == include_cols->end()) continue;
+  auto find_field = [&](const std::string &name) -> Field * {
+    for (uint i = 0; i < table->s->fields; ++i) {
+      Field *field = table->field[i];
+      if (!field->is_flag_set(NOT_SECONDARY_FLAG) && name == field->field_name) return field;
     }
-    if (exclude_cols && !exclude_cols->empty()) {
-      if (std::find(exclude_cols->begin(), exclude_cols->end(), col_name) != exclude_cols->end()) continue;
+    return nullptr;
+  };
+  Field *label = label_name.empty() ? nullptr : find_field(label_name);
+  if ((!label_name.empty() || classification) && !label) return fail("ML target column is missing from Rapid");
+
+  if (model_meta) {
+    const auto names = model_meta->lookup({ML_KEYWORDS::column_names, strlen(ML_KEYWORDS::column_names)});
+    if (names.empty() || names.type() != enum_json_type::J_ARRAY || get_txt2num_dict(*model_meta, txt2numeric_dict))
+      return fail("Invalid model feature metadata");
+    if (classification && !txt2numeric_dict.contains(model_label_key))
+      return fail("Classification evaluation requires model class_labels metadata");
+    features_name.clear();
+    for (size_t i = 0; i < names.length(); ++i) {
+      const auto name = names[i];
+      if (name.type() != enum_json_type::J_STRING) return fail("Invalid model feature name");
+      features_name.emplace_back(name.get_data(), name.get_data_length());
     }
-    txt2numeric[field_ptr->field_name];
-    if (likely(!strcmp(field_ptr->field_name, label_name.c_str()))) continue;
-    features_name.push_back(field_ptr->field_name);
+  } else {
+    for (uint i = 0; i < table->s->fields; ++i) {
+      Field *field = table->field[i];
+      if (field == label || field->is_flag_set(NOT_SECONDARY_FLAG)) continue;
+      std::string name(field->field_name);
+      if (include_cols && !include_cols->empty() &&
+          std::find(include_cols->begin(), include_cols->end(), name) == include_cols->end())
+        continue;
+      if (exclude_cols && std::find(exclude_cols->begin(), exclude_cols->end(), name) != exclude_cols->end()) continue;
+      features_name.push_back(std::move(name));
+    }
   }
+  if (features_name.empty()) return fail("ML input has no features");
+
+  // Keep provisional codes during the scan and remap once the sorted model
+  // vocabulary is known. No second scan of the training snapshot is needed.
+  struct Vocabulary {
+    std::unordered_map<std::string, size_t> codes;
+    std::vector<std::string> values;
+    size_t encode(const std::string &value) {
+      auto [it, inserted] = codes.try_emplace(value, values.size());
+      if (inserted) values.push_back(value);
+      return it->second;
+    }
+  };
+  const auto is_text = [](Field *field) {
+    return field->type() == MYSQL_TYPE_VARCHAR || field->type() == MYSQL_TYPE_VAR_STRING ||
+           field->type() == MYSQL_TYPE_STRING;
+  };
+  const auto is_numeric = [](Field *field) {
+    switch (field->type()) {
+      case MYSQL_TYPE_TINY:
+      case MYSQL_TYPE_SHORT:
+      case MYSQL_TYPE_INT24:
+      case MYSQL_TYPE_LONG:
+      case MYSQL_TYPE_LONGLONG:
+      case MYSQL_TYPE_FLOAT:
+      case MYSQL_TYPE_DOUBLE:
+      case MYSQL_TYPE_DECIMAL:
+      case MYSQL_TYPE_NEWDECIMAL:
+      case MYSQL_TYPE_DATE:
+      case MYSQL_TYPE_NEWDATE:
+      case MYSQL_TYPE_DATETIME:
+      case MYSQL_TYPE_TIMESTAMP:
+      case MYSQL_TYPE_TIME:
+      case MYSQL_TYPE_YEAR:
+        return true;
+      default:
+        return false;
+    }
+  };
+  const auto as_text = [](Field *field) {
+    if (field->is_null()) return std::string("null");
+    String buffer;
+    buffer.set_charset(field->charset());
+    const String *value = field->val_str(&buffer);
+    return value ? std::string(value->ptr(), value->length()) : std::string("null");
+  };
+
+  std::vector<Field *> features;
+  features.reserve(features_name.size());
+  for (const auto &name : features_name) {
+    Field *field = find_field(name);
+    if (!field || field == label) return fail("ML input is missing a model feature");
+    if (!is_numeric(field) && !is_text(field)) return fail("Unsupported ML feature type");
+    features.push_back(field);
+  }
+  if (label && !is_numeric(label) && !(classification && is_text(label))) return fail("Unsupported ML target type");
+
+  Table_ref *table_ref = table->pos_in_table_list;
+  if (!table_ref) return fail("ML input has no table reference");
+  if (check_table_access(thd, SELECT_ACL, table_ref, false, 1, false)) return 0;
+  const auto denied = [&](Field *field) {
+    return check_column_grant_in_table_ref(thd, table_ref, field->field_name, strlen(field->field_name), SELECT_ACL);
+  };
+  for (Field *field : features)
+    if (denied(field)) return 0;
+  if (label && denied(label)) return 0;
 
   const dd::Table *table_def{nullptr};
-  {
-    const dd::cache::Dictionary_client::Auto_releaser releaser(thd->dd_client());
-    if (thd->dd_client()->acquire(table->s->db.str, table->s->table_name.str, &table_def) || !table_def) {
-      my_error(ER_ML_FAIL, MYF(0), "ML read_data: failed to acquire dd::Table");
-      return 0;
-    }
-  }
+  const dd::cache::Dictionary_client::Auto_releaser releaser(thd->dd_client());
+  if (thd->dd_client()->acquire(table->s->db.str, table->s->table_name.str, &table_def) || !table_def)
+    return fail("ML read_data: failed to acquire dd::Table");
 
   unique_ptr_destroy_only<handler> sec_handler(Utils::get_secondary_handler(table));
-  if (!sec_handler) {
-    my_error(ER_ML_FAIL, MYF(0), "ML read_data: failed to get secondary handler");
-    return 0;
-  }
-  if (sec_handler->ha_open(table, table->s->normalized_path.str, O_RDONLY, HA_OPEN_IGNORE_IF_LOCKED, table_def)) {
-    my_error(ER_ML_FAIL, MYF(0), "ML read_data: ha_open failed on secondary engine");
-    return 0;
-  }
+  if (!sec_handler) return fail("ML read_data: failed to get secondary handler");
+  if (sec_handler->ha_open(table, table->s->normalized_path.str, O_RDONLY, HA_OPEN_IGNORE_IF_LOCKED, table_def))
+    return fail("ML read_data: ha_open failed on secondary engine");
   if (sec_handler->ha_external_lock(thd, F_RDLCK)) {
     sec_handler->ha_close();
-    return 0;
+    return fail("ML input lock failed");
   }
 
   ShannonBase::Utils::ColumnMapGuard col_guard(table, ShannonBase::Utils::ColumnMapGuard::TYPE::READ);
   if (sec_handler->ha_rnd_init(true)) {
     sec_handler->ha_external_lock(thd, F_UNLCK);
     sec_handler->ha_close();
-    return 0;
+    return fail("ML scan initialization failed");
   }
 
-  std::map<float, int> n_classes;
-  int rc;
-  while ((rc = sec_handler->ha_rnd_next(table->record[0])) != HA_ERR_END_OF_FILE) {
-    if (rc != 0) break;
-
-    for (auto field_id = 0u; field_id < table->s->fields; field_id++) {
-      Field *field_ptr = *(table->field + field_id);
-      if (field_ptr->is_flag_set(NOT_SECONDARY_FLAG)) continue;
-
-      auto data_val{0.0};
-      switch (field_ptr->type()) {
-        case MYSQL_TYPE_INT24:
-        case MYSQL_TYPE_LONG:
-        case MYSQL_TYPE_LONGLONG:
-        case MYSQL_TYPE_FLOAT:
-        case MYSQL_TYPE_DOUBLE:
-          data_val = field_ptr->val_real();
-          break;
-        case MYSQL_TYPE_DECIMAL:
-        case MYSQL_TYPE_NEWDECIMAL: {
-          my_decimal dval;
-          field_ptr->val_decimal(&dval);
-          my_decimal2double(10, &dval, &data_val);
-        } break;
-        case MYSQL_TYPE_VARCHAR:
-        case MYSQL_TYPE_VAR_STRING:
-        case MYSQL_TYPE_STRING: {
-          String buf;
-          buf.set_charset(field_ptr->charset());
-          field_ptr->val_str(&buf);
-          txt2numeric[field_ptr->field_name].insert(buf.c_ptr_safe());
-          assert(txt2numeric[field_ptr->field_name].find(buf.c_ptr_safe()) != txt2numeric[field_ptr->field_name].end());
-          data_val = std::distance(txt2numeric[field_ptr->field_name].begin(),
-                                   txt2numeric[field_ptr->field_name].find(buf.c_ptr_safe()));
-          txt2numeric_dict[field_ptr->field_name].insert(buf.c_ptr_safe());
-        } break;
-        case MYSQL_TYPE_DATE:
-        case MYSQL_TYPE_DATETIME:
-        case MYSQL_TYPE_TIME:
-          data_val = field_ptr->val_real();
-          break;
-        default:
-          assert(false);
-          break;
+  std::vector<Vocabulary> dictionaries(features.size());
+  Vocabulary classes;
+  // Label dictionaries for new classifiers are stored separately from feature
+  // dictionaries by using a key which cannot name a SQL column.
+  const auto fitted_classes = txt2numeric_dict.find(model_label_key);
+  int n_read = 0;
+  int rc = 0;
+  const char *read_error = nullptr;
+  while (!thd->killed && (rc = sec_handler->ha_rnd_next(table->record[0])) == 0) {
+    if (n_read == std::numeric_limits<int>::max()) {
+      read_error = "ML input row count exceeds runtime capacity";
+      break;
+    }
+    if (label) {
+      if (label->is_null()) {
+        read_error = "ML target contains NULL";
+        break;
       }
-
-      if (likely(strcmp(field_ptr->field_name, label_name.c_str()))) {
-        train_data.push_back(data_val);
+      if (classification) {
+        const auto value = as_text(label);
+        if (fitted_classes != txt2numeric_dict.end()) {
+          const auto &values = fitted_classes->second;
+          auto it = values.find(value);
+          if (it == values.end()) {
+            read_error = "ML target contains a class unknown to the model";
+            break;
+          }
+          label_data.push_back(static_cast<float>(std::distance(values.begin(), it)));
+        } else {
+          label_data.push_back(static_cast<float>(classes.encode(value)));
+        }
       } else {
-        if (n_classes.find((float)data_val) == n_classes.end()) n_classes[(float)data_val] = n_classes.size();
-        label_data.push_back(n_classes[(float)data_val]);
+        const double value = label->val_real();
+        if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max()) {
+          read_error = "ML target is outside the supported numeric range";
+          break;
+        }
+        label_data.push_back(static_cast<float>(value));
       }
     }
-    n_read++;
+    for (size_t f = 0; f < features.size(); ++f) {
+      Field *field = features[f];
+      if (is_text(field)) {
+        const auto value = as_text(field);
+        train_data.push_back(model_meta ? ML_encode_feature(features_name[f], value, txt2numeric_dict)
+                                        : static_cast<double>(dictionaries[f].encode(value)));
+      } else {
+        train_data.push_back(field->is_null() ? 0.0 : field->val_real());
+      }
+    }
+    ++n_read;
   }
 
-  sec_handler->ha_rnd_end();
-  sec_handler->ha_external_lock(thd, F_UNLCK);
-  sec_handler->ha_close();
+  const int end_error = sec_handler->ha_rnd_end();
+  const int unlock_error = sec_handler->ha_external_lock(thd, F_UNLCK);
+  const int close_error = sec_handler->ha_close();
+  if (thd->killed || read_error || rc != HA_ERR_END_OF_FILE || end_error || unlock_error || close_error) {
+    train_data.clear();
+    label_data.clear();
+    if (thd->killed) thd->send_kill_message();
+    return fail(read_error ? read_error : "ML input scan failed");
+  }
 
-  n_class = n_classes.size();
+  if (fitted_classes != txt2numeric_dict.end())
+    n_class = fitted_classes->second.size();
+  else
+    n_class = classes.values.size();
+  if (!model_meta) {
+    const auto sorted_codes = [](const Vocabulary &vocab, std::set<std::string> &sorted) {
+      sorted.insert(vocab.values.begin(), vocab.values.end());
+      std::vector<size_t> codes(vocab.values.size());
+      size_t i = 0;
+      for (const auto &v : sorted) codes[vocab.codes.at(v)] = i++;
+      return codes;
+    };
+    for (size_t f = 0; f < features.size(); ++f) {
+      if (!is_text(features[f])) continue;
+      auto codes = sorted_codes(dictionaries[f], txt2numeric_dict[features_name[f]]);
+      for (size_t i = f; i < train_data.size(); i += features.size()) {
+        train_data[i] = static_cast<double>(codes[static_cast<size_t>(train_data[i])]);
+      }
+    }
+    if (classification) {
+      auto codes = sorted_codes(classes, txt2numeric_dict[model_label_key]);
+      for (float &value : label_data) value = static_cast<float>(codes[static_cast<size_t>(value)]);
+    }
+  }
   return n_read;
 }
 
@@ -745,7 +863,10 @@ Json_object *Utils::build_up_model_metadata(
     for (const auto &iter : txt2num_dict) {
       Json_array *value_arr = new (std::nothrow) Json_array();
       for (const auto &val : iter.second) value_arr->append_alias(new (std::nothrow) Json_string(val));
-      txt2num_dict_obj->add_alias(iter.first.c_str(), value_arr);
+      if (iter.first == model_label_key)
+        model_obj->add_alias("class_labels", value_arr);
+      else
+        txt2num_dict_obj->add_alias(iter.first, value_arr);
     }
     model_obj->add_alias(ML_KEYWORDS::txt2num_dict, txt2num_dict_obj);
   }
@@ -759,11 +880,42 @@ BoosterHandle Utils::load_trained_model_from_string(std::string &model_content) 
   return (ret == 0) ? handle : nullptr;
 }
 
-Prepared_model_ptr Utils::register_prepared_model(const std::string &model_handle_name, std::string model_content) {
+std::string current_model_owner() {
+  const auto owner = current_thd->security_context()->priv_user();
+  return std::string(owner.str, owner.length);
+}
+
+namespace {
+thread_local Model_read_scope *active_model_scope = nullptr;
+}
+
+Model_read_scope::Model_read_scope(Model_key key, Prepared_model_ptr model)
+    : m_key(std::move(key)), m_model(std::move(model)), m_previous(active_model_scope) {
+  active_model_scope = this;
+}
+
+Model_read_scope::~Model_read_scope() {
+  assert(active_model_scope == this);
+  active_model_scope = m_previous;
+}
+
+Prepared_model_ptr Model_read_scope::find(const Model_key &key) {
+  if (active_model_scope && active_model_scope->m_key == key) return active_model_scope->m_model;
+  return nullptr;
+}
+
+Prepared_model_ptr Utils::register_prepared_model(const std::string &model_handle_name, std::string model_content,
+                                                  std::shared_ptr<const Topic_model> topic_model) {
   auto model = std::make_shared<Prepared_model>();
   model->content_size = model_content.size();
+  auto handle_name = model_handle_name;
+  Json_wrapper metadata;
+  if (read_model_content(handle_name, metadata)) return nullptr;
+  model->metadata = metadata.clone_dom();
+  if (!model->metadata) return nullptr;
 
-  if (!model_content.empty()) {
+  model->topic_model = std::move(topic_model);
+  if (!model->topic_model && !model_content.empty()) {
     BoosterHandle handle{nullptr};
     int n_iteration{0};
     if (LGBM_BoosterLoadModelFromString(model_content.c_str(), &n_iteration, &handle) || !handle) {
@@ -787,15 +939,21 @@ Prepared_model_ptr Utils::register_prepared_model(const std::string &model_handl
 
   {
     std::lock_guard<std::mutex> lock(models_mutex);
-    Loaded_models[model_handle_name] = model;
+    if (!Loaded_models.emplace(Model_key{current_model_owner(), model_handle_name}, model).second) {
+      const auto message = model_handle_name + " has been loaded";
+      my_error(ER_ML_FAIL, MYF(0), message.c_str());
+      return nullptr;
+    }
   }
   Utils::invalidate_model_meta_cache();
   return model;
 }
 
 Prepared_model_ptr Utils::get_prepared_model(const std::string &model_handle_name) {
+  const Model_key key{current_model_owner(), model_handle_name};
+  if (auto scoped = Model_read_scope::find(key)) return scoped;
   std::lock_guard<std::mutex> lock(models_mutex);
-  auto it = Loaded_models.find(model_handle_name);
+  auto it = Loaded_models.find(key);
   if (it == Loaded_models.end() || !it->second) {
     std::ostringstream err;
     err << model_handle_name << " has not been loaded";
@@ -809,7 +967,13 @@ int Utils::unregister_prepared_model(const std::string &model_handle_name) {
   int ret{HA_ERR_GENERIC};
   {
     std::lock_guard<std::mutex> lock(models_mutex);
-    ret = (Loaded_models.erase(model_handle_name) == 1) ? 0 : HA_ERR_GENERIC;
+    const Model_key key{current_model_owner(), model_handle_name};
+    const auto scoped = Model_read_scope::find(key);
+    const auto it = Loaded_models.find(key);
+    if (it != Loaded_models.end() && (!scoped || scoped == it->second)) {
+      Loaded_models.erase(it);
+      ret = 0;
+    }
   }
   Utils::invalidate_model_meta_cache();
   return ret;
@@ -819,7 +983,10 @@ int Utils::ML_predict_batch(const Prepared_model_ptr &model, const double *data,
                             std::vector<double> &predictions) {
   assert(type == C_API_PREDICT_NORMAL || type == C_API_PREDICT_RAW_SCORE || type == C_API_PREDICT_LEAF_INDEX ||
          type == C_API_PREDICT_CONTRIB);
-  if (!model || !model->handle() || data == nullptr || nrow == 0 || ncol == 0) return HA_ERR_GENERIC;
+  if (!model || !model->handle() || data == nullptr || nrow == 0 || ncol == 0 ||
+      nrow > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+      ncol > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+    return HA_ERR_GENERIC;
 
   // Ask LightGBM for the exact output size instead of guessing num_class * nrow:
   // leaf index and feature contributions emit more than one value per row.
@@ -1057,7 +1224,13 @@ void Utils::invalidate_model_meta_cache() {
 }
 
 int Utils::read_model_content(std::string &model_handle_name, Json_wrapper &options) {
-  std::string model_user_name(current_thd->security_context()->user().str);
+  const std::string model_user_name = current_model_owner();
+  if (auto scoped = Model_read_scope::find({model_user_name, model_handle_name}); scoped && scoped->metadata) {
+    auto copy = scoped->metadata->clone();
+    if (!copy) return HA_ERR_GENERIC;
+    options = Json_wrapper(std::move(copy));
+    return 0;
+  }
   std::string meta_cache_key = model_user_name + "." + model_handle_name;
 
   // Fast path: a hit costs neither a table open nor an MDL ticket, which is what
@@ -1080,22 +1253,27 @@ int Utils::read_model_content(std::string &model_handle_name, Json_wrapper &opti
   }
 
   std::string model_schema_name = "ML_SCHEMA_" + model_user_name;
-  auto cat_table_ptr = Utils::open_table_by_name(model_schema_name, "MODEL_CATALOG", TL_READ);
+  TableGuard catalog_table(Utils::open_table_by_name(model_schema_name, "MODEL_CATALOG", TL_READ));
+  auto *cat_table_ptr = catalog_table.get();
   if (!cat_table_ptr) return HA_ERR_GENERIC;
+  Table_ref *ref = cat_table_ptr->pos_in_table_list;
+  if (!ref || check_table_access(current_thd, SELECT_ACL, ref, false, 1, false)) return HA_ERR_GENERIC;
+  for (uint i = 0; i < cat_table_ptr->s->fields; ++i) {
+    const char *name = cat_table_ptr->field[i]->field_name;
+    if (check_column_grant_in_table_ref(current_thd, ref, name, strlen(name), SELECT_ACL)) return HA_ERR_GENERIC;
+  }
   cat_table_ptr->file->init_table_handle_for_HANDLER();
 
   // get the model content from model catalog table by model handle name. table
   my_bitmap_map *old_map = tmp_use_all_columns(cat_table_ptr, cat_table_ptr->read_set);
   if (cat_table_ptr->file->ha_external_lock(current_thd, F_RDLCK)) {
     if (old_map) tmp_restore_column_map(cat_table_ptr->read_set, old_map);
-    Utils::close_table(cat_table_ptr);
     return HA_ERR_GENERIC;
   }
 
   if (cat_table_ptr->file->inited == handler::NONE && cat_table_ptr->file->ha_rnd_init(true)) {
     if (old_map) tmp_restore_column_map(cat_table_ptr->read_set, old_map);
     cat_table_ptr->file->ha_external_lock(current_thd, F_UNLCK);
-    Utils::close_table(cat_table_ptr);
     return HA_ERR_GENERIC;
   }
 
@@ -1130,11 +1308,8 @@ int Utils::read_model_content(std::string &model_handle_name, Json_wrapper &opti
       assert(field_ptr->type() == MYSQL_TYPE_JSON);
       Json_wrapper row_wrapper;
       if (!field_ptr->is_null() && !down_cast<Field_json *>(field_ptr)->val_json(&row_wrapper)) {
-        // val_json() hands back a wrapper over the binary JSON still sitting in
-        // this table's record buffer. close_table() below frees that buffer, so
-        // handing the wrapper straight to the caller leaves it reading freed
-        // memory -- whether that still looks like valid JSON depends on the heap.
-        // Take an owning copy while the row is alive.
+        // val_json() can reference the table's record buffer. Give the caller
+        // an owning copy that outlives the statement's table cleanup.
         Json_dom_ptr meta_dom = row_wrapper.clone_dom();
         if (meta_dom) {
           options = Json_wrapper(std::move(meta_dom));
@@ -1148,7 +1323,6 @@ int Utils::read_model_content(std::string &model_handle_name, Json_wrapper &opti
   if (old_map) tmp_restore_column_map(cat_table_ptr->read_set, old_map);
   cat_table_ptr->file->ha_rnd_end();
   cat_table_ptr->file->ha_external_lock(current_thd, F_UNLCK);
-  Utils::close_table(cat_table_ptr);
 
   if (scan_err) return HA_ERR_GENERIC;
   if (!meta_read) {
@@ -1171,23 +1345,29 @@ int Utils::read_model_content(std::string &model_handle_name, Json_wrapper &opti
 int Utils::read_model_object_content(std::string &model_handle_name, std::string &model_content) {
   model_content.clear();
 
-  std::string model_user_name(current_thd->security_context()->user().str);
+  const std::string model_user_name = current_model_owner();
   std::string model_schema_name = "ML_SCHEMA_" + model_user_name;
-  auto cat_table_ptr = Utils::open_table_by_name(model_schema_name, "MODEL_OBJECT_CATALOG", TL_READ);
+  TableGuard catalog_table(Utils::open_table_by_name(model_schema_name, "MODEL_OBJECT_CATALOG", TL_READ));
+  auto *cat_table_ptr = catalog_table.get();
   if (!cat_table_ptr) return HA_ERR_GENERIC;
+  Table_ref *ref = cat_table_ptr->pos_in_table_list;
+  if (!ref || check_table_access(current_thd, SELECT_ACL, ref, false, 1, false)) return HA_ERR_GENERIC;
+  for (uint i = 0; i < cat_table_ptr->s->fields; ++i) {
+    const char *name = cat_table_ptr->field[i]->field_name;
+    if (check_column_grant_in_table_ref(current_thd, ref, name, strlen(name), SELECT_ACL)) return HA_ERR_GENERIC;
+  }
   cat_table_ptr->file->init_table_handle_for_HANDLER();
 
   // get the model content from model catalog table by model handle name. table
   my_bitmap_map *old_map = tmp_use_all_columns(cat_table_ptr, cat_table_ptr->read_set);
   if (cat_table_ptr->file->ha_external_lock(current_thd, F_RDLCK)) {
     tmp_restore_column_map(cat_table_ptr->read_set, old_map);
-    Utils::close_table(cat_table_ptr);
     return HA_ERR_GENERIC;
   }
 
   if (cat_table_ptr->file->inited == handler::NONE && cat_table_ptr->file->ha_rnd_init(true)) {
+    if (old_map) tmp_restore_column_map(cat_table_ptr->read_set, old_map);
     cat_table_ptr->file->ha_external_lock(current_thd, F_UNLCK);
-    Utils::close_table(cat_table_ptr);
     return HA_ERR_GENERIC;
   }
 
@@ -1253,7 +1433,6 @@ int Utils::read_model_object_content(std::string &model_handle_name, std::string
 
   cat_table_ptr->file->ha_rnd_end();
   cat_table_ptr->file->ha_external_lock(current_thd, F_UNLCK);
-  Utils::close_table(cat_table_ptr);
 
   if (scan_err) return HA_ERR_GENERIC;
   if (chunks.empty()) {
@@ -1440,24 +1619,28 @@ int Utils::model_predict(int type, std::string &model_handle_name, size_t n_samp
   if (!model) return HA_ERR_GENERIC;
 
   std::vector<double> scores;
-  if (Utils::ML_predict_batch(model, testing_data.data(), n_samples, n_features, type, scores)) return HA_ERR_GENERIC;
+  if (Utils::ML_predict_batch(model, testing_data.data(), n_samples, n_features, type, scores) ||
+      scores.size() != n_samples * static_cast<size_t>(model->num_class)) {
+    if (!current_thd->is_error()) my_error(ER_ML_FAIL, MYF(0), "ML evaluation prediction failed");
+    return HA_ERR_GENERIC;
+  }
 
   // Every caller compares predictions[i] against the label of sample i, so
   // collapse the per-class scores of a multi-class model down to the predicted
   // class index. The scores are laid out row-major, [sample][class].
   if (model->num_class > 1) {
     const size_t stride = static_cast<size_t>(model->num_class);
-    if (scores.size() < n_samples * stride) return HA_ERR_GENERIC;
     predictions.resize(n_samples);
     for (size_t i = 0; i < n_samples; ++i) {
       const size_t row = i * stride;
       size_t best = 0;
-      for (size_t c = 1; c < stride; ++c)
+      for (size_t c = 1; c < stride; ++c) {
         if (scores[row + c] > scores[row + best]) best = c;
+      }
       predictions[i] = static_cast<double>(best);
     }
   } else {
-    predictions.assign(scores.begin(), scores.begin() + std::min(scores.size(), n_samples));
+    predictions = std::move(scores);
   }
 
   return 0;

@@ -28,6 +28,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "include/my_inttypes.h"
@@ -98,6 +99,7 @@ class Auto_ML {
   std::string m_target_name;
   // the options in JSON format.
   Json_wrapper m_options;
+  std::optional<Model_read_scope> m_model_scope;
   // name of the model content.
   std::string m_handler;
 

@@ -789,16 +789,14 @@ static void *embedding_manager_func(void *arg) {
     {
       std::lock_guard<std::mutex> ddl_lk(mgr->m_ddl_mutex);
       std::lock_guard<std::mutex> mgr_lk(EmbeddingManager::m_manager_mutex);
-      // Build the ordered event list from the O(1) index structures.
-      for (const auto &k : mgr->m_ddl_order) {
-        auto it = mgr->m_ddl_map.find(k);
-        if (it != mgr->m_ddl_map.end()) {
-          ddl_batch.push_back(std::move(it->second));
-        }
+      while (!mgr->m_ddl_order.empty() && ddl_batch.size() < EmbeddingManager::MAX_DDL_BATCH_SIZE) {
+        auto it = mgr->m_ddl_map.find(mgr->m_ddl_order.front());
+        assert(it != mgr->m_ddl_map.end());
+        ddl_batch.push_back(std::move(it->second));
+        mgr->m_ddl_map.erase(it);
+        mgr->m_ddl_order.pop_front();
       }
-      mgr->m_ddl_order.clear();
-      mgr->m_ddl_map.clear();
-      mgr->m_ddl_pending_count.store(0, std::memory_order_release);
+      mgr->m_ddl_pending_count.store(mgr->m_ddl_map.size(), std::memory_order_release);
     }
 
     if (!ddl_batch.empty()) {
@@ -889,9 +887,8 @@ void EmbeddingManager::shutdown_impl() {
 void EmbeddingManager::initiate_shutdown_impl() {
   embedding_state_t expected = embedding_state_t::EMBEDDING_STATE_RUN;
   if (!m_state.compare_exchange_strong(expected, embedding_state_t::EMBEDDING_STATE_STOP, std::memory_order_acq_rel,
-                                       std::memory_order_acquire)) {
+                                       std::memory_order_acquire))
     return;
-  }
 
   if (m_embedder) m_embedder->TerminateTask();
 
@@ -1026,65 +1023,18 @@ void EmbeddingManager::consume_results(THD *thd, TABLE *schema_embedding_table_p
   }
 }
 
-/**
- * Uses m_ddl_order (insertion-ordered key list) + m_ddl_map (key→event) for
- * O(1) ALTER coalescing and O(1) DROP eviction.
- *
- * The overflow guard now re-checks queue depth after eviction before pushing,
- * preventing size from exceeding MAX_DDL_QUEUE_DEPTH.
- */
+// Coalesce edits to the same object. Keep pending keys when a burst exceeds
+// one processing batch. Waiting for space here could hold a source MDL lock
+// that the coordinator needs in order to drain the queue.
 void EmbeddingManager::enqueue_ddl_event(const DDLEvent &ev) {
-  if (m_state.load(std::memory_order_acquire) != embedding_state_t::EMBEDDING_STATE_RUN) return;
-
   const std::string key = ev.schema_name + "." + ev.table_name;
-
   {
-    std::unique_lock<std::mutex> lk(m_ddl_mutex);
-
-    if (ev.type == DDLEventType::DROP) {
-      // For DROP: remove any pending event for this table (O(1) via map).
-      if (m_ddl_map.erase(key)) {
-        // Also remove from the ordered list.
-        m_ddl_order.erase(std::remove(m_ddl_order.begin(), m_ddl_order.end(), key), m_ddl_order.end());
-        m_ddl_pending_count.fetch_sub(1, std::memory_order_relaxed);
-      }
-      // re-check size *after* eviction before pushing.
-      if (m_ddl_map.size() >= MAX_DDL_QUEUE_DEPTH) {
-        DBUG_PRINT(
-            "ml", ("ML EmbeddingManager: DDL queue full even after DROP eviction — dropping DROP for %s", key.c_str()));
-        return;
-      }
-      m_ddl_order.push_back(key);
-      m_ddl_map[key] = ev;
-
-    } else if (ev.type == DDLEventType::ALTER) {
-      // re-check size *after* eviction before pushing.
-      auto it = m_ddl_map.find(key);
-      if (it != m_ddl_map.end()) {
-        // Coalesce: update the existing entry, no new order slot needed.
-        it->second = ev;
-        // No counter bump, no wake — the coordinator already knows about this key.
-        return;
-      }
-      if (m_ddl_map.size() >= MAX_DDL_QUEUE_DEPTH) {
-        DBUG_PRINT("ml", ("ML EmbeddingManager: DDL queue full — dropping ALTER for %s", key.c_str()));
-        return;
-      }
-      m_ddl_order.push_back(key);
-      m_ddl_map[key] = ev;
-
-    } else {  // CREATE
-      if (m_ddl_map.size() >= MAX_DDL_QUEUE_DEPTH) {
-        DBUG_PRINT("ml", ("ML EmbeddingManager: DDL queue full — dropping CREATE for %s", key.c_str()));
-        return;
-      }
-      // For CREATE, if there's already a pending event (e.g. ALTER), overwrite it.
-      if (!m_ddl_map.count(key)) m_ddl_order.push_back(key);
-      m_ddl_map[key] = ev;
-    }
+    std::lock_guard<std::mutex> lk(m_ddl_mutex);
+    if (!is_running()) return;
+    const auto [it, inserted] = m_ddl_map.insert_or_assign(key, ev);
+    if (inserted) m_ddl_order.push_back(key);
+    m_ddl_pending_count.store(m_ddl_map.size(), std::memory_order_release);
   }
-
-  m_ddl_pending_count.fetch_add(1, std::memory_order_release);
   {
     std::lock_guard<std::mutex> mgr_lk(m_manager_mutex);
     m_manager_cv.notify_one();

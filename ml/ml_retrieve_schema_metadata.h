@@ -166,10 +166,10 @@ class EmbeddingManager {
   static std::condition_variable m_manager_cv;
   static std::mutex m_manager_mutex;
 
-  std::atomic<uint32_t> m_ddl_pending_count{0};
+  std::atomic<size_t> m_ddl_pending_count{0};
   std::atomic<uint32_t> m_result_pending_count{0};
 
-  static constexpr uint32_t MAX_DDL_QUEUE_DEPTH = 4096;
+  static constexpr uint32_t MAX_DDL_BATCH_SIZE = 4096;
   static constexpr uint32_t MAX_WORKER_THREADS = 16;
 
   std::deque<std::string> m_ddl_order;                  // insertion-ordered keys

@@ -1,0 +1,74 @@
+CALL mtr.add_suppression("\\[LightGBM\\] \\[Warning\\] No further splits with positive gain");
+CALL mtr.add_suppression("\\[LightGBM\\] \\[Warning\\] There are no meaningful features");
+CALL mtr.add_suppression("\\[LightGBM\\] \\[Warning\\] Stopped training because there are no more leaves");
+DROP DATABASE IF EXISTS ml_review;
+DROP DATABASE IF EXISTS ML_SCHEMA_root;
+DROP DATABASE IF EXISTS ML_SCHEMA_ml_review_reader;
+DROP USER IF EXISTS ml_review_reader@localhost;
+CREATE DATABASE ml_review;
+USE ml_review;
+CREATE TABLE training (id INT NOT SECONDARY PRIMARY KEY, x INT, excluded INT, category VARCHAR(10), target INT);
+INSERT INTO training VALUES (1, 2, 990, 'b', 125), (2, 3, 991, 'a', 125), (3, 4, 992, NULL, 125);
+ALTER TABLE training SECONDARY_ENGINE=RAPID;
+ALTER TABLE training SECONDARY_LOAD;
+SET @model = 'review_regression';
+CALL sys.ML_TRAIN('ml_review.training', 'target',
+JSON_OBJECT('task', 'regression', 'include_column_list', JSON_ARRAY('x','category')), @model);
+CALL sys.ML_MODEL_LOAD(@model, NULL);
+SELECT ABS(JSON_EXTRACT(sys.ML_PREDICT_ROW(JSON_OBJECT('x',2,'category','b'), @model, NULL), '$.Prediction')
+- 125) < 0.001 AS original_target_units;
+original_target_units
+1
+CREATE TABLE evaluation (target INT, category VARCHAR(10), x INT);
+INSERT INTO evaluation VALUES (125, 'a', 3), (125, 'b', 2), (125, NULL, 4);
+ALTER TABLE evaluation ADD id INT AUTO_INCREMENT NOT SECONDARY PRIMARY KEY;
+ALTER TABLE evaluation SECONDARY_ENGINE=RAPID;
+ALTER TABLE evaluation SECONDARY_LOAD;
+CALL sys.ML_SCORE('ml_review.evaluation', 'target', @model, 'neg_mean_squared_error', @score, NULL);
+SELECT ABS(@score) < 0.001 AS score_with_reordered_columns;
+score_with_reordered_columns
+1
+SET @missing_target = 'review_missing_target';
+CALL sys.ML_TRAIN('ml_review.training', NULL, JSON_OBJECT('task','regression'), @missing_target);
+ERROR HY000: ML operation failed. ML training requires one target column.
+CREATE TABLE category_training (id INT NOT SECONDARY PRIMARY KEY, x INT, excluded INT,
+category VARCHAR(10), target INT);
+INSERT INTO category_training
+WITH RECURSIVE rows_n AS (SELECT 1 AS n UNION ALL SELECT n+1 FROM rows_n WHERE n<200)
+SELECT n, 1, n*1000, IF(n<=100,'b','a'), IF(n<=100,200,100) FROM rows_n;
+ALTER TABLE category_training SECONDARY_ENGINE=RAPID;
+ALTER TABLE category_training SECONDARY_LOAD;
+SET @category_model = 'review_categories';
+CALL sys.ML_TRAIN('ml_review.category_training', 'target',
+JSON_OBJECT('task','regression','exclude_column_list',JSON_ARRAY('excluded')), @category_model);
+CALL sys.ML_MODEL_LOAD(@category_model, NULL);
+SET @a = JSON_EXTRACT(sys.ML_PREDICT_ROW(JSON_OBJECT('x',1,'category','a'), @category_model, NULL), '$.Prediction');
+SET @b = JSON_EXTRACT(sys.ML_PREDICT_ROW(JSON_OBJECT('x',1,'category','b'), @category_model, NULL), '$.Prediction');
+SELECT @a < 120 AND @b > 180 AS categorical_training_and_prediction_agree;
+categorical_training_and_prediction_agree
+1
+CALL sys.ML_MODEL_UNLOAD(@category_model);
+CREATE USER ml_review_reader@localhost;
+CREATE DATABASE ML_SCHEMA_ml_review_reader;
+CREATE TABLE ML_SCHEMA_ml_review_reader.MODEL_CATALOG LIKE ML_SCHEMA_root.MODEL_CATALOG;
+INSERT INTO ML_SCHEMA_ml_review_reader.MODEL_CATALOG SELECT * FROM ML_SCHEMA_root.MODEL_CATALOG;
+CREATE TABLE ML_SCHEMA_ml_review_reader.MODEL_OBJECT_CATALOG LIKE ML_SCHEMA_root.MODEL_OBJECT_CATALOG;
+INSERT INTO ML_SCHEMA_ml_review_reader.MODEL_OBJECT_CATALOG SELECT * FROM ML_SCHEMA_root.MODEL_OBJECT_CATALOG;
+GRANT SELECT ON ML_SCHEMA_ml_review_reader.* TO ml_review_reader@localhost;
+GRANT SELECT (x) ON ml_review.evaluation TO ml_review_reader@localhost;
+GRANT EXECUTE ON PROCEDURE sys.ML_MODEL_LOAD TO ml_review_reader@localhost;
+GRANT EXECUTE ON PROCEDURE sys.ML_MODEL_UNLOAD TO ml_review_reader@localhost;
+GRANT EXECUTE ON PROCEDURE sys.ML_SCORE TO ml_review_reader@localhost;
+CALL sys.ML_MODEL_LOAD('review_regression', NULL);
+CALL sys.ML_SCORE('ml_review.evaluation', 'target', 'review_regression', 'neg_mean_squared_error', @limited_score, NULL);
+ERROR 42000: SELECT command denied to user 'ml_review_reader'@'localhost' for column 'category' in table 'evaluation'
+CALL sys.ML_MODEL_UNLOAD('review_regression');
+SELECT ABS(JSON_EXTRACT(sys.ML_PREDICT_ROW(JSON_OBJECT('x',2,'category','b'), @model, NULL), '$.Prediction')
+- 125) < 0.001 AS root_model_remains_loaded;
+root_model_remains_loaded
+1
+CALL sys.ML_MODEL_UNLOAD(@model);
+DROP DATABASE ML_SCHEMA_ml_review_reader;
+DROP USER ml_review_reader@localhost;
+DROP DATABASE ml_review;
+DROP DATABASE ML_SCHEMA_root;

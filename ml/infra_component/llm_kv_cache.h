@@ -94,9 +94,7 @@ struct KVLayerCache {
     if (new_key == nullptr || new_value == nullptr) return;
 
     int available = max_seq - seq;
-    if (available <= 0) {
-      return;
-    }
+    if (available <= 0) return;
 
     int actual_tokens = token_count;
     if (actual_tokens > available) actual_tokens = available;
