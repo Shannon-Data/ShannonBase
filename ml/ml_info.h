@@ -34,6 +34,8 @@
 #include <unordered_map>
 #include <utility>
 
+class Json_dom;
+
 namespace ShannonBase {
 namespace ML {
 #define CHECK_CALL(x)      \
@@ -42,16 +44,16 @@ namespace ML {
   }
 
 extern std::mutex models_mutex;
+struct Topic_model;
 
-// A model registered by ML_MODEL_LOAD: a booster deserialized once at load time.
-// The serialized bytes are dropped afterwards; only their size is kept, so a
-// multi-GB model is not held twice.
+// A model registered by ML_MODEL_LOAD and parsed once at load time.
+// Keep the serialized size for reporting and release the serialized bytes.
 class Prepared_model {
  public:
   Prepared_model() = default;
   ~Prepared_model() = default;
 
-  // nullptr means "loaded but not a LightGBM model" (nothing to predict with).
+  // Only LightGBM models expose a booster handle.
   void *handle() const { return booster.get(); }
 
   size_t content_size{0};
@@ -59,10 +61,28 @@ class Prepared_model {
   // predicting keeps the booster alive after ML_MODEL_UNLOAD.
   std::shared_ptr<void> booster;
   int num_class{1};
+  std::shared_ptr<const Topic_model> topic_model;
+  std::shared_ptr<const Json_dom> metadata;
 };
 using Prepared_model_ptr = std::shared_ptr<Prepared_model>;
 
-extern std::map<std::string, Prepared_model_ptr> Loaded_models;
+using Model_key = std::pair<std::string, std::string>;
+extern std::map<Model_key, Prepared_model_ptr> Loaded_models;
+std::string current_model_owner();
+
+class Model_read_scope {
+ public:
+  Model_read_scope(Model_key key, Prepared_model_ptr model);
+  ~Model_read_scope();
+  Model_read_scope(const Model_read_scope &) = delete;
+  Model_read_scope &operator=(const Model_read_scope &) = delete;
+  static Prepared_model_ptr find(const Model_key &key);
+
+ private:
+  Model_key m_key;
+  Prepared_model_ptr m_model;
+  Model_read_scope *m_previous;
+};
 
 // clang-format off
 enum class ML_TASK_TYPE_T {

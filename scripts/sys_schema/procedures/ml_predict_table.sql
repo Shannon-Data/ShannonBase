@@ -74,7 +74,7 @@ BEGIN
 
         IF v_output_created THEN
             SET @_cleanup = CONCAT(
-                'DROP TABLE IF EXISTS `', v_out_schema, '`.`', v_out_table, '`;'
+                'DROP TABLE IF EXISTS `', REPLACE(v_out_schema,'`','``'), '`.`', REPLACE(v_out_table,'`','``'), '`;'
             );
             PREPARE _s FROM @_cleanup;
             EXECUTE _s;
@@ -146,14 +146,29 @@ BEGIN
             SET MESSAGE_TEXT = 'No model catalog for the current user, train a model first';
     END IF;
 
-    -- Forecasting models are rejected further down, by the native predict path.
     SET @_task = NULL;
+    SET @_topic_document = NULL;
     SET @_handle = in_model_handle_name;
-    SET @sql = CONCAT('SELECT TASK INTO @_task FROM `', REPLACE(v_ml_schema,'`','``'),
+    SET @sql = CONCAT('SELECT TASK, JSON_UNQUOTE(JSON_EXTRACT(MODEL_METADATA, ''$.document_column''))',
+                     ' INTO @_task, @_topic_document FROM `', REPLACE(v_ml_schema,'`','``'),
                      '`.MODEL_CATALOG WHERE MODEL_HANDLE=?');
     PREPARE stmt FROM @sql; EXECUTE stmt USING @_handle; DEALLOCATE PREPARE stmt;
     IF @_task IS NULL THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Model handle does not exist in the model catalog';
+    END IF;
+
+    IF UPPER(@_task) = 'TOPIC_MODELING' THEN
+        IF @_topic_document IS NULL OR NOT EXISTS (
+            SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = v_in_schema AND TABLE_NAME = v_in_table
+              AND COLUMN_NAME = @_topic_document
+              AND DATA_TYPE IN ('char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext')
+        ) THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Topic prediction requires a text document column';
+        END IF;
+
+        -- Validate the loaded model and prediction options even for an empty input table.
+        DO sys.ML_PREDICT_ROW(JSON_OBJECT(@_topic_document, NULL), in_model_handle_name, in_model_option);
     END IF;
 
     -- Check for PK and reserved column name conflict
@@ -188,8 +203,8 @@ BEGIN
 
     -- Create output table (structure clone)
     SET @sql = CONCAT(
-        'CREATE TABLE `', v_out_schema, '`.`', v_out_table, '`'
-        ' LIKE `', v_in_schema, '`.`', v_in_table, '`;'
+        'CREATE TABLE `', REPLACE(v_out_schema,'`','``'), '`.`', REPLACE(v_out_table,'`','``'), '`'
+        ' LIKE `', REPLACE(v_in_schema,'`','``'), '`.`', REPLACE(v_in_table,'`','``'), '`;'
     );
     PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
@@ -197,21 +212,21 @@ BEGIN
 
     -- Detach from HeatWave secondary engine
     SET @sql = CONCAT(
-        'ALTER TABLE `', v_out_schema, '`.`', v_out_table, '` secondary_engine NULL;'
+        'ALTER TABLE `', REPLACE(v_out_schema,'`','``'), '`.`', REPLACE(v_out_table,'`','``'), '` secondary_engine NULL;'
     );
     PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
     -- Add the surrogate PK first, then the result columns, as documented.
     IF @has_pk = 0 THEN
         SET @sql = CONCAT(
-            'ALTER TABLE `', v_out_schema, '`.`', v_out_table, '`'
+            'ALTER TABLE `', REPLACE(v_out_schema,'`','``'), '`.`', REPLACE(v_out_table,'`','``'), '`'
             ' ADD COLUMN `', @pk_col, '` INT AUTO_INCREMENT PRIMARY KEY FIRST;'
         );
         PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
     END IF;
 
     SET @sql = CONCAT(
-        'ALTER TABLE `', v_out_schema, '`.`', v_out_table, '`'
+        'ALTER TABLE `', REPLACE(v_out_schema,'`','``'), '`.`', REPLACE(v_out_table,'`','``'), '`'
         ' ADD COLUMN `Prediction` VARCHAR(256),'
         ' ADD COLUMN `ml_results` JSON;'
     );
@@ -222,7 +237,7 @@ BEGIN
     -- @json_kv  : "col1", `col1`, "col2", `col2`, ...
     SELECT
         GROUP_CONCAT(
-            CONCAT('`', COLUMN_NAME, '`')
+            CONCAT('`', REPLACE(COLUMN_NAME, '`', '``'), '`')
             ORDER BY ORDINAL_POSITION
             SEPARATOR ', '
         ),
@@ -234,6 +249,11 @@ BEGIN
     INTO @col_list, @json_kv
     FROM INFORMATION_SCHEMA.COLUMNS
     WHERE TABLE_SCHEMA = v_in_schema AND TABLE_NAME = v_in_table;
+
+    IF UPPER(@_task) = 'TOPIC_MODELING' THEN
+        SET @json_kv = CONCAT('CONVERT(0x', HEX(@_topic_document), ' USING utf8mb4), CONVERT(`',
+                             REPLACE(@_topic_document, '`', '``'), '` USING utf8mb4)');
+    END IF;
 
     -- Pass model handle and options via session variables so prepared
     -- statement avoids quoting / escaping hazards entirely.
@@ -263,9 +283,11 @@ BEGIN
     END IF;
 
     SET @_model_handle = in_model_handle_name;
-    SET @_model_option = @_row_option;
+    -- Prepared SQL reads a session variable as text. Keep JSON text in UTF-8
+    -- so the row routine can parse it even when the variable is binary.
+    SET @_model_option = CONVERT(@_row_option USING utf8mb4);
     SET @sql = CONCAT(
-        'INSERT INTO `', v_out_schema, '`.`', v_out_table, '`'
+        'INSERT INTO `', REPLACE(v_out_schema,'`','``'), '`.`', REPLACE(v_out_table,'`','``'), '`'
         ' (', @col_list, ', `Prediction`, ml_results) ',
         -- ml_predict_row returns {<features>, "Prediction": .., "ml_results": {..}}.
         -- The member is spelled "Prediction" and JSON paths are case sensitive,
@@ -282,7 +304,7 @@ BEGIN
         '             @_model_handle,',
         '             @_model_option',
         '         ) AS _pred',
-        '  FROM `', v_in_schema, '`.`', v_in_table, '`',
+        '  FROM `', REPLACE(v_in_schema,'`','``'), '`.`', REPLACE(v_in_table,'`','``'), '`',
         ') _t;'
     );
 

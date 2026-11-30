@@ -121,7 +121,7 @@ CALL sys.ML_TRAIN('shannon_ml.census_train', '', JSON_OBJECT('task', 'log_anomal
 --echo ########################################################################
 
 SET @topic_model = 'census_topic_test';
-CALL sys.ML_TRAIN('shannon_ml.census_train', '', JSON_OBJECT('task', 'topic_modeling', 'document_column', 'workclass'), @topic_model);
+CALL sys.ML_TRAIN('shannon_ml.census_train', NULL, JSON_OBJECT('task', 'topic_modeling', 'document_column', 'workclass'), @topic_model);
 
 --echo ########################################################################
 --echo # Setup: time-series table for forecasting

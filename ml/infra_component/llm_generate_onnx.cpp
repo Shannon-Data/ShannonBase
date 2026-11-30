@@ -753,19 +753,38 @@ bool TextGenerator::InitializeKVCache(int max_seq) {
     return false;
   }
 
-  switch (m_cacheDataType) {
-    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
-      m_floatCache.init(m_numLayers, m_numKVHeads, m_headDim, std::max(m_gen_option.max_tokens, max_seq));
-      break;
-    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
-      m_fp16Cache.init(m_numLayers, m_numKVHeads, m_headDim, std::max(m_gen_option.max_tokens, max_seq));
-      break;
-    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
-      m_int8Cache.init(m_numLayers, m_numKVHeads, m_headDim, std::max(m_gen_option.max_tokens, max_seq));
-      break;
-    default:
-      m_error_string = "[ORT setup] Unsupported KV cache data type";
+  // Four buffers per layer hold past/present keys and values. Check the
+  // product before allocating, including both prompt and output tokens.
+  const int capacity = std::max(m_gen_option.max_tokens, max_seq);
+  constexpr size_t max_kv_bytes = 2ULL * 1024 * 1024 * 1024;
+  size_t remaining = max_kv_bytes;
+  for (size_t factor : {size_t{4}, size_t{4}, m_numLayers, m_numKVHeads, m_headDim, static_cast<size_t>(capacity)}) {
+    if (factor == 0 || factor > remaining) {
+      m_error_string = "Local generation exceeds the per-request KV cache limit";
       return false;
+    }
+    remaining /= factor;
+  }
+
+  try {
+    switch (m_cacheDataType) {
+      case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
+        m_floatCache.init(m_numLayers, m_numKVHeads, m_headDim, capacity);
+        break;
+      case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
+        m_fp16Cache.init(m_numLayers, m_numKVHeads, m_headDim, capacity);
+        break;
+      case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
+        m_int8Cache.init(m_numLayers, m_numKVHeads, m_headDim, capacity);
+        break;
+      default:
+        m_error_string = "[ORT setup] Unsupported KV cache data type";
+        return false;
+    }
+  } catch (const std::bad_alloc &) {
+    ClearKVCache();
+    m_error_string = "Local generation could not allocate the KV cache";
+    return false;
   }
 
   DBUG_PRINT("info", ("KV Cache initialized: layers=%ld, heads=%ld, head_dim=%ld, max_seq=%d", m_numLayers,
@@ -777,13 +796,13 @@ bool TextGenerator::InitializeKVCache(int max_seq) {
 void TextGenerator::ClearKVCache() {
   switch (m_cacheDataType) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
-      m_floatCache.clear();
+      m_floatCache = {};
       break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
-      m_fp16Cache.clear();
+      m_fp16Cache = {};
       break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
-      m_int8Cache.clear();
+      m_int8Cache = {};
       break;
     default:
       break;
@@ -1469,6 +1488,11 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
     result.finish_reason = "error";
     return result;
   }
+  if (maxNewTokens <= 0 || inputIds64.size() > static_cast<size_t>(std::numeric_limits<int>::max() - maxNewTokens)) {
+    m_error_string = "Local generation token count is out of range";
+    result.finish_reason = "error";
+    return result;
+  }
   const int actualMaxSeq = static_cast<int>(inputIds64.size()) + maxNewTokens;
   if ((!m_kvCacheInitialized || GetCurrentCacheMaxSeq() < actualMaxSeq) && !InitializeKVCache(actualMaxSeq)) {
     result.finish_reason = "error";
@@ -1582,8 +1606,11 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
           // Replicate the 1D position vector 3 times → [3, 1, seqLen]
           size_t seqLenPos = posIds.size();
           std::vector<int64_t> pos3(3 * seqLenPos);
-          for (int row = 0; row < 3; ++row)
-            for (size_t c = 0; c < seqLenPos; ++c) pos3[row * seqLenPos + c] = posIds[c];
+          for (int row = 0; row < 3; ++row) {
+            for (size_t c = 0; c < seqLenPos; ++c) {
+              pos3[row * seqLenPos + c] = posIds[c];
+            }
+          }
           m_stepInt64Buffers.push_back(std::move(pos3));
           auto &buf = m_stepInt64Buffers.back();
           std::vector<int64_t> shape = {3, 1, static_cast<int64_t>(seqLenPos)};

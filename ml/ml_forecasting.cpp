@@ -26,6 +26,9 @@
 
 #include "ml_forecasting.h"
 
+#include "sql/current_thd.h"
+#include "sql/sql_class.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -79,24 +82,6 @@ double calc_neg_mae(const std::vector<double> &pred, const std::vector<float> &a
   return -(sum / pred.size());
 }
 
-/**
- * Mean Absolute Scaled Error (MASE).
- * Uses the naive one-step-ahead forecast (shifted by 1) as the scaling baseline.
- */
-double calc_neg_mase(const std::vector<double> &pred, const std::vector<float> &actual) {
-  size_t n = pred.size();
-  if (n < 2) return 0.0;
-  // Scaling factor: mean absolute one-step naïve error
-  double naive_sum = 0.0;
-  for (size_t i = 1; i < n; ++i) naive_sum += std::abs(actual[i] - actual[i - 1]);
-  double scale = naive_sum / static_cast<double>(n - 1);
-  if (scale < 1e-9) scale = 1e-9;
-  double mae = 0.0;
-  for (size_t i = 0; i < n; ++i) mae += std::abs(pred[i] - actual[i]);
-  mae /= static_cast<double>(n);
-  return -(mae / scale);
-}
-
 double calc_neg_mse(const std::vector<double> &pred, const std::vector<float> &actual) {
   double sum = 0.0;
   for (size_t i = 0; i < pred.size(); ++i) {
@@ -136,7 +121,10 @@ double calc_neg_smape(const std::vector<double> &pred, const std::vector<float> 
 int ML_forecasting::train(THD * /*thd*/, Json_wrapper &model_object, Json_wrapper &model_metadata) {
   std::vector<std::string> target_names;
   Utils::splitString(m_target_name, ',', target_names);
-  assert(target_names.size() == 0 || target_names.size() == 1);
+  if (target_names.size() > 1) {
+    my_error(ER_ML_FAIL, MYF(0), "ML forecasting accepts one target column");
+    return HA_ERR_GENERIC;
+  }
 
   OPTION_VALUE_T options;
   std::string keystr;
@@ -162,6 +150,11 @@ int ML_forecasting::train(THD * /*thd*/, Json_wrapper &model_object, Json_wrappe
   // The target must be one of the endogenous variables
   std::string target = (m_target_name.empty() && !endogenous.empty()) ? endogenous[0] : m_target_name;
 
+  if (target.empty()) {
+    my_error(ER_ML_FAIL, MYF(0), "ML forecasting requires a target column");
+    return HA_ERR_GENERIC;
+  }
+
   auto share = ShannonBase::shannon_loaded_tables->get(m_sch_name.c_str(), m_table_name.c_str());
   if (!share) {
     std::ostringstream err;
@@ -170,7 +163,8 @@ int ML_forecasting::train(THD * /*thd*/, Json_wrapper &model_object, Json_wrappe
     return HA_ERR_GENERIC;
   }
 
-  auto source_table_ptr = Utils::open_table_by_name(m_sch_name, m_table_name, TL_READ);
+  TableGuard source_table(Utils::open_table_by_name(m_sch_name, m_table_name, TL_READ));
+  auto *source_table_ptr = source_table.get();
   if (!source_table_ptr) {
     std::ostringstream err;
     err << m_sch_name << "." << m_table_name << " open failed for ML";
@@ -179,10 +173,7 @@ int ML_forecasting::train(THD * /*thd*/, Json_wrapper &model_object, Json_wrappe
   }
 
   // Validate table size limits
-  if (Utils::validate_table_size(source_table_ptr)) {
-    Utils::close_table(source_table_ptr);
-    return HA_ERR_GENERIC;
-  }
+  if (Utils::validate_table_size(source_table_ptr)) return HA_ERR_GENERIC;
 
   // Validate datetime_index column type
   if (!dt_index.empty()) {
@@ -202,7 +193,6 @@ int ML_forecasting::train(THD * /*thd*/, Json_wrapper &model_object, Json_wrappe
           err << "datetime_index column '" << dt_index
               << "' must be DATETIME, TIMESTAMP, DATE, TIME, YEAR, or an auto-incrementing integer";
           my_error(ER_ML_FAIL, MYF(0), err.str().c_str());
-          Utils::close_table(source_table_ptr);
           return HA_ERR_GENERIC;
         }
         break;
@@ -212,7 +202,6 @@ int ML_forecasting::train(THD * /*thd*/, Json_wrapper &model_object, Json_wrappe
       std::ostringstream err;
       err << "datetime_index column '" << dt_index << "' not found in table";
       my_error(ER_ML_FAIL, MYF(0), err.str().c_str());
-      Utils::close_table(source_table_ptr);
       return HA_ERR_GENERIC;
     }
   }
@@ -224,7 +213,11 @@ int ML_forecasting::train(THD * /*thd*/, Json_wrapper &model_object, Json_wrappe
   txt2numeric_map_t txt2num_dict;
   auto n_sample = Utils::read_data(source_table_ptr, train_data, features_name, target, label_data, n_class,
                                    txt2num_dict, &include_cols, &exclude_cols);
-  Utils::close_table(source_table_ptr);
+
+  if (!n_sample) {
+    if (!current_thd->is_error()) my_error(ER_ML_FAIL, MYF(0), "ML forecasting input is empty");
+    return HA_ERR_GENERIC;
+  }
 
   auto n_feature = features_name.size();
   std::ostringstream oss;
@@ -324,7 +317,8 @@ double ML_forecasting::score(THD * /*thd*/, std::string &sch_tb_name, std::strin
   std::string schema_name, table_name;
   split_sch_table(sch_tb_name, schema_name, table_name);
 
-  auto source_table_ptr = Utils::open_table_by_name(schema_name, table_name, TL_READ);
+  TableGuard source_table(Utils::open_table_by_name(schema_name, table_name, TL_READ));
+  auto *source_table_ptr = source_table.get();
   if (!source_table_ptr) {
     std::ostringstream err;
     err << sch_tb_name << " open failed for ML";
@@ -336,11 +330,12 @@ double ML_forecasting::score(THD * /*thd*/, std::string &sch_tb_name, std::strin
   std::vector<float> label_data;
   std::vector<std::string> features_name;
   int n_class{0};
-  txt2numeric_map_t txt2numeric;
-  auto n_sample =
-      Utils::read_data(source_table_ptr, test_data, features_name, target_name, label_data, n_class, txt2numeric);
-  Utils::close_table(source_table_ptr);
-  if (!n_sample) return 0.0;
+  auto n_sample = Utils::read_evaluation_data(source_table_ptr, test_data, features_name, target_name, label_data,
+                                              n_class, model_handle);
+  if (!n_sample) {
+    if (!current_thd->is_error()) my_error(ER_ML_FAIL, MYF(0), "ML evaluation input is empty");
+    return 0.0;
+  }
 
   std::vector<double> predictions;
   if (Utils::model_predict(C_API_PREDICT_NORMAL, model_handle, n_sample, features_name.size(), test_data, predictions))
@@ -355,8 +350,8 @@ double ML_forecasting::score(THD * /*thd*/, std::string &sch_tb_name, std::strin
       score_val = calc_neg_mae(predictions, label_data);
       break;
     case (int)ML_forecasting::SCORE_METRIC_T::NEG_MEAN_ABS_SCALED_ERROR:
-      score_val = calc_neg_mase(predictions, label_data);
-      break;
+      my_error(ER_ML_FAIL, MYF(0), "MASE requires chronological evaluation, which is not supported");
+      return 0.0;
     case (int)ML_forecasting::SCORE_METRIC_T::NEG_MEAN_SQUARED_ERROR:
       score_val = calc_neg_mse(predictions, label_data);
       break;

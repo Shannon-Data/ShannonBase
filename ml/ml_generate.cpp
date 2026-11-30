@@ -32,6 +32,7 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <semaphore>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -90,6 +91,7 @@ static const std::unordered_set<std::string> k_remote_providers = {"ollama",  "o
  */
 namespace {
 constexpr size_t k_max_idle_per_model = 2;
+constexpr size_t k_max_generator_sessions = 4;
 
 class Local_generator_pool {
  public:
@@ -103,6 +105,7 @@ class Local_generator_pool {
     ~Lease() {
       if (m_gen) m_pool->release(m_key, std::move(m_gen));
     }
+    explicit operator bool() const { return m_gen != nullptr; }
     Gen *operator->() { return m_gen.get(); }
     Gen &operator*() { return *m_gen; }
 
@@ -119,29 +122,54 @@ class Local_generator_pool {
     {
       std::lock_guard<std::mutex> guard(m_mutex);
       auto it = m_idle.find(key);
-      if (it != m_idle.end() && !it->second.empty()) {
+      if (it != m_idle.end()) {
         gen = std::move(it->second.back());
         it->second.pop_back();
+        if (it->second.empty()) m_idle.erase(it);
+      } else if (m_sessions >= k_max_generator_sessions) {
+        if (m_idle.empty()) return Lease(this, std::move(key), nullptr);
+        auto idle = m_idle.begin();
+        idle->second.pop_back();
+        if (idle->second.empty()) m_idle.erase(idle);
+        --m_sessions;
       }
+      if (!gen) ++m_sessions;
     }
-    if (gen) {
-      gen->SetOptions(opts);
-    } else {
-      gen = std::make_unique<Gen>(model_path, token_path, opts);  // load outside the lock
+    try {
+      if (gen)
+        gen->SetOptions(opts);
+      else
+        gen = std::make_unique<Gen>(model_path, token_path, opts);
+    } catch (...) {
+      std::lock_guard<std::mutex> guard(m_mutex);
+      --m_sessions;
+      throw;
     }
     return Lease(this, std::move(key), std::move(gen));
   }
 
  private:
   void release(const std::string &key, std::unique_ptr<Gen> gen) {
-    if (!gen->Initialized()) return;  // never pool a failed load
-    gen->Reset();                     // drop KV cache and recurrent state
+    gen->Reset();
     std::lock_guard<std::mutex> guard(m_mutex);
-    auto &slot = m_idle[key];
-    if (slot.size() < k_max_idle_per_model) slot.push_back(std::move(gen));
+    if (gen->Initialized()) {
+      try {
+        auto &slot = m_idle[key];
+        if (slot.size() < k_max_idle_per_model) {
+          slot.push_back(std::move(gen));
+          return;
+        }
+      } catch (const std::bad_alloc &) {
+        auto it = m_idle.find(key);
+        if (it != m_idle.end() && it->second.empty()) m_idle.erase(it);
+      }
+    }
+    gen.reset();
+    --m_sessions;
   }
 
   std::mutex m_mutex;
+  size_t m_sessions{0};
   std::unordered_map<std::string, std::vector<std::unique_ptr<Gen>>> m_idle;
 };
 
@@ -385,6 +413,10 @@ std::string ML_generate_row::text_generation_task(const std::string &text,
 
   // Default: local ONNX inference
   auto tg = local_pool().acquire(model_path, token_path, gen_options);
+  if (!tg) {
+    my_error(ER_ML_FAIL, MYF(0), "Local generator session limit reached");
+    return {};
+  }
   if (!tg->Initialized()) {
     my_error(ER_ML_FAIL, MYF(0),
              tg->LastError().empty() ? "local model failed to initialize" : tg->LastError().c_str());
@@ -427,6 +459,14 @@ std::string ML_generate_row::pii_task(const std::string &text, const ShannonBase
       det_opts.type_min_confidence[tname] = static_cast<float>(std::atof(it->second[0].c_str()));
   }
 
+  static std::counting_semaphore<2> pii_sessions(2);
+  if (!pii_sessions.try_acquire()) {
+    my_error(ER_ML_FAIL, MYF(0), "PII model session limit reached");
+    return {};
+  }
+  struct ReleasePiiSession {
+    ~ReleasePiiSession() { pii_sessions.release(); }
+  } release_session;
   auto detector = std::make_unique<PIIDetector>(model_path, token_path, det_opts);
   if (!detector->Initialized()) {
     std::string err("PII model failed to initialize: ");

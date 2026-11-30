@@ -78,7 +78,7 @@ FROM ML_SCHEMA_root.MODEL_CATALOG WHERE MODEL_HANDLE = @model_electricity;
 CALL sys.ML_MODEL_LOAD(@model_electricity, NULL);
 
 --echo ########################################################################
---echo # Score the forecast on the held out horizon.
+--echo # Score the regression fit on the held out table.
 --echo ########################################################################
 CALL sys.ML_SCORE('heatwaveml_bench.electricity_consumption_test', 'consumption_mw',
                   @model_electricity, 'neg_sym_mean_abs_percent_error', @score_electricity, NULL);
@@ -88,9 +88,10 @@ CALL sys.ML_SCORE('heatwaveml_bench.electricity_consumption_test', 'consumption_
                   @model_electricity, 'neg_root_mean_squared_error', @rmse_electricity, NULL);
 SELECT @rmse_electricity <= 0 AS neg_rmse_is_non_positive;
 
+--echo # MASE requires chronological evaluation, which is not supported.
+--error ER_ML_FAIL
 CALL sys.ML_SCORE('heatwaveml_bench.electricity_consumption_test', 'consumption_mw',
                   @model_electricity, 'neg_mean_abs_scaled_error', @mase_electricity, NULL);
-SELECT @mase_electricity IS NOT NULL AS neg_mase_not_null;
 
 --echo # a classification metric is rejected for a forecasting model
 --error ER_ML_FAIL

@@ -174,9 +174,11 @@ class Utils {
    * prediction path never calls LGBM_BoosterLoadModelFromString again. The
    * serialized bytes are released before returning; only their size is kept.
    * @param[in] model_content, the serialized model, moved in and freed here.
+   * @param[in] topic_model, an already parsed model for the topic prediction path.
    * @return the registered model, or nullptr on failure (an error is raised).
    */
-  static Prepared_model_ptr register_prepared_model(const std::string &model_handle_name, std::string model_content);
+  static Prepared_model_ptr register_prepared_model(const std::string &model_handle_name, std::string model_content,
+                                                    std::shared_ptr<const Topic_model> topic_model = nullptr);
 
   /**
    * Fetch a registered model.
@@ -251,7 +253,11 @@ class Utils {
   static int read_data(TABLE *table, std::vector<double> &train_data, std::vector<std::string> &features_name,
                        std::string &label_name, std::vector<float> &label_data, int &n_class,
                        txt2numeric_map_t &txt2numeric_dict, const std::vector<std::string> *include_cols = nullptr,
-                       const std::vector<std::string> *exclude_cols = nullptr);
+                       const std::vector<std::string> *exclude_cols = nullptr, bool classification = false,
+                       Json_wrapper *model_meta = nullptr);
+  static int read_evaluation_data(TABLE *table, std::vector<double> &data, std::vector<std::string> &features,
+                                  std::string &target, std::vector<float> &labels, int &n_class,
+                                  std::string &model_handle, bool classification = false);
 
   static double calculate_accuracy(size_t n_sample, const std::vector<double> &predictions,
                                    const std::vector<float> &label_data);

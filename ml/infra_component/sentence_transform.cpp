@@ -136,11 +136,8 @@ std::shared_ptr<MiniLMEmbedding::Model> load_model(const std::string &modelDir, 
 }
 }  // namespace
 
-/* The cache is intentionally never destroyed: it owns Ort::Session objects,
- * and ORT's own globals are created after it (on the first load), so a
- * static destructor here would tear the sessions down after the runtime that
- * owns them had already gone.  Leaking it at shutdown costs nothing -- the
- * process is exiting -- and one entry per model is the whole point. */
+// Keep the cache alive for the process so ORT sessions are not destroyed
+// after ORT's statics. Evict idle models when the cache reaches its limit.
 std::shared_ptr<MiniLMEmbedding::Model> MiniLMEmbedding::AcquireModel(const std::string &modelDir,
                                                                       const std::string &tokenizerPath) {
   static std::mutex *cache_mutex = new std::mutex();
@@ -151,6 +148,18 @@ std::shared_ptr<MiniLMEmbedding::Model> MiniLMEmbedding::AcquireModel(const std:
   std::lock_guard<std::mutex> guard(*cache_mutex);
   auto it = cache->find(key);
   if (it != cache->end()) return it->second;
+
+  constexpr size_t max_cached_models = 4;
+  if (cache->size() >= max_cached_models) {
+    auto idle =
+        std::find_if(cache->begin(), cache->end(), [](const auto &entry) { return entry.second.use_count() == 1; });
+    if (idle == cache->end()) {
+      auto refused = std::make_shared<Model>();
+      refused->error_string = "Embedding model session limit reached";
+      return refused;
+    }
+    cache->erase(idle);
+  }
 
   auto m = load_model(modelDir, tokenizerPath);
   /* A model that failed to load is not cached: the failure is usually a

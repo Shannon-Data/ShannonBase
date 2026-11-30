@@ -54,7 +54,7 @@
 namespace ShannonBase {
 namespace ML {
 std::mutex models_mutex;
-std::map<std::string, Prepared_model_ptr> Loaded_models;
+std::map<Model_key, Prepared_model_ptr> Loaded_models;
 
 Auto_ML::Auto_ML(std::string schema, std::string table_name, std::string target_name, Json_wrapper options,
                  std::string handler)
@@ -198,26 +198,29 @@ int Auto_ML::precheck_and_process_meta_info(std::string &model_handle_name, std:
                                             bool should_loaded, bool need_content) {
   if (model_handle_name.length() == 0) return HA_ERR_GENERIC;
 
-  {
+  const Model_key key{current_model_owner(), model_handle_name};
+  if (should_loaded) {
+    auto model = Utils::get_prepared_model(model_handle_name);
+    if (!model) return HA_ERR_GENERIC;
+
+    m_model_scope.emplace(key, std::move(model));
+  } else {
     std::lock_guard<std::mutex> lock(models_mutex);
-    if (should_loaded && (Loaded_models.find(model_handle_name) == Loaded_models.end())) {
-      // should been loaded, but not loaded.
-      std::ostringstream err;
-      err << model_handle_name << " has not been loaded";
-      my_error(ER_ML_FAIL, MYF(0), err.str().c_str());
-      return HA_ERR_GENERIC;
-    } else if (!should_loaded && (Loaded_models.find(model_handle_name) != Loaded_models.end())) {
-      // should not been loaded, but loaded.
-      std::ostringstream err;
-      err << model_handle_name << " has been loaded";
-      my_error(ER_ML_FAIL, MYF(0), err.str().c_str());
+    if (Loaded_models.contains(key)) {
+      const auto message = model_handle_name + " has been loaded";
+      my_error(ER_ML_FAIL, MYF(0), message.c_str());
       return HA_ERR_GENERIC;
     }
-  }  // lock_guard released here
+  }
 
   if (Utils::read_model_content(model_handle_name, m_options)) return HA_ERR_GENERIC;
   auto dom_ptr = m_options.clone_dom();
   if (!dom_ptr) return HA_ERR_GENERIC;
+
+  if (dom_ptr->json_type() != enum_json_type::J_OBJECT) {
+    my_error(ER_ML_FAIL, MYF(0), "ML model metadata must be an object");
+    return HA_ERR_GENERIC;
+  }
 
   Json_object *json_obj = down_cast<Json_object *>(dom_ptr.get());
   Json_dom *value_dom_ptr{nullptr};
@@ -242,14 +245,17 @@ int Auto_ML::train(THD *thd, Json_wrapper &model_object, Json_wrapper &model_met
   std::string sch_tb_name{m_schema_name};
   sch_tb_name.append(".");
   sch_tb_name.append(m_table_name);
-  if (Utils::check_table_available(sch_tb_name)) return HA_ERR_GENERIC;
+  if (type() != ML_TASK_TYPE_T::TOPIC_MODELING && Utils::check_table_available(sch_tb_name)) return HA_ERR_GENERIC;
 
   auto ret = m_ml_task ? m_ml_task->train(thd, model_object, model_metadata) : HA_ERR_GENERIC;
   return ret;
 }
 
 int Auto_ML::load(THD *thd, String *model_handler_name) {
-  ut_a(model_handler_name);
+  if (!model_handler_name || model_handler_name->is_empty()) {
+    my_error(ER_ML_FAIL, MYF(0), "Model handle is required");
+    return HA_ERR_GENERIC;
+  }
   m_handler = model_handler_name->c_ptr_safe();
 
   std::string model_content_str;
@@ -259,7 +265,10 @@ int Auto_ML::load(THD *thd, String *model_handler_name) {
 }
 
 int Auto_ML::unload(THD *thd, String *model_handler_name) {
-  ut_a(model_handler_name);
+  if (!model_handler_name || model_handler_name->is_empty()) {
+    my_error(ER_ML_FAIL, MYF(0), "Model handle is required");
+    return HA_ERR_GENERIC;
+  }
   m_handler = model_handler_name->c_ptr_safe();
 
   std::string model_content_str;
@@ -270,7 +279,11 @@ int Auto_ML::unload(THD *thd, String *model_handler_name) {
 
 double Auto_ML::score(THD *thd, String *sch_table_name, String *target_column_name, String *model_handle_name,
                       String *metric, Json_wrapper options) {
-  ut_a(sch_table_name && target_column_name && model_handle_name);
+  if (!sch_table_name || sch_table_name->is_empty() || !target_column_name || target_column_name->is_empty() ||
+      !model_handle_name || model_handle_name->is_empty() || !metric || metric->is_empty()) {
+    my_error(ER_ML_FAIL, MYF(0), "ML_SCORE requires a table, target column, model handle, and metric");
+    return 0.0;
+  }
 
   std::string sch_tb_name_str(sch_table_name->c_ptr_safe());
   if (Utils::check_table_available(sch_tb_name_str)) return 0;
@@ -291,7 +304,7 @@ int Auto_ML::predict_row(THD *thd, Json_wrapper &input, String *model_handler_na
   ut_a(model_handler_name);
   std::string model_handler_name_str(model_handler_name->c_ptr_safe());
   std::string model_content_str;
-  if (precheck_and_process_meta_info(model_handler_name_str, model_content_str, true)) return 0;
+  if (precheck_and_process_meta_info(model_handler_name_str, model_content_str, true)) return HA_ERR_GENERIC;
 
   if (!options.empty()) {
     OPTION_VALUE_T opt_values;
@@ -336,7 +349,7 @@ int Auto_ML::predict_table(THD *thd, String *in_sch_tb_name, String *model_handl
   std::string model_handler_name_str(model_handler_name->c_ptr_safe());
   std::string out_sch_tb_name_str(out_sch_tb_name->c_ptr_safe());
   std::string model_content_str;
-  if (precheck_and_process_meta_info(model_handler_name_str, model_content_str, true)) return 0;
+  if (precheck_and_process_meta_info(model_handler_name_str, model_content_str, true)) return HA_ERR_GENERIC;
 
   auto ret = m_ml_task
                  ? m_ml_task->predict_table(thd, sch_tb_name_str, model_handler_name_str, out_sch_tb_name_str, options)
@@ -389,7 +402,9 @@ int Auto_ML::model_active(THD *thd, String *in_user_name, Json_wrapper &out_mode
   ut_a(thd);
   {
     std::lock_guard<std::mutex> lock(models_mutex);
-    if (Loaded_models.empty()) {
+    const auto owner = current_model_owner();
+    const auto it = Loaded_models.lower_bound({owner, ""});
+    if (it == Loaded_models.end() || it->first.first != owner) {
       auto empty_array = new (std::nothrow) Json_array();
       if (!empty_array) return HA_ERR_GENERIC;
       out_model_info = Json_wrapper(empty_array);
@@ -414,7 +429,6 @@ int Auto_ML::model_active(THD *thd, String *in_user_name, Json_wrapper &out_mode
   Security_context *sctx = thd->security_context();
   const std::string cur_user(sctx->priv_user().str, sctx->priv_user().length);
   // Convention: every user's models live under ML_SCHEMA_{username}
-  const std::string cur_ml_schema = "ML_SCHEMA_" + cur_user;
 
   // Snapshot the loaded models, then read their metadata with the mutex
   // released: read_model_content() opens tables and takes storage-engine
@@ -423,8 +437,8 @@ int Auto_ML::model_active(THD *thd, String *in_user_name, Json_wrapper &out_mode
   {
     std::lock_guard<std::mutex> lock(models_mutex);
     loaded_snapshot.reserve(Loaded_models.size());
-    for (const auto &[handle, model] : Loaded_models)
-      loaded_snapshot.emplace_back(handle, model ? model->content_size : 0);
+    for (const auto &[key, model] : Loaded_models)
+      if (key.first == cur_user) loaded_snapshot.emplace_back(key.second, model ? model->content_size : 0);
   }  // models_mutex released
 
   // add_alias()/append_alias() hand ownership to the parent DOM, so everything

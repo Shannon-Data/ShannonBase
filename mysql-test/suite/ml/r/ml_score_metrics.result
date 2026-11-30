@@ -59,6 +59,25 @@ CALL sys.ML_SCORE('shannon_ml_metrics.m_test', 'label', @multi_model, 'roc_auc',
 ERROR HY000: ML operation failed. roc_auc is only supported for binary classification.
 CALL sys.ML_SCORE('shannon_ml_metrics.m_test', 'label', @multi_model, 'neg_log_loss', @m_logloss, null);
 ERROR HY000: ML operation failed. neg_log_loss is only supported for binary classification.
+CREATE TABLE m_subset AS SELECT * FROM m_test WHERE label = 2;
+ALTER TABLE m_subset MODIFY id INT NOT SECONDARY PRIMARY KEY;
+ALTER TABLE m_subset SECONDARY_ENGINE = RAPID;
+ALTER TABLE m_subset SECONDARY_LOAD;
+CALL sys.ML_SCORE('shannon_ml_metrics.m_subset', 'label', @multi_model, 'accuracy', @subset_score, NULL);
+SELECT @subset_score >= 0.99 AS preserves_class_labels_in_subset;
+preserves_class_labels_in_subset
+1
+CALL sys.ML_SCORE('shannon_ml_metrics.m_subset', 'label', @multi_model, 'roc_auc', @subset_score, NULL);
+ERROR HY000: ML operation failed. roc_auc is only supported for binary classification.
+ALTER TABLE m_train SECONDARY_UNLOAD;
+DELETE FROM m_train WHERE label <> 2;
+ALTER TABLE m_train SECONDARY_LOAD;
+CALL sys.ML_EXPLAIN('shannon_ml_metrics.m_train', 'label', @multi_model,
+JSON_OBJECT('model_explainer','shap','prediction_explainer','shap'));
+SELECT JSON_EXTRACT(MODEL_EXPLANATION, '$.prediction_shap.sample_0.actual') = 2 AS subset_shap_completed
+FROM ML_SCHEMA_root.MODEL_CATALOG WHERE MODEL_HANDLE = @multi_model;
+subset_shap_completed
+1
 CALL sys.ML_MODEL_UNLOAD(@multi_model);
 SET @bad_model = 'metrics_bad_task';
 CALL sys.ML_TRAIN('shannon_ml_metrics.b_train', 'label', JSON_OBJECT('task', 'not_a_task'), @bad_model);

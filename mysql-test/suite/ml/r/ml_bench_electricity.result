@@ -36,7 +36,7 @@ task
 FORECASTING
 CALL sys.ML_MODEL_LOAD(@model_electricity, NULL);
 ########################################################################
-# Score the forecast on the held out horizon.
+# Score the regression fit on the held out table.
 ########################################################################
 CALL sys.ML_SCORE('heatwaveml_bench.electricity_consumption_test', 'consumption_mw',
 @model_electricity, 'neg_sym_mean_abs_percent_error', @score_electricity, NULL);
@@ -48,11 +48,10 @@ CALL sys.ML_SCORE('heatwaveml_bench.electricity_consumption_test', 'consumption_
 SELECT @rmse_electricity <= 0 AS neg_rmse_is_non_positive;
 neg_rmse_is_non_positive
 1
+# MASE requires chronological evaluation, which is not supported.
 CALL sys.ML_SCORE('heatwaveml_bench.electricity_consumption_test', 'consumption_mw',
 @model_electricity, 'neg_mean_abs_scaled_error', @mase_electricity, NULL);
-SELECT @mase_electricity IS NOT NULL AS neg_mase_not_null;
-neg_mase_not_null
-1
+ERROR HY000: ML operation failed. MASE requires chronological evaluation, which is not supported.
 # a classification metric is rejected for a forecasting model
 CALL sys.ML_SCORE('heatwaveml_bench.electricity_consumption_test', 'consumption_mw',
 @model_electricity, 'balanced_accuracy', @bad_score, NULL);

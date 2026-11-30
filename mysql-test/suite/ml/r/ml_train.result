@@ -70,7 +70,7 @@ CALL sys.ML_TRAIN('shannon_ml.census_train', '', JSON_OBJECT('task', 'log_anomal
 # Test 9: Topic Modeling
 ########################################################################
 SET @topic_model = 'census_topic_test';
-CALL sys.ML_TRAIN('shannon_ml.census_train', '', JSON_OBJECT('task', 'topic_modeling', 'document_column', 'workclass'), @topic_model);
+CALL sys.ML_TRAIN('shannon_ml.census_train', NULL, JSON_OBJECT('task', 'topic_modeling', 'document_column', 'workclass'), @topic_model);
 ########################################################################
 # Setup: time-series table for forecasting
 ########################################################################
@@ -158,7 +158,7 @@ MODEL_ID	MODEL_HANDLE	MODEL_OBJECT	MODEL_OWNER	task	feature_names
 6	census_anomaly_test	NULL	root	ANOMALY_DETECTION	["age", "workclass", "fnlwgt", "education", "education-num", "marital-status", "occupation", "relationship", "race", "sex", "capital-gain", "capital-loss", "hours-per-week", "native-country", "revenue"]
 7	census_anomaly_contamination	NULL	root	ANOMALY_DETECTION	["age", "workclass", "fnlwgt", "education", "education-num", "marital-status", "occupation", "relationship", "race", "sex", "capital-gain", "capital-loss", "hours-per-week", "native-country", "revenue"]
 8	census_logad_test	NULL	root	LOG_ANOMALY_DETECTION	["age", "workclass", "fnlwgt", "education", "education-num", "marital-status", "occupation", "relationship", "race", "sex", "capital-gain", "capital-loss", "hours-per-week", "native-country", "revenue"]
-9	census_topic_test	NULL	root	TOPIC_MODELING	["age", "workclass", "fnlwgt", "education", "education-num", "marital-status", "occupation", "relationship", "race", "sex", "capital-gain", "capital-loss", "hours-per-week", "native-country", "revenue"]
+9	census_topic_test	NULL	root	TOPIC_MODELING	["workclass"]
 10	sales_forecast_test	NULL	root	FORECASTING	["sale_date", "product_id", "price"]
 11	user_ratings_rec_test	NULL	root	RECOMMENDATION	["users", "items"]
 12	census_anomaly_exclude	NULL	root	ANOMALY_DETECTION	["age", "workclass", "fnlwgt", "education", "education-num", "marital-status", "occupation", "relationship", "race", "sex", "capital-gain", "capital-loss", "hours-per-week", "native-country", "revenue"]
