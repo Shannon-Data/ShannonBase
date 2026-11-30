@@ -28,7 +28,6 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <limits>
@@ -41,6 +40,12 @@ namespace Dpu {
 namespace {
 constexpr size_t kThreads = 256;
 constexpr size_t kMaxRows = 1U << 22;
+
+// Consume a reported runtime error on this thread before the next launch check.
+inline cudaError_t Checked(cudaError_t status) {
+  if (status != cudaSuccess) (void)cudaGetLastError();
+  return status;
+}
 
 template <class T>
 struct Partial {
@@ -68,8 +73,10 @@ __global__ void Reduce(const T *data, const uint8_t *nulls, const uint32_t *sele
     if (threadIdx.x < step) {
       auto &left = shared[threadIdx.x];
       const auto right = shared[threadIdx.x + step];
+
       if (right.count && (!left.count || (Minimum ? right.value < left.value : right.value > left.value)))
         left.value = right.value;
+
       left.count += right.count;
     }
     __syncthreads();
@@ -129,7 +136,7 @@ class CudaBackend final : public DeviceBackend {
 
   DispatchCost EstimateCost(const KernelRequest &request) const override {
     auto cost = m_cost.Estimate(request);
-    cost.device_ns *= m_slowdown.load(std::memory_order_relaxed);
+    cost.device_ns *= m_slowdown.factor(DeviceSlowdown::Clock::now());
     return cost;
   }
 
@@ -137,11 +144,7 @@ class CudaBackend final : public DeviceBackend {
     const auto base = m_cost.Estimate(request);
     if (base.device_ns <= 0 || !std::isfinite(elapsed_ns)) return;
 
-    const double ratio = elapsed_ns / base.device_ns;
-    double previous = m_slowdown.load(std::memory_order_relaxed);
-    while (!m_slowdown.compare_exchange_weak(previous, std::max({1.0, ratio, previous * 0.98}),
-                                             std::memory_order_relaxed)) {
-    }
+    m_slowdown.observe(elapsed_ns / base.device_ns, DeviceSlowdown::Clock::now());
   }
 
   // Synthetic, bounded startup calibration, only when DPU is enabled. Time the
@@ -245,17 +248,18 @@ class CudaBackend final : public DeviceBackend {
     const size_t selection_bytes = request.selection.Sparse() ? count * sizeof(uint32_t) : 0;
     const size_t selection_aligned = (selection_bytes + 7) & ~size_t(7);
     const size_t partial_offset = data_aligned + mask_aligned + selection_aligned;
-    const size_t bytes = partial_offset + blocks * sizeof(Partial<uint64_t>);
+    const size_t bytes = partial_offset + blocks * (counting ? sizeof(uint64_t) : sizeof(Partial<uint64_t>));
 
-    if (!request.memory.acquire(request.memory.context, bytes)) return Status::ERROR;
+    if (!request.memory.acquire(request.memory.context, bytes)) return Status::DECLINED_BUDGET;
 
     struct Charge {
       MemoryCharge memory;
       ~Charge() { memory.release(memory.context); }
     } charge{request.memory};
 
-    void *allocation = Allocate(bytes);
-    if (!allocation) return Status::ERROR;
+    void *allocation = nullptr;
+    const Status allocation_status = AllocateCharged(bytes, &allocation);
+    if (allocation_status != Status::OK) return allocation_status;
 
     struct Buffer {
       CudaBackend *owner;
@@ -302,28 +306,36 @@ class CudaBackend final : public DeviceBackend {
 
   void *Allocate(size_t bytes) override {
     void *result = nullptr;
-    return cudaSetDevice(m_device) == cudaSuccess && cudaMalloc(&result, bytes) == cudaSuccess ? result : nullptr;
+    AllocateCharged(bytes, &result);
+    return result;
   }
 
   void Deallocate(void *pointer) override {
-    if (cudaSetDevice(m_device) == cudaSuccess) cudaFree(pointer);
+    if (Checked(cudaSetDevice(m_device)) == cudaSuccess) Checked(cudaFree(pointer));
   }
 
   bool CopyIn(void *device, const void *host, size_t bytes) override {
-    return cudaSetDevice(m_device) == cudaSuccess &&
-           cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    return Checked(cudaSetDevice(m_device)) == cudaSuccess &&
+           Checked(cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice)) == cudaSuccess;
   }
 
   bool CopyOut(void *host, const void *device, size_t bytes) override {
-    return cudaSetDevice(m_device) == cudaSuccess &&
-           cudaMemcpy(host, device, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    return Checked(cudaSetDevice(m_device)) == cudaSuccess &&
+           Checked(cudaMemcpy(host, device, bytes, cudaMemcpyDeviceToHost)) == cudaSuccess;
   }
 
   bool Synchronize() override {
-    return cudaSetDevice(m_device) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+    return Checked(cudaSetDevice(m_device)) == cudaSuccess && Checked(cudaDeviceSynchronize()) == cudaSuccess;
   }
 
  private:
+  Status AllocateCharged(size_t bytes, void **result) {
+    if (Checked(cudaSetDevice(m_device)) != cudaSuccess) return Status::DECLINED_DEVICE;
+    const auto status = Checked(cudaMalloc(result, bytes));
+    if (status == cudaErrorMemoryAllocation) return Status::DECLINED_MEMORY;
+    return status == cudaSuccess ? Status::OK : Status::DECLINED_DEVICE;
+  }
+
   template <class T>
   Status Run(const KernelRequest &request, const KernelResult &result, const void *data, const uint8_t *mask,
              const uint32_t *selection, size_t count, size_t blocks, void *scratch) {
@@ -348,8 +360,9 @@ class CudaBackend final : public DeviceBackend {
     if (result.is_null) *result.is_null = answer.count == 0;
     return Status::OK;
   }
+
   ReductionCostModel m_cost;
-  std::atomic<double> m_slowdown{1.0};
+  DeviceSlowdown m_slowdown;
   int m_device;
   std::string m_name;
   Capabilities m_cap;

@@ -66,6 +66,7 @@ struct DeviceDispatcher::Impl {
   std::atomic<uint64_t> refused_cost{0};
   std::atomic<uint64_t> executed{0};
   std::atomic<uint64_t> failed{0};
+  std::atomic<uint64_t> declined_budget{0}, declined_memory{0}, declined_device{0};
 };
 
 DeviceDispatcher &DeviceDispatcher::Instance() {
@@ -198,14 +199,23 @@ Status DeviceDispatcher::Execute(const KernelRequest &request, const KernelResul
   if (status == Status::OK) {
     claimant->ObserveExecution(request, elapsed_ns);
     m_impl->executed.fetch_add(1, std::memory_order_relaxed);
-  } else {
-    // UNCLAIMED after a claim and a hard failure are both errors here: the
-    // caller was told this backend would run the kernel.
-    m_impl->failed.fetch_add(1, std::memory_order_relaxed);
+    return Status::OK;
   }
-  // A claimant may already have changed the output. Never expose UNCLAIMED
-  // here: callers interpret it as permission to retry on the host.
-  return status == Status::OK ? Status::OK : Status::ERROR;
+  switch (status) {
+    case Status::DECLINED_BUDGET:
+      m_impl->declined_budget.fetch_add(1, std::memory_order_relaxed);
+      return Status::UNCLAIMED;
+    case Status::DECLINED_MEMORY:
+      m_impl->declined_memory.fetch_add(1, std::memory_order_relaxed);
+      return Status::UNCLAIMED;
+    case Status::DECLINED_DEVICE:
+      m_impl->declined_device.fetch_add(1, std::memory_order_relaxed);
+      return Status::UNCLAIMED;
+    default:
+      break;
+  }
+  m_impl->failed.fetch_add(1, std::memory_order_relaxed);
+  return Status::ERROR;
 }
 
 DispatchCounters DeviceDispatcher::Counters() const {
@@ -218,6 +228,10 @@ DispatchCounters DeviceDispatcher::Counters() const {
   counters.refused_capability = m_impl->refused_capability.load(std::memory_order_relaxed);
   counters.executed = m_impl->executed.load(std::memory_order_relaxed);
   counters.failed = m_impl->failed.load(std::memory_order_relaxed);
+  counters.declined_budget = m_impl->declined_budget.load(std::memory_order_relaxed);
+  counters.declined_memory = m_impl->declined_memory.load(std::memory_order_relaxed);
+  counters.declined_device = m_impl->declined_device.load(std::memory_order_relaxed);
+  counters.declined = counters.declined_budget + counters.declined_memory + counters.declined_device;
   return counters;
 }
 

@@ -42,12 +42,13 @@ enum class BackendKind : uint8_t { HOST = 0, CUDA, HIP, SYCL, OTHER };
  * Outcome of one dispatch.
  *
  *   UNCLAIMED  the host path must run. Nothing was written.
+ *   DECLINED_*  the backend left the result untouched and reports the reason.
  *   OK         the result is complete.
  *   ERROR      a claimed kernel failed. The statement fails; it is not retried
  *              on the host, because a partially written buffer cannot be told
  *              apart from a real answer.
  */
-enum class Status : uint8_t { UNCLAIMED = 0, OK = 1, ERROR = 2 };
+enum class Status : uint8_t { UNCLAIMED = 0, OK = 1, ERROR = 2, DECLINED_BUDGET, DECLINED_MEMORY, DECLINED_DEVICE };
 
 struct Capabilities {
   BackendKind kind{BackendKind::HOST};
@@ -87,7 +88,7 @@ class DeviceBackend {
   virtual void ObserveExecution(const KernelRequest &, double) {}
   size_t ActiveCalls() const { return m_active_calls.load(std::memory_order_relaxed); }
 
-  /** Fill `result` completely, or return UNCLAIMED and leave it untouched. */
+  /** Return a DECLINED_* reason when execution cannot start and the result is untouched. */
   virtual Status Execute(const KernelRequest &request, const KernelResult &result) = 0;
 
   /**

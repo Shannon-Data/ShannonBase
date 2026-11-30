@@ -215,8 +215,9 @@ bool IsHashGroupKeyFieldType(enum_field_types type) {
   return IsHashGroupSortKeyType(type);
 }
 
-VectorizedAggregateIterator::HashSpillFile::HashSpillFile(ResMgmt::BoundedMemoryResource::Reservation charge)
-    : storage(std::move(charge)), file(Utils::Util::create_spill_file("rpdagg")) {
+VectorizedAggregateIterator::HashSpillFile::HashSpillFile(const void *query,
+                                                          ResMgmt::BoundedMemoryResource::Reservation charge)
+    : storage(std::move(charge)), quota(query), file(Utils::Util::create_spill_file("rpdagg")) {
   if (file && setvbuf(file, buffer.data(), _IOFBF, buffer.size())) {
     Utils::Util::close_spill_file(file);
     file = nullptr;
@@ -798,12 +799,13 @@ int VectorizedAggregateIterator::HashMemoryLimitExceeded() {
 std::unique_ptr<VectorizedAggregateIterator::HashSpillFile> VectorizedAggregateIterator::CreateHashSpillFile() {
   ResMgmt::BoundedMemoryResource::Reservation charge;
   if (!charge.try_acquire(&m_aux_memory, sizeof(HashSpillFile) + sizeof(FILE) + 1024)) return nullptr;
-  auto file = std::unique_ptr<HashSpillFile>(new (std::nothrow) HashSpillFile(std::move(charge)));
+  auto file = std::unique_ptr<HashSpillFile>(new (std::nothrow) HashSpillFile(thd(), std::move(charge)));
   if (!file || !file->valid()) return nullptr;
   return file;
 }
 
 int VectorizedAggregateIterator::ReportHashSpillError(const char *reason) {
+  if (thd()->is_error()) return 1;
   const size_t used_bytes = m_hash_arena != nullptr ? m_hash_arena->memory.used_bytes() : 0;
   const size_t requested_bytes = m_hash_arena != nullptr ? m_hash_arena->memory.failed_allocation_bytes() : 0;
   char message[512];
@@ -822,6 +824,10 @@ bool VectorizedAggregateIterator::WriteHashSpillRaw(HashSpillFile *file, const v
 
   ResMgmt::SpillIoScope io(thd(), file->file);
   if (!io) return true;
+  if (!file->quota.reserve_write(length)) {
+    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash spill disk quota exhausted");
+    return true;
+  }
   if (std::fwrite(data, 1, length, file->file) != length) return true;
 
   file->bytes_written += length;
@@ -4286,12 +4292,10 @@ struct PartialGroup {
 using PartialMap = std::pmr::unordered_map<std::pmr::string, PartialGroup>;
 // Files are private to one worker until join. Serialize the digit words pointed
 // to by buf, never the pointer itself; the reader keeps its own internal buffer.
-bool TransferDecimal(FILE *file, my_decimal *value, bool write) {
+template <class Transfer>
+bool TransferDecimal(my_decimal *value, bool write, Transfer &&transfer) {
   int32_t intg = value->intg, frac = value->frac;
   uint8_t sign = value->sign();
-  const auto transfer = [&](void *p, size_t n) {
-    return (write ? std::fwrite(p, 1, n, file) : std::fread(p, 1, n, file)) != n;
-  };
   if (transfer(&intg, sizeof(intg)) || transfer(&frac, sizeof(frac)) || transfer(&sign, sizeof(sign)) ||
       transfer(value->buf, DECIMAL_BUFF_LENGTH * sizeof(decimal_digit_t)))
     return true;
@@ -4336,40 +4340,45 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
     return AllocationError("Rapid parallel pipeline allocation failed");
   };
 
-  // A planning-phase budget refusal ends this attempt and replays serially.
-  // Report it through the return value: this function no longer wraps its body
-  // in a try block, so throwing here would terminate the server.
-  DBUG_EXECUTE_IF("rapid_parallel_plan_budget", { return -1; });
   std::pmr::vector<VectorizedExpression> programs(&m_aux_memory);
   std::pmr::vector<Field *> fields(&m_aux_memory);
+  std::pmr::vector<size_t> field_widths(&m_aux_memory);
   std::pmr::vector<size_t> group_columns(&m_aux_memory);
   std::pmr::vector<std::shared_ptr<const Compress::Dictionary::OrderRanks>> ranks(&m_aux_memory);
   std::pmr::vector<size_t> count_columns(&m_aux_memory);
+  const size_t aux_limit = m_aux_memory.limit();
+  DBUG_EXECUTE_IF("rapid_parallel_plan_budget", { m_aux_memory.set_limit(m_aux_memory.used()); });
+  const bool fields_reserved = Utils::Reserve(fields, m_source_batch_columns);
+  m_aux_memory.set_limit(aux_limit);
+  if (!fields_reserved || !Utils::Reserve(field_widths, m_source_batch_columns)) return allocation_error();
+
   size_t row_bytes = 0, scratch_bytes = 512 * 1024;
   for (size_t i = 0; i < m_source_batch_columns; ++i) {
     Field *field = m_batch_col_chunks[i].source_field();
     if (!field) continue;
+    const size_t width = m_batch_col_chunks[i].width();
     fields.push_back(field);
-    row_bytes += 1 + m_batch_col_chunks[i].width();
-    scratch_bytes += 2048 * (m_batch_col_chunks[i].width() + 1);
+    field_widths.push_back(width);
+    row_bytes += 1 + width;
+    scratch_bytes += 2048 * (width + 1);
   }
-  // The source is cheap to build -- a scan just records its row ranges and the
-  // index source defers its walk -- so settle the real claim count here, before
-  // the vectorisation analysis, group-key resolution and expression compilation
-  // below. Deciding later made a small pipeline pay for all of it and then run
-  // serially anyway.
-  {
-    auto gate_source = m_batch_source->CreateParallelSource(&m_aux_memory, fields);
-    if (thd()->is_error()) return 1;
-    if (!gate_source || gate_source->tasks() < 2) return -1;
-    const size_t prospective =
-        std::min({size_t(Morsel::ParallelWorkers(thd())), ResMgmt::work_governor().parallel_limit()});
-    if (!Morsel::EnoughWorkForWorkers(prospective, static_cast<double>(gate_source->tasks()) *
-                                                       static_cast<double>(Morsel::ParallelQueue::kClaimRows)))
-      return -1;
-  }
+  // Check the source's claim count before compiling expression programs.
+  std::unique_ptr<Morsel::ParallelSource> source;
+  if (!Utils::TryAllocation([&] { source = m_batch_source->CreateParallelSource(&m_aux_memory, fields); }))
+    return allocation_error();
+  if (thd()->is_error()) return 1;
+  if (!source || source->tasks() < 2) return -1;
+  const size_t prospective =
+      std::min({size_t(Morsel::ParallelWorkers(thd())), ResMgmt::work_governor().parallel_limit()});
+  if (!Morsel::EnoughWorkForWorkers(prospective,
+                                    static_cast<double>(source->tasks()) * Morsel::ParallelQueue::kClaimRows))
+    return -1;
 
   if (!m_vectorizer.can_vectorize_curr_grp || thd()->is_error()) return thd()->is_error() ? 1 : -1;
+  if (!Utils::Reserve(group_columns, m_group_key_fields.size()) || !Utils::Reserve(ranks, m_group_key_fields.size()) ||
+      !Utils::Reserve(programs, m_vectorizer.aggregate_infos.size()) ||
+      !Utils::Reserve(count_columns, m_vectorizer.aggregate_infos.size()))
+    return allocation_error();
   for (const auto &group : m_group_key_fields) {
     auto it = std::find(fields.begin(), fields.end(), group.field);
     if (it == fields.end()) return -1;
@@ -4400,14 +4409,11 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
     count_columns.push_back(count_col);
     scratch_bytes += programs.back().row_bytes() * 1024 + 4096;
   }
-  auto source = m_batch_source->CreateParallelSource(&m_aux_memory, fields);
-  if (thd()->is_error()) return 1;
-  if (!source || source->tasks() < 2) return -1;
   // Worst-case encoded key for one row: a null flag per group column plus its
   // value. Reserved once per worker so the row loop never grows the string.
   size_t group_key_bytes = 0;
   for (size_t k = 0; k < group_columns.size(); ++k)
-    group_key_bytes += 1 + (ranks[k] ? sizeof(uint32_t) : m_batch_col_chunks[group_columns[k]].width());
+    group_key_bytes += 1 + (ranks[k] ? sizeof(uint32_t) : field_widths[group_columns[k]]);
   scratch_bytes += source->extra_scratch_bytes();
   const size_t workers =
       std::min({size_t(Morsel::ParallelWorkers(thd())), source->tasks(), ResMgmt::work_governor().parallel_limit(),
@@ -4430,14 +4436,17 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
   // Retain the empty arena on every failure/retry exit. Its descriptor is
   // charged to aux memory and its hash resource owns no worker-visible state.
   if (!m_hash_arena) m_hash_arena = CreateHashArena();
-  if (!m_hash_arena) return AllocationError("Rapid could not create the parallel merge arena");
+  if (!m_hash_arena) return allocation_error();
   assert(m_hash_arena->groups.empty() && m_hash_arena->memory.used_bytes() == 0);
   const size_t share = m_hash_memory_limit / workers;
   std::pmr::vector<std::unique_ptr<HashSpillFile>> files(&m_aux_memory);
-  files.reserve(workers);
+  if (!Utils::Reserve(files, workers)) return allocation_error();
   for (size_t w = 0; w < workers; ++w) {
     auto file = CreateHashSpillFile();
-    if (!file) return ReportHashSpillError("could not create parallel partial file");
+    if (!file) {
+      if (m_aux_memory.last_failure() == ResMgmt::AllocationFailure::kBudgetExhausted) return allocation_error();
+      return ReportHashSpillError("could not create parallel partial file");
+    }
     files.push_back(std::move(file));
   }
   std::atomic<bool> retry{false};
@@ -4473,15 +4482,20 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
         const auto flush = [&]() {
           ResMgmt::SpillIoScope io(worker, file->file);
           if (!io) return true;
-          const auto write = [&](const void *p, size_t n) { return std::fwrite(p, 1, n, file->file) != n; };
+          const auto write = [&](const void *data, size_t bytes) {
+            if (!file->quota.reserve_write(bytes)) {
+              my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash spill disk quota exhausted");
+              return true;
+            }
+            return std::fwrite(data, 1, bytes, file->file) != bytes;
+          };
           for (const auto &entry : *groups) {
             if (cancelled.load(std::memory_order_acquire)) return false;
             const auto &group = entry.second;
             if (write(&group.ordinal, sizeof(group.ordinal)) || write(group.row.data(), row_bytes)) return true;
             for (const auto &value : group.values) {
               my_decimal sum;
-              if (value.sum.Get(&sum) || write(&value.count, sizeof(value.count)) ||
-                  TransferDecimal(file->file, &sum, true))
+              if (value.sum.Get(&sum) || write(&value.count, sizeof(value.count)) || TransferDecimal(&sum, true, write))
                 return true;
             }
             ++file->records;
@@ -4655,7 +4669,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
         if (!ShannonBase::Utils::TryAllocation([&] { state.aggregates.emplace_back(&m_aux_memory); }))
           return allocation_error();
         auto &value = state.aggregates.back();
-        if (read(&value.count, sizeof(value.count)) || TransferDecimal(file->file, &value.decimal_sum, false)) return 1;
+        if (read(&value.count, sizeof(value.count)) || TransferDecimal(&value.decimal_sum, false, read)) return 1;
         value.has_value = value.count != 0;
         value.decimal_value = info.type != Item_sum::COUNT_FUNC;
       }

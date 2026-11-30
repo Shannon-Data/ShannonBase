@@ -293,10 +293,8 @@ class TransactionCoordinator {
 
   void register_imcu_modification(Transaction::ID txn_id, std::shared_ptr<ShannonBase::Imcs::Imcu> imcu);
 
-  // Register the lifetime of an InnoDB ReadView for Rapid GC. Until Rapid
-  // consumes InnoDB's native purge low-limit, any active primary ReadView
-  // conservatively blocks Rapid MVCC purge. snapshot_scn is retained only for
-  // diagnostics/future optimization; SQL visibility remains ReadView-driven.
+  // Register the SQL snapshot lifetime. COMMITTED_BINLOG retains its exact
+  // SCN, and CAPTURE uses the native InnoDB creator horizon for GC.
   void register_snapshot(Transaction *trx, uint64_t snapshot_scn);
   void unregister_snapshot(Transaction *trx);
   // Exact SCN lifetime fence for committed-binlog publication and queries.
@@ -313,7 +311,8 @@ class TransactionCoordinator {
 
   inline uint64_t get_min_active_scn() const { return Transaction::VersionManager::instance().get_min_active_scn(); }
 
-  uint64_t get_gc_safe_scn() const;
+  uint64_t get_gc_safe_scn() const { return get_min_active_scn(); }
+  uint64_t get_gc_source_trx_limit() const;
 
   inline size_t get_active_txn_count() const {
     std::shared_lock lock(m_txns_mutex);
@@ -508,7 +507,7 @@ class TransactionJournal {
   ShannonBase::OPER_TYPE get_row_state_at_scn(row_id_t row_id, uint64_t target_scn,
                                               std::bitset<SHANNON_MAX_COLUMNS> *modified_columns = nullptr) const;
 
-  size_t purge(uint64_t min_active_scn, size_t limit = SIZE_MAX);
+  size_t purge(uint64_t min_active_scn, size_t limit = SIZE_MAX, uint64_t source_trx_limit = UINT64_MAX);
 
   size_t purge_aborted();
 

@@ -38,6 +38,5 @@ const Capabilities &HostBackend::capabilities() const {
   }();
   return caps;
 }
-
 }  // namespace Dpu
 }  // namespace ShannonBase

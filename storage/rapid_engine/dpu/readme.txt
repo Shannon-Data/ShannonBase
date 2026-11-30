@@ -94,26 +94,26 @@ free of sql/field.h and can be included from a .cu or a SYCL source.
 
 3. Dispatch contract
 --------------------
-Backends are tried in registration order; the first one that Supports() wins.
-The host backend is always last and never claims.
+The dispatcher compares supported backends by their calibrated cost and
+in-flight load. The host backend never claims a request.
 
   UNCLAIMED  run the host path. Nothing was written.
   OK         the result is complete.
+  DECLINED_* the backend could not start and left the result untouched.
+             The dispatcher returns UNCLAIMED to the caller.
   ERROR      a claimed kernel failed. The statement fails; it is NOT retried on
              the host, because a partially written buffer cannot be told apart
              from a real answer.
 
-Supports() must be a pure, side-effect-free capability question, because the
-optimizer calls it at plan time. A plan that selects a device operator and is
-then refused at run time aborts the query, it does not fall back. The pattern to
-copy is CanUseHashAggregate() / VectorizableAggregateValueExpr(): the executor
-owns the gate and the planner asks.
+Supports() is a side-effect-free capability question. Execution can still
+decline when the backend cannot start within the resource budget. The CPU
+operator can retry when the backend certifies that the output was untouched.
 
 Cost-based candidate policy (dispatch.h DispatchPolicy):
 
   rapid_dpu_enabled   OFF by default. ON permits a compiled backend to be
                       discovered; it does not force device execution.
-  rapid_dpu_min_rows  4096 by default. An eligibility floor for dense AND sparse
+  rapid_dpu_min_rows  1024 by default. An eligibility floor for dense AND sparse
                       requests, not a CPU/GPU crossover prediction.
 
 A usable CUDA device is calibrated at opt-in startup with bounded synthetic
@@ -128,8 +128,8 @@ retain the fastest CPU and slowest GPU samples across NULL patterns.
 Each request compares CPU time against the cheapest supported device's cost,
 including a conservative multiplier for in-flight calls and at least 25 percent
 estimated speedup. Successful dispatch timings increase the device estimate
-when runtime contention exceeds calibration; the slowdown estimate can decay
-on subsequent successful samples. Unknown/invalid cost, a failed calibration,
+when runtime contention exceeds calibration. The slowdown penalty decays with
+elapsed time even while requests stay on the CPU. Unknown/invalid cost, a failed calibration,
 no device, or insufficient estimated benefit all leave execution on the CPU.
 No query is offloaded merely to collect a timing sample. These local reduction
 estimates do not plan a fused GPU pipeline or account for resident columns;
@@ -138,8 +138,9 @@ execution latency, not a separately measured device utilization model.
 
 Counters (DispatchCounters) separate requests, claims, refusal by disabled
 policy, row floor, unsupported capability, and cost, plus executed and failed.
-SHOW GLOBAL STATUS LIKE 'rapid_dpu_status' includes cost_rejected, so an enabled
-backend can be distinguished from one actually used. Counters are software
+SHOW GLOBAL STATUS LIKE 'rapid_dpu_status' includes the total declined and its
+breakdown: declined_budget (operator grant), declined_memory (device OOM), and
+declined_device (device selection or other allocation error). Counters are software
 metrics; hardware PMCs stay in the perf harness.
 
 The internal cost_based=false policy exists only for explicit component

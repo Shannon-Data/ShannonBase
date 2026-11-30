@@ -1,0 +1,7 @@
+SELECT @@GLOBAL.rapid_hash_spill_size_total;
+@@GLOBAL.rapid_hash_spill_size_total
+17179869184
+SET GLOBAL rapid_hash_spill_size_total = 1048576;
+ERROR HY000: Variable 'rapid_hash_spill_size_total' is a read only variable
+SET SESSION rapid_hash_spill_size_total = 1048576;
+ERROR HY000: Variable 'rapid_hash_spill_size_total' is a read only variable

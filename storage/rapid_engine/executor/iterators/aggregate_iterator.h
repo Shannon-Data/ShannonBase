@@ -40,6 +40,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "storage/rapid_engine/resource_management/io_scheduler.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 #include "sql/item_sum.h"
@@ -562,8 +563,9 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   };
 
   struct HashSpillFile {
-    explicit HashSpillFile(ResMgmt::BoundedMemoryResource::Reservation storage);
+    HashSpillFile(const void *query, ResMgmt::BoundedMemoryResource::Reservation storage);
     ResMgmt::BoundedMemoryResource::Reservation storage;
+    ResMgmt::HashSpillQuota quota;
     std::array<char, 1024> buffer{};
     ~HashSpillFile();
 

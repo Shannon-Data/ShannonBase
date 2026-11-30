@@ -27,7 +27,9 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
+#include <new>
 #include <thread>
 
 #include "include/my_dbug.h"
@@ -75,6 +77,71 @@ using Recovery::SourceValidationContext;
 using Recovery::SourceValidationMode;
 using Recovery::SourceValidationPolicy;
 using Recovery::SourceValidationResult;
+namespace {
+SourceValidationResult verify_recovered_rows(THD *thd, TABLE *source, Imcs::Table &recovered,
+                                             std::chrono::steady_clock::time_point deadline) {
+  try {
+    auto &meta = recovered.meta();
+    Rapid_load_context load_ctx{source->s->db.str, source->s->table_name.str};
+    load_ctx.m_thd = thd;
+    load_ctx.m_table = source;
+
+    Rapid_scan_context scan_ctx;
+    scan_ctx.m_thd = thd;
+    scan_ctx.m_table_name = meta.table_name;
+    scan_ctx.m_extra_info.m_trxid = 0;
+    scan_ctx.m_extra_info.m_scn = TransactionCoordinator::instance().get_current_scn();
+
+    std::vector<uint32> projection;
+    for (uint32 col = 0; col < meta.fields.size(); ++col) {
+      if (!source->field[col]->is_flag_set(NOT_SECONDARY_FLAG)) projection.push_back(col);
+    }
+    Imcs::RowBuffer primary(meta.num_columns);
+    Imcs::RowBuffer restored(meta.num_columns);
+    Utils::ColumnMapGuard read_all(source, Utils::ColumnMapGuard::TYPE::READ);
+    if (source->file->ha_rnd_init(true)) return SourceValidationResult::UNAVAILABLE;
+    auto end_scan = create_scope_guard([&] { source->file->ha_rnd_end(); });
+    const auto cancelled = [&] { return thd->killed || std::chrono::steady_clock::now() >= deadline; };
+
+    uint64_t source_rows = 0;
+    for (;;) {
+      if (cancelled()) return SourceValidationResult::UNAVAILABLE;
+      const int rc = source->file->ha_rnd_next(source->record[0]);
+      if (rc == HA_ERR_END_OF_FILE) break;
+      if (rc != 0 || thd->is_error()) return SourceValidationResult::UNAVAILABLE;
+
+      const auto rowid = recovered.locate_row(&load_ctx, source->record[0]);
+      auto imcu = recovered.locate_imcu_by_rowid(rowid);
+      if (!imcu || !imcu->read_row(&scan_ctx, rowid - imcu->get_start_row(), projection, restored))
+        return SourceValidationResult::MISMATCH;
+
+      if (primary.zero_copy_from_mysql_fields(&load_ctx, source->record[0], meta.fields, meta.col_offsets.data(),
+                                              meta.null_byte_offsets.data(), meta.null_bitmasks.data()))
+        return SourceValidationResult::UNAVAILABLE;
+
+      for (uint32 col : projection) {
+        const auto &expected = *primary.get_column(col);
+        const auto &actual = *restored.get_column(col);
+        if (expected.flags.is_null != actual.flags.is_null) return SourceValidationResult::MISMATCH;
+        if (expected.flags.is_null) continue;
+        if (expected.length != actual.length ||
+            (expected.length != 0 &&
+             (!expected.data || !actual.data || std::memcmp(expected.data, actual.data, expected.length) != 0)))
+          return SourceValidationResult::MISMATCH;
+      }
+      ++source_rows;
+    }
+    // The primary key gives an injective match for every primary row. A
+    // second count of visible Rapid rows detects rows absent from the source.
+    const auto recovered_rows = recovered.count_visible_rows(&scan_ctx);
+    if (cancelled() || thd->is_error()) return SourceValidationResult::UNAVAILABLE;
+    return recovered_rows == source_rows ? SourceValidationResult::VERIFIED : SourceValidationResult::MISMATCH;
+  } catch (const std::bad_alloc &) {
+    return SourceValidationResult::UNAVAILABLE;
+  }
+}
+}  // namespace
+
 bool RecoveryJob::execute() {
   std::shared_lock mode_lock(propagation_mode_mutex);
   if (!propagation_backend_available(configured_change_propagation_mode.load())) return false;
@@ -286,6 +353,9 @@ bool RecoveryJob::try_snapshot_recovery(THD *thd) {
     return false;
   }
 
+  // A table without a stable unique row identity takes the primary reload lane.
+  if (source->s->primary_key == MAX_KEY) return false;
+
   Rapid_load_context ctx{info.schema_name, info.table_name};
   ctx.m_thd = thd;
   ctx.m_table = source;
@@ -369,9 +439,10 @@ bool RecoveryJob::try_snapshot_recovery(THD *thd) {
       thd, patched_src, rpd_table.get(), &manifest.value,
       std::chrono::steady_clock::now() + std::chrono::milliseconds(shannon_rpd_engine_cfg.query_sync_timeout_ms)};
   auto validation_result = validation.validate(validation_context);
-  if (validation.mode == SourceValidationMode::FULL && (thd->killed || thd->is_error()))
-    validation_result = SourceValidationResult::UNAVAILABLE;
-  if (validation_result != SourceValidationResult::SKIPPED && validation_result != SourceValidationResult::VERIFIED) {
+  if (validation_result == SourceValidationResult::SKIPPED)
+    validation_result = verify_recovered_rows(thd, patched_src, *table_impl, validation_context.deadline);
+  if (thd->killed || thd->is_error()) validation_result = SourceValidationResult::UNAVAILABLE;
+  if (validation_result != SourceValidationResult::VERIFIED) {
     m_source_validation_failed = true;
     return false;
   }

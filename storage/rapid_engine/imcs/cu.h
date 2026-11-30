@@ -176,7 +176,8 @@ class CU : public MemoryObject {
   bool has_version_in_range(row_id_t start_row, size_t count) const;
 
   inline size_t get_version_count(const Rapid_context *) const { return m_version_manager->get_version_count(); }
-  size_t purge_versions(const Rapid_context *context, uint64_t min_active_scn, size_t limit = SIZE_MAX);
+  size_t purge_versions(const Rapid_context *context, uint64_t min_active_scn, size_t limit = SIZE_MAX,
+                        uint64_t source_trx_limit = UINT64_MAX);
 
   /**
    * Compress the data payload in-place.
@@ -708,7 +709,7 @@ class CU : public MemoryObject {
     bool get_value_at_scn(row_id_t local_row_id, uint64_t target_scn, uchar *buffer, size_t &len,
                           Transaction::ID reader_txn_id = Transaction::MAX_ID) const;
 
-    size_t purge(uint64_t min_active_scn, size_t limit = SIZE_MAX);
+    size_t purge(uint64_t min_active_scn, size_t limit = SIZE_MAX, uint64_t source_trx_limit = UINT64_MAX);
 
     size_t get_version_count() const {
       std::shared_lock lock(m_mutex);

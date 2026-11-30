@@ -144,6 +144,18 @@ TEST(TransactionJournalPurge, RespectsWatermark) {
   EXPECT_EQ(journal.get_entry_count(), 3u);
 }
 
+TEST(TransactionJournalPurge, CaptureKeepsCreatorsOutsideTheOldestView) {
+  TransactionJournal journal(1024);
+  commit_update(journal, 1, 100, 10);
+  commit_update(journal, 1, 101, 20);
+  commit_update(journal, 1, 102, 30);
+
+  EXPECT_EQ(journal.purge(40, SIZE_MAX, 102), 1u);
+  EXPECT_EQ(journal.get_entry_count(), 2u);
+  EXPECT_EQ(journal.purge(40, SIZE_MAX, 103), 1u);
+  EXPECT_EQ(journal.get_entry_count(), 1u);
+}
+
 // An aborted entry is visible to nobody, so it is reclaimable immediately and
 // independently of the watermark.
 TEST(TransactionJournalPurge, AbortedEntriesRemovedRegardlessOfScn) {

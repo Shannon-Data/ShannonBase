@@ -69,6 +69,8 @@ struct SHANNON_ALIGNAS RpdEngineConfig {
   // Query/operator/checkpoint work memory is automatically managed in sys_pool.
   ulonglong window_spill_size_total{16ULL * 1024 * 1024 * 1024};
   ulonglong window_spill_size_max{8ULL * 1024 * 1024 * 1024};
+  ulonglong hash_spill_size_max{8ULL * 1024 * 1024 * 1024};
+  ulonglong hash_spill_size_total{16ULL * 1024 * 1024 * 1024};
   ulonglong sort_spill_size_max{8ULL * 1024 * 1024 * 1024};
   ulonglong materialize_spill_size_max{8ULL * 1024 * 1024 * 1024};
 

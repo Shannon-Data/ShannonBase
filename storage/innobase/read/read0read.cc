@@ -570,6 +570,16 @@ ReadView *MVCC::get_oldest_view() const {
   return (view);
 }
 
+trx_id_t MVCC::oldest_visible_trx_id() const {
+  trx_sys_mutex_enter();
+  const ReadView *oldest = get_oldest_view();
+  const trx_id_t current_limit =
+      trx_sys->rw_trx_ids.empty() ? trx_sys_get_next_trx_id_or_no() : trx_sys->rw_trx_ids.front();
+  const trx_id_t bound = oldest ? std::min(oldest->m_up_limit_id, current_limit) : current_limit;
+  trx_sys_mutex_exit();
+  return bound;
+}
+
 /**
 Copy state from another view. Must call copy_complete() to finish.
 @param other            view to copy from */

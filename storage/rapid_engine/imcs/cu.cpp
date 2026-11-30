@@ -420,7 +420,7 @@ bool CU::ColumnVersionManager::get_value_at_scn(row_id_t local_row_id, uint64_t 
   return true;
 }
 
-size_t CU::ColumnVersionManager::purge(uint64_t min_active_scn, size_t limit) {
+size_t CU::ColumnVersionManager::purge(uint64_t min_active_scn, size_t limit, uint64_t source_trx_limit) {
   size_t purged = 0;
   VersionedRowsLock guard(this);
 
@@ -432,7 +432,8 @@ size_t CU::ColumnVersionManager::purge(uint64_t min_active_scn, size_t limit) {
     while (current != nullptr) {
       // ACTIVE versions must never be purged. Committed versions become
       // reclaimable only when every writer/snapshot retention fence is newer.
-      if (purged < limit && current->scn != 0 && current->scn < min_active_scn) {
+      if (purged < limit && current->scn != 0 && current->scn < min_active_scn &&
+          (current->txn_id == 0 || current->txn_id < source_trx_limit)) {
         auto obsolete = std::move(*current_owner);
         *current_owner = std::move(obsolete->prev);
         current = current_owner->get();
@@ -1119,8 +1120,9 @@ int CU::rollback_update(row_id_t local_row_id, Transaction::ID expected_txn_id, 
   return ShannonBase::SHANNON_SUCCESS;
 }
 
-size_t CU::purge_versions(const Rapid_context *context, uint64_t min_active_scn, size_t limit) {
-  return m_version_manager->purge(min_active_scn, limit);
+size_t CU::purge_versions(const Rapid_context *context, uint64_t min_active_scn, size_t limit,
+                          uint64_t source_trx_limit) {
+  return m_version_manager->purge(min_active_scn, limit, source_trx_limit);
 }
 
 Compress::CompressAlgorithm *CU::select_compressor(CU_CompressAlgo *algo_out) const {

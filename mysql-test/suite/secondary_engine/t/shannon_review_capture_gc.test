@@ -28,9 +28,8 @@ while ($i) {
 SET use_secondary_engine=FORCED;
 SELECT v INTO @new_value FROM review_gc;
 SET use_secondary_engine=OFF;
-# A zero safe horizon no longer schedules no-op GC tasks. The counters that used
-# to witness "nothing was purged" are debug-only now, so the protection is
-# asserted where it matters: the old ReadView below still reads its version.
+# GC can run under an old primary ReadView. Versions created after its source
+# transaction horizon must still be available to that reader.
 # Require several bounded passes after the old reader releases its view.
 # No subsequent DML advances the safe SCN.
 SET GLOBAL rapid_purge_batch_size=2;
@@ -44,9 +43,8 @@ SELECT v FROM review_gc;
 COMMIT;
 SET use_secondary_engine=OFF;
 --connection default
-# The purge runs on the background worker, and RAPID_STATS only samples at
-# statement end, so a pure wait could never observe it. Let the worker finish its
-# bounded passes instead; the data assertions below are what prove the outcome.
+# Observe the bounded background passes at the next Rapid statement reset.
+SET SESSION debug='+d,rapid_stats';
 --sleep 5
 SET use_secondary_engine=FORCED;
 --enable_query_log
@@ -55,6 +53,10 @@ SELECT v FROM review_gc;
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 --disable_query_log
 SET use_secondary_engine=OFF;
+--let $rapid_stats_field = gc_total_purged_versions
+--let $rapid_stats_action = end
+--source suite/secondary_engine/include/rapid_stats_check.inc
+--disable_query_log
 ALTER TABLE review_gc SECONDARY_UNLOAD;
 DROP TABLE review_gc;
 SET GLOBAL rapid_purge_batch_size=@saved_gc_batch;
