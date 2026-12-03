@@ -22,6 +22,7 @@
 ##############################################################################
 
 --source include/have_debug.inc
+--source include/have_debug_sync.inc
 --source include/no_ps_protocol.inc
 
 CREATE DATABASE sh_bufgen;
@@ -78,4 +79,28 @@ SELECT COUNT(*) AS n_after_reload_and_stale FROM t_bg;
 SET SESSION DEBUG = '-d,secondary_engine_rapid_barrier_stale_generation_once';
 
 SET SESSION use_secondary_engine = off;
+# Hold a reference to the old buffer across unload. The second table keeps
+# the coordinator alive and must still admit and apply new records.
+--disable_query_log
+--disable_result_log
+CREATE TABLE keep_bg(id INT PRIMARY KEY) SECONDARY_ENGINE=rapid;
+INSERT INTO keep_bg VALUES (1);
+ALTER TABLE keep_bg SECONDARY_LOAD;
+SET DEBUG_SYNC='RESET';
+SET GLOBAL debug='+d,rapid_pause_before_queue_handoff';
+INSERT INTO t_bg VALUES (8,80);
+SET DEBUG_SYNC='now WAIT_FOR rapid_queue_selected';
+ALTER TABLE t_bg SECONDARY_UNLOAD;
+SET GLOBAL debug='-d,rapid_pause_before_queue_handoff';
+SET DEBUG_SYNC='now SIGNAL rapid_queue_continue';
+INSERT INTO keep_bg VALUES (2);
+SET SESSION use_secondary_engine=FORCED;
+--let $sum = `SELECT SUM(id) FROM keep_bg`
+if ($sum != 3) {
+  --die New records did not propagate after unloading a queued buffer
+}
+SET SESSION use_secondary_engine=OFF;
+SET DEBUG_SYNC='RESET';
+--enable_result_log
+--enable_query_log
 DROP DATABASE sh_bufgen;

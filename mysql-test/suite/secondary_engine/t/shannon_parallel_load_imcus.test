@@ -1,0 +1,34 @@
+--echo # Parallel load, indexed DML and aggregate parity across IMCUs
+# Two full-size IMCUs plus a partial tail, with independent InnoDB readers.
+--disable_query_log
+--disable_result_log
+SET SESSION use_secondary_engine=OFF;
+SET @saved_threshold=@@global.rapid_parallel_load_max;
+SET GLOBAL rapid_parallel_load_max=1;
+CREATE TABLE lane_load(id INT PRIMARY KEY, v INT, KEY(v)) SECONDARY_ENGINE=rapid;
+INSERT INTO lane_load WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM seq WHERE n<409)
+ SELECT a.n*410+b.n, IF(MOD(b.n,7)=0,NULL,b.n) FROM seq a CROSS JOIN seq b;
+ANALYZE TABLE lane_load;
+SET @old_threads=@@session.innodb_parallel_read_threads;
+SET SESSION innodb_parallel_read_threads=4;
+ALTER TABLE lane_load SECONDARY_LOAD;
+INSERT INTO lane_load VALUES (200000,9);
+UPDATE lane_load SET v=888 WHERE id IN (1,81920,163840);
+DELETE FROM lane_load WHERE id=160000;
+SET SESSION use_secondary_engine=FORCED;
+--let $assert_digest = SELECT CONCAT_WS(':',COUNT(*),COUNT(v),SUM(id),SUM(v),SUM(id*v)) FROM lane_load
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+--disable_result_log
+# Duplicate secondary keys span input batches and IMCUs.
+SET SESSION use_secondary_engine=FORCED;
+--let $assert_digest = SELECT CONCAT_WS(':',COUNT(*),SUM(id)) FROM lane_load FORCE INDEX(v) WHERE v=9
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+--disable_result_log
+ALTER TABLE lane_load SECONDARY_UNLOAD;
+DROP TABLE lane_load;
+SET SESSION innodb_parallel_read_threads=@old_threads;
+SET GLOBAL rapid_parallel_load_max=@saved_threshold;
+--enable_result_log
+--enable_query_log

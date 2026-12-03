@@ -24,6 +24,7 @@
    Copyright (c) 2023, 2024, 2025 Shannon Data AI and/or its affiliates.
 */
 #include "storage/rapid_engine/imcs/imcu.h"
+#include "scope_guard.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 
 #include <limits.h>
@@ -57,7 +58,7 @@ namespace ShannonBase {
 namespace Imcs {
 Imcu::Imcu(RpdTable *owner, TableMetadata &table_meta, row_id_t start_row, size_t capacity,
            std::shared_ptr<Utils::MemoryPool> mem_pool)
-    : m_memory_pool(mem_pool), m_frontier(capacity), m_owner_table(owner) {
+    : m_memory_pool(mem_pool), m_owner_table(owner) {
   m_header.imcu_id = owner->meta().total_imcus.fetch_add(1);
   m_header.start_row = start_row;
   m_header.end_row = start_row + capacity;
@@ -103,6 +104,12 @@ row_id_t Imcu::insert_row(const Rapid_load_context *context, const RowBuffer &ro
   row_id_t local_row_id = allocate_row_id();
   if (local_row_id == INVALID_ROW_ID) return INVALID_ROW_ID;  // IMCU full.
 
+  // Settle the reservation even if a cell or journal allocation throws.
+  auto abandon = create_scope_guard([&] {
+    rollback_inserted_row_locked(local_row_id);
+    m_frontier.complete(local_row_id);
+  });
+
   // Widen the reserved-but-empty window so a concurrent reader can try to
   // reach the slot. At this point the row id is taken but no column data, no
   // NULL mask bit and no journal entry exist for it, which is precisely the
@@ -129,13 +136,7 @@ row_id_t Imcu::insert_row(const Rapid_load_context *context, const RowBuffer &ro
       ut_a(row_col_data->data == nullptr);
       const bool has_null_mask = col_idx < m_header.null_masks.size() && m_header.null_masks[col_idx];
       ut_a(has_null_mask);
-      if (!has_null_mask) {
-        // Unreachable under ut_a, but if it is ever compiled out the reserved slot
-        // must be completed (tombstoned), or it stalls the frontier for the rest
-        // of the IMCU.
-        rollback_inserted_row_locked(local_row_id);
-        return INVALID_ROW_ID;
-      }
+      if (!has_null_mask) return INVALID_ROW_ID;
 
       std::unique_lock lock(m_header_mutex);
       Utils::Util::bit_array_set(m_header.null_masks[col_idx].get(), local_row_id);
@@ -145,12 +146,7 @@ row_id_t Imcu::insert_row(const Rapid_load_context *context, const RowBuffer &ro
 
     // write data（dont create version due to its insertion）
     const int write_ret = cu->write(context, local_row_id, row_col_data->data, row_col_data->length);
-    if (write_ret != ShannonBase::SHANNON_SUCCESS) {
-      // CU write failed (out-of-range / allocation failure / decompress failure): never leave a half-written row behind
-      // as a "success".
-      rollback_inserted_row_locked(local_row_id);
-      return INVALID_ROW_ID;
-    }
+    if (write_ret != ShannonBase::SHANNON_SUCCESS) return INVALID_ROW_ID;
 
     // update Storage Index
     auto src_fld = m_owner_table->meta().fields[col_idx].source_fld;
@@ -209,7 +205,8 @@ row_id_t Imcu::insert_row(const Rapid_load_context *context, const RowBuffer &ro
   // can reach this slot, otherwise a scan bounded by the frontier would read an
   // uninitialized row and, with no journal entry yet to make it hide,
   // is_fully_visible() would report it as unconditionally visible.
-  complete_row(local_row_id);
+  abandon.release();
+  m_frontier.complete(local_row_id);
 
   return local_row_id;
 }
@@ -252,11 +249,6 @@ void Imcu::rollback_inserted_row_locked(row_id_t local_row_id) {
     // the only record that the row is gone.
     set_tombstone_locked(local_row_id);
   }
-  // Complete the slot even though the insert failed. The tombstone is what hides
-  // the row; leaving the slot incomplete would stall the frontier for every row
-  // after it, so one failed insert at the frontier would make the rest of the
-  // IMCU permanently unreadable.
-  complete_row(local_row_id);
   if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
 }
 
@@ -1450,9 +1442,7 @@ bool Imcu::deserialize(std::istream &in) {
   // All validation passed — commit to live header state.
   m_header.start_row = static_cast<row_id_t>(start_row);
   m_header.end_row = static_cast<row_id_t>(end_row);
-  m_header.current_rows.store(static_cast<size_t>(current_rows), std::memory_order_release);
-  // Every row in a snapshot image is complete, so it is visible immediately.
-  m_frontier.publish_all(static_cast<size_t>(current_rows));
+  set_current_rows(static_cast<size_t>(current_rows));
   m_header.status.store(static_cast<imcu_header_t::Status>(status), std::memory_order_release);
 
   // The tombstone counter is not part of the on-disk image because it is

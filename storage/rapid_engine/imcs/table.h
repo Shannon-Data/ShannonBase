@@ -423,6 +423,15 @@ class Table : public RpdTable {
 
   virtual Result<row_id_t> insert_row(const Rapid_load_context *context, uchar *rowdata) override;
 
+  // The parallel loader reserves capacity in target before inserting a batch.
+  int insert_load_batch(const Rapid_load_context *context, uchar *rows, size_t stride, size_t count,
+                        const std::shared_ptr<Imcu> &target);
+
+  std::shared_ptr<Imcu> append_load_imcu() {
+    std::unique_lock lock(m_table_mutex);
+    return append_imcu_locked();
+  }
+
   virtual int delete_row(const Rapid_load_context *context, row_id_t global_row_id) override;
 
   virtual size_t delete_rows(const Rapid_load_context *context, const std::vector<row_id_t> &row_ids) override;
@@ -591,6 +600,10 @@ class Table : public RpdTable {
       if (cur && !cur->is_full()) return cur;
     }
 
+    return append_imcu_locked();
+  }
+
+  std::shared_ptr<Imcu> append_imcu_locked() {
     const row_id_t start_row = m_imcus.empty() ? 0 : static_cast<row_id_t>(m_imcus.size()) * m_metadata.rows_per_imcu;
     auto candidate = std::make_shared<Imcu>(this, m_metadata, start_row, m_metadata.rows_per_imcu, m_memory_pool);
     m_imcus.push_back(candidate);
@@ -642,8 +655,7 @@ class Table : public RpdTable {
     ART bytes.  Row-build, equality lookup and range endpoints therefore share
     one canonical key ABI instead of independently reproducing KEY formatting.
   */
-  int build_index(const Rapid_load_context *context, const ArtIndexDescriptor &index_desc, row_id_t rowid,
-                  uchar *rowdata, ulong *col_offsets, ulong *null_byte_offsets, ulong *null_bitmasks);
+  int build_index(const ArtIndexDescriptor &index_desc, row_id_t *rowids, uchar *rows, size_t count, size_t stride);
 
   /**
     Write one stored cell back into its Field, reversing what the load path
