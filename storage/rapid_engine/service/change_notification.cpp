@@ -23,11 +23,11 @@
 */
 #include "storage/rapid_engine/service/change_notification.h"
 #include <cstring>
-#include <optional>
 #include "sql/dd/types/foreign_key.h"
 #include "sql/field.h"
 #include "sql/log.h"
 #include "sql/partition_info.h"
+#include "sql/sp.h"
 #include "sql/sql_class.h"
 #include "sql/sql_data_change.h"
 #include "sql/sql_lex.h"
@@ -218,20 +218,12 @@ bool FieldDiffersBetweenRows(const Field *field, const uchar *old_row, const uch
   return std::memcmp(old_row + off, new_row + off, field->pack_length()) != 0;
 }
 
-/**
- * ON UPDATE CASCADE only needs to touch the child when the UPDATE actually
- * changed one of the parent's unique-key columns; without this an ordinary
- * UPDATE of an unrelated column would stale every loaded child table.
- *
- * Only unique keys are inspected. MySQL also permits a foreign key to
- * reference a non-unique index, and TABLE_SHARE_FOREIGN_KEY_PARENT_INFO
- * carries no referenced-column list, so such a target is missed here.
- */
-bool ParentUniqueKeyChanged(const TABLE *table, const uchar *old_row, const uchar *new_row) {
+// The parent share does not identify the referenced columns. Include
+// nonunique indexes: existing nonstandard foreign keys can reference them.
+bool ParentKeyChanged(const TABLE *table, const uchar *old_row, const uchar *new_row) {
   if (table->key_info == nullptr) return true;  // cannot tell: stay conservative
   for (uint k = 0; k < table->s->keys; ++k) {
     const KEY &key = table->key_info[k];
-    if ((key.flags & HA_NOSAME) == 0) continue;  // not unique: never an FK target
     for (uint part = 0; part < key.user_defined_key_parts; ++part) {
       const Field *field = key.key_part[part].field;
       if (field != nullptr && FieldDiffersBetweenRows(field, old_row, new_row)) return true;
@@ -263,6 +255,15 @@ void QuarantineCascadeChildren(const TABLE *table, bool for_delete) {
   // Single integer test on the hot path: almost no table is an FK parent.
   if (table->s->foreign_key_parents == 0 || table->s->foreign_key_parent == nullptr) return;
 
+  auto quarantine = [&](const char *db, const char *name) {
+    auto child = ShannonBase::Imcs::Imcs::instance()->get_rpd_table_by_name(db, name);
+    if (!child || child->propagation_broken()) return;
+    ShannonBase::Populate::QuarantinePropagationTable(child->meta().table_id);
+    sql_print_warning("Rapid: %s on %s.%s cascades into loaded table %s.%s; reload required",
+                      for_delete ? "DELETE" : "UPDATE", table->s->db.str, table->s->table_name.str, db, name);
+  };
+
+  bool cascades = false;
   for (uint i = 0; i < table->s->foreign_key_parents; ++i) {
     const auto &fk = table->s->foreign_key_parent[i];
     const auto rule = for_delete ? fk.delete_rule : fk.update_rule;
@@ -271,19 +272,24 @@ void QuarantineCascadeChildren(const TABLE *table, bool for_delete) {
         rule != dd::Foreign_key::RULE_SET_DEFAULT)
       continue;
 
-    auto child = ShannonBase::Imcs::Imcs::instance()->get_rpd_table_by_name(fk.referencing_table_db.str,
-                                                                            fk.referencing_table_name.str);
-    if (!child) continue;
-
-    ShannonBase::Populate::QuarantinePropagationTable(child->meta().table_id);
-    ShannonBase::RpdMirror::Registry::mark_stale(static_cast<uint>(child->meta().table_id),
-                                                 ShannonBase::stale_reason_t::RELOAD_REQUIRED);
-    sql_print_warning(
-        "Rapid: %s on %s.%s cascades into loaded table %s.%s, which change propagation cannot observe; "
-        "the table is now stale. Reload it to resume change propagation.",
-        for_delete ? "DELETE" : "UPDATE", table->s->db.str, table->s->table_name.str, fk.referencing_table_db.str,
-        fk.referencing_table_name.str);
+    cascades = true;
+    quarantine(fk.referencing_table_db.str, fk.referencing_table_name.str);
   }
+  if (!cascades) return;
+
+  // SQL prelocking recursively collects writable descendants, including
+  // those reached through an intermediate table that Rapid never loaded.
+  const auto visit = [&](const LEX *lex) {
+    if (!lex) return;
+    for (auto *entry = lex->sroutines_list.first; entry; entry = entry->next) {
+      if (entry->type() == Sroutine_hash_entry::FK_TABLE_ROLE_CHILD_DELETE ||
+          entry->type() == Sroutine_hash_entry::FK_TABLE_ROLE_CHILD_UPDATE)
+        quarantine(entry->db(), entry->name());
+    }
+  };
+  THD *thd = table->in_use;
+  visit(thd->lex);
+  if (thd->in_sub_stmt && thd->lex != thd->query_plan.get_lex()) visit(thd->query_plan.get_lex());
 }
 
 /**
@@ -295,24 +301,11 @@ void QuarantineCascadeChildren(const TABLE *table, bool for_delete) {
  */
 bool BuildRowChange(TABLE *table, ShannonBase::table_id_t table_id,
                     ShannonBase::Populate::change_record_buff_t::OperType oper, const uchar *pre, const uchar *post,
-                    const char *partition_role,
-                    std::optional<ShannonBase::Populate::change_record_buff_t> &record) noexcept {
-  DBUG_EXECUTE_IF("rapid_notification_bad_alloc", {
-    QuarantineFailedNotification(table);
-    return false;
-  });
-  try {
-    record.emplace(ShannonBase::Populate::Source::COPY_INFO, table->s->rec_buff_length);
-
+                    const char *partition_role, ShannonBase::Populate::change_record_buff_t &rec) {
 #ifndef NDEBUG
-    record->m_schema_name = table->s->db.str;
-    record->m_table_name = table->s->table_name.str;
+  rec.m_schema_name = table->s->db.str;
+  rec.m_table_name = table->s->table_name.str;
 #endif
-  } catch (...) {
-    QuarantineFailedNotification(table);
-    return false;
-  }
-  auto &rec = *record;
   rec.m_oper = oper;
   rec.m_table_id = table_id;
 
@@ -347,17 +340,20 @@ bool BuildRowChange(TABLE *table, ShannonBase::table_id_t table_id,
 
 void EnqueueRowChange(THD *thd, TABLE *table, const std::shared_ptr<ShannonBase::Imcs::RpdTable> &loaded,
                       ShannonBase::Populate::change_record_buff_t::OperType oper, const uchar *pre, const uchar *post,
-                      const char *partition_role) {
+                      const char *partition_role) try {
   if (!loaded) return;
-
-  std::optional<ShannonBase::Populate::change_record_buff_t> record;
+  DBUG_EXECUTE_IF("rapid_notification_bad_alloc", throw std::bad_alloc(););
+  ShannonBase::Populate::change_record_buff_t record(ShannonBase::Populate::Source::COPY_INFO,
+                                                     table->s->rec_buff_length);
   if (!BuildRowChange(table, loaded->meta().table_id, oper, pre, post, partition_role, record)) return;
   ShannonBase::Populate::RegisterCopyInfoParticipant(thd);
-  if (ShannonBase::Populate::EnqueueCopyInfo(thd, std::move(*record)) != ShannonBase::SHANNON_SUCCESS) {
-    ShannonBase::Populate::QuarantinePropagationTable(loaded->meta().table_id);
-    sql_print_warning("Rapid COPY_INFO could not enqueue row change for table %llu; reload required",
-                      static_cast<unsigned long long>(loaded->meta().table_id));
-  }
+  if (ShannonBase::Populate::EnqueueCopyInfo(thd, std::move(record)) == ShannonBase::SHANNON_SUCCESS) return;
+
+  ShannonBase::Populate::QuarantinePropagationTable(loaded->meta().table_id);
+  sql_print_warning("Rapid COPY_INFO could not enqueue row change for table %llu; reload required",
+                    static_cast<unsigned long long>(loaded->meta().table_id));
+} catch (const std::exception &) {
+  QuarantineFailedNotification(table);
 }
 }  // namespace
 
@@ -403,7 +399,7 @@ void notify_update(THD *thd, TABLE *table, const uchar *old_row, const uchar *ne
   // Runs whether or not this table is itself loaded: the parent may live only
   // in InnoDB while the child it cascades into is loaded in Rapid.  Only an
   // UPDATE that moves a referenced unique key can cascade.
-  if (table->s->foreign_key_parents != 0 && ParentUniqueKeyChanged(table, old_row, new_row))
+  if (table->s->foreign_key_parents != 0 && ParentKeyChanged(table, old_row, new_row))
     QuarantineCascadeChildren(table, /*for_delete=*/false);
 
   EnqueueRowChange(thd, table, loaded, RowChangeOper::UPDATE, old_row, new_row, "target partition of an UPDATE");

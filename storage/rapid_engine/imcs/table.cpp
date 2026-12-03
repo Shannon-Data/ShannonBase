@@ -840,45 +840,20 @@ int Table::build_user_defined_index_memo(const Rapid_load_context *context) {
   return ShannonBase::SHANNON_SUCCESS;
 }
 
-int Table::build_index(const Rapid_load_context *context, const ArtIndexDescriptor &index_desc, row_id_t rowid,
-                       uchar *rowdata, ulong *col_offsets, ulong *null_byte_offsets, ulong *null_bitmasks) {
-  (void)context;
-
-  // TEST-ONLY: simulate the index build failing after the row data has already
-  // been written. The caller checks this result, rolls the row back and fails
-  // the load, so the injected failure must surface as a failed load rather
-  // than as a silently missing index entry.
+int Table::build_index(const ArtIndexDescriptor &index_desc, row_id_t *rowids, uchar *rows, size_t count,
+                       size_t stride) {
   DBUG_EXECUTE_IF("secondary_engine_rapid_index_build_error", { return HA_ERR_INTERNAL_ERROR; });
-
-  Index::RapidKeyCodec::KeyBuffer key_buffer;
-  if (!Index::RapidKeyCodec::EncodeRowKey(index_desc, rowdata, col_offsets, null_byte_offsets, null_bitmasks,
-                                          &key_buffer)) {
-    return HA_ERR_INTERNAL_ERROR;
-  }
-
-  {
-    std::lock_guard<std::mutex> idx_lock(*m_index_mutexes.at(index_desc.key_name));
-    // TEST-ONLY: drop the index entry while still reporting success, i.e. an
-    // index that ends up out of sync with the rows. The real entry point for
-    // that is a rejected insert(): insert() reports it (see Index::insert()),
-    // but only this row's caller can act on it, so a hook that skips the call
-    // reproduces the state without a real failure.
-#ifndef NDEBUG
-    bool skip_index_insert = false;
-    DBUG_EXECUTE_IF("secondary_engine_rapid_index_skip_insert", { skip_index_insert = true; });
-#else
-    constexpr bool skip_index_insert = false;
-#endif
-    if (!skip_index_insert) {
-      // The row data is already written at this point, so an index entry that
-      // did not land leaves the index disagreeing with the rows it indexes:
-      // an indexed lookup silently misses the row while a full scan finds it.
-      // Report it and let the caller roll the row back.
-      if (m_indexes[index_desc.key_name].get()->insert(key_buffer.data(), key_buffer.size(), &rowid, sizeof(rowid)) !=
-          0) {
-        return HA_ERR_INTERNAL_ERROR;
-      }
-    }
+  auto &index = *m_indexes.at(index_desc.key_name);
+  std::unique_lock lock(*m_index_mutexes.at(index_desc.key_name), std::defer_lock);
+  const bool skip_insert = DBUG_EVALUATE_IF("secondary_engine_rapid_index_skip_insert", true, false);
+  Index::RapidKeyCodec::KeyBuffer key;
+  for (size_t i = 0; i < count; ++i, rows += stride) {
+    if (!Index::RapidKeyCodec::EncodeRowKey(index_desc, rows, m_metadata.col_offsets.data(),
+                                            m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data(), &key))
+      return HA_ERR_INTERNAL_ERROR;
+    if (skip_insert) continue;
+    if (!lock.owns_lock()) lock.lock();
+    if (index.insert(key.data(), key.size(), &rowids[i], sizeof(rowids[i]))) return HA_ERR_INTERNAL_ERROR;
   }
   return SHANNON_SUCCESS;
 }
@@ -926,41 +901,40 @@ int Table::rebuild_indexes(const Rapid_load_context *context, TABLE *source) {
     std::vector<uint32_t> offsets(published);
     std::iota(offsets.begin(), offsets.end(), 0u);
 
-    imcu->scan_rows_vectorized(
-        &scan_ctx, offsets, no_predicates, projection,
-        [&](row_id_t global_row_id, const std::vector<const uchar *> &row_data) {
-          if (rc != ShannonBase::SHANNON_SUCCESS) return;
+    imcu->scan_rows_vectorized(&scan_ctx, offsets, no_predicates, projection,
+                               [&](row_id_t global_row_id, const std::vector<const uchar *> &row_data) {
+                                 if (rc != ShannonBase::SHANNON_SUCCESS) return;
 
-          for (uint32 col_idx = 0; col_idx < num_cols; ++col_idx) {
-            Field *fld = source->field[col_idx];
-            if (fld == nullptr || fld->is_flag_set(NOT_SECONDARY_FLAG)) continue;
+                                 for (uint32 col_idx = 0; col_idx < num_cols; ++col_idx) {
+                                   Field *fld = source->field[col_idx];
+                                   if (fld == nullptr || fld->is_flag_set(NOT_SECONDARY_FLAG)) continue;
 
-            const size_t width = m_metadata.fields[col_idx].normalized_length;
-            const uchar *cell = row_data[col_idx];
-            auto resolve = [&]() -> std::pair<const uchar *, size_t> {
-              return resolve_varlen_cell(imcu.get(), col_idx, cell, width, blob_scratch);
-            };
-            const int store_rc = store_cell_to_field(m_metadata, fld, col_idx, cell, width, resolve);
-            if (store_rc != ShannonBase::SHANNON_SUCCESS) {
-              rc = store_rc;
-              return;
-            }
-          }
+                                   const size_t width = m_metadata.fields[col_idx].normalized_length;
+                                   const uchar *cell = row_data[col_idx];
+                                   auto resolve = [&]() -> std::pair<const uchar *, size_t> {
+                                     return resolve_varlen_cell(imcu.get(), col_idx, cell, width, blob_scratch);
+                                   };
+                                   const int store_rc =
+                                       store_cell_to_field(m_metadata, fld, col_idx, cell, width, resolve);
+                                   if (store_rc != ShannonBase::SHANNON_SUCCESS) {
+                                     rc = store_rc;
+                                     return;
+                                   }
+                                 }
 
-          for (const auto &index_desc : m_art_index_descriptors) {
-            if (m_indexes.find(index_desc.key_name) == m_indexes.end() ||
-                m_index_mutexes.find(index_desc.key_name) == m_index_mutexes.end()) {
-              rc = HA_ERR_INTERNAL_ERROR;
-              return;
-            }
-            if (build_index(context, index_desc, global_row_id, source->record[0], m_metadata.col_offsets.data(),
-                            m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data())) {
-              rc = HA_ERR_INTERNAL_ERROR;
-              return;
-            }
-          }
-          ++indexed_rows;
-        });
+                                 for (const auto &index_desc : m_art_index_descriptors) {
+                                   if (m_indexes.find(index_desc.key_name) == m_indexes.end() ||
+                                       m_index_mutexes.find(index_desc.key_name) == m_index_mutexes.end()) {
+                                     rc = HA_ERR_INTERNAL_ERROR;
+                                     return;
+                                   }
+                                   if (build_index(index_desc, &global_row_id, source->record[0], 1, 0)) {
+                                     rc = HA_ERR_INTERNAL_ERROR;
+                                     return;
+                                   }
+                                 }
+                                 ++indexed_rows;
+                               });
 
     if (rc != ShannonBase::SHANNON_SUCCESS) break;
   }
@@ -1040,6 +1014,33 @@ inline void backoff_for_imcu_pin(unsigned attempt) {
 }
 }  // namespace
 
+// Parallel load owns the source MDL. A failed callback aborts the load and
+// guard_load discards the unpublished table, including partially built indexes.
+int Table::insert_load_batch(const Rapid_load_context *context, uchar *rows, size_t stride, size_t count,
+                             const std::shared_ptr<Imcu> &target) {
+  for (unsigned attempt = 0; !target->try_acquire_reader(); ++attempt) {
+    if (context->m_thd->killed) return HA_ERR_GENERIC;
+    backoff_for_imcu_pin(attempt);
+  }
+  auto unpin = create_scope_guard([&] { target->release_reader(); });
+  RowBuffer row(m_metadata.num_columns);
+  std::vector<row_id_t> rowids(count);
+  for (size_t i = 0; i < count; ++i) {
+    if (context->m_thd->killed ||
+        row.zero_copy_from_mysql_fields(context, rows + i * stride, m_metadata.fields, m_metadata.col_offsets.data(),
+                                        m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data()))
+      return HA_ERR_GENERIC;
+    const auto local = target->insert_row(context, row);
+    if (local == INVALID_ROW_ID) return HA_ERR_GENERIC;
+    rowids[i] = target->get_start_row() + local;
+  }
+  for (const auto &index : m_art_index_descriptors) {
+    if (build_index(index, rowids.data(), rows, count, stride)) return HA_ERR_INTERNAL_ERROR;
+  }
+  m_metadata.total_rows.fetch_add(count, std::memory_order_relaxed);
+  return SHANNON_SUCCESS;
+}
+
 Result<row_id_t> Table::insert_row(const Rapid_load_context *context, uchar *rowdata) {
   SHANNON_THREAD_LOCAL RowBuffer row_data(m_metadata.num_columns);
   row_data.resize(m_metadata.num_columns);
@@ -1060,28 +1061,11 @@ Result<row_id_t> Table::insert_row(const Rapid_load_context *context, uchar *row
       continue;
     }
 
+    auto unpin = create_scope_guard([&] { current_imcu->release_reader(); });
     row_id_t local_row_id = current_imcu->insert_row(context, row_data);
     if (local_row_id == INVALID_ROW_ID) {
-      // INVALID_ROW_ID also represents column mutation failures.  Retry on a new IMCU
-      // only when the current one is actually full; otherwise a durability or
-      // allocation error must not be misreported as NO_SPACE (or duplicated by
-      // a second insert attempt).
-      const bool was_full = current_imcu->is_full();
-      current_imcu->release_reader();
-      if (!was_full) return {ErrorCode::INTERNAL, INVALID_ROW_ID};
-
-      current_imcu = get_or_create_write_imcu();
-      if (!current_imcu) return {ErrorCode::NO_SPACE, INVALID_ROW_ID};
-      if (!current_imcu->try_acquire_reader()) {
-        backoff_for_imcu_pin(attempt);
-        continue;
-      }
-      local_row_id = current_imcu->insert_row(context, row_data);
-      if (local_row_id == INVALID_ROW_ID) {
-        const bool retry_imcu_full = current_imcu->is_full();
-        current_imcu->release_reader();
-        return {retry_imcu_full ? ErrorCode::NO_SPACE : ErrorCode::INTERNAL, INVALID_ROW_ID};
-      }
+      if (!current_imcu->is_full()) return {ErrorCode::INTERNAL, INVALID_ROW_ID};
+      continue;
     }
 
     // global current rowid.
@@ -1103,8 +1087,7 @@ Result<row_id_t> Table::insert_row(const Rapid_load_context *context, uchar *row
         break;
       }
 
-      if (build_index(context, index_desc, rowid, rowdata, m_metadata.col_offsets.data(),
-                      m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data())) {
+      if (build_index(index_desc, &rowid, rowdata, 1, 0)) {
         index_failed = true;
         break;
       }
@@ -1135,12 +1118,10 @@ Result<row_id_t> Table::insert_row(const Rapid_load_context *context, uchar *row
         // The propagation caller fences the table after this failed apply.
         current_imcu->rollback_inserted_row(local_row_id);
       }
-      current_imcu->release_reader();
       return {ErrorCode::INTERNAL, INVALID_ROW_ID};
     }
 
-    // Row and indexes are now committed to this IMCU; release the pin.
-    current_imcu->release_reader();
+    unpin.reset();
     if (!record_applied_imcu(context, current_imcu)) return {ErrorCode::INTERNAL, INVALID_ROW_ID};
 
     m_metadata.total_rows.fetch_add(1);

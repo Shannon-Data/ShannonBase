@@ -111,6 +111,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -186,7 +187,8 @@ inline uint64_t next_buffer_generation() noexcept {
 }
 
 typedef struct SHANNON_ALIGNAS table_pop_buffer_t {
-  Ringbuffer<change_candidate_t> change_candiates;  // the change candidates.
+  static constexpr size_t kMaxCandidates = 1U << 18;
+  std::deque<change_candidate_t> candidates;  // Protected by enqueue_mutex.
 
   // Multiple client THDs may notify the same table concurrently. This short
   // queue-transfer lock serializes producer ring insertion/watermark publication

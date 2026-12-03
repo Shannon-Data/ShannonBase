@@ -60,114 +60,20 @@ class RpdTable;
 class Imcu;
 class ColumnStatistics;
 
-/**
-  Publication frontier for row slots.
-
-  A slot may be reserved (allocate_row_id()) before its cells are written, so
-  readers may only see a *contiguous* prefix: rows [0, published()) are complete,
-  and everything at or above the frontier is not. Advancing a plain high-water
-  mark over a reserved-but-unwritten slot would hand readers an uninitialized
-  row. Writers are currently serialized per IMCU by m_mutation_mutex, so today
-  the frontier is equivalent to a single counter; it is kept because the
-  invariant must not depend on that serialization staying in place.
-
-  complete(slot) sets the slot's ready bit and then advances the frontier over
-  the run of ready slots that starts at the frontier. The release/acquire pair on
-  the ready bits is what carries the row's data: a reader that loads published()
-  with acquire has synchronized with every set_ready() the frontier walked over,
-  directly or through the writer that advanced past it.
-*/
+/** Readers acquire the prefix completed by the single IMCU mutation lock holder. */
 class PublishFrontier {
  public:
-  static constexpr size_t kBitsPerWord = 64;
-
-  explicit PublishFrontier(size_t capacity)
-      : m_capacity(capacity),
-        m_word_count((capacity + kBitsPerWord - 1) / kBitsPerWord),
-        m_words(std::make_unique<std::atomic<uint64_t>[]>(m_word_count)) {
-    // atomic's default constructor leaves the value unspecified before C++20.
-    for (size_t i = 0; i < m_word_count; ++i) m_words[i].store(0, std::memory_order_relaxed);
-  }
-
-  /**
-    A frontier over no slots, which publishes nothing.
-
-    Needed because a default-constructed IMCU is a real shape: it is the
-    cold-start placeholder the recovery code routes records to. Such an IMCU
-    carries no CUs, so there is nothing for its frontier to publish.
-  */
-  PublishFrontier() = default;
-
-  PublishFrontier(const PublishFrontier &) = delete;
-  PublishFrontier &operator=(const PublishFrontier &) = delete;
-
-  /** Rows below this are complete and safe to read. */
   size_t published() const { return m_published.load(std::memory_order_acquire); }
 
-  /** Upper bound a frontier could ever reach. */
-  size_t capacity() const { return m_capacity; }
-
-  /**
-    Mark @a slot applied and advance the frontier over the contiguous run that
-    starts at it. Safe to call concurrently for distinct slots, and idempotent.
-
-    The caller must have finished writing the slot, including its cell data,
-    row-directory entry and journal entry, and must publish this row only once --
-    a second complete() for the same slot is harmless but means the row was
-    applied twice.
-  */
   void complete(size_t slot) {
-    if (slot >= m_capacity) return;
-    set_ready(slot);
-
-    for (;;) {
-      size_t frontier = m_published.load(std::memory_order_relaxed);
-      size_t next = frontier;
-      while (next < m_capacity && is_ready(next)) ++next;
-      if (next == frontier) return;  // the ready run did not extend the frontier
-      if (m_published.compare_exchange_weak(frontier, next, std::memory_order_release, std::memory_order_relaxed)) {
-        return;
-      }
-      // Someone advanced the frontier (or a hole was filled) meanwhile: retry
-      // from wherever it is now. Every slot is scanned at most once per pass, so
-      // the work is amortized constant per completed row.
-    }
+    // A reservation is settled (written or tombstoned) before the next writer enters.
+    ut_a(slot == m_published.load(std::memory_order_relaxed));
+    restore(slot + 1);
   }
 
-  /**
-    Make @a rows rows visible at once.
-
-    Only for a restore, where every row in the image is complete by construction
-    and there is nothing to interleave with. Not for the DML path.
-
-    Clamped to the capacity: the frontier may never point past the slots the IMCU
-    actually has, so a wrong count cannot send a scan past the row directory.
-    A placeholder frontier (capacity 0) therefore publishes nothing.
-  */
-  void publish_all(size_t rows) {
-    if (rows > m_capacity) rows = m_capacity;
-    for (size_t slot = 0; slot < rows; ++slot) set_ready(slot);
-    m_published.store(rows, std::memory_order_release);
-  }
-
-  /** Make nothing visible, for a restore that starts over. */
-  void reset() {
-    for (size_t i = 0; i < m_word_count; ++i) m_words[i].store(0, std::memory_order_relaxed);
-    m_published.store(0, std::memory_order_release);
-  }
+  void restore(size_t rows) { m_published.store(rows, std::memory_order_release); }
 
  private:
-  void set_ready(size_t slot) {
-    m_words[slot / kBitsPerWord].fetch_or(uint64_t{1} << (slot % kBitsPerWord), std::memory_order_release);
-  }
-
-  bool is_ready(size_t slot) const {
-    return (m_words[slot / kBitsPerWord].load(std::memory_order_acquire) & (uint64_t{1} << (slot % kBitsPerWord))) != 0;
-  }
-
-  size_t m_capacity{0};
-  size_t m_word_count{0};
-  std::unique_ptr<std::atomic<uint64_t>[]> m_words;
   std::atomic<size_t> m_published{0};
 };
 
@@ -313,19 +219,10 @@ class Imcu : public MemoryObject {
    * immediately visible.
    */
   inline void set_current_rows(size_t n) {
+    ut_a(n <= m_header.capacity);
     m_header.current_rows.store(n, std::memory_order_release);
-    m_frontier.publish_all(n);
+    m_frontier.restore(n);
   }
-
-  /**
-   * Make @a local_row_id visible to readers, once its cells and its journal
-   * entry are in place.
-   *
-   * Rows may now complete out of order, so this goes through the frontier: a row
-   * becomes visible only when every row below it is complete too. A writer that
-   * fills the last hole publishes the whole run in one step.
-   */
-  inline void complete_row(row_id_t local_row_id) { m_frontier.complete(static_cast<size_t>(local_row_id)); }
 
   /**
    * Tombstone one row and move delete_count/delete_ratio with it.
@@ -1137,15 +1034,7 @@ class Imcu : public MemoryObject {
 
   alignas(64) std::atomic<uint32_t> m_active_readers{0};
 
-  /**
-    Reader-visible row count: rows [0, published()) are complete, everything at
-    or above may be reserved but not applied. A plain high-water mark advanced by
-    whichever writer finishes last cannot express which slots are safe to read --
-    PublishFrontier advances it only over a contiguous run of completed rows.
-
-    Own cache line: every scan polls this while a writer bumps current_rows and
-    the per-row counters.
-  */
+  // Keep the reader-visible prefix separate from the reservation cursor.
   alignas(64) PublishFrontier m_frontier;
 
   // Back Reference. Null for a default-constructed IMCU (cold start, no table).

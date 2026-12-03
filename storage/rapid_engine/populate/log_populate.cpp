@@ -26,6 +26,7 @@
 */
 
 #include "storage/rapid_engine/populate/log_populate.h"
+#include "sql/debug_sync.h"
 #include "storage/rapid_engine/utils/background_session.h"
 
 #ifdef SHANNON_POSIX_PLATFORM
@@ -89,7 +90,7 @@ std::shared_mutex shannon_pop_table_mutex;
 std::multiset<std::string> shannon_pop_tables;
 
 // how many times applied round.
-static uint64 shannon_rpd_loop_counter{0};
+static std::atomic<uint64> shannon_rpd_loop_counter{0};
 
 // A change id is an in-process identity only. LSN remains ordering/durability
 // metadata and must not be used as a retry-map key because COPY_INFO records can
@@ -135,6 +136,7 @@ static inline void MarkPropagationBufferBroken(const std::shared_ptr<table_pop_b
 
 static inline void DetachPropagationBuffer(const std::shared_ptr<table_pop_buffer_t> &tbuf) {
   if (!tbuf) return;
+  std::lock_guard queue_guard(tbuf->enqueue_mutex);
   tbuf->detached.store(true, std::memory_order_release);
 
   const size_t queued = tbuf->data_size.exchange(0, std::memory_order_acq_rel);
@@ -224,8 +226,8 @@ void BeginCommittedTransactionPublish(const std::vector<table_id_t> &table_ids) 
     std::shared_ptr<table_pop_buffer_t> tbuf;
     {
       std::unique_lock<std::shared_mutex> lk(shard.mutex);
-      auto [it, inserted] = shard.buffers.emplace(table_id, std::shared_ptr<table_pop_buffer_t>{});
-      if (inserted || !it->second) it->second = std::make_shared<table_pop_buffer_t>();
+      auto it = shard.buffers.find(table_id);
+      if (it == shard.buffers.end()) it = shard.buffers.emplace(table_id, std::make_shared<table_pop_buffer_t>()).first;
       tbuf = it->second;
     }
     tbuf->publish_fence.fetch_add(1, std::memory_order_acq_rel);
@@ -300,7 +302,8 @@ ResourceSnapshot resource_snapshot() {
     for (const auto &[id, buffer] : shard.buffers) {
       if (!buffer || buffer->detached.load()) continue;
       ++out.buffers;
-      out.ring_storage_bytes += sizeof(buffer->change_candiates);
+      std::lock_guard queue_guard(buffer->enqueue_mutex);
+      out.ring_storage_bytes += sizeof(buffer->candidates) + buffer->candidates.size() * sizeof(change_candidate_t);
       out.queued_bytes += buffer->data_size.load();
       out.inflight_bytes += buffer->inflight_size.load();
     }
@@ -845,13 +848,14 @@ static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
       }
     }
     if (tables_to_flush.empty()) continue;
+    DBUG_SIGNAL_WAIT_FOR(coordinator_session.thd(), "rapid_pause_before_queue_handoff", "rapid_queue_selected",
+                         "rapid_queue_continue");
 
     for (auto &[table_key, tbuf] : tables_to_flush) {
       std::vector<change_candidate_t> batch_vec;
       batch_vec.reserve(BATCH_PROCESS_NUM);
 
-      change_candidate_t batch[BATCH_PROCESS_NUM];
-      size_t count = 0;
+      bool remaining = false;
       if (tbuf->broken.load(std::memory_order_acquire)) continue;
 
       size_t moved_bytes = 0;
@@ -861,19 +865,20 @@ static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
         // held only for the in-memory queue handoff; worker apply remains fully
         // asynchronous.
         std::unique_lock<std::mutex> queue_guard(tbuf->enqueue_mutex);
-        if ((count = tbuf->change_candiates.try_pop_bulk(batch, BATCH_PROCESS_NUM)) > 0) {
-          for (size_t i = 0; i < count; ++i) {
-            const size_t rec_sz = batch[i].record.payload_bytes();
-            tbuf->data_size.fetch_sub(rec_sz, std::memory_order_relaxed);
-            shannon_pop_data_sz.fetch_sub(rec_sz, std::memory_order_relaxed);
-            moved_bytes += rec_sz;
-            batch_vec.push_back(std::move(batch[i]));
-          }
+        if (tbuf->detached.load(std::memory_order_acquire)) continue;
+        auto &queue = tbuf->candidates;
+        while (!queue.empty() && batch_vec.size() < BATCH_PROCESS_NUM) {
+          moved_bytes += queue.front().record.payload_bytes();
+          batch_vec.push_back(std::move(queue.front()));
+          queue.pop_front();
         }
+        remaining = !queue.empty();
+        tbuf->data_size.fetch_sub(moved_bytes, std::memory_order_relaxed);
+        shannon_pop_data_sz.fetch_sub(moved_bytes, std::memory_order_relaxed);
         tbuf->inflight_size.fetch_add(moved_bytes, std::memory_order_acq_rel);
       }
 
-      if (!tbuf->change_candiates.empty()) {
+      if (remaining) {
         tbuf->pending_flush.store(true, std::memory_order_release);
         NotifyCoordinator();
       }
@@ -1152,8 +1157,8 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
 
   if (!tbuf) {
     std::unique_lock<std::shared_mutex> ulk(shard.mutex);
-    auto [it, inserted] = shard.buffers.emplace(table_key, std::shared_ptr<table_pop_buffer_t>{});
-    if (inserted || !it->second) it->second = std::make_shared<table_pop_buffer_t>();
+    auto it = shard.buffers.find(table_key);
+    if (it == shard.buffers.end()) it = shard.buffers.emplace(table_key, std::make_shared<table_pop_buffer_t>()).first;
     tbuf = it->second;
   }
 
@@ -1236,19 +1241,30 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
     DBUG_EXECUTE_IF("rapid_propagation_buffer_full", { force_full = true; });
     const auto cap = shannon_rpd_engine_cfg.pop_buff_sz_max;
     const auto outstanding = tbuf->data_size.load() + tbuf->inflight_size.load();
-    const bool byte_full = rec_sz > cap || outstanding > cap - rec_sz || shannon_pop_data_sz.load() > cap - rec_sz;
-    if (!force_full && !byte_full && tbuf->change_candiates.try_put(std::move(item))) {
+    uint64 old_global = shannon_pop_data_sz.load(std::memory_order_relaxed);
+    if (!force_full && rec_sz <= cap && outstanding <= cap - rec_sz &&
+        tbuf->candidates.size() < table_pop_buffer_t::kMaxCandidates) {
+      while (old_global <= cap - rec_sz) {
+        if (shannon_pop_data_sz.compare_exchange_weak(old_global, old_global + rec_sz, std::memory_order_relaxed)) {
+          try {
+            tbuf->candidates.push_back(std::move(item));
+            enqueued = true;
+          } catch (const std::bad_alloc &) {
+            shannon_pop_data_sz.fetch_sub(rec_sz, std::memory_order_relaxed);
+          }
+          break;
+        }
+      }
+    }
+    if (enqueued) {
       tbuf->data_size.fetch_add(rec_sz, std::memory_order_relaxed);
-      const uint64_t old_global = shannon_pop_data_sz.fetch_add(rec_sz, std::memory_order_acq_rel);
-
       // Publish the query-visible watermark only after the record is physically owned by the ring. release/acquire
       // pairs this with query capture.
       tbuf->enqueued_change_id.store(assigned_change_id, std::memory_order_release);
 
       crossed_global_buffer = old_global < CHANGE_PROPAGATION_BUFFER_TRIGGER_BYTES &&
                               old_global + rec_sz >= CHANGE_PROPAGATION_BUFFER_TRIGGER_BYTES;
-      ring_high_water = tbuf->change_candiates.size() >= tbuf->change_candiates.capacity * 3 / 4;
-      enqueued = true;
+      ring_high_water = tbuf->candidates.size() >= table_pop_buffer_t::kMaxCandidates * 3 / 4;
     }
   }
 

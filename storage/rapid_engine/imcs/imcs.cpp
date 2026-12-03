@@ -49,8 +49,10 @@
 #include "include/my_dbug.h"            //DBUG_EXECUTE_IF
 #include "include/row0pread-adapter.h"  //Parallel Reader
 #include "sql/dd_table_share.h"
-#include "sql/histograms/table_histograms.h"     // decrement_reference_counter
-#include "sql/log.h"                             // sql_print_error
+#include "sql/histograms/table_histograms.h"  // decrement_reference_counter
+#include "sql/log.h"                          // sql_print_error
+#include "sql/mysqld.h"
+#include "sql/mysqld_cs.h"
 #include "sql/partitioning/partition_handler.h"  //partition handler
 #include "sql/sql_base.h"
 #include "sql/transaction.h"  // trans_rollback_stmt, trans_commit_stmt
@@ -319,6 +321,26 @@ static uint64 estimate_table_pool_size(const TABLE *source, size_t rows_per_imcu
   // it is what makes the reservation satisfiable at all.
   const uint64 ceiling = std::max<uint64>(SHANNON_MIN_TABLE_MEMORY_SIZE, pool_size - pool_size / 4);
   return std::clamp<uint64>(needed, SHANNON_MIN_TABLE_MEMORY_SIZE, ceiling);
+}
+
+std::shared_ptr<RpdTable> Imcs::get_rpd_table_by_name(const char *db, const char *tbl) {
+  // FK prelocking normalizes names when lower_case_table_names=2.
+  const auto matches = [&](const auto &table) {
+    if (!table) return false;
+    const auto &meta = table->meta();
+    if (lower_case_table_names == 2)
+      return !my_strcasecmp(table_alias_charset, meta.db_name.c_str(), db) &&
+             !my_strcasecmp(table_alias_charset, meta.table_name.c_str(), tbl);
+    return meta.db_name == db && meta.table_name == tbl;
+  };
+  std::shared_lock lock(m_table_mutex);
+  for (const auto &[id, table] : m_rpd_tables) {
+    if (matches(table)) return table;
+  }
+  for (const auto &[id, table] : m_rpd_parttables) {
+    if (matches(table)) return table;
+  }
+  return nullptr;
 }
 
 int Imcs::create_table_memo(const Rapid_load_context *context, const TABLE *source) {
@@ -635,12 +657,12 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
   TrxIsolationGuard iso_guard(thd_to_trx(m_thd), trx_t::READ_COMMITTED);
 
   // should be RC isolation level. set_tx_isolation(m_thd, ISO_READ_COMMITTED, true);
-  size_t num_threads;
+  size_t num_threads = 0;
   auto max_threads = thd_parallel_read_threads(m_thd);
   int tmp{HA_ERR_GENERIC};
 
   m_thd->set_sent_row_count(0);
-  RpdTable *rpd_table{nullptr};
+  Table *rpd_table{nullptr};
   {
     std::shared_lock lk(this->m_table_mutex);
     auto table_id = context->m_table_id;
@@ -648,7 +670,7 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
       my_error(ER_NO_SUCH_TABLE, MYF(0), context->m_schema_name.c_str(), context->m_table_name.c_str());
       return HA_ERR_GENERIC;
     }
-    rpd_table = m_rpd_tables[table_id].get();
+    rpd_table = static_cast<Table *>(m_rpd_tables[table_id].get());
     // Raw pointer lifetime guarded by MDL — see load_innodb() for details.
   }
 
@@ -670,6 +692,7 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
       for (auto i = 0u; i < num_threads; ++i) {
         cookie_storage[i] = std::make_unique<parall_scan_cookie_t>();
         thread_ctxs[i] = cookie_storage[i].get();
+        thread_ctxs[i]->worker_index = i;
       }
     }
   } scan_ctx_guard(shannon_file);
@@ -677,10 +700,14 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
   std::atomic<bool> error_flag{false};
   std::atomic<size_t> total_rows{0};
 
-  if (shannon_file->inited == handler::NONE &&
-      shannon_file->parallel_scan_init(scan_ctx_guard.ctx, &num_threads, true, max_threads)) {
-    my_error(ER_NO_SUCH_TABLE, MYF(0), context->m_schema_name.c_str(), context->m_table_name.c_str());
+  if (shannon_file->inited != handler::NONE) {
+    my_error(ER_SECONDARY_ENGINE, MYF(0), "Cannot start a Rapid parallel load with an active source scan");
     return HA_ERR_GENERIC;
+  }
+  const int init_error = shannon_file->parallel_scan_init(scan_ctx_guard.ctx, &num_threads, true, max_threads);
+  if (init_error) {
+    shannon_file->print_error(init_error, MYF(0));
+    return init_error;
   }
 
   ASSERT_LOAD_HOLDS_MDL(context);
@@ -713,9 +740,41 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
     return false;
   };
 
-  Parallel_reader_adapter::Load_fn load_fn = [&context, &shannon_file, &rpd_table, &error_flag, &total_rows, table_info,
-                                              total_to_load](void *cookie, uint nrows, void *rowdata,
-                                                             uint64_t partition_id) -> bool {
+  // Grant slots once per input batch. Only the loader writes this table
+  // under source MDL. Cap the number of open IMCUs by the source estimate
+  // so a small table does not allocate one full set of CUs per worker.
+  struct LoadLane {
+    std::shared_ptr<Imcu> imcu;
+    size_t available{0};
+  };
+  const size_t capacity = rpd_table->meta().rows_per_imcu;
+  const size_t estimated_imcus = std::max<size_t>(1, file->stats.records / capacity);
+  std::vector<LoadLane> lanes(std::min(num_threads, estimated_imcus));
+  size_t allocated = 0;
+  std::mutex lane_mutex;
+  auto claim = [&](size_t worker, size_t requested) {
+    std::lock_guard lock(lane_mutex);
+    LoadLane *lane = &lanes[worker % lanes.size()];
+    if (!lane->available && allocated >= estimated_imcus) {
+      // Use outstanding capacity before extending past the estimate.
+      for (auto &other : lanes) {
+        if (other.available) {
+          lane = &other;
+          break;
+        }
+      }
+    }
+    if (!lane->available) {
+      lane->imcu = allocated ? rpd_table->append_load_imcu() : rpd_table->locate_imcu(0);
+      ++allocated;
+      lane->available = capacity;
+    }
+    const size_t count = std::min(requested, lane->available);
+    lane->available -= count;
+    return std::pair{lane->imcu, count};
+  };
+
+  Parallel_reader_adapter::Load_fn load_fn = [&](void *cookie, uint nrows, void *rowdata, uint64_t) -> bool {
     if (context->m_thd->killed) error_flag.store(true, std::memory_order_release);
     if (error_flag.load(std::memory_order_acquire)) return true;
     // ref to `row_sel_store_row_id_to_prebuilt` in row0sel.cc
@@ -723,30 +782,24 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
     ut_a(scan_cookie);
 
     auto data_ptr = static_cast<uchar *>(rowdata);
-    auto end_data_ptr = static_cast<uchar *>(rowdata) + ptrdiff_t(nrows * scan_cookie->row_len);
-    for (auto index = 0u; index < nrows; data_ptr += ptrdiff_t(scan_cookie->row_len), index++) {
-      if (context->m_thd->killed) {
-        error_flag.store(true, std::memory_order_release);
-        return true;
+    try {
+      for (size_t remaining = nrows; remaining;) {
+        auto [target, count] = claim(scan_cookie->worker_index, remaining);
+        if (error_flag.load(std::memory_order_relaxed) ||
+            rpd_table->insert_load_batch(context, data_ptr, scan_cookie->row_len, count, target)) {
+          error_flag.store(true, std::memory_order_release);
+          return true;
+        }
+        data_ptr += count * scan_cookie->row_len;
+        remaining -= count;
       }
-      bool inserted{false};
-      try {
-        inserted = rpd_table->insert_row(context, (uchar *)data_ptr).ok();
-      } catch (const std::exception &e) {
-        error_flag.store(true, std::memory_order_release);
-        sql_print_error("Rapid parallel load of %s.%s failed: %s", context->m_schema_name.c_str(),
-                        context->m_table_name.c_str(), e.what());
-        return true;
-      }
-      if (!inserted) {
-        error_flag.store(true, std::memory_order_release);
-        DBUG_PRINT("rapid_load parallel_load_error",
-                   ("insert_row failed: %s.%s", context->m_schema_name.c_str(), context->m_table_name.c_str()));
-        return true;
-      }
+    } catch (const std::exception &e) {
+      error_flag.store(true, std::memory_order_release);
+      sql_print_error("Rapid parallel load of %s.%s failed: %s", context->m_schema_name.c_str(),
+                      context->m_table_name.c_str(), e.what());
+      return true;
     }
 
-    ut_a(data_ptr == end_data_ptr);
     scan_cookie->n_rows.store(nrows);
     total_rows.fetch_add(nrows);
 

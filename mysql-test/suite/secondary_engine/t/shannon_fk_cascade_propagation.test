@@ -153,4 +153,44 @@ SET SESSION use_secondary_engine=DEFAULT;
 ALTER TABLE child SECONDARY_UNLOAD;
 DROP TABLE child;
 DROP TABLE parent;
+# Only the grandchild is loaded into Rapid. The SQL notification names the root.
+--disable_query_log
+--disable_result_log
+SET SESSION use_secondary_engine=OFF;
+CREATE TABLE root_fk(id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE middle_fk(id INT PRIMARY KEY,
+  FOREIGN KEY(id) REFERENCES root_fk(id) ON DELETE CASCADE) ENGINE=InnoDB;
+CREATE TABLE leaf_fk(id INT PRIMARY KEY, mid INT, FOREIGN KEY(mid) REFERENCES middle_fk(id) ON DELETE CASCADE)
+  ENGINE=InnoDB SECONDARY_ENGINE=rapid;
+INSERT INTO root_fk VALUES (1),(2);
+INSERT INTO middle_fk VALUES (1),(2);
+INSERT INTO leaf_fk VALUES (10,1),(20,2);
+ALTER TABLE leaf_fk SECONDARY_LOAD;
+DELETE FROM root_fk WHERE id=1;
+SET SESSION use_secondary_engine=FORCED;
+--error ER_SECONDARY_ENGINE
+SELECT COUNT(*),SUM(id) FROM leaf_fk;
+SET SESSION use_secondary_engine=OFF;
+ALTER TABLE leaf_fk SECONDARY_UNLOAD;
+DROP TABLE leaf_fk, middle_fk, root_fk;
+
+SET @saved_fk_restriction=@@session.restrict_fk_on_non_standard_key;
+SET SESSION restrict_fk_on_non_standard_key=OFF;
+CREATE TABLE root_fk(id INT PRIMARY KEY, k INT, KEY(k)) ENGINE=InnoDB;
+CREATE TABLE leaf_fk(id INT PRIMARY KEY, k INT, FOREIGN KEY(k) REFERENCES root_fk(k) ON UPDATE CASCADE)
+  ENGINE=InnoDB SECONDARY_ENGINE=rapid;
+INSERT INTO root_fk VALUES (1,11),(2,22);
+INSERT INTO leaf_fk VALUES (10,11),(20,22);
+ALTER TABLE leaf_fk SECONDARY_LOAD;
+UPDATE root_fk SET k=12 WHERE id=1;
+SET SESSION use_secondary_engine=FORCED;
+--error ER_SECONDARY_ENGINE
+SELECT COUNT(*),SUM(k) FROM leaf_fk;
+SET SESSION use_secondary_engine=OFF;
+ALTER TABLE leaf_fk SECONDARY_UNLOAD;
+DROP TABLE leaf_fk, root_fk;
+SET SESSION restrict_fk_on_non_standard_key=@saved_fk_restriction;
+SET SESSION use_secondary_engine=DEFAULT;
+--enable_result_log
+--enable_query_log
 DROP DATABASE sh_fk;
