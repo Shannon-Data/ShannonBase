@@ -66,14 +66,6 @@ struct SHANNON_ALIGNAS RpdEngineConfig {
   // fields used to be called *_mb while holding bytes; the name was the bug,
   // not the unit, so they are simply named for what they hold.
   uint64 memory_pool_size_bytes{SHANNON_DEFAULT_MEMORY_SIZE};
-  // Query/operator/checkpoint work memory is automatically managed in sys_pool.
-  ulonglong window_spill_size_total{16ULL * 1024 * 1024 * 1024};
-  ulonglong window_spill_size_max{8ULL * 1024 * 1024 * 1024};
-  ulonglong hash_spill_size_max{8ULL * 1024 * 1024 * 1024};
-  ulonglong hash_spill_size_total{16ULL * 1024 * 1024 * 1024};
-  ulonglong sort_spill_size_max{8ULL * 1024 * 1024 * 1024};
-  ulonglong materialize_spill_size_max{8ULL * 1024 * 1024 * 1024};
-
   // Active execution limits; source commit callbacks never reserve these.
   ResMgmt::IsolationMode resource_isolation{ResMgmt::IsolationMode::OFF};
   ulong resource_ap_limit{ResMgmt::DEFAULT_AP_LIMIT};
@@ -83,11 +75,6 @@ struct SHANNON_ALIGNAS RpdEngineConfig {
   // Propagation Configuration
   // Internal CAPTURE lag threshold; not a user memory-size setting.
   ulonglong pop_buff_sz_max{ShannonBase::SHANNON_MAX_POPULATION_BUFFER_SIZE};
-
-  // Legacy sync selector: 0=DIRECT_NOTIFICATION, 1=REDO_LOG_PARSE, 2=HYBRID.
-  // REDO_LOG_PARSE/HYBRID remain reserved. The active producer is selected by
-  // rapid_change_propagation_mode: CAPTURE hooks or COMMITTED_BINLOG decoding.
-  ulong propagate_mode{0};
 
   // Parallel loading threshold Configuration
   ulonglong para_load_threshold{ShannonBase::SHANNON_PARALLEL_LOAD_THRESHOLD};

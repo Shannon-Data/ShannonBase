@@ -10,7 +10,17 @@ ALTER TABLE t SECONDARY_LOAD;
 SET use_secondary_engine=FORCED;
 SET debug='+d,rapid_sort_tiny_budget';
 SELECT id FROM t ORDER BY s;
-ERROR HY000: Rapid sort exceeded rapid_sort_spill_size_max
+ERROR HY000: Rapid statement temporary space share exhausted (rapid_temp_space_limit=1048576 bytes)
+SHOW GLOBAL STATUS LIKE 'rapid_temp_space';
+Variable_name	Value
+rapid_temp_space	current_bytes=0 peak_bytes=PEAK rejected=1 limit_bytes=1048576
+SET debug='+d,rapid_sort_spill_write_error';
+SELECT id FROM t WHERE id <= 400 ORDER BY s;
+ERROR HY000: Injected Rapid sort spill write failure
+SET debug='-d,rapid_sort_spill_write_error';
+SHOW GLOBAL STATUS LIKE 'rapid_temp_space';
+Variable_name	Value
+rapid_temp_space	current_bytes=0 peak_bytes=PEAK rejected=1 limit_bytes=1048576
 SET debug='-d,rapid_sort_tiny_budget';
 SELECT id FROM t ORDER BY s LIMIT 3;
 id

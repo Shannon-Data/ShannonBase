@@ -30,10 +30,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <utility>
-
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 class THD;
@@ -144,17 +144,38 @@ class SpillIoScope {
   IoDepthGovernor::Lease m_lease;
   bool m_allowed{true};
 };
-// Every live hash spill file retains its reservation until after close.
-class HashSpillQuota {
+// One append-only anonymous file. Reads may seek; all growth goes through
+// append(), which reserves against the instance budget before writing.
+class TempFile {
  public:
-  explicit HashSpillQuota(const void *query) : m_query(query) {}
-  bool reserve_write(size_t bytes);
+  TempFile(const char *prefix, const void *query);
+  ~TempFile() { close(); }
+  TempFile(const TempFile &) = delete;
+  TempFile &operator=(const TempFile &) = delete;
+  operator FILE *() const { return m_stream; }
+  void close();
+  struct Part {
+    const void *data;
+    size_t bytes;
+  };
+  bool append(std::initializer_list<Part> parts);
+  bool append(const void *data, size_t bytes) { return append({{data, bytes}}); }
 
  private:
-  const void *m_query;
-  MemoryBudget::Reservation m_reservation;
-  size_t m_written{0};
+  bool reserve(uint64_t bytes);
+  void release(uint64_t bytes);
+  void release_locked(uint64_t bytes);
+
+  FILE *m_stream{nullptr};
+  const void *m_query{nullptr};
+  uint64_t m_reserved{0};
 };
+
+extern unsigned long long temp_space_limit;
+struct TempSpaceUsage {
+  uint64_t current, peak, rejected;
+};
+TempSpaceUsage temp_space_usage();
 
 IoDepthGovernor::Snapshot spill_io_snapshot();
 }  // namespace ResMgmt

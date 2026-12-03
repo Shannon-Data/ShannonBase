@@ -12,11 +12,6 @@ ERROR HY000: Cannot change rapid_change_propagation_mode while tables are loaded
 SELECT @@GLOBAL.rapid_change_propagation_mode;
 @@GLOBAL.rapid_change_propagation_mode
 CAPTURE
-SET GLOBAL rapid_propagation_mode=REDO_LOG_PARSE;
-ERROR HY000: Tables have been loaded, cannot change the rapid sync mode; unload all loaded tables first
-SELECT @@GLOBAL.rapid_propagation_mode;
-@@GLOBAL.rapid_propagation_mode
-DIRECT_NOTIFICATION
 SET DEBUG_SYNC='now SIGNAL continue_load';
 ALTER TABLE t_mode_load SECONDARY_UNLOAD;
 SET DEBUG_SYNC='rapid_change_propagation_load_admitted SIGNAL part_admitted WAIT_FOR continue_part';
@@ -27,11 +22,6 @@ ERROR HY000: Cannot change rapid_change_propagation_mode while tables are loaded
 SELECT @@GLOBAL.rapid_change_propagation_mode;
 @@GLOBAL.rapid_change_propagation_mode
 CAPTURE
-SET GLOBAL rapid_propagation_mode=REDO_LOG_PARSE;
-ERROR HY000: Tables have been loaded, cannot change the rapid sync mode; unload all loaded tables first
-SELECT @@GLOBAL.rapid_propagation_mode;
-@@GLOBAL.rapid_propagation_mode
-DIRECT_NOTIFICATION
 SET DEBUG_SYNC='now SIGNAL continue_part';
 SET DEBUG_SYNC='RESET';
 ALTER TABLE t_mode_part SECONDARY_UNLOAD;
@@ -46,22 +36,6 @@ SELECT @@GLOBAL.rapid_change_propagation_mode;
 @@GLOBAL.rapid_change_propagation_mode
 CAPTURE
 ALTER TABLE t_mode_load SECONDARY_UNLOAD;
-SET DEBUG_SYNC='rapid_propagation_mode_checked SIGNAL sync_checked WAIT_FOR continue_sync_set';
-SET GLOBAL rapid_propagation_mode=REDO_LOG_PARSE;
-SET DEBUG_SYNC='now WAIT_FOR sync_checked';
-ALTER TABLE t_mode_load SECONDARY_LOAD;
-SET DEBUG_SYNC='now SIGNAL continue_sync_set';
-ERROR HY000: Tables have been loaded, cannot change the rapid sync mode; unload all loaded tables first
-SET DEBUG_SYNC='RESET';
-SELECT @@GLOBAL.rapid_propagation_mode;
-@@GLOBAL.rapid_propagation_mode
-DIRECT_NOTIFICATION
-ALTER TABLE t_mode_load SECONDARY_UNLOAD;
-SET GLOBAL rapid_propagation_mode=REDO_LOG_PARSE;
-SELECT @@GLOBAL.rapid_propagation_mode;
-@@GLOBAL.rapid_propagation_mode
-REDO_LOG_PARSE
-SET GLOBAL rapid_propagation_mode=DIRECT_NOTIFICATION;
 SET GLOBAL rapid_change_propagation_mode='COMMITTED_BINLOG';
 SELECT @@GLOBAL.rapid_change_propagation_mode;
 @@GLOBAL.rapid_change_propagation_mode

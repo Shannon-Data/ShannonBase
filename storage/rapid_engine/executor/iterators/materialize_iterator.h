@@ -29,6 +29,9 @@
 class AccessPath;
 
 namespace ShannonBase {
+namespace ResMgmt {
+class TempFile;
+}
 namespace Executor {
 // SQL still owns deduplication, invalidation and LIMIT. Drain its table while
 // Init owns the build phase, then serve only Rapid-owned columns to consumers.
@@ -66,11 +69,10 @@ class VectorizedMaterializeIterator final : public RowIterator, public BatchRead
   std::pmr::vector<ColumnChunk> m_input;
   std::pmr::vector<uint32_t> m_input_selection{&m_memory};
   std::pmr::vector<uchar> m_encoded;
-  std::shared_ptr<FILE> m_file;
+  std::shared_ptr<ResMgmt::TempFile> m_file;
 
   size_t m_rows{0}, m_position{0}, m_total{0}, m_emitted{0}, m_max_rows{0};
   size_t m_tail_start{0}, m_tail_count{0}, m_batch_capacity{0};
-  uint64_t m_spill_bytes{0};
   ha_rows m_limit{HA_POS_ERROR};
   query_id_t m_query_id{0};
   bool m_ready{false};

@@ -419,11 +419,12 @@ long-duration pressure, GC/checkpoint measurements or SLA qualification.
 
 ## Current operational limits
 
-`rapid_change_propagation_mode` selects the actual backend (`CAPTURE` or
-`COMMITTED_BINLOG`). `rapid_propagation_mode` remains a reserved interface for
-future REDO_LOG support, retaining DIRECT_NOTIFICATION, REDO_LOG_PARSE and HYBRID.
-REDO_LOG_PARSE and HYBRID are not implemented; setting them currently does not
-change execution. Use `rapid_change_propagation_mode` to select an active backend.
+`rapid_change_propagation_mode` is the only backend selector (`CAPTURE` or
+`COMMITTED_BINLOG`). The old `rapid_propagation_mode` interface is gone: its
+DIRECT_NOTIFICATION / REDO_LOG_PARSE / HYBRID values cannot be mapped onto the
+current backends, so no compatibility alias exists. A deployment still carrying
+it in `my.cnf` must delete that line and choose `rapid_change_propagation_mode`
+explicitly.
 
 The committed-binlog reader and recovery replay buffer at most
 `min(rapid_pop_buffer_size_max, 64 MiB)` of decoded row-image payload for one

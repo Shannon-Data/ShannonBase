@@ -1,1 +1,1 @@
---loose-rapid_sort_spill_size_max=1048576
+--rapid_temp_space_limit=1048576

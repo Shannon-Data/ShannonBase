@@ -15,9 +15,6 @@ SET DEBUG_SYNC='now WAIT_FOR load_admitted';
 --error ER_SECONDARY_ENGINE_PLUGIN
 SET GLOBAL rapid_change_propagation_mode='COMMITTED_BINLOG';
 SELECT @@GLOBAL.rapid_change_propagation_mode;
---error ER_SECONDARY_ENGINE_PLUGIN
-SET GLOBAL rapid_propagation_mode=REDO_LOG_PARSE;
-SELECT @@GLOBAL.rapid_propagation_mode;
 SET DEBUG_SYNC='now SIGNAL continue_load';
 --connection loader
 --reap
@@ -31,9 +28,6 @@ SET DEBUG_SYNC='now WAIT_FOR part_admitted';
 --error ER_SECONDARY_ENGINE_PLUGIN
 SET GLOBAL rapid_change_propagation_mode=1;
 SELECT @@GLOBAL.rapid_change_propagation_mode;
---error ER_SECONDARY_ENGINE_PLUGIN
-SET GLOBAL rapid_propagation_mode=REDO_LOG_PARSE;
-SELECT @@GLOBAL.rapid_propagation_mode;
 SET DEBUG_SYNC='now SIGNAL continue_part';
 --connection loader
 --reap
@@ -57,24 +51,6 @@ SET DEBUG_SYNC='RESET';
 --connection default
 SELECT @@GLOBAL.rapid_change_propagation_mode;
 ALTER TABLE t_mode_load SECONDARY_UNLOAD;
---connect (sync_setter,localhost,root,,test)
-SET DEBUG_SYNC='rapid_propagation_mode_checked SIGNAL sync_checked WAIT_FOR continue_sync_set';
---send SET GLOBAL rapid_propagation_mode=REDO_LOG_PARSE
---connection default
-SET DEBUG_SYNC='now WAIT_FOR sync_checked';
-ALTER TABLE t_mode_load SECONDARY_LOAD;
-SET DEBUG_SYNC='now SIGNAL continue_sync_set';
---connection sync_setter
---error ER_SECONDARY_ENGINE_PLUGIN
---reap
-SET DEBUG_SYNC='RESET';
---disconnect sync_setter
---connection default
-SELECT @@GLOBAL.rapid_propagation_mode;
-ALTER TABLE t_mode_load SECONDARY_UNLOAD;
-SET GLOBAL rapid_propagation_mode=REDO_LOG_PARSE;
-SELECT @@GLOBAL.rapid_propagation_mode;
-SET GLOBAL rapid_propagation_mode=DIRECT_NOTIFICATION;
 SET GLOBAL rapid_change_propagation_mode='COMMITTED_BINLOG';
 SELECT @@GLOBAL.rapid_change_propagation_mode;
 SET GLOBAL rapid_change_propagation_mode='CAPTURE';

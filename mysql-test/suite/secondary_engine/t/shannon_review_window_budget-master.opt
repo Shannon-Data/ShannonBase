@@ -1,3 +1,2 @@
 --loose-rapid_schema_embedding=OFF
---rapid-window-spill-size-max=1048576
---rapid-window-spill-size-total=1048576
+--rapid-temp-space-limit=1048576

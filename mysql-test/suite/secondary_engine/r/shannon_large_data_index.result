@@ -28,9 +28,6 @@ rapid_change_propagation_mode	VALUE
 rapid_dpu_enabled	VALUE
 rapid_dpu_min_rows	VALUE
 rapid_gc_interval_scn	VALUE
-rapid_hash_spill_size_max	VALUE
-rapid_hash_spill_size_total	VALUE
-rapid_materialize_spill_size_max	VALUE
 rapid_max_purger_timeout	VALUE
 rapid_memory_size_max	VALUE
 rapid_min_versions_for_purge	VALUE
@@ -57,10 +54,8 @@ rapid_self_load_base_relation_fill_percentage	VALUE
 rapid_self_load_enabled	VALUE
 rapid_self_load_interval_seconds	VALUE
 rapid_self_load_skip_quiet_check	VALUE
-rapid_sort_spill_size_max	VALUE
+rapid_temp_space_limit	VALUE
 rapid_use_dynamic_offload	VALUE
-rapid_window_spill_size_max	VALUE
-rapid_window_spill_size_total	VALUE
 alter table SUPPLIER secondary_engine RAPID;
 alter table SUPPLIER SECONDARY_LOAD;
 set use_secondary_engine=forced;

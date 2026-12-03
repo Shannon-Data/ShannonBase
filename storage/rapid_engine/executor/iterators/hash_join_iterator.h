@@ -315,7 +315,6 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // order -- which is the whole reason this path cannot use an ordinary unordered spill.
   struct SpillFile {
     SpillFile(const void *query, ResMgmt::MemoryBudget::Reservation memory);
-    ~SpillFile();
     SpillFile(const SpillFile &) = delete;
     SpillFile &operator=(const SpillFile &) = delete;
 
@@ -323,10 +322,9 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
     bool RewindForRead();
 
     ResMgmt::MemoryBudget::Reservation memory;
-    ResMgmt::HashSpillQuota quota;
     static constexpr size_t kIoBufferBytes = 4096;
     std::array<char, kIoBufferBytes> buffer;
-    std::FILE *file{nullptr};
+    ResMgmt::TempFile file;
     uint64_t records{0};
     size_t bytes_written{0};
   };

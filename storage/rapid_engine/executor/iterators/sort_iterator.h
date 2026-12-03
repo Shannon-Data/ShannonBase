@@ -51,6 +51,9 @@ class Field;
 class THD;
 
 namespace ShannonBase {
+namespace ResMgmt {
+class TempFile;
+}
 namespace Executor {
 // Only used for DISTINCT: equal keys may choose any input representative.
 // Four-bit MSD partitions need 32 size_t counters per digit, independent of
@@ -202,7 +205,7 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
   };
 
   // One sorted run on disk: records of [key][u32 payload length][payload].
-  using SpillStream = std::shared_ptr<FILE>;
+  using SpillStream = std::shared_ptr<ResMgmt::TempFile>;
   struct Run {
     explicit Run(std::pmr::memory_resource *memory = std::pmr::get_default_resource()) : key(memory), payload(memory) {}
     SpillStream file;
@@ -246,7 +249,7 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
   bool MergePass();
   SpillStream OpenSpill(const char *prefix);
   bool ReadRunBytes(Run *run, void *data, size_t length);
-  bool WriteDescriptor(FILE *manifest, const Run &run);
+  bool WriteDescriptor(ResMgmt::TempFile &manifest, const Run &run);
   bool ReadDescriptor(FILE *manifest, const SpillStream &file, Run *run);
   bool WriteRunRecord(Run *run, const uchar *key, const uchar *payload, size_t length);
   static constexpr size_t kMaxOpenRuns = 8;
@@ -284,8 +287,6 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
   // Run descriptors are streamed from disk, not retained once per input run.
   SpillStream m_spool, m_manifest;
   uint64_t m_spool_run_count{0};
-  uint64_t m_spool_bytes{0};
-  uint64_t m_live_spill_bytes{0};
   std::pmr::vector<Run> m_runs{&m_aux_memory};
   std::pmr::vector<size_t> m_merge_heap{&m_aux_memory};
   size_t m_last_run{SIZE_MAX};  // run whose record is loaded; advanced on the next Read()

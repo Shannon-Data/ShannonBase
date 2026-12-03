@@ -1,0 +1,7 @@
+SELECT @@GLOBAL.rapid_temp_space_limit;
+@@GLOBAL.rapid_temp_space_limit
+17179869184
+SET GLOBAL rapid_temp_space_limit = 1048576;
+ERROR HY000: Variable 'rapid_temp_space_limit' is a read only variable
+SET SESSION rapid_temp_space_limit = 1048576;
+ERROR HY000: Variable 'rapid_temp_space_limit' is a read only variable

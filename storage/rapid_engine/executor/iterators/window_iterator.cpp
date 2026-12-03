@@ -53,7 +53,6 @@
 namespace ShannonBase {
 namespace Executor {
 namespace {
-std::atomic<uint64_t> window_spill_reserved{0};
 void SwitchSlice(JOIN *join, int slice_num) {
   if (slice_num != -1 && !join->ref_items[slice_num].is_null()) {
     join->set_ref_item_slice(slice_num);
@@ -318,8 +317,7 @@ VectorizedWindowIterator::VectorizedWindowIterator(THD *thd, unique_ptr_destroy_
 
 VectorizedWindowIterator::~VectorizedWindowIterator() {
   PublishStats();
-  Utils::Util::close_spill_file(m_spill_file);
-  window_spill_reserved.fetch_sub(m_spill_reserved, std::memory_order_relaxed);
+  m_spill_file.reset();
 }
 
 void VectorizedWindowIterator::PublishStats() {
@@ -620,52 +618,28 @@ void VectorizedWindowIterator::ResetRecordBuffer() {
   m_spill_rows = 0;
   m_spill_read = 0;
   m_spill_reading = false;
-  Utils::Util::close_spill_file(m_spill_file);
-  m_spill_file = nullptr;
-  window_spill_reserved.fetch_sub(m_spill_reserved, std::memory_order_relaxed);
-  m_spill_reserved = 0;
+  m_spill_file.reset();
 }
 
 bool VectorizedWindowIterator::SpillRecord(const uchar *record) {
-  const auto limit = shannon_rpd_engine_cfg.window_spill_size_max;
-  if (m_record_length > limit || m_spill_rows > (limit - m_record_length) / m_record_length) {
-    my_error(ER_OUT_OF_RESOURCES, MYF(0));
-    return true;
-  }
-  const uint64_t needed = (m_spill_rows + 1) * m_record_length;
-  if (needed > m_spill_reserved) {
-    // Acquire quota in chunks; no shared atomic operation on most row writes.
-    const uint64_t chunk = 1024 * 1024;
-    const uint64_t grant =
-        std::min<uint64_t>(std::max<uint64_t>(chunk, needed - m_spill_reserved), limit - m_spill_reserved);
-    const uint64_t total = shannon_rpd_engine_cfg.window_spill_size_total;
-    uint64_t used = window_spill_reserved.load(std::memory_order_relaxed);
-    do {
-      if (grant < needed - m_spill_reserved || used > total || grant > total - used) {
-        my_error(ER_OUT_OF_RESOURCES, MYF(0));
-        return true;
-      }
-    } while (!window_spill_reserved.compare_exchange_weak(used, used + grant, std::memory_order_relaxed));
-    m_spill_reserved += grant;
-  }
   if (m_spill_file == nullptr) {
-    m_spill_file = Utils::Util::create_spill_file("rpdwin");
-    if (m_spill_file == nullptr) {
+    m_spill_file.reset(new (std::nothrow) ResMgmt::TempFile("rpdwin", thd()));
+    if (!m_spill_file || !*m_spill_file) {
       my_error(ER_OUT_OF_RESOURCES, MYF(0));
       return true;
     }
   }
   if (m_spill_reading) {
-    std::clearerr(m_spill_file);
-    if (std::fseek(m_spill_file, static_cast<long>(m_spill_rows * m_record_length), SEEK_SET) != 0) {
+    std::clearerr(*m_spill_file);
+    if (std::fseek(*m_spill_file, static_cast<long>(m_spill_rows * m_record_length), SEEK_SET) != 0) {
       my_error(ER_OUT_OF_RESOURCES, MYF(0));
       return true;
     }
     m_spill_reading = false;
   }
-  ResMgmt::SpillIoScope io(thd(), m_spill_file);
+  ResMgmt::SpillIoScope io(thd(), *m_spill_file);
   if (!io) return true;
-  if (std::fwrite(record, 1, m_record_length, m_spill_file) != m_record_length) {
+  if (!m_spill_file->append(record, m_record_length)) {
     my_error(ER_OUT_OF_RESOURCES, MYF(0));
     return true;
   }
@@ -697,16 +671,16 @@ bool VectorizedWindowIterator::LoadRecord(size_t row) {
   [[maybe_unused]] const size_t file_row = row - m_mem_rows;
   assert(file_row == m_spill_read);
   if (!m_spill_reading) {
-    std::clearerr(m_spill_file);
-    if (std::fseek(m_spill_file, 0, SEEK_SET) != 0) {
+    std::clearerr(*m_spill_file);
+    if (std::fseek(*m_spill_file, 0, SEEK_SET) != 0) {
       my_error(ER_OUT_OF_RESOURCES, MYF(0));
       return true;
     }
     m_spill_reading = true;
   }
-  ResMgmt::SpillIoScope io(thd(), m_spill_file);
+  ResMgmt::SpillIoScope io(thd(), *m_spill_file);
   if (!io) return true;
-  if (std::fread(m_out_table->record[0], 1, m_record_length, m_spill_file) != m_record_length) {
+  if (std::fread(m_out_table->record[0], 1, m_record_length, *m_spill_file) != m_record_length) {
     my_error(ER_OUT_OF_RESOURCES, MYF(0));
     return true;
   }

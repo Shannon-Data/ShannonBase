@@ -217,14 +217,11 @@ bool IsHashGroupKeyFieldType(enum_field_types type) {
 
 VectorizedAggregateIterator::HashSpillFile::HashSpillFile(const void *query,
                                                           ResMgmt::BoundedMemoryResource::Reservation charge)
-    : storage(std::move(charge)), quota(query), file(Utils::Util::create_spill_file("rpdagg")) {
+    : storage(std::move(charge)), file("rpdagg", query) {
   if (file && setvbuf(file, buffer.data(), _IOFBF, buffer.size())) {
-    Utils::Util::close_spill_file(file);
-    file = nullptr;
+    file.close();
   }
 }
-
-VectorizedAggregateIterator::HashSpillFile::~HashSpillFile() { Utils::Util::close_spill_file(file); }
 
 bool VectorizedAggregateIterator::HashSpillFile::RewindForRead() {
   if (file == nullptr) return true;
@@ -824,11 +821,7 @@ bool VectorizedAggregateIterator::WriteHashSpillRaw(HashSpillFile *file, const v
 
   ResMgmt::SpillIoScope io(thd(), file->file);
   if (!io) return true;
-  if (!file->quota.reserve_write(length)) {
-    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash spill disk quota exhausted");
-    return true;
-  }
-  if (std::fwrite(data, 1, length, file->file) != length) return true;
+  if (!file->file.append(data, length)) return true;
 
   file->bytes_written += length;
   m_stats.hash_spill_bytes_written += length;
@@ -4482,13 +4475,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
         const auto flush = [&]() {
           ResMgmt::SpillIoScope io(worker, file->file);
           if (!io) return true;
-          const auto write = [&](const void *data, size_t bytes) {
-            if (!file->quota.reserve_write(bytes)) {
-              my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash spill disk quota exhausted");
-              return true;
-            }
-            return std::fwrite(data, 1, bytes, file->file) != bytes;
-          };
+          const auto write = [&](const void *data, size_t bytes) { return !file->file.append(data, bytes); };
           for (const auto &entry : *groups) {
             if (cancelled.load(std::memory_order_acquire)) return false;
             const auto &group = entry.second;
