@@ -26,6 +26,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <barrier>
 #include <chrono>
@@ -34,7 +35,10 @@
 #include <limits>
 #include <thread>
 #include <vector>
+#include "mysqld_error.h"
+#include "scope_guard.h"
 #include "sql/iterators/timing_iterator.h"
+#include "unittest/gunit/test_utils.h"
 #include "storage/rapid_engine/utils/memory_pool.h"
 #include "storage/rapid_engine/utils/utils.h"
 
@@ -195,20 +199,46 @@ TEST_F(RapidSystemPoolTest, ColumnMoveAndGrowthReturnPooledStorage) {
   EXPECT_EQ(0u, system_pool_stats().used);
 }
 
-TEST(RapidResourcesTest, HashSpillFilesShareStatementQuotaAndReleaseOnClose) {
-  constexpr size_t gib = size_t{1024} * 1024 * 1024;
-  if (SIZE_MAX / gib < 16) GTEST_SKIP();
-  int query = 0, other_query = 0;
-  HashSpillQuota other(&other_query);
-  EXPECT_TRUE(other.reserve_write(8 * gib));
+TEST(RapidResourcesTest, TempFilesShareStatementAndInstanceBudgets) {
+  my_testing::Server_initializer server;
+  server.SetUp();
+  auto *da = server.thd()->get_stmt_da();
+  const auto old_hook = error_handler_hook.exchange(my_message_sql);
+  const auto old_limit = temp_space_limit;
+  const auto before = temp_space_usage();
+  auto restore = create_scope_guard([&] {
+    temp_space_limit = old_limit;
+    error_handler_hook = old_hook;
+  });
+  temp_space_limit = 1024;
+  int first{}, second{}, third{};
+  std::array<char, 512> data{};
   {
-    HashSpillQuota build(&query), aggregate(&query);
-    EXPECT_TRUE(build.reserve_write(5 * gib));
-    EXPECT_TRUE(aggregate.reserve_write(3 * gib));
-    EXPECT_FALSE(aggregate.reserve_write(1));
+    TempFile build("rpdhj", &first), aggregate("rpdagg", &first);
+    TempFile sort("rpdsort", &second), window("rpdwin", &third);
+    ASSERT_TRUE(build.append(data.data(), 256));
+    ASSERT_TRUE(aggregate.append(data.data(), 255));
+    EXPECT_FALSE(aggregate.append({{data.data(), 1}, {data.data(), 1}}));
+    EXPECT_EQ(255L, std::ftell(aggregate));
+    ASSERT_TRUE(da->is_error());
+    EXPECT_EQ(ER_SECONDARY_ENGINE_PLUGIN, da->mysql_errno());
+    EXPECT_STREQ("Rapid statement temporary space share exhausted (rapid_temp_space_limit=1024 bytes)",
+                 da->message_text());
+    da->reset_diagnostics_area();
+    ASSERT_TRUE(aggregate.append(data.data(), 1));
+    ASSERT_TRUE(sort.append(data.data(), data.size()));
+    EXPECT_FALSE(window.append(data.data(), 1));
+    ASSERT_TRUE(da->is_error());
+    EXPECT_EQ(ER_SECONDARY_ENGINE_PLUGIN, da->mysql_errno());
+    EXPECT_STREQ("Rapid temporary space budget exhausted (rapid_temp_space_limit=1024 bytes)", da->message_text());
+    da->reset_diagnostics_area();
+    EXPECT_EQ(1024u, temp_space_usage().current);
+    build.close();
+    EXPECT_TRUE(window.append(data.data(), 256));
+    EXPECT_TRUE(aggregate.append(data.data(), 0));
   }
-  HashSpillQuota next(&query);
-  EXPECT_TRUE(next.reserve_write(8 * gib));
+  EXPECT_EQ(before.current, temp_space_usage().current);
+  EXPECT_EQ(before.rejected + 2, temp_space_usage().rejected);
 }
 
 TEST(RapidResourcesTest, SpillDevicesHaveIndependentDepthAndMoveOnlyOwnership) {

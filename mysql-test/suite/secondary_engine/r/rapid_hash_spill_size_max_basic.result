@@ -1,7 +1,0 @@
-SELECT @@GLOBAL.rapid_hash_spill_size_max;
-@@GLOBAL.rapid_hash_spill_size_max
-8589934592
-SET GLOBAL rapid_hash_spill_size_max = 1048576;
-ERROR HY000: Variable 'rapid_hash_spill_size_max' is a read only variable
-SET SESSION rapid_hash_spill_size_max = 1048576;
-ERROR HY000: Variable 'rapid_hash_spill_size_max' is a read only variable

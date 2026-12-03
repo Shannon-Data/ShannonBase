@@ -565,9 +565,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   struct HashSpillFile {
     HashSpillFile(const void *query, ResMgmt::BoundedMemoryResource::Reservation storage);
     ResMgmt::BoundedMemoryResource::Reservation storage;
-    ResMgmt::HashSpillQuota quota;
     std::array<char, 1024> buffer{};
-    ~HashSpillFile();
 
     HashSpillFile(const HashSpillFile &) = delete;
     HashSpillFile &operator=(const HashSpillFile &) = delete;
@@ -575,7 +573,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     bool valid() const { return file != nullptr; }
     bool RewindForRead();
 
-    std::FILE *file{nullptr};
+    ResMgmt::TempFile file;
     uint64_t records{0};
     size_t bytes_written{0};
   };

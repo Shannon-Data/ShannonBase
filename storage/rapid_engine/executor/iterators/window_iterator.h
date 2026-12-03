@@ -45,6 +45,9 @@ class Temp_table_param;
 class Window;
 
 namespace ShannonBase {
+namespace ResMgmt {
+class TempFile;
+}
 namespace Executor {
 /**
  * Vectorized replacement for MySQL's BufferingWindowIterator.
@@ -304,9 +307,8 @@ class VectorizedWindowIterator final : public RowIterator {
   // emitted before the partition closes.
   size_t m_buffer_memory_limit;
   size_t m_mem_rows{0};
-  std::FILE *m_spill_file{nullptr};
+  std::unique_ptr<ResMgmt::TempFile> m_spill_file;
   size_t m_spill_rows{0};
-  uint64_t m_spill_reserved{0};
   size_t m_spill_read{0};
   bool m_spill_reading{false};
 

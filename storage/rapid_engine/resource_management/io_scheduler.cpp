@@ -22,12 +22,14 @@
    Copyright (c) 2026, Shannon Data AI and/or its affiliates.
 */
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
+#include <unordered_map>
 #include "my_sys.h"
 #include "mysqld_error.h"
 #include "sql/sql_class.h"
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
+#include "storage/rapid_engine/utils/utils.h"
 #ifdef SHANNON_LINUX_PLATFORM
 #include <sys/stat.h>
 #include <unistd.h>
@@ -36,7 +38,105 @@ namespace ShannonBase {
 namespace ResMgmt {
 namespace {
 IoDepthGovernor spill_governor;
+std::mutex temp_mutex;
+TempSpaceUsage temp_usage{};
+// Live bytes per statement, so one query cannot take the whole instance budget.
+std::unordered_map<const void *, uint64_t> query_bytes;
+
+// A statement may hold at most half of the instance budget.
+uint64_t statement_share() { return temp_space_limit / 2; }
+
+bool exceeds(uint64_t used, uint64_t limit, uint64_t bytes) { return used > limit || bytes > limit - used; }
+}  // namespace
+
+unsigned long long temp_space_limit = 16ULL << 30;
+
+TempSpaceUsage temp_space_usage() {
+  std::lock_guard lock(temp_mutex);
+  return temp_usage;
 }
+
+TempFile::TempFile(const char *prefix, const void *query)
+    : m_stream(Utils::Util::create_spill_file(prefix)), m_query(query) {}
+
+void TempFile::close() {
+  if (!m_stream) return;
+  Utils::Util::close_spill_file(std::exchange(m_stream, nullptr));
+  std::lock_guard lock(temp_mutex);
+  release_locked(m_reserved);
+}
+
+void TempFile::release_locked(uint64_t bytes) {
+  if (!bytes) return;
+  auto it = query_bytes.find(m_query);
+  assert(it != query_bytes.end() && bytes <= it->second && bytes <= m_reserved && bytes <= temp_usage.current);
+  it->second -= bytes;
+  if (!it->second) query_bytes.erase(it);
+  temp_usage.current -= bytes;
+  m_reserved -= bytes;
+}
+
+void TempFile::release(uint64_t bytes) {
+  if (!bytes) return;
+  std::lock_guard lock(temp_mutex);
+  release_locked(bytes);
+}
+
+bool TempFile::reserve(uint64_t bytes) {
+  std::unique_lock lock(temp_mutex);
+  const auto it = query_bytes.find(m_query);
+  const uint64_t used = it == query_bytes.end() ? 0 : it->second;
+  const bool instance_full = exceeds(temp_usage.current, temp_space_limit, bytes);
+  if (instance_full || exceeds(used, statement_share(), bytes)) {
+    ++temp_usage.rejected;
+    lock.unlock();
+    char message[160];
+    snprintf(message, sizeof(message), "Rapid %s exhausted (rapid_temp_space_limit=%llu bytes)",
+             instance_full ? "temporary space budget" : "statement temporary space share", temp_space_limit);
+    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), message);
+    return false;
+  }
+  try {
+    query_bytes[m_query] = used + bytes;
+  } catch (const std::bad_alloc &) {
+    ++temp_usage.rejected;
+    lock.unlock();
+    my_error(ER_OUT_OF_RESOURCES, MYF(0));
+    return false;
+  }
+  temp_usage.current += bytes;
+  temp_usage.peak = std::max(temp_usage.peak, temp_usage.current);
+  m_reserved += bytes;
+  return true;
+}
+
+bool TempFile::append(std::initializer_list<Part> parts) {
+  uint64_t bytes = 0;
+  for (const auto &part : parts) {
+    if (part.bytes > UINT64_MAX - bytes) {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      return false;
+    }
+    bytes += part.bytes;
+  }
+  if (!bytes) return true;
+  if (!m_stream) {
+    my_error(ER_OUT_OF_RESOURCES, MYF(0));
+    return false;
+  }
+  if (!reserve(bytes)) return false;
+  for (const auto &part : parts) {
+    if (!part.bytes) continue;
+    const auto written = std::fwrite(part.data, 1, part.bytes, m_stream);
+    bytes -= written;
+    if (written < part.bytes) {
+      release(bytes);
+      return false;
+    }
+  }
+  return true;
+}
+
 SpillIoScope::SpillIoScope(THD *thd, FILE *file) {
   if (work_governor().mode() != IsolationMode::AUTO || !file) return;
   uint64_t device = 0;
@@ -58,33 +158,6 @@ SpillIoScope::SpillIoScope(THD *thd, FILE *file) {
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid spill I/O admission is busy or stopping");
   }
 }
-bool HashSpillQuota::reserve_write(size_t bytes) {
-  if (bytes > SIZE_MAX - m_written) return false;
-  const size_t needed = m_written + bytes;
-  if (needed > m_reservation.bytes()) {
-    const auto &cfg = shannon_rpd_engine_cfg;
-    static MemoryBudget budget(cfg.hash_spill_size_total, cfg.hash_spill_size_max);
-    const size_t missing = needed - m_reservation.bytes();
-    const size_t requested = std::max<size_t>(missing, 4096);
-    if (m_reservation) {
-      const size_t granted = m_reservation.try_grow(requested);
-      if (granted < missing) {
-        m_reservation.release_bytes(granted);
-        return false;
-      }
-    } else {
-      try {
-        m_reservation = budget.reserve(m_query, requested, missing);
-      } catch (const std::bad_alloc &) {
-        return false;
-      }
-      if (!m_reservation) return false;
-    }
-  }
-  m_written = needed;
-  return true;
-}
-
 IoDepthGovernor::Snapshot spill_io_snapshot() { return spill_governor.snapshot(); }
 }  // namespace ResMgmt
 }  // namespace ShannonBase

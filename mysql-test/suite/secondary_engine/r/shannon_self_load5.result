@@ -35,6 +35,7 @@ rapid_resource_io_status
 rapid_resource_plan
 rapid_resource_status
 rapid_sys_pool_status
+rapid_temp_space
 rapid_total_rows
 SELECT VARIABLE_VALUE FROM performance_schema.global_status
 WHERE VARIABLE_NAME = 'rapid_change_propagation_status';

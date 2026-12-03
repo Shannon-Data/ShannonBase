@@ -1,0 +1,5 @@
+SELECT @@GLOBAL.rapid_temp_space_limit;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET GLOBAL rapid_temp_space_limit = 1048576;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET SESSION rapid_temp_space_limit = 1048576;

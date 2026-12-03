@@ -1699,9 +1699,6 @@ static int rapid_shutdown(handlerton *, ha_panic_function) {
   return ShannonBase::SHANNON_SUCCESS;
 }
 
-// Enum labels of the propagation_mode system variable (see rapid_sync_mode_typelib).
-static const char *rapid_propagation_mode_names[] = {"DIRECT_NOTIFICATION", "REDO_LOG_PARSE", "HYBRID", nullptr};
-
 // Status variables, exposed through refresh_rapid_export_vars() so that
 // Prometheus / mysqld_exporter can scrape them without code changes.
 //
@@ -1877,6 +1874,16 @@ static int show_rapid_dpu_status(THD *, SHOW_VAR *var, char *buffer) {
   return 0;
 }
 
+static int show_rapid_temp_space(THD *, SHOW_VAR *var, char *buffer) {
+  const auto usage = ShannonBase::ResMgmt::temp_space_usage();
+  snprintf(buffer, SHOW_VAR_FUNC_BUFF_SIZE, "current_bytes=%llu peak_bytes=%llu rejected=%llu limit_bytes=%llu",
+           static_cast<ulonglong>(usage.current), static_cast<ulonglong>(usage.peak),
+           static_cast<ulonglong>(usage.rejected), static_cast<ulonglong>(ShannonBase::ResMgmt::temp_space_limit));
+  var->type = SHOW_CHAR;
+  var->value = buffer;
+  return 0;
+}
+
 static SHOW_VAR rapid_runtime_status_variables[] = {
 #define X(f, src) {"rapid_" #f, (char *)&rapid_export_vars.f, SHOW_LONGLONG, SHOW_SCOPE_GLOBAL},
     RAPID_STATUS_VARS(X)
@@ -1889,6 +1896,7 @@ static SHOW_VAR rapid_runtime_status_variables[] = {
     {"rapid_resource_status", (char *)&show_rapid_resource_status, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"rapid_resource_plan", (char *)&show_rapid_resource_plan, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"rapid_resource_io_status", (char *)&show_rapid_resource_io_status, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
+    {"rapid_temp_space", (char *)&show_rapid_temp_space, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"rapid_dpu_status", (char *)&show_rapid_dpu_status, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
 
     {NullS, NullS, SHOW_LONG, SHOW_SCOPE_GLOBAL}};
@@ -2033,63 +2041,6 @@ static bool rpd_propagation_busy() {
           ShannonBase::Imcs::Imcs::instance()->has_loaded_tables());
 }
 
-// to update sync mode of propagation of changes.
-static void rpd_sync_mode_update(MYSQL_THD thd [[maybe_unused]], SYS_VAR *var [[maybe_unused]], void *var_ptr,
-                                 const void *save) {
-  std::unique_lock mode_lock(ShannonBase::Populate::propagation_mode_mutex, std::try_to_lock);
-  if (!mode_lock.owns_lock() || rpd_propagation_busy()) {
-    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
-             "Tables have been loaded, cannot change the rapid sync mode; unload all loaded tables first");
-    return;
-  }
-  if (*static_cast<ulong *>(var_ptr) == *static_cast<const ulong *>(save)) return;
-  *static_cast<ulong *>(var_ptr) = *static_cast<const ulong *>(save);
-}
-
-/** Validate passed-in "value" is a valid propagation sync mode.
- This function is registered as a callback with MySQL.
- @return 0 for valid name */
-static int rpd_sync_mode_validate(THD *thd [[maybe_unused]], SYS_VAR *, void *save, st_mysql_value *value) {
-  std::unique_lock mode_lock(ShannonBase::Populate::propagation_mode_mutex, std::try_to_lock);
-  if (!mode_lock.owns_lock() || rpd_propagation_busy()) {
-    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
-             "Tables have been loaded, cannot change the rapid sync mode; unload all loaded tables first");
-    return 1;
-  }
-
-  // rapid_propagation_mode_names is nullptr-terminated; its index IS the mode number.
-  const long long mode_count = static_cast<long long>(std::size(rapid_propagation_mode_names)) - 1;
-  long long mode{-1};
-  if (value->value_type(value) == MYSQL_VALUE_TYPE_INT) {
-    if (value->val_int(value, &mode)) return 1;
-    if (mode < 0 || mode >= mode_count) {
-      sql_print_error("Sync mode value %lld is out of range [0, %lld]", mode, mode_count - 1);
-      return 1;
-    }
-  } else {
-    char buff[STRING_BUFFER_USUAL_SIZE];
-    int length = sizeof(buff);
-    const char *name = value->val_str(value, buff, &length);
-    if (name == nullptr) return 1;
-
-    for (long long i = 0; i < mode_count; ++i) {
-      if (strcasecmp(name, rapid_propagation_mode_names[i]) == 0) {
-        mode = i;
-        break;
-      }
-    }
-    if (mode < 0) {
-      sql_print_error("Invalid sync mode name: %s", name);
-      return 1;
-    }
-  }
-
-  *static_cast<ulong *>(save) = static_cast<ulong>(mode);
-  mode_lock.unlock();
-  DEBUG_SYNC(thd, "rapid_propagation_mode_checked");
-  return ShannonBase::SHANNON_SUCCESS;
-}
-
 static ulong rapid_change_propagation_mode_value = 0;
 static const char *rapid_change_propagation_mode_names[] = {"CAPTURE", "COMMITTED_BINLOG", nullptr};
 static TYPELIB rapid_change_propagation_mode_typelib = {array_elements(rapid_change_propagation_mode_names) - 1,
@@ -2106,7 +2057,8 @@ static void rpd_change_propagation_mode_error() {
            "or propagation is active; unload all loaded tables first");
 }
 
-// Switching backends requires a quiescent engine, just like rapid_propagation_mode.
+// Switching backends requires a quiescent engine: the producer is selected for
+// subsequent loads, not retroactively for loaded tables.
 static int rpd_change_propagation_mode_validate(MYSQL_THD thd [[maybe_unused]], SYS_VAR *, void *save,
                                                 st_mysql_value *value) {
   long long mode = -1;
@@ -2149,9 +2101,6 @@ static void rpd_change_propagation_mode_update(MYSQL_THD, SYS_VAR *, void *var_p
   ShannonBase::Populate::configured_change_propagation_mode.store(
       static_cast<ShannonBase::Populate::CopyInfoMode>(value));
 }
-
-static TYPELIB rapid_sync_mode_typelib = {array_elements(rapid_propagation_mode_names) - 1, "rapid_sync_mode_typelib",
-                                          rapid_propagation_mode_names, nullptr};
 
 /** Update the system variable rpd_async_threshold.
 This function is registered as a callback with MySQL.
@@ -2248,10 +2197,8 @@ static void update_skip_quiet_check(THD *, SYS_VAR *, void *var_ptr, const void 
 }
 
 static void update_memory_fill_percentage(THD *, SYS_VAR *, void *var_ptr, const void *save) {
-  int new_value = *static_cast<const int *>(save);
-  *static_cast<int *>(var_ptr) = new_value;
-
-  ShannonBase::shannon_rpd_engine_cfg.self_load_base_relation_fill_percentage = new_value;
+  std::lock_guard lock(ShannonBase::Autopilot::SelfLoadManager::m_worker_mutex);
+  *static_cast<int *>(var_ptr) = *static_cast<const int *>(save);
 }
 
 /** Validate passed-in "value" is a valid monitor counter name.
@@ -2460,43 +2407,10 @@ static MYSQL_SYSVAR_ULONGLONG(query_sync_timeout_ms,
                               "Maximum freshness synchronization wait in milliseconds for both propagation modes.",
                               nullptr, nullptr, 30000, 1, 3600000, 0);
 
-static MYSQL_SYSVAR_ULONGLONG(window_spill_size_total,
-                              ShannonBase::shannon_rpd_engine_cfg.window_spill_size_total,
-                              PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
-                              "Total live temporary file quota for Rapid window operators in bytes.",
-                              nullptr, nullptr, 16ULL * 1024 * 1024 * 1024,
-                              1024 * 1024, ULLONG_MAX, 0);
-static MYSQL_SYSVAR_ULONGLONG(window_spill_size_max,
-                              ShannonBase::shannon_rpd_engine_cfg.window_spill_size_max,
-                              PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
-                              "Maximum live temporary file bytes per Rapid window operator.",
-                              nullptr, nullptr, 8ULL * 1024 * 1024 * 1024,
-                              1024 * 1024, ULLONG_MAX, 0);
-
-static MYSQL_SYSVAR_ULONGLONG(hash_spill_size_max,
-                              ShannonBase::shannon_rpd_engine_cfg.hash_spill_size_max,
-                              PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
-                              "Maximum live hash join and aggregate spill bytes per Rapid statement.",
-                              nullptr, nullptr, 8ULL * 1024 * 1024 * 1024, 1024, SIZE_MAX, 0);
-static MYSQL_SYSVAR_ULONGLONG(hash_spill_size_total,
-                              ShannonBase::shannon_rpd_engine_cfg.hash_spill_size_total,
-                              PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
-                              "Total live hash join and aggregate spill bytes across Rapid statements.",
-                              nullptr, nullptr, 16ULL * 1024 * 1024 * 1024, 1024, SIZE_MAX, 0);
-
-static MYSQL_SYSVAR_ULONGLONG(sort_spill_size_max,
-                              ShannonBase::shannon_rpd_engine_cfg.sort_spill_size_max,
-                              PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
-                              "Maximum live temporary file bytes per Rapid sort, including merge outputs.",
-                              nullptr, nullptr, 8ULL * 1024 * 1024 * 1024,
-                              1024 * 1024, ULLONG_MAX, 0);
-
-static MYSQL_SYSVAR_ULONGLONG(materialize_spill_size_max,
-                              ShannonBase::shannon_rpd_engine_cfg.materialize_spill_size_max,
-                              PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
-                              "Maximum live temporary column spool bytes per Rapid materialization.",
-                              nullptr, nullptr, 8ULL * 1024 * 1024 * 1024,
-                              1024 * 1024, ULLONG_MAX, 0);
+static MYSQL_SYSVAR_ULONGLONG(temp_space_limit, ShannonBase::ResMgmt::temp_space_limit,
+                              PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY | PLUGIN_VAR_PERSIST_AS_READ_ONLY,
+                              "Maximum live Rapid spill bytes across queries. A statement can use up to half.",
+                              nullptr, nullptr, 16ULL << 30, 1024, ULLONG_MAX, 0);
 
 static MYSQL_SYSVAR_ULONGLONG(parallel_load_max,
                               ShannonBase::shannon_rpd_engine_cfg.para_load_threshold,
@@ -2526,14 +2440,17 @@ static MYSQL_SYSVAR_ULONGLONG(parallel_part_load_threshold,
 static ulong rapid_resource_mode_value = static_cast<ulong>(ShannonBase::ResMgmt::IsolationMode::OFF);
 static const char *rapid_resource_mode_names[] = {"OFF", "OBSERVE", "SOFT", "STRICT_CPU", "AUTO", nullptr};
 static TYPELIB rapid_resource_mode_typelib = {5, "rapid_resource_mode", rapid_resource_mode_names, nullptr};
+
 static bool configure_rapid_resources(THD *thd, ShannonBase::ResMgmt::IsolationMode mode) {
   using namespace ShannonBase::ResMgmt;
   auto &cfg = ShannonBase::shannon_rpd_engine_cfg;
-  if (mode == IsolationMode::STRICT_CPU)
+
+  if (mode == IsolationMode::STRICT_CPU) {
     if (const char *error = validate_cpu_plan(thd)) {
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), error);
       return false;
     }
+  }
   if (!configure_auto_resources(mode,
                                 {cfg.resource_ap_limit, cfg.resource_sync_limit, cfg.resource_maint_limit})) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid resource isolation cannot change while work is active or waiting");
@@ -2541,34 +2458,44 @@ static bool configure_rapid_resources(THD *thd, ShannonBase::ResMgmt::IsolationM
   }
   return true;
 }
+
 static int rapid_resource_mode_validate(MYSQL_THD thd, SYS_VAR *, void *save, st_mysql_value *value) {
   long long mode = -1;
   if (value->value_type(value) == MYSQL_VALUE_TYPE_STRING) {
     char buffer[64]; int length = sizeof(buffer);
     const char *name = value->val_str(value, buffer, &length);
     if (!name) return 1;
-    for (ulong i = 0; i < 5; ++i)
+
+    for (ulong i = 0; i < 5; ++i) {
       if (strlen(rapid_resource_mode_names[i]) == static_cast<size_t>(length) &&
-          !strncasecmp(name, rapid_resource_mode_names[i], length)) mode = i;
+          !strncasecmp(name, rapid_resource_mode_names[i], length))
+        mode = i;
+    }
   } else if (value->val_int(value, &mode)) return 1;
+
   if (mode < 0 || mode > static_cast<long long>(ShannonBase::ResMgmt::IsolationMode::AUTO)) return 1;
+
   if (ShannonBase::shannon_loaded_tables && ShannonBase::shannon_loaded_tables->size()) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Unload all Rapid tables before changing resource isolation");
     return 1;
   }
-  if (mode == static_cast<long long>(ShannonBase::ResMgmt::IsolationMode::STRICT_CPU) && thd)
+  if (mode == static_cast<long long>(ShannonBase::ResMgmt::IsolationMode::STRICT_CPU) && thd) {
     if (const char *error = ShannonBase::ResMgmt::validate_cpu_plan(thd)) {
-      my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), error); return 1;
+      my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), error);
+      return 1;
     }
+  }
   *static_cast<ulong *>(save) = mode;
   return 0;
 }
+
 static void rapid_resource_mode_update(MYSQL_THD thd, SYS_VAR *, void *ptr, const void *save) {
   const ulong mode = *static_cast<const ulong *>(save);
   std::unique_lock lock(ShannonBase::Populate::propagation_mode_mutex, std::try_to_lock);
   if (!lock.owns_lock() || (ShannonBase::shannon_loaded_tables && ShannonBase::shannon_loaded_tables->size())) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Unload all Rapid tables before changing resource isolation"); return;
   }
+
   const auto isolation = static_cast<ShannonBase::ResMgmt::IsolationMode>(mode);
   if (configure_rapid_resources(thd, isolation)) {
     ShannonBase::shannon_rpd_engine_cfg.resource_isolation = isolation;
@@ -2614,15 +2541,18 @@ static MYSQL_SYSVAR_ENUM(change_propagation_mode,
                         rpd_change_propagation_mode_validate, rpd_change_propagation_mode_update, 0,
                         &rapid_change_propagation_mode_typelib);
 
-static MYSQL_SYSVAR_ENUM(propagation_mode,
-                        ShannonBase::shannon_rpd_engine_cfg.propagate_mode,
-                        PLUGIN_VAR_OPCMDARG,
-                        "The synchronization mode of changes propagation: DIRECT_NOTIFICATION, REDO_LOG_PARSE, HYBRID",
-                        rpd_sync_mode_validate,
-                        rpd_sync_mode_update,
-                        0, // default: DIRECT_NOTIFICATION
-                        &rapid_sync_mode_typelib
-);
+// Reserved for a future propagation backend selector. Accepted at startup so
+// existing configurations keep working, but it has no runtime effect.
+static ulong rapid_propagation_mode_value = 0;
+static const char *rapid_propagation_mode_names[] = {"DIRECT_NOTIFICATION", "REDO_LOG_PARSE", "HYBRID", nullptr};
+static TYPELIB rapid_propagation_mode_typelib = {array_elements(rapid_propagation_mode_names) - 1,
+                                                 "rapid_propagation_mode_typelib",
+                                                 rapid_propagation_mode_names, nullptr};
+static MYSQL_SYSVAR_ENUM(propagation_mode, rapid_propagation_mode_value,
+                         PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
+                         "Reserved: synchronization mode of change propagation "
+                         "(DIRECT_NOTIFICATION, REDO_LOG_PARSE, HYBRID); currently ignored.",
+                         nullptr, nullptr, 0, &rapid_propagation_mode_typelib);
 
 static MYSQL_SYSVAR_INT(async_column_threshold,
                         ShannonBase::shannon_rpd_engine_cfg.async_column_threshold,
@@ -2690,11 +2620,10 @@ static MYSQL_SYSVAR_BOOL(self_load_skip_quiet_check,
 static MYSQL_SYSVAR_INT(self_load_base_relation_fill_percentage,
                          ShannonBase::shannon_rpd_engine_cfg.self_load_base_relation_fill_percentage,
                          PLUGIN_VAR_OPCMDARG,
-                         "Percentage of base memory quota above which the self-load thread "
-                         "rpdserver and rpdmaster. Default value: 70%.",
+                         "Maximum percentage of the Rapid memory pool that automatic table loads may fill.",
                          nullptr,
                          update_memory_fill_percentage,
-                         70,
+                         ShannonBase::SHANNON_DEFAULT_SELF_LOAD_FILL_PERCENTAGE,
                          1,
                          100,
                          0);
@@ -2771,28 +2700,23 @@ static MYSQL_SYSVAR_BOOL(schema_embedding,
                             nullptr, nullptr, true  // default ON                            
                         );
 // clang-format on
-// The configuration surface, in three layers.
-//
-// Core knobs shape how a deployment uses the engine and are documented as the
-// supported interface. Advanced knobs are deployment controls (resource groups,
-// admission limits, spill budgets, synchronization timeouts) that a supported
-// configuration may still need. Everything below them is internal: the engine
-// keeps its defaults and stops advertising the knob, while a diagnostics build
-// still exposes it so the regression suite can force the conditions it tests.
 static struct SYS_VAR *rapid_system_variables[] = {
-    MYSQL_SYSVAR(dpu_enabled),
-    MYSQL_SYSVAR(dpu_min_rows),
-    // Core.
     MYSQL_SYSVAR(memory_size_max),
-    MYSQL_SYSVAR(parallel_workers),
+    MYSQL_SYSVAR(parallel_max_workers),
     MYSQL_SYSVAR(resource_isolation),
     MYSQL_SYSVAR(change_propagation_mode),
-    MYSQL_SYSVAR(use_dynamic_offload),
+    MYSQL_SYSVAR(propagation_mode),
+    MYSQL_SYSVAR(query_sync_timeout_ms),
     MYSQL_SYSVAR(self_load_enabled),
     MYSQL_SYSVAR(reload_on_restart),
     MYSQL_SYSVAR(schema_embedding),
 
     // Advanced deployment configuration.
+    MYSQL_SYSVAR(temp_space_limit),
+    MYSQL_SYSVAR(parallel_workers),
+    MYSQL_SYSVAR(dpu_enabled),
+    MYSQL_SYSVAR(dpu_min_rows),
+    MYSQL_SYSVAR(use_dynamic_offload),
     MYSQL_SYSVAR(resource_ap_limit),
     MYSQL_SYSVAR(resource_sync_limit),
     MYSQL_SYSVAR(resource_maint_limit),
@@ -2801,25 +2725,14 @@ static struct SYS_VAR *rapid_system_variables[] = {
     MYSQL_SYSVAR(resource_sync_group),
     MYSQL_SYSVAR(resource_maint_group),
     MYSQL_SYSVAR(resource_maint_user_group),
-    MYSQL_SYSVAR(hash_spill_size_max),
-    MYSQL_SYSVAR(hash_spill_size_total),
-    MYSQL_SYSVAR(sort_spill_size_max),
-    MYSQL_SYSVAR(materialize_spill_size_max),
-    MYSQL_SYSVAR(window_spill_size_max),
-    MYSQL_SYSVAR(window_spill_size_total),
-    MYSQL_SYSVAR(query_sync_timeout_ms),
-    MYSQL_SYSVAR(parallel_max_workers),
-    MYSQL_SYSVAR(propagation_mode),
     MYSQL_SYSVAR(self_load_interval_seconds),
+    MYSQL_SYSVAR(self_load_base_relation_fill_percentage),
 
-    // Internal tuning knobs: load batching, self-load admission, and how GC
-    // sizes and schedules a purge. They are configuration, not instrumentation,
-    // so they stay registered in every build and no longer wrap a #if.
+    // Load scheduling and garbage collection.
     MYSQL_SYSVAR(parallel_load_max),
     MYSQL_SYSVAR(parallel_part_load_threshold),
     MYSQL_SYSVAR(async_column_threshold),
     MYSQL_SYSVAR(self_load_skip_quiet_check),
-    MYSQL_SYSVAR(self_load_base_relation_fill_percentage),
     MYSQL_SYSVAR(max_purger_timeout),
     MYSQL_SYSVAR(purge_batch_size),
     MYSQL_SYSVAR(min_versions_for_purge),

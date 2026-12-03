@@ -11,7 +11,7 @@ INSERT INTO review_window WITH RECURSIVE seq(i) AS
 ALTER TABLE review_window SECONDARY_LOAD;
 SET use_secondary_engine=FORCED;
 SET debug='+d,rapid_operator_tiny_budget';
---error ER_OUT_OF_RESOURCES
+--error ER_SECONDARY_ENGINE_PLUGIN
 SELECT pad,SUM(v) OVER() FROM review_window;
 # Resource failure must release the statement and leave the source intact.
 SET debug='-d,rapid_operator_tiny_budget';

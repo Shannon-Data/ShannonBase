@@ -1010,6 +1010,7 @@ uint64_t SelfLoadManager::get_current_memory_usage() {
 }
 
 uint64_t SelfLoadManager::get_memory_threshold() {
+  std::lock_guard lock(m_worker_mutex);
   uint64_t max_memory = ShannonBase::shannon_rpd_engine_cfg.memory_pool_size_bytes;
   const int fill_percentage = ShannonBase::shannon_rpd_engine_cfg.self_load_base_relation_fill_percentage;
   return detail::memory_threshold_bytes(max_memory, fill_percentage);

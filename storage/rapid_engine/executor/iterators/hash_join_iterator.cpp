@@ -723,11 +723,10 @@ bool VectorizedHashJoinIterator::BuildMemoryWouldExceed(size_t additional_bytes)
 
 // Ordered external spill
 VectorizedHashJoinIterator::SpillFile::SpillFile(const void *query, ResMgmt::MemoryBudget::Reservation grant)
-    : memory(std::move(grant)), quota(query), file(Utils::Util::create_spill_file("rpdhj")) {
+    : memory(std::move(grant)), file("rpdhj", query) {
   // Use owned, charged buffering rather than an unaccounted libc buffer per run.
   if (file && std::setvbuf(file, buffer.data(), _IOFBF, buffer.size()) != 0) {
-    Utils::Util::close_spill_file(file);
-    file = nullptr;
+    file.close();
   }
 }
 
@@ -756,8 +755,6 @@ std::unique_ptr<VectorizedHashJoinIterator::SpillFile> VectorizedHashJoinIterato
   return file;
 }
 
-VectorizedHashJoinIterator::SpillFile::~SpillFile() { Utils::Util::close_spill_file(file); }
-
 bool VectorizedHashJoinIterator::SpillFile::RewindForRead() {
   if (file == nullptr) return true;
   // fseek() is the required synchronization point when turning an update
@@ -785,11 +782,7 @@ bool VectorizedHashJoinIterator::WriteSpillRaw(SpillFile *file, const void *data
 
   ResMgmt::SpillIoScope io(thd(), file->file);
   if (!io) return true;
-  if (!file->quota.reserve_write(length)) {
-    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash spill disk quota exhausted");
-    return true;
-  }
-  if (std::fwrite(data, 1, length, file->file) != length) {
+  if (!file->file.append(data, length)) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join could not write its spill file");
     return true;
   }

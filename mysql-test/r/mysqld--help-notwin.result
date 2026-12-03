@@ -1099,15 +1099,6 @@ The following options may be given as the first argument:
  Initiates a garbage collection cycle when the difference
  between the current SystemChange Number (SCN) and the
  last recorded GC SCN exceeds this threshold value.
- --rapid-hash-spill-size-max[=#] 
- Maximum live hash join and aggregate spill bytes per
- Rapid statement.
- --rapid-hash-spill-size-total[=#] 
- Total live hash join and aggregate spill bytes across
- Rapid statements.
- --rapid-materialize-spill-size-max[=#] 
- Maximum live temporary column spool bytes per Rapid
- materialization.
  --rapid-max-purger-timeout[=#] 
  GC maintenance loop interval, in seconds. Bounds how long
  reclaimable row versions may accumulate before the
@@ -1132,8 +1123,9 @@ The following options may be given as the first argument:
  Maximum workers per Rapid parallel pipeline; 1 keeps
  serial execution.
  --rapid-propagation-mode[=name] 
- The synchronization mode of changes propagation:
- DIRECT_NOTIFICATION, REDO_LOG_PARSE, HYBRID
+ Reserved: synchronization mode of change propagation
+ (DIRECT_NOTIFICATION, REDO_LOG_PARSE, HYBRID); currently
+ ignored.
  --rapid-purge-batch-size[=#] 
  Maximum MVCC journal entries and column versions removed
  per IMCU per GC run
@@ -1171,8 +1163,8 @@ The following options may be given as the first argument:
  information support
  (Defaults to on; use --skip-rapid-schema-embedding to disable.)
  --rapid-self-load-base-relation-fill-percentage[=#] 
- Percentage of base memory quota above which the self-load
- thread rpdserver and rpdmaster. Default value: 70%.
+ Maximum percentage of the Rapid memory pool that
+ automatic table loads may fill.
  --rapid-self-load-enabled 
  self-loaded, tables will not interfere with user-issued
  secondary loads under any resource constraint. For
@@ -1193,9 +1185,9 @@ The following options may be given as the first argument:
  an incoming user load, some self-loaded tables will have
  to be unloaded to make room for the newly user-loaded
  table. 
- --rapid-sort-spill-size-max[=#] 
- Maximum live temporary file bytes per Rapid sort,
- including merge outputs.
+ --rapid-temp-space-limit=# 
+ Maximum live Rapid spill bytes across queries. A
+ statement can use up to half.
  --rapid-use-dynamic-offload 
  When system variable rapid_use_dynamic_offload is 0/false
  , then we fall back to normal cost threshold classifier,
@@ -1208,12 +1200,6 @@ The following options may be given as the first argument:
  offloaded, otherwise it is sent back to mysql. default
  value: on
  (Defaults to on; use --skip-rapid-use-dynamic-offload to disable.)
- --rapid-window-spill-size-max[=#] 
- Maximum live temporary file bytes per Rapid window
- operator.
- --rapid-window-spill-size-total[=#] 
- Total live temporary file quota for Rapid window
- operators in bytes.
  --read-buffer-size=# 
  Each thread that does a sequential scan allocates a
  buffer of this size for each table it scans. If you do
@@ -2051,9 +2037,6 @@ rapid-change-propagation-mode CAPTURE
 rapid-dpu-enabled FALSE
 rapid-dpu-min-rows 1024
 rapid-gc-interval-scn 1000000
-rapid-hash-spill-size-max 8589934592
-rapid-hash-spill-size-total 17179869184
-rapid-materialize-spill-size-max 8589934592
 rapid-max-purger-timeout 30
 rapid-memory-size-max 2147483648
 rapid-min-versions-for-purge 10
@@ -2080,10 +2063,8 @@ rapid-self-load-base-relation-fill-percentage 70
 rapid-self-load-enabled FALSE
 rapid-self-load-interval-seconds 86400
 rapid-self-load-skip-quiet-check FALSE
-rapid-sort-spill-size-max 8589934592
+rapid-temp-space-limit 17179869184
 rapid-use-dynamic-offload TRUE
-rapid-window-spill-size-max 8589934592
-rapid-window-spill-size-total 17179869184
 read-buffer-size 131072
 read-only FALSE
 read-rnd-buffer-size 262144
