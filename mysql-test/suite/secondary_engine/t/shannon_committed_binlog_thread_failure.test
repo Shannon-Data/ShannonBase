@@ -19,8 +19,7 @@ SELECT COUNT(*),SUM(v) FROM cb_thread;
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 SET use_secondary_engine=OFF;
 ALTER TABLE cb_thread SECONDARY_UNLOAD;
-# The loop reports the injected catalog allocation failure through its return
-# value and the worker fences every query; no exception is thrown on this path.
+# Catalog-copy allocation failure must be caught at the snapshot operation.
 SET GLOBAL debug='-d,rapid_committed_catalog_bad_alloc';
 ALTER TABLE cb_thread SECONDARY_LOAD;
 INSERT INTO cb_thread VALUES (3,30);
@@ -31,5 +30,14 @@ SELECT COUNT(*),SUM(v) FROM cb_thread;
 SET use_secondary_engine=OFF;
 ALTER TABLE cb_thread SECONDARY_UNLOAD;
 DROP TABLE cb_thread;
+# Exercise participant registration, buffer creation, queue admission and pins.
+--let $allocation_hook = rapid_committed_prepare_bad_alloc
+--source suite/secondary_engine/include/shannon_committed_allocation_failure.inc
+--let $allocation_hook = rapid_committed_buffer_bad_alloc
+--source suite/secondary_engine/include/shannon_committed_allocation_failure.inc
+--let $allocation_hook = rapid_committed_enqueue_bad_alloc
+--source suite/secondary_engine/include/shannon_committed_allocation_failure.inc
+--let $allocation_hook = rapid_committed_publish_bad_alloc
+--source suite/secondary_engine/include/shannon_committed_allocation_failure.inc
 SET GLOBAL rapid_change_propagation_mode=CAPTURE;
 SET GLOBAL debug=@saved_debug;

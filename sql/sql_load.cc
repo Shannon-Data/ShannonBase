@@ -1360,6 +1360,7 @@ bool Sql_cmd_load_table::read_fixed_length(THD *thd, COPY_INFO &info,
 
     err = write_record(thd, table, &info, nullptr);
     if (err) return true;
+    notify_plugins_after_insert(thd, table, &info, nullptr);
 
     /*
       We don't need to reset auto-increment field since we are restoring
@@ -1585,6 +1586,7 @@ bool Sql_cmd_load_table::read_sep_field(THD *thd, COPY_INFO &info,
 
     err = write_record(thd, table, &info, nullptr);
     if (err) return true;
+    notify_plugins_after_insert(thd, table, &info, nullptr);
     /*
       We don't need to reset auto-increment field since we are restoring
       its default value at the beginning of each loop iteration.
@@ -1765,6 +1767,7 @@ bool Sql_cmd_load_table::read_xml_field(THD *thd, COPY_INFO &info,
     }
 
     if (write_record(thd, table, &info, nullptr)) return true;
+    notify_plugins_after_insert(thd, table, &info, nullptr);
 
     /*
       We don't need to reset auto-increment field since we are restoring

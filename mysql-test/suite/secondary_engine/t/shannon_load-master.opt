@@ -1,3 +1,9 @@
 
 # Restart coverage does not require optional model inference.
 --loose-rapid_schema_embedding=OFF
+--log-bin
+--binlog-format=ROW
+--binlog-row-image=FULL
+--sync-binlog=1
+--innodb-flush-log-at-trx-commit=1
+--local-infile=ON

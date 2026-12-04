@@ -323,7 +323,7 @@ bool validate_default_values_of_unset_fields(THD *thd, TABLE *table) {
 
 void notify_plugins_after_insert(THD *thd, TABLE *table, COPY_INFO *info,
                                  COPY_INFO *update) {
-  if (!thd || !table || !info || !update) return;
+  if (!thd || !table || !info) return;
 
   struct comb_args {
     TABLE* arg1;

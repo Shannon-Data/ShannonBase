@@ -361,7 +361,6 @@ class Populator {
  private:
   static std::unique_ptr<Populator::Impl> m_impl;
 };
-
 }  // namespace Populate
 }  // namespace ShannonBase
 #endif  //__SHANNONBASE_LOG_COMMONS_H__

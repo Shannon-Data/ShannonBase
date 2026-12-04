@@ -151,3 +151,53 @@ ALTER TABLE t1 SECONDARY_LOAD;
 --error ER_SECONDARY_ENGINE
 ALTER TABLE t2 SECONDARY_LOAD;
 DROP TABLE t1, t2;
+
+# Verify file loads after SECONDARY_LOAD in both propagation modes.
+CALL mtr.add_suppression("Rapid immediate COPY_INFO quarantined .*statement rollback after DML was already propagated");
+SET use_secondary_engine=OFF;
+--write_file $MYSQLTEST_VARDIR/tmp/rapid_load.tsv
+2	20
+EOF
+--write_file $MYSQLTEST_VARDIR/tmp/rapid_load_local.tsv
+5	50
+EOF
+--write_file $MYSQLTEST_VARDIR/tmp/rapid_load_bad.tsv
+6	60
+1	99
+EOF
+--write_file $MYSQLTEST_VARDIR/tmp/rapid_load.xml
+<rows><row><id>4</id><v>40</v></row></rows>
+EOF
+CREATE TABLE rapid_fixed_source (id INT PRIMARY KEY,v INT);
+INSERT INTO rapid_fixed_source VALUES (3,30);
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+--eval SELECT * FROM rapid_fixed_source INTO OUTFILE '$MYSQLTEST_VARDIR/tmp/rapid_load_fixed.txt' FIELDS TERMINATED BY '' ENCLOSED BY ''
+DROP TABLE rapid_fixed_source;
+--let $capture = 1
+SET GLOBAL rapid_change_propagation_mode=CAPTURE;
+--source suite/secondary_engine/include/shannon_load_data_propagation.inc
+--let $capture = 0
+SET GLOBAL rapid_change_propagation_mode=COMMITTED_BINLOG;
+--source suite/secondary_engine/include/shannon_load_data_propagation.inc
+# Logging coverage must also be checked for LOAD, even without captured rows.
+CREATE TABLE load_gap (id INT PRIMARY KEY,v INT) SECONDARY_ENGINE=rapid;
+INSERT INTO load_gap VALUES (1,10);
+ALTER TABLE load_gap SECONDARY_LOAD;
+SET sql_log_bin=OFF;
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+--eval LOAD DATA INFILE '$MYSQLTEST_VARDIR/tmp/rapid_load.tsv' INTO TABLE load_gap
+SET sql_log_bin=ON;
+SET use_secondary_engine=FORCED;
+--error ER_SECONDARY_ENGINE
+SELECT SUM(v) FROM load_gap;
+SET use_secondary_engine=ON;
+SELECT COUNT(*),SUM(v) FROM load_gap;
+SET use_secondary_engine=OFF;
+ALTER TABLE load_gap SECONDARY_UNLOAD;
+DROP TABLE load_gap;
+SET GLOBAL rapid_change_propagation_mode=CAPTURE;
+--remove_file $MYSQLTEST_VARDIR/tmp/rapid_load.tsv
+--remove_file $MYSQLTEST_VARDIR/tmp/rapid_load_local.tsv
+--remove_file $MYSQLTEST_VARDIR/tmp/rapid_load_bad.tsv
+--remove_file $MYSQLTEST_VARDIR/tmp/rapid_load_fixed.txt
+--remove_file $MYSQLTEST_VARDIR/tmp/rapid_load.xml

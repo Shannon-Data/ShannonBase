@@ -1,6 +1,7 @@
 --source include/have_debug.inc
 --source include/no_ps_protocol.inc
 CALL mtr.add_suppression('Rapid transaction callback failed; affected loaded tables require reload');
+CALL mtr.add_suppression('Rapid COPY_INFO could not enqueue row change');
 CALL mtr.add_suppression('Rapid immediate COPY_INFO quarantined 1 table.*transaction callback failed');
 CREATE DATABASE sh_transaction_exception;
 USE sh_transaction_exception;
@@ -62,4 +63,26 @@ ALTER TABLE t SECONDARY_UNLOAD;
 ALTER TABLE t SECONDARY_LOAD;
 --let $assert_digest = SELECT GROUP_CONCAT(CONCAT(id,':',v) ORDER BY id) FROM t
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Registration failures must release the participant lock before cleanup.
+--let $registration_stage = 2
+while ($registration_stage) {
+  --let $registration_hook = rapid_registration_bad_alloc
+  if ($registration_stage == 1) {
+    --let $registration_hook = rapid_participant_table_bad_alloc
+  }
+  SET use_secondary_engine=OFF;
+  --eval SET debug='+d,$registration_hook'
+  --eval INSERT INTO t VALUES (10+$registration_stage,40)
+  --eval SET debug='-d,$registration_hook'
+  SET use_secondary_engine=FORCED;
+  --error ER_SECONDARY_ENGINE
+  SELECT COUNT(*) FROM t;
+  SET use_secondary_engine=OFF;
+  SELECT * FROM t ORDER BY id;
+  ALTER TABLE t SECONDARY_UNLOAD;
+  ALTER TABLE t SECONDARY_LOAD;
+  --let $assert_digest = SELECT GROUP_CONCAT(CONCAT(id,':',v) ORDER BY id) FROM t
+  --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+  --dec $registration_stage
+}
 DROP DATABASE sh_transaction_exception;

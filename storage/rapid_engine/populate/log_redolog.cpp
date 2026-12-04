@@ -84,14 +84,11 @@ int load_index_caches();
 const dict_index_t *LogParser::find_index(uint64 idx_id, std::string &db_name, std::string &table_name) {
   std::shared_lock slock(shannon_indexes_cache_mutex);
   auto cache_it = shannon_indexes_cache.find(idx_id);
-  if (cache_it == shannon_indexes_cache.end()) {
-    return nullptr;
-  }
+  if (cache_it == shannon_indexes_cache.end()) return nullptr;
 
   auto name_it = shannon_indexes_name.find(idx_id);
-  if (name_it == shannon_indexes_name.end()) {
-    return nullptr;
-  }
+  if (name_it == shannon_indexes_name.end()) return nullptr;
+
   db_name = name_it->second.first;
   table_name = name_it->second.second;
 
@@ -183,9 +180,7 @@ int load_index_caches() {
       dd_table_close(index_rec->table, thd, &mdl_on_tab, true);
 
       /* Close parent table if it's a fts aux table. */
-      if (index_rec->table->is_fts_aux() && parent) {
-        dd_table_close(parent, thd, &mdl_on_parent, true);
-      }
+      if (index_rec->table->is_fts_aux() && parent) dd_table_close(parent, thd, &mdl_on_parent, true);
     }
 
     mtr_start(&mtr);
@@ -280,11 +275,10 @@ int LogParser::store_field_in_mysql_format(const dict_index_t *index, const dict
   templ.is_virtual = col->is_virtual();
   templ.is_multi_val = col->is_multi_value();
 
-  if (templ.mysql_type == DATA_MYSQL_TRUE_VARCHAR) {
+  if (templ.mysql_type == DATA_MYSQL_TRUE_VARCHAR)
     templ.mysql_length_bytes = (mlen > 255) ? 2 : 1;
-  } else {
+  else
     templ.mysql_length_bytes = 1;
-  }
   templ.charset = dtype_get_charset_coll(col->prtype);
   templ.is_unsigned = col->prtype & DATA_UNSIGNED;
 
@@ -312,9 +306,7 @@ byte *LogParser::advance_parseMetadataLog(table_id_t id, uint64_t version, byte 
   ut_ad(dict_persist->persisters != nullptr);
 
   Persister *persister = dict_persist->persisters->get(type);
-  if (persister == nullptr) {
-    return ptr;
-  }
+  if (persister == nullptr) return ptr;
 
   ptr++;
 
@@ -322,13 +314,9 @@ byte *LogParser::advance_parseMetadataLog(table_id_t id, uint64_t version, byte 
   bool corrupt;
   ulint consumed = persister->read(new_entry, ptr, end - ptr, &corrupt);
 
-  if (corrupt) {
-    return ptr + consumed;
-  }
+  if (corrupt) return ptr + consumed;
 
-  if (consumed == 0) {
-    return nullptr;
-  }
+  if (consumed == 0) return nullptr;
 
   return ptr + consumed;
 }
@@ -343,9 +331,7 @@ byte *LogParser::parse_tablespace_redo_rename(byte *ptr, const byte *end, const 
   ut_a(parsed_bytes != ULINT_UNDEFINED);
 
   /* Where 2 = from name len (uint16_t). */
-  if (end <= ptr + 2) {
-    return nullptr;
-  }
+  if (end <= ptr + 2) return nullptr;
 
   /* Read and check the RENAME FROM_NAME. */
   ulint from_len = mach_read_from_2(ptr);
@@ -353,9 +339,7 @@ byte *LogParser::parse_tablespace_redo_rename(byte *ptr, const byte *end, const 
   char *from_name = reinterpret_cast<char *>(ptr);
 
   /* Check if the 'from' file name is valid. */
-  if (end < ptr + from_len) {
-    return nullptr;
-  }
+  if (end < ptr + from_len) return nullptr;
 
   std::string whats_wrong;
   constexpr char more_than_five[] = "The length must be >= 5.";
@@ -388,9 +372,7 @@ byte *LogParser::parse_tablespace_redo_rename(byte *ptr, const byte *end, const 
   char *to_name = reinterpret_cast<char *>(ptr);
 
   /* Check if the 'to' file name is valid. */
-  if (end < ptr + to_len) {
-    return nullptr;
-  }
+  if (end < ptr + to_len) return nullptr;
 
   if (to_len < 5) {
     err_found = true;
@@ -436,9 +418,7 @@ byte *LogParser::parse_tablespace_redo_delete(byte *ptr, const byte *end, const 
   ut_a(parsed_bytes != ULINT_UNDEFINED);
 
   /* Where 2 =  len (uint16_t). */
-  if (end <= ptr + 2) {
-    return nullptr;
-  }
+  if (end <= ptr + 2) return nullptr;
 
   ulint len = mach_read_from_2(ptr);
 
@@ -466,9 +446,7 @@ byte *LogParser::parse_tablespace_redo_delete(byte *ptr, const byte *end, const 
 
   ptr += len;
 
-  if (!(Fil_path::has_suffix(IBD, name) || fsp_is_undo_tablespace(page_id.space()))) {
-    return nullptr;
-  }
+  if (!(Fil_path::has_suffix(IBD, name) || fsp_is_undo_tablespace(page_id.space()))) return nullptr;
 
   return ptr;
 }
@@ -482,9 +460,7 @@ byte *LogParser::parse_tablespace_redo_create(byte *ptr, const byte *end, const 
   ut_a(parsed_bytes != ULINT_UNDEFINED);
 
   /* Where 6 = flags (uint32_t) + name len (uint16_t). */
-  if (end <= ptr + 6) {
-    return nullptr;
-  }
+  if (end <= ptr + 6) return nullptr;
 
   ptr += 4;
 
@@ -514,9 +490,7 @@ byte *LogParser::parse_tablespace_redo_create(byte *ptr, const byte *end, const 
 
   ptr += len;
 
-  if (!(Fil_path::has_suffix(IBD, name))) {
-    return nullptr;
-  }
+  if (!(Fil_path::has_suffix(IBD, name))) return nullptr;
 
   return ptr;
 }
@@ -530,9 +504,7 @@ byte *LogParser::parse_tablespace_redo_extend(byte *ptr, const byte *end, const 
   ut_a(parsed_bytes != ULINT_UNDEFINED);
 
   /* Check for valid offset and size values */
-  if (end < ptr + 16) {
-    return nullptr;
-  }
+  if (end < ptr + 16) return nullptr;
 
   /* Offset within the file to start writing zeros */
   os_offset_t offset [[maybe_unused]] = mach_read_from_8(ptr);
@@ -600,9 +572,7 @@ bool LogParser::rec_to_mysql_format(Rapid_load_context *context, mem_heap_t *hea
   if (trx_id_col != ULINT_UNDEFINED) {
     // get TRX_ID from MySQL rec
     const uchar *trx_id_ptr = mysql_rec + prebuilt->mysql_prefix_len;
-    for (ulint i = 0; i < trx_id_col; i++) {
-      trx_id_ptr += prebuilt->mysql_template[i].mysql_col_len;
-    }
+    for (ulint i = 0; i < trx_id_col; i++) trx_id_ptr += prebuilt->mysql_template[i].mysql_col_len;
     context->m_extra_info.m_trxid = mach_read_from_6(trx_id_ptr);
   }
 
@@ -627,9 +597,8 @@ bool LogParser::rec_field_parse(Rapid_load_context *context, mem_heap_t *heap, I
    * about `DB_TRX_ID`.
    */
   auto field_name = real_index->get_field(idx) ? real_index->get_field(idx)->name() : nullptr;
-  if (!field_name) {
-    return false;
-  }
+  if (!field_name) return false;
+
   auto fld_type = current_sys_field_map.find(field_name);
   auto is_trx_id = (fld_type != current_sys_field_map.end() && fld_type->second == SYS_FIELD_TYPE_ID::SYS_DB_TRX_ID);
   auto is_row_id = (fld_type != current_sys_field_map.end() && fld_type->second == SYS_FIELD_TYPE_ID::SYS_DB_ROW_ID);
@@ -719,9 +688,7 @@ bool LogParser::rec_field_parse(Rapid_load_context *context, mem_heap_t *heap, I
       if (mtype == DATA_MYSQL || mtype == DATA_VARCHAR || mtype == DATA_VARMYSQL || mtype == DATA_FIXBINARY ||
           mtype == DATA_BINARY) {  // string or text type, then store the string id not the real content.
         auto len_offset{0u};
-        if (dtype_get_mysql_type(&col_type) == DATA_MYSQL_TRUE_VARCHAR) {
-          len_offset = (mysql_fld_len > 255) ? 2 : 1;
-        }
+        if (dtype_get_mysql_type(&col_type) == DATA_MYSQL_TRUE_VARCHAR) len_offset = (mysql_fld_len > 255) ? 2 : 1;
 
         mysql_fld_len -= len_offset;
         std::memmove(field_data_ptr, field_data_ptr + len_offset, mysql_fld_len);
@@ -793,9 +760,7 @@ boost::asio::awaitable<int> LogParser::parse_rec_fields_async(
          result_promise]() mutable -> boost::asio::awaitable<void> {
           for (size_t sub_idx = idx; sub_idx < end; ++sub_idx) {
             co_await co_parse_field(context, rec, index, offsets, real_index, *field_mutex, sub_idx, *field_values_ptr);
-            if (counter->fetch_sub(1) == 1) {
-              result_promise->set_value(ShannonBase::SHANNON_SUCCESS);
-            }
+            if (counter->fetch_sub(1) == 1) result_promise->set_value(ShannonBase::SHANNON_SUCCESS);
           }
           co_return;
         },
@@ -864,6 +829,7 @@ int LogParser::parse_cur_rec_change_apply_low(Rapid_load_context *context, const
 
   // only leave nodes.
   if (rec_get_status(rec) == REC_STATUS_NODE_PTR) return ShannonBase::SHANNON_SUCCESS;
+
 #ifdef UNIV_DEBUG_VALGRIND
   {
     const void *rec_start = rec - rec_offs_extra_size(offsets);
@@ -901,6 +867,7 @@ int LogParser::parse_cur_rec_change_apply_low(Rapid_load_context *context, const
     case MLOG_REC_DELETE: {
       auto rowid = rpd_tb->locate_row(context, mysql_rec);
       if (rowid == INVALID_ROW_ID) return HA_ERR_GENERIC;
+
       res = rpd_tb->delete_row(context, rowid);
     } break;
     case MLOG_REC_INSERT: {
@@ -926,11 +893,10 @@ int LogParser::parse_cur_rec_change_apply_low(Rapid_load_context *context, const
       }
 
       // step 2: update row.
-      if (!rpd_tb->meta().keys.empty()) {
+      if (!rpd_tb->meta().keys.empty())
         res = HA_ERR_WRONG_COMMAND;
-      } else {
+      else
         res = rpd_tb->update_row(context, global_row_id, updates);
-      }
     } break;
     default:
       assert(false);
@@ -953,9 +919,7 @@ byte *LogParser::parse_cur_and_apply_delete_mark_rec(Rapid_load_context *context
   page_t *page = block ? ((buf_frame_t *)block->frame) : nullptr;
   ut_ad(!page || page_is_comp(page) == dict_table_is_comp(index->table));
 
-  if (end_ptr < ptr + 2) {
-    return (nullptr);
-  }
+  if (end_ptr < ptr + 2) return (nullptr);
 
   auto flags = mach_read_from_1(ptr);
   ptr++;
@@ -964,13 +928,9 @@ byte *LogParser::parse_cur_and_apply_delete_mark_rec(Rapid_load_context *context
 
   ptr = row_upd_parse_sys_vals(ptr, end_ptr, &pos, &trx_id, &roll_ptr);
 
-  if (ptr == nullptr) {
-    return (nullptr);
-  }
+  if (ptr == nullptr) return (nullptr);
 
-  if (end_ptr < ptr + 2) {
-    return (nullptr);
-  }
+  if (end_ptr < ptr + 2) return (nullptr);
 
   offset = mach_read_from_2(ptr);
   ptr += 2;
@@ -1011,13 +971,9 @@ byte *LogParser::parse_cur_and_apply_delete_mark_rec(Rapid_load_context *context
       {
         std::unique_lock<std::shared_mutex> lk(shannon_pop_table_mutex);
         auto it = shannon_pop_tables.find(context->m_schema_name + "/" + context->m_table_name);
-        if (it != shannon_pop_tables.end()) {
-          shannon_pop_tables.erase(it);
-        }
+        if (it != shannon_pop_tables.end()) shannon_pop_tables.erase(it);
       }
-      if (UNIV_LIKELY_NULL(heap)) {
-        mem_heap_free(heap);
-      }
+      if (UNIV_LIKELY_NULL(heap)) mem_heap_free(heap);
       if (ret) return nullptr;
     }
   }
@@ -1034,9 +990,7 @@ byte *LogParser::parse_cur_and_apply_delete_rec(Rapid_load_context *context, byt
   ulint offset;
   page_cur_t cursor;
 
-  if (end_ptr < ptr + 2) {
-    return (nullptr);
-  }
+  if (end_ptr < ptr + 2) return (nullptr);
 
   /* Read the cursor rec offset as a 2-byte ulint */
   offset = mach_read_from_2(ptr);
@@ -1075,9 +1029,7 @@ byte *LogParser::parse_cur_and_apply_delete_rec(Rapid_load_context *context, byt
         {
           std::unique_lock<std::shared_mutex> lk(shannon_pop_table_mutex);
           auto it = shannon_pop_tables.find(context->m_schema_name + "/" + context->m_table_name);
-          if (it != shannon_pop_tables.end()) {
-            shannon_pop_tables.erase(it);
-          }
+          if (it != shannon_pop_tables.end()) shannon_pop_tables.erase(it);
         }
         if (ret) {
           if (UNIV_LIKELY_NULL(heap)) mem_heap_free(heap);
@@ -1086,9 +1038,7 @@ byte *LogParser::parse_cur_and_apply_delete_rec(Rapid_load_context *context, byt
       }
     }
 
-    if (UNIV_LIKELY_NULL(heap)) {
-      mem_heap_free(heap);
-    }
+    if (UNIV_LIKELY_NULL(heap)) mem_heap_free(heap);
   }
 
   return (ptr);
@@ -1125,69 +1075,51 @@ byte *LogParser::parse_cur_and_apply_insert_rec(Rapid_load_context *context,
 
     /* Read the cursor rec offset as a 2-byte ulint */
 
-    if (UNIV_UNLIKELY(end_ptr < ptr + 2)) {
-      return (nullptr);
-    }
+    if (UNIV_UNLIKELY(end_ptr < ptr + 2)) return (nullptr);
 
     offset = mach_read_from_2(ptr);
     ptr += 2;
 
     if (page != nullptr) cursor_rec = page + offset;
 
-    if (offset >= UNIV_PAGE_SIZE) {
-      return (nullptr);
-    }
+    if (offset >= UNIV_PAGE_SIZE) return (nullptr);
   }
 
   end_seg_len = mach_parse_compressed(&ptr, end_ptr);
 
-  if (ptr == nullptr) {
-    return (nullptr);
-  }
+  if (ptr == nullptr) return (nullptr);
 
-  if (end_seg_len >= UNIV_PAGE_SIZE << 1) {
-    return (nullptr);
-  }
+  if (end_seg_len >= UNIV_PAGE_SIZE << 1) return (nullptr);
 
   if (end_seg_len & 0x1UL) {  // with extra storage.
     /* Read the info bits */
 
-    if (end_ptr < ptr + 1) {
-      return (nullptr);
-    }
+    if (end_ptr < ptr + 1) return (nullptr);
 
     info_and_status_bits = mach_read_from_1(ptr);
     ptr++;
 
     origin_offset = mach_parse_compressed(&ptr, end_ptr);
 
-    if (ptr == nullptr) {
-      return (nullptr);
-    }
+    if (ptr == nullptr) return (nullptr);
 
     if (origin_offset >= UNIV_PAGE_SIZE) return (nullptr);
 
     mismatch_index = mach_parse_compressed(&ptr, end_ptr);
 
-    if (ptr == nullptr) {
-      return (nullptr);
-    }
+    if (ptr == nullptr) return (nullptr);
 
     if (mismatch_index >= UNIV_PAGE_SIZE) return (nullptr);
   }
 
-  if (end_ptr < ptr + (end_seg_len >> 1)) {
-    return (nullptr);
-  }
+  if (end_ptr < ptr + (end_seg_len >> 1)) return (nullptr);
 
   /**real_b_index 0 means it's system dict table, otherwise, users. or the record status is
    * NOT REC_STATUS_ORDINARY, means it can be leave nodes. dict_index_is_spatial(index) not support. */
   std::string db_name, tb_name;
   auto index_id = mach_read_from_8(page + PAGE_HEADER + PAGE_INDEX_ID);
   real_tb_index = page ? find_index(index_id, db_name, tb_name) : nullptr;
-  if (!block || !real_tb_index || !is_data_rec(cursor_rec)) {
-    return (const_cast<byte *>(ptr + (end_seg_len >> 1)));
-  }
+  if (!block || !real_tb_index || !is_data_rec(cursor_rec)) return (const_cast<byte *>(ptr + (end_seg_len >> 1)));
 
   ut_ad(page_is_comp(page) == dict_table_is_comp(index->table));
   ut_ad(!buf_block_get_page_zip(block) || page_is_comp(page));
@@ -1206,29 +1138,23 @@ byte *LogParser::parse_cur_and_apply_insert_rec(Rapid_load_context *context,
     }
   }
 
-  if (UNIV_UNLIKELY(mismatch_index >= UNIV_PAGE_SIZE)) {
-    goto finish;
-  }
+  if (UNIV_UNLIKELY(mismatch_index >= UNIV_PAGE_SIZE)) goto finish;
 
   end_seg_len >>= 1;
 
-  if (mismatch_index + end_seg_len < sizeof buf1) {
+  if (mismatch_index + end_seg_len < sizeof buf1)
     buf = buf1;
-  } else {
+  else
     buf = static_cast<byte *>(ut::malloc_withkey(UT_NEW_THIS_FILE_PSI_KEY, mismatch_index + end_seg_len));
-  }
 
   /* Build the inserted record to buf */
-  if (mismatch_index) {
-    ut_memcpy(buf, rec_get_start(cursor_rec, offsets), mismatch_index);
-  }
+  if (mismatch_index) ut_memcpy(buf, rec_get_start(cursor_rec, offsets), mismatch_index);
   ut_memcpy(buf + mismatch_index, ptr, end_seg_len);
 
-  if (page_is_comp(page)) {
+  if (page_is_comp(page))
     rec_set_info_and_status_bits(buf + origin_offset, info_and_status_bits);
-  } else {
+  else
     rec_set_info_bits_old(buf + origin_offset, info_and_status_bits);
-  }
 
   if (rec_get_status(buf + origin_offset) != REC_STATUS_ORDINARY) goto finish;
 
@@ -1249,18 +1175,12 @@ byte *LogParser::parse_cur_and_apply_insert_rec(Rapid_load_context *context,
   {
     std::unique_lock<std::shared_mutex> lk(shannon_pop_table_mutex);
     auto it = shannon_pop_tables.find(db_name + "/" + tb_name);
-    if (it != shannon_pop_tables.end()) {
-      shannon_pop_tables.erase(it);
-    }
+    if (it != shannon_pop_tables.end()) shannon_pop_tables.erase(it);
   }
 finish:
-  if (buf && buf != buf1) {
-    ut::free(buf);
-  }
+  if (buf && buf != buf1) ut::free(buf);
 
-  if (UNIV_LIKELY_NULL(heap)) {
-    mem_heap_free(heap);
-  }
+  if (UNIV_LIKELY_NULL(heap)) mem_heap_free(heap);
 
   return (const_cast<byte *>(ptr + end_seg_len));
 }
@@ -1286,9 +1206,7 @@ byte *LogParser::parse_and_apply_upd_rec_in_place(
   {
     std::unique_lock<std::shared_mutex> lk(shannon_pop_table_mutex);
     auto it = shannon_pop_tables.find(context->m_schema_name + "/" + context->m_table_name);
-    if (it != shannon_pop_tables.end()) {
-      shannon_pop_tables.erase(it);
-    }
+    if (it != shannon_pop_tables.end()) shannon_pop_tables.erase(it);
   }
   /*now, we dont want to support zipped page now. how to deal with pls ref to:
     page_zip_write_rec(page_zip, rec, index, offsets, 0); */
@@ -1316,22 +1234,16 @@ byte *LogParser::parse_cur_update_in_place_and_apply(Rapid_load_context *context
   const dict_index_t *tb_index{nullptr};
   std::string db_name, tb_name;
 
-  if (end_ptr < ptr + 1) {
-    return (nullptr);
-  }
+  if (end_ptr < ptr + 1) return (nullptr);
 
   flags = mach_read_from_1(ptr);
   ptr++;
 
   ptr = row_upd_parse_sys_vals(ptr, end_ptr, &pos, &trx_id, &roll_ptr);
 
-  if (ptr == nullptr) {
-    return (nullptr);
-  }
+  if (ptr == nullptr) return (nullptr);
 
-  if (end_ptr < ptr + 2) {
-    return (nullptr);
-  }
+  if (end_ptr < ptr + 2) return (nullptr);
 
   rec_offset = mach_read_from_2(ptr);
   ptr += 2;
@@ -1341,9 +1253,7 @@ byte *LogParser::parse_cur_update_in_place_and_apply(Rapid_load_context *context
   heap = mem_heap_create(256, UT_LOCATION_HERE);
 
   ptr = row_upd_index_parse(ptr, end_ptr, heap, &update, index);
-  if (!ptr || !page) {
-    goto func_exit;
-  }
+  if (!ptr || !page) goto func_exit;
 
   if (index->table->is_system_schema()) goto func_exit;
 
@@ -1387,26 +1297,19 @@ byte *LogParser::parse_copy_rec_list_to_created_page(Rapid_load_context *context
   ulint log_data_len;
   ut_a(ptr);
 
-  if (ptr + 4 > end_ptr) {
-    return (nullptr);
-  }
+  if (ptr + 4 > end_ptr) return (nullptr);
 
   log_data_len = mach_read_from_4(ptr);
   ptr += 4;
 
   rec_end = ptr + log_data_len;
 
-  if (rec_end > end_ptr) {
-    return (nullptr);
-  }
+  if (rec_end > end_ptr) return (nullptr);
 
-  if (!block) {
-    return (rec_end);
-  }
+  if (!block) return (rec_end);
 
-  while (ptr < rec_end) {
+  while (ptr < rec_end)
     ptr = parse_cur_and_apply_insert_rec(context, true, ptr, end_ptr, block, page, page_zip, index, mtr);
-  }
 
   ut_a(ptr == rec_end);
   return (rec_end);
@@ -1428,13 +1331,12 @@ byte *LogParser::parse_btr_page_reorganize(byte *ptr,           /*!< in: buffer 
   compression level used during original compression written in
   one byte. Otherwise record is empty. */
   if (compressed) {
-    if (ptr == end_ptr) {
-      return (nullptr);
-    }
+    if (ptr == end_ptr) return (nullptr);
 
     level = mach_read_from_1(ptr);
 
     if (level > 9) return (nullptr);
+
     ++ptr;
   } else {
     level = page_zip_level;
@@ -1451,9 +1353,7 @@ byte *LogParser::parse_btr_cur_del_mark_set_sec_rec(byte *ptr,     /*!< in: buff
                                                     byte *end_ptr, /*!< in: buffer end */
                                                     page_t *page,  /*!< in/out: page or NULL */
                                                     page_zip_des_t *page_zip) {
-  if (end_ptr < ptr + 3) {
-    return (nullptr);
-  }
+  if (end_ptr < ptr + 3) return (nullptr);
 
   auto val [[maybe_unused]] = mach_read_from_1(ptr);
   ptr++;
@@ -1484,20 +1384,14 @@ byte *LogParser::parse_trx_undo_add_undo_rec(byte *ptr,      /*!< in: buffer */
                                              page_t *page) { /*!< in: page or NULL */
   ulint len;
 
-  if (end_ptr < ptr + 2) {
-    return (nullptr);
-  }
+  if (end_ptr < ptr + 2) return (nullptr);
 
   len = mach_read_from_2(ptr);
   ptr += 2;
 
-  if (end_ptr < ptr + len) {
-    return (nullptr);
-  }
+  if (end_ptr < ptr + len) return (nullptr);
 
-  if (page == nullptr) {
-    return (ptr + len);
-  }
+  if (page == nullptr) return (ptr + len);
 
   return (ptr + len);
 }
@@ -1530,18 +1424,15 @@ byte *LogParser::advance_mlog_parse_nbytes(mlog_id_t type,      /*!< in: log rec
   ulint offset;
 
   if (type > MLOG_8BYTES) return (nullptr);
+
   ut_a(!page || !page_zip || !fil_page_index_page_check(page));
 
-  if (end_ptr < ptr + 2) {
-    return (nullptr);
-  }
+  if (end_ptr < ptr + 2) return (nullptr);
 
   offset = mach_read_from_2(ptr);
   ptr += 2;
 
-  if (offset >= UNIV_PAGE_SIZE) {
-    return (nullptr);
-  }
+  if (offset >= UNIV_PAGE_SIZE) return (nullptr);
 
   if (type == MLOG_8BYTES) {
     mach_u64_parse_compressed(&ptr, end_ptr);  // just advance the pointer.
@@ -1550,9 +1441,8 @@ byte *LogParser::advance_mlog_parse_nbytes(mlog_id_t type,      /*!< in: log rec
 
   mach_parse_compressed(&ptr, end_ptr);
 
-  if (ptr == nullptr) {
-    return (nullptr);
-  }
+  if (ptr == nullptr) return (nullptr);
+
   return const_cast<byte *>(ptr);
 }
 
@@ -1608,13 +1498,10 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
       // (create index, alter table...) is performed with
       // 'algorithm=inplace'. The affected tablespace must be re-copied
       // in the backup lock phase. Record it in the index_load_list.
-      if (!recv_recovery_on) {
+      if (!recv_recovery_on)
         index_load_list.emplace_back(std::pair<space_id_t, lsn_t>(space_id, recv_sys->recovered_lsn));
-      }
 #endif /* UNIV_HOTBACKUP */
-      if (end_ptr < ptr + 8) {
-        return nullptr;
-      }
+      if (end_ptr < ptr + 8) return nullptr;
 
       return ptr + 8;
 
@@ -1773,9 +1660,7 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
 
       ptr = const_cast<byte *>(mlog_parse_index_8027(ptr, end_ptr, true, &index));
 
-      if (ptr == nullptr) {
-        break;
-      }
+      if (ptr == nullptr) break;
 
       [[fallthrough]];
 
@@ -1821,9 +1706,8 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
         ut_a(!page || page_is_comp(page) == dict_table_is_comp(index->table));
 
         /* Read the record offset as a 2-byte ulint */
-        if (end_ptr < ptr + 2) {
-          return nullptr;
-        }
+        if (end_ptr < ptr + 2) return nullptr;
+
         ptr += 2;
       }
 
@@ -1842,9 +1726,7 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
                &index)))) {
         ut_a(!page || page_is_comp(page) == dict_table_is_comp(index->table));
         /* Read the record offset as a 2-byte ulint */
-        if (end_ptr < ptr + 2) {
-          return nullptr;
-        }
+        if (end_ptr < ptr + 2) return nullptr;
 
         ptr += 2;
       }
@@ -1949,9 +1831,7 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
     case MLOG_UNDO_INIT:
       /* Allow anything in page_type when creating a page. */
       mach_parse_compressed((const byte **)&ptr, end_ptr);
-      if (ptr == nullptr) {
-        return nullptr;
-      }
+      if (ptr == nullptr) return nullptr;
 
       break;
 
@@ -1971,9 +1851,8 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
       will be followed by MLOG_COMP_REC_DELETE
       or MLOG_ZIP_WRITE_HEADER(FIL_PAGE_PREV, FIL_nullptr)
       in the same mini-transaction. */
-      if (end_ptr < ptr + 2) {
-        return nullptr;
-      }
+      if (end_ptr < ptr + 2) return nullptr;
+
       ptr += 2;
 
       break;
@@ -2031,9 +1910,7 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
       /*all come from page_zip_parse_write_node_ptr with creating the page,
         just advance the ptr.
       */
-      if (UNIV_UNLIKELY(end_ptr < ptr + (2 + 2 + REC_NODE_PTR_SIZE))) {
-        return nullptr;
-      }
+      if (UNIV_UNLIKELY(end_ptr < ptr + (2 + 2 + REC_NODE_PTR_SIZE))) return nullptr;
 
       auto offset = mach_read_from_2(ptr);
       auto z_offset = mach_read_from_2(ptr + 2);
@@ -2042,6 +1919,7 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
         // corrupt log
         return nullptr;
       }
+
       ptr = (ptr + (2 + 2 + REC_NODE_PTR_SIZE));
       break;
     }
@@ -2059,9 +1937,7 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
       ut_ad(!page || fil_page_type_is_index(page_type));
       ut_ad(!page == !page_zip);
 
-      if (UNIV_UNLIKELY(end_ptr < ptr + (1 + 1))) {
-        return nullptr;
-      }
+      if (UNIV_UNLIKELY(end_ptr < ptr + (1 + 1))) return nullptr;
 
       auto offset = (ulint)*ptr++;
       auto len = (ulint)*ptr++;
@@ -2071,9 +1947,7 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
         return nullptr;
       }
 
-      if (end_ptr < ptr + len) {
-        return nullptr;
-      }
+      if (end_ptr < ptr + len) return nullptr;
 
       ptr = (ptr + len);
     } break;
@@ -2081,18 +1955,15 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
     case MLOG_ZIP_PAGE_COMPRESS: {
       /* Allow anything in page_type when creating a page. */
       // ptr = page_zip_parse_compress(ptr, end_ptr, page, page_zip);
-      if (UNIV_UNLIKELY(ptr + (2 + 2) > end_ptr)) {
-        return nullptr;
-      }
+      if (UNIV_UNLIKELY(ptr + (2 + 2) > end_ptr)) return nullptr;
 
       auto size = mach_read_from_2(ptr);
       ptr += 2;
       auto trailer_size = mach_read_from_2(ptr);
       ptr += 2;
 
-      if (UNIV_UNLIKELY(ptr + 8 + size + trailer_size > end_ptr)) {
-        return nullptr;
-      }
+      if (UNIV_UNLIKELY(ptr + 8 + size + trailer_size > end_ptr)) return nullptr;
+
       ptr = (ptr + 8 + size + trailer_size);
       break;
     }
@@ -2101,9 +1972,7 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
 
       if (nullptr != (ptr = const_cast<byte *>(mlog_parse_index(ptr, end_ptr, &index)))) {
         ut_a(!page || (page_is_comp(page) == dict_table_is_comp(index->table)));
-        if (end_ptr == ptr) {
-          return nullptr;
-        }
+        if (end_ptr == ptr) return nullptr;
 
         ptr = (ptr + 1);
       }
@@ -2114,9 +1983,7 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
       if (nullptr != (ptr = const_cast<byte *>(mlog_parse_index_8027(ptr, end_ptr, true, &index)))) {
         ut_a(!page || (page_is_comp(page) == dict_table_is_comp(index->table)));
 
-        if (end_ptr == ptr) {
-          return nullptr;
-        }
+        if (end_ptr == ptr) return nullptr;
 
         ptr = (ptr + 1);
       }
@@ -2167,9 +2034,8 @@ ulint LogParser::parse_log_rec(Rapid_load_context *context, mlog_id_t *type, byt
   UNIV_MEM_INVALID(page_no, sizeof *page_no);
   UNIV_MEM_INVALID(body, sizeof *body);
 
-  if (ptr == end_ptr) {
-    return 0;
-  }
+  if (ptr == end_ptr) return 0;
+
   switch (*ptr) {
 #ifdef UNIV_LOG_LSN_DEBUG
     case MLOG_LSN | MLOG_SINGLE_REC_FLAG:
@@ -2177,9 +2043,7 @@ ulint LogParser::parse_log_rec(Rapid_load_context *context, mlog_id_t *type, byt
 
       new_ptr = mlog_parse_initial_log_record(ptr, end_ptr, type, space_id, page_no);
 
-      if (new_ptr != nullptr) {
-        const lsn_t lsn = static_cast<lsn_t>(*space_id) << 32 | *page_no;
-      }
+      if (new_ptr != nullptr) const lsn_t lsn = static_cast<lsn_t>(*space_id) << 32 | *page_no;
 
       *type = MLOG_LSN;
       return new_ptr == nullptr ? 0 : new_ptr - ptr;
@@ -2208,9 +2072,7 @@ ulint LogParser::parse_log_rec(Rapid_load_context *context, mlog_id_t *type, byt
 
       new_ptr = const_cast<byte *>(mlog_parse_initial_dict_log_record(ptr, end_ptr, type, &id, &version));
 
-      if (new_ptr != nullptr) {
-        new_ptr = advance_parseMetadataLog(id, version, new_ptr, end_ptr);
-      }
+      if (new_ptr != nullptr) new_ptr = advance_parseMetadataLog(id, version, new_ptr, end_ptr);
 
       return new_ptr == nullptr ? 0 : new_ptr - ptr;
   }
@@ -2228,9 +2090,8 @@ ulint LogParser::parse_log_rec(Rapid_load_context *context, mlog_id_t *type, byt
    */
   new_ptr = parse_or_apply_log_rec_body(context, *type, new_ptr, end_ptr, *space_id, *page_no, nullptr, nullptr, 0);
 
-  if (new_ptr == nullptr) {  // skip the current mlog, go to next. means this corruption.
+  if (new_ptr == nullptr)  // skip the current mlog, go to next. means this corruption.
     return (end_ptr - ptr);
-  }
 
   return new_ptr - ptr;
 }
@@ -2309,9 +2170,7 @@ uint LogParser::parse_redo(Rapid_load_context *context, byte *ptr, byte *end_ptr
    * last checkpoint lsn makes all the data lsn is samller than it were written
    * to data file.
    */
-  if (ptr == end_ptr) {
-    return 0;
-  }
+  if (ptr == end_ptr) return 0;
 
   bool single_rec;
   switch (*ptr) {

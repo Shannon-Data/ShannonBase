@@ -125,3 +125,100 @@ ERROR HY000: Secondary engine operation failed. All columns marked as NOT SECOND
 ALTER TABLE t2 SECONDARY_LOAD;
 ERROR HY000: Secondary engine operation failed. All columns marked as NOT SECONDARY.
 DROP TABLE t1, t2;
+CALL mtr.add_suppression("Rapid immediate COPY_INFO quarantined .*statement rollback after DML was already propagated");
+SET use_secondary_engine=OFF;
+CREATE TABLE rapid_fixed_source (id INT PRIMARY KEY,v INT);
+INSERT INTO rapid_fixed_source VALUES (3,30);
+SELECT * FROM rapid_fixed_source INTO OUTFILE 'MYSQLTEST_VARDIR/tmp/rapid_load_fixed.txt' FIELDS TERMINATED BY '' ENCLOSED BY '';
+DROP TABLE rapid_fixed_source;
+SET GLOBAL rapid_change_propagation_mode=CAPTURE;
+CREATE TABLE load_cp (id INT PRIMARY KEY,v INT) SECONDARY_ENGINE=rapid;
+INSERT INTO load_cp VALUES (1,10);
+ALTER TABLE load_cp SECONDARY_LOAD;
+LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load.tsv' INTO TABLE load_cp;
+LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load_fixed.txt' INTO TABLE load_cp FIELDS TERMINATED BY '' ENCLOSED BY '';
+LOAD XML INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load.xml' INTO TABLE load_cp;
+LOAD DATA LOCAL INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load_local.tsv' INTO TABLE load_cp;
+SET use_secondary_engine=FORCED;
+SELECT SUM(v) FROM load_cp;
+ERROR HY000: Secondary engine operation failed. table has failed DML propagation and must be reloaded.
+SET use_secondary_engine=OFF;
+ALTER TABLE load_cp SECONDARY_UNLOAD;
+ALTER TABLE load_cp SECONDARY_LOAD;
+BEGIN;
+LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load_bad.tsv' INTO TABLE load_cp;
+ERROR 23000: Duplicate entry '1' for key 'load_cp.PRIMARY'
+COMMIT;
+SELECT COUNT(*),SUM(v) FROM load_cp;
+COUNT(*)	SUM(v)
+5	150
+SET use_secondary_engine=FORCED;
+SELECT SUM(v) FROM load_cp;
+ERROR HY000: Secondary engine operation failed. table has failed DML propagation and must be reloaded.
+SET use_secondary_engine=OFF;
+ALTER TABLE load_cp SECONDARY_UNLOAD;
+ALTER TABLE load_cp SECONDARY_LOAD;
+LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load.tsv' REPLACE INTO TABLE load_cp SET v=21;
+SET use_secondary_engine=FORCED;
+SELECT SUM(v) FROM load_cp;
+ERROR HY000: Secondary engine operation failed. table has failed DML propagation and must be reloaded.
+SET use_secondary_engine=OFF;
+ALTER TABLE load_cp SECONDARY_UNLOAD;
+ALTER TABLE load_cp SECONDARY_LOAD;
+LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load.tsv' IGNORE INTO TABLE load_cp;
+SET use_secondary_engine=FORCED;
+SELECT SUM(v) FROM load_cp;
+ERROR HY000: Secondary engine operation failed. table has failed DML propagation and must be reloaded.
+SET use_secondary_engine=OFF;
+ALTER TABLE load_cp SECONDARY_UNLOAD;
+DROP TABLE load_cp;
+SET GLOBAL rapid_change_propagation_mode=COMMITTED_BINLOG;
+CREATE TABLE load_cp (id INT PRIMARY KEY,v INT) SECONDARY_ENGINE=rapid;
+INSERT INTO load_cp VALUES (1,10);
+ALTER TABLE load_cp SECONDARY_LOAD;
+LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load.tsv' INTO TABLE load_cp;
+LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load_fixed.txt' INTO TABLE load_cp FIELDS TERMINATED BY '' ENCLOSED BY '';
+LOAD XML INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load.xml' INTO TABLE load_cp;
+LOAD DATA LOCAL INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load_local.tsv' INTO TABLE load_cp;
+SET use_secondary_engine=FORCED;
+SET use_secondary_engine=OFF;
+ALTER TABLE load_cp SECONDARY_UNLOAD;
+ALTER TABLE load_cp SECONDARY_LOAD;
+BEGIN;
+LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load_bad.tsv' INTO TABLE load_cp;
+ERROR 23000: Duplicate entry '1' for key 'load_cp.PRIMARY'
+COMMIT;
+SELECT COUNT(*),SUM(v) FROM load_cp;
+COUNT(*)	SUM(v)
+5	150
+SET use_secondary_engine=FORCED;
+SET use_secondary_engine=OFF;
+ALTER TABLE load_cp SECONDARY_UNLOAD;
+ALTER TABLE load_cp SECONDARY_LOAD;
+LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load.tsv' REPLACE INTO TABLE load_cp SET v=21;
+SET use_secondary_engine=FORCED;
+SET use_secondary_engine=OFF;
+ALTER TABLE load_cp SECONDARY_UNLOAD;
+ALTER TABLE load_cp SECONDARY_LOAD;
+LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load.tsv' IGNORE INTO TABLE load_cp;
+SET use_secondary_engine=FORCED;
+SET use_secondary_engine=OFF;
+ALTER TABLE load_cp SECONDARY_UNLOAD;
+DROP TABLE load_cp;
+CREATE TABLE load_gap (id INT PRIMARY KEY,v INT) SECONDARY_ENGINE=rapid;
+INSERT INTO load_gap VALUES (1,10);
+ALTER TABLE load_gap SECONDARY_LOAD;
+SET sql_log_bin=OFF;
+LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/rapid_load.tsv' INTO TABLE load_gap;
+SET sql_log_bin=ON;
+SET use_secondary_engine=FORCED;
+SELECT SUM(v) FROM load_gap;
+ERROR HY000: Secondary engine operation failed. source DML was not covered by ROW/FULL binlog logging; unload and reload the table.
+SET use_secondary_engine=ON;
+SELECT COUNT(*),SUM(v) FROM load_gap;
+COUNT(*)	SUM(v)
+2	30
+SET use_secondary_engine=OFF;
+ALTER TABLE load_gap SECONDARY_UNLOAD;
+DROP TABLE load_gap;
+SET GLOBAL rapid_change_propagation_mode=CAPTURE;
