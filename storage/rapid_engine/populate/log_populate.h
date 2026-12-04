@@ -102,7 +102,7 @@ item by a co-routine to promot the performance.
 //   2) global buffered bytes reaching 64MiB,
 //   3) a Rapid query requesting data from a changed table.
 // Internal propagation outcomes; primary DML must not fail or wait on these.
-enum class PROPAGATION_FAILED : int { WRITE_REJECTED = 1, BUFFER_FULL = 2 };
+enum class PROPAGATION_FAILED : int { WRITE_REJECTED = 1, BUFFER_FULL = 2, ALLOCATION_FAILED = 3 };
 constexpr uint64 POP_MAX_WAIT_TIMEOUT = 200;  // coordinator periodic batch interval in ms.
 constexpr uint64 CHANGE_PROPAGATION_BUFFER_TRIGGER_BYTES = 64ULL * 1024ULL * 1024ULL;
 
@@ -144,9 +144,8 @@ inline bool pop_buff_contains(table_id_t table_id) noexcept {
 inline bool pop_buff_empty() noexcept {
   for (auto &shard : shannon_pop_shards) {
     std::shared_lock<std::shared_mutex> lk(shard.mutex);
-    for (const auto &[_, tbuf] : shard.buffers) {
+    for (const auto &[_, tbuf] : shard.buffers)
       if (tbuf && tbuf->has_pending()) return false;
-    }
   }
   return true;
 }
@@ -155,9 +154,8 @@ inline size_t pop_buff_table_count() noexcept {
   size_t n = 0;
   for (auto &shard : shannon_pop_shards) {
     std::shared_lock<std::shared_mutex> lk(shard.mutex);
-    for (const auto &[_, tbuf] : shard.buffers) {
+    for (const auto &[_, tbuf] : shard.buffers)
       if (tbuf && tbuf->has_pending()) ++n;
-    }
   }
   return n;
 }

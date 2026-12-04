@@ -97,4 +97,45 @@ ALTER TABLE cp SECONDARY_UNLOAD PARTITION (p0);
 ALTER TABLE cp SECONDARY_UNLOAD;
 ALTER TABLE cb SECONDARY_UNLOAD;
 DROP TABLE cb,cp;
+# Keep anonymous transactions above and tagged transactions below in one test.
+--let $saved_cp_gtid_mode = `SELECT @@GLOBAL.gtid_mode`
+SET @saved_cp_gtid_consistency=@@GLOBAL.enforce_gtid_consistency;
+--let $rpl_gtid_mode = ON
+--let $rpl_set_enforce_gtid_consistency = 1
+--source include/rpl/set_gtid_mode.inc
+CREATE TABLE cb_tagged (id INT PRIMARY KEY,v INT) SECONDARY_ENGINE=rapid;
+CREATE TABLE cb_unrelated (id INT PRIMARY KEY);
+INSERT INTO cb_tagged VALUES (1,10);
+ALTER TABLE cb_tagged SECONDARY_LOAD;
+# A tagged transaction need not touch a Rapid table to reach the decoder.
+SET GTID_NEXT='AUTOMATIC:cp_tag';
+INSERT INTO cb_unrelated VALUES (1);
+SET GTID_NEXT='AUTOMATIC';
+--let $assert_digest = SELECT CONCAT(COUNT(*),':',SUM(v)) FROM cb_tagged
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET GTID_NEXT='AUTOMATIC:cp_tag';
+BEGIN;
+UPDATE cb_tagged SET v=11 WHERE id=1;
+INSERT INTO cb_tagged VALUES (2,20);
+INSERT INTO cb_unrelated VALUES (2);
+COMMIT;
+SET GTID_NEXT='AUTOMATIC';
+--let $assert_digest = SELECT GROUP_CONCAT(CONCAT(id,':',v) ORDER BY id) FROM cb_tagged
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET binlog_transaction_compression=ON;
+SET GTID_NEXT='AUTOMATIC:compressed_tag';
+UPDATE cb_tagged SET v=21 WHERE id=2;
+SET GTID_NEXT='AUTOMATIC';
+SET binlog_transaction_compression=OFF;
+FLUSH BINARY LOGS;
+INSERT INTO cb_tagged VALUES (3,30);
+--let $assert_digest = SELECT GROUP_CONCAT(CONCAT(id,':',v) ORDER BY id) FROM cb_tagged
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+ALTER TABLE cb_tagged SECONDARY_UNLOAD;
+DROP TABLE cb_tagged,cb_unrelated;
+--let $rpl_gtid_mode = $saved_cp_gtid_mode
+--source include/rpl/set_gtid_mode.inc
+SET GLOBAL enforce_gtid_consistency=@saved_cp_gtid_consistency;
+--let $rpl_gtid_mode =
+--let $rpl_set_enforce_gtid_consistency =
 SET GLOBAL rapid_change_propagation_mode=CAPTURE;

@@ -61,6 +61,7 @@ class TableParticipantSet {
 
   bool add(const std::shared_ptr<T> &item) noexcept {
     if (!item) return true;
+
     try {
       m_items.try_emplace(item.get(), item);
       return true;

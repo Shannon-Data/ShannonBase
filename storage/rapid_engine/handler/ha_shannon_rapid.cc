@@ -1212,7 +1212,8 @@ void NotifyAfterInsert(THD *thd, void *args) {
     COPY_INFO *update;
   };
   const auto *params = static_cast<comb_args *>(args);
-  if (!params->table || !params->insert || !params->update) return;
+  // LOAD DATA/XML has no ON DUPLICATE KEY UPDATE descriptor.
+  if (!params->table || !params->insert) return;
   ShannonBase::Service::notify_insert(thd, params->table, params->insert);
 }
 

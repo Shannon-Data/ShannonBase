@@ -1,6 +1,9 @@
 --source include/have_debug.inc
 --source include/no_ps_protocol.inc
 CALL mtr.add_suppression('Rapid transaction callback failed; affected loaded tables require reload');
+# Startup recovery must finish its DD walk before this test creates/drops schemas.
+--let $wait_condition = SELECT COUNT(*)>0 FROM performance_schema.error_log WHERE DATA LIKE '%RecoveryFramework: no tables to reload%'
+--source include/wait_condition.inc
 CREATE DATABASE sh_commit_queue;
 USE sh_commit_queue;
 CREATE TABLE t (id INT PRIMARY KEY, v INT) SECONDARY_ENGINE=rapid;

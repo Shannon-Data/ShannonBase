@@ -96,4 +96,31 @@ ERROR HY000: Secondary engine operation failed. COMMITTED_BINLOG requires unload
 ALTER TABLE cp SECONDARY_UNLOAD;
 ALTER TABLE cb SECONDARY_UNLOAD;
 DROP TABLE cb,cp;
+SET @saved_cp_gtid_consistency=@@GLOBAL.enforce_gtid_consistency;
+include/rpl/set_gtid_mode.inc [ON on servers 1]
+CREATE TABLE cb_tagged (id INT PRIMARY KEY,v INT) SECONDARY_ENGINE=rapid;
+CREATE TABLE cb_unrelated (id INT PRIMARY KEY);
+INSERT INTO cb_tagged VALUES (1,10);
+ALTER TABLE cb_tagged SECONDARY_LOAD;
+SET GTID_NEXT='AUTOMATIC:cp_tag';
+INSERT INTO cb_unrelated VALUES (1);
+SET GTID_NEXT='AUTOMATIC';
+SET GTID_NEXT='AUTOMATIC:cp_tag';
+BEGIN;
+UPDATE cb_tagged SET v=11 WHERE id=1;
+INSERT INTO cb_tagged VALUES (2,20);
+INSERT INTO cb_unrelated VALUES (2);
+COMMIT;
+SET GTID_NEXT='AUTOMATIC';
+SET binlog_transaction_compression=ON;
+SET GTID_NEXT='AUTOMATIC:compressed_tag';
+UPDATE cb_tagged SET v=21 WHERE id=2;
+SET GTID_NEXT='AUTOMATIC';
+SET binlog_transaction_compression=OFF;
+FLUSH BINARY LOGS;
+INSERT INTO cb_tagged VALUES (3,30);
+ALTER TABLE cb_tagged SECONDARY_UNLOAD;
+DROP TABLE cb_tagged,cb_unrelated;
+include/rpl/set_gtid_mode.inc [OFF on servers 1]
+SET GLOBAL enforce_gtid_consistency=@saved_cp_gtid_consistency;
 SET GLOBAL rapid_change_propagation_mode=CAPTURE;

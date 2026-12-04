@@ -80,8 +80,10 @@ class Ringbuffer {
   bool ensure_chunk(size_t pos) noexcept {
     auto &slot = chunks_[pos / chunk_size];
     if (slot.load(std::memory_order_acquire)) return true;
+
     auto *chunk = new (std::nothrow) Storage[chunk_size];
     if (!chunk) return false;
+
     Storage *expected = nullptr;
     if (!slot.compare_exchange_strong(expected, chunk, std::memory_order_release, std::memory_order_acquire))
       delete[] chunk;
@@ -97,9 +99,7 @@ class Ringbuffer {
  public:
   constexpr static size_t capacity = BufferSize;
   Ringbuffer() noexcept {
-    for (size_t i = 0; i < BufferSize; ++i) {
-      seqs_[i].store(i, std::memory_order_relaxed);
-    }
+    for (size_t i = 0; i < BufferSize; ++i) seqs_[i].store(i, std::memory_order_relaxed);
   }
 
   ~Ringbuffer() noexcept {
@@ -114,9 +114,7 @@ class Ringbuffer {
   bool try_put(T &&item) noexcept { return try_put_impl(std::move(item)); }
   size_t try_put_bulk(const T *items, size_t count) noexcept {
     size_t written = 0;
-    while (written < count && try_put(items[written])) {
-      ++written;
-    }
+    while (written < count && try_put(items[written])) ++written;
     return written;
   }
 
@@ -143,9 +141,7 @@ class Ringbuffer {
 
   size_t try_pop_bulk(T *items, size_t count) noexcept {
     size_t read = 0;
-    while (read < count && try_pop(items[read])) {
-      ++read;
-    }
+    while (read < count && try_pop(items[read])) ++read;
     return read;
   }
 
@@ -196,9 +192,7 @@ class Ringbuffer {
     clear();
     head_.store(0, std::memory_order_relaxed);
     tail_.store(0, std::memory_order_relaxed);
-    for (size_t i = 0; i < BufferSize; ++i) {
-      seqs_[i].store(i, std::memory_order_relaxed);
-    }
+    for (size_t i = 0; i < BufferSize; ++i) seqs_[i].store(i, std::memory_order_relaxed);
   }
 
  private:
@@ -211,6 +205,7 @@ class Ringbuffer {
       int64_t diff = static_cast<int64_t>(seq - head);
       if (diff == 0) {
         if (!ensure_chunk(pos)) return false;
+
         if (head_.compare_exchange_weak(head, head + 1, std::memory_order_relaxed)) {
           new (slot_ptr(pos)) T(std::forward<U>(item));
           seqs_[pos].store(head + 1, std::memory_order_release);

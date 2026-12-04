@@ -2,7 +2,7 @@
 --source include/have_debug.inc
 --source include/no_ps_protocol.inc
 SET @saved_debug=@@GLOBAL.debug;
-CALL mtr.add_suppression("Rapid COMMITTED_BINLOG: binlog reader allocation or decoding failed");
+CALL mtr.add_suppression("Rapid COMMITTED_BINLOG: reader thread failed; unload and reload the table");
 SET use_secondary_engine=OFF;
 SET GLOBAL rapid_change_propagation_mode=COMMITTED_BINLOG;
 CREATE TABLE cb_thread (id INT PRIMARY KEY,v INT) SECONDARY_ENGINE=rapid;
@@ -19,8 +19,7 @@ SELECT COUNT(*),SUM(v) FROM cb_thread;
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 SET use_secondary_engine=OFF;
 ALTER TABLE cb_thread SECONDARY_UNLOAD;
-# read_batch reports the injected allocation failure through failure_reason and
-# its return value; no exception is thrown on this path.
+# read_batch catches a thrown allocation failure and discards its partial batch.
 SET GLOBAL debug='-d,rapid_committed_decode_bad_alloc';
 ALTER TABLE cb_thread SECONDARY_LOAD;
 INSERT INTO cb_thread VALUES (3,30);
@@ -31,5 +30,8 @@ SELECT COUNT(*),SUM(v) FROM cb_thread;
 SET use_secondary_engine=OFF;
 ALTER TABLE cb_thread SECONDARY_UNLOAD;
 DROP TABLE cb_thread;
+# Also exercise the separate allocation scope for a decoded row image.
+--let $allocation_hook = rapid_committed_row_bad_alloc
+--source suite/secondary_engine/include/shannon_committed_allocation_failure.inc
 SET GLOBAL rapid_change_propagation_mode=CAPTURE;
 SET GLOBAL debug=@saved_debug;

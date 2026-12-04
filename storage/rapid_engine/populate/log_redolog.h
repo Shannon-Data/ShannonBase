@@ -300,10 +300,9 @@ class LogParser {
  private:
   alignas(CACHE_LINE_SIZE) static SHANNON_THREAD_LOCAL uchar mysql_field_data_1[MAX_FIELD_WIDTH];
   static SHANNON_THREAD_LOCAL uchar padding[CACHE_LINE_SIZE - (MAX_FIELD_WIDTH % CACHE_LINE_SIZE)]; // padding
-  // to indicate whether to use co-routine if # of fields is over this threshold. 
+  // to indicate whether to use co-routine if # of fields is over this threshold.
   static ShannonBase::Utils::SimpleRatioAdjuster m_adaptive_ratio;
 };
-
 }  // namespace RedoLog
 }  // namespace Populate
 }  // namespace ShannonBase
