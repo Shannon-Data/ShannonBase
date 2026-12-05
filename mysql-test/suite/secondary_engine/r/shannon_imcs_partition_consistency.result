@@ -1,0 +1,18 @@
+# restart: --debug=+d,rapid_test_reader_pool
+distinct_values	total
+1025	525825
+retained
+1025
+LOAD_STATUS	LOAD_PROGRESS	NROWS
+AVAIL_RPDGSTABSTATE	100	1025
+id	bytes
+1026	6D6F766564
+2002	61727269766564
+indexed_move
+1026
+before_delete
+2002
+after_delete
+snapshot_row
+2002
+# restart

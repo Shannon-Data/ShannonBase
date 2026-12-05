@@ -1,0 +1,66 @@
+--source include/have_debug.inc
+--source include/no_ps_protocol.inc
+
+# The test reader pool is created during IMCS initialization.
+--let $restart_parameters = restart: --debug=+d,rapid_test_reader_pool
+--source include/restart_mysqld.inc
+
+--disable_query_log
+SET GLOBAL rapid_async_column_threshold=1;
+SET GLOBAL rapid_schema_embedding=OFF;
+SET use_secondary_engine=OFF;
+CREATE TABLE imcs_parts (id INT PRIMARY KEY, v INT NOT NULL, payload BLOB, KEY k_payload (payload(8)))
+  SECONDARY_ENGINE=rapid PARTITION BY RANGE(id)
+  (PARTITION p0 VALUES LESS THAN (2000), PARTITION p1 VALUES LESS THAN (4000),
+   PARTITION p2 VALUES LESS THAN MAXVALUE);
+SET SESSION cte_max_recursion_depth=1025;
+INSERT INTO imcs_parts (id,v)
+  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<1025)
+  SELECT n,n FROM seq;
+INSERT INTO imcs_parts VALUES (2001,1,'old'),(4001,2,'unloaded');
+ALTER TABLE imcs_parts SECONDARY_LOAD PARTITION (p0);
+
+# Native partition scan, with three columns and an async threshold of one.
+SET use_secondary_engine=FORCED;
+SELECT COUNT(DISTINCT v) AS distinct_values, SUM(v) AS total FROM imcs_parts;
+
+SET use_secondary_engine=OFF;
+SET SESSION debug='+d,secondary_engine_rapid_load_table_error';
+--disable_result_log
+--error ER_SECONDARY_ENGINE
+ALTER TABLE imcs_parts SECONDARY_LOAD PARTITION (p1);
+--enable_result_log
+SET SESSION debug='-d,secondary_engine_rapid_load_table_error';
+SET use_secondary_engine=FORCED;
+SELECT MAX(v) AS retained FROM imcs_parts;
+SET use_secondary_engine=OFF;
+SELECT t.LOAD_STATUS,t.LOAD_PROGRESS,t.NROWS FROM performance_schema.rpd_tables t
+  JOIN performance_schema.rpd_table_id i ON t.ID=i.ID WHERE i.NAME='test.imcs_parts';
+ALTER TABLE imcs_parts SECONDARY_LOAD PARTITION (p1);
+
+# Both a loaded source and an unloaded source move into a loaded destination.
+UPDATE imcs_parts SET id=1026,payload='moved' WHERE id=2001;
+UPDATE imcs_parts SET id=2002,payload='arrived' WHERE id=4001;
+SET use_secondary_engine=FORCED;
+SELECT id,HEX(payload) AS bytes FROM imcs_parts IGNORE INDEX (k_payload) WHERE payload IS NOT NULL ORDER BY id;
+SELECT id AS indexed_move FROM imcs_parts FORCE INDEX (k_payload) WHERE payload='moved';
+
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+SELECT id AS before_delete FROM imcs_parts PARTITION (p1) IGNORE INDEX (PRIMARY,k_payload);
+--connect(writer,localhost,root,,test)
+SET use_secondary_engine=OFF;
+DELETE FROM imcs_parts WHERE id=2002;
+SET use_secondary_engine=FORCED;
+SELECT id AS after_delete FROM imcs_parts PARTITION (p1) IGNORE INDEX (PRIMARY,k_payload);
+--connection default
+SELECT id AS snapshot_row FROM imcs_parts PARTITION (p1) IGNORE INDEX (PRIMARY,k_payload);
+COMMIT;
+--disconnect writer
+SET use_secondary_engine=OFF;
+DROP TABLE imcs_parts;
+--enable_query_log
+
+# Restore the original startup options and global settings for the next test.
+--let $restart_parameters = restart
+--source include/restart_mysqld.inc

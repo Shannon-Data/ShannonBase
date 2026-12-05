@@ -201,6 +201,10 @@ int Imcs::initialize() {
   std::call_once(one, []() {
     Imcs::m_imcs_pool = std::make_unique<boost::asio::thread_pool>(std::max(1u, std::thread::hardware_concurrency()));
   });
+  // Exercise the coroutine scan in tests even when startup provides no reader pool.
+  DBUG_EXECUTE_IF("rapid_test_reader_pool", {
+    if (!m_imcs_pool) m_imcs_pool = std::make_unique<boost::asio::thread_pool>(1);
+  });
   m_inited.store(1, std::memory_order_release);
 
   BkgWorkerPool::instance();
@@ -478,28 +482,30 @@ int Imcs::guard_load(const table_id_t &table_id, const char *schema_name, const 
   // load already built, and cleanup() erases the whole table -- discarding
   // partitions that are loaded and correct.
   bool entry_preexisted{false};
+  std::shared_ptr<PartTable> existing_partitions;
   {
     std::shared_lock lock(m_table_mutex);
-    entry_preexisted = m_rpd_tables.count(table_id) > 0 || m_rpd_parttables.count(table_id) > 0;
+    if (auto it = m_rpd_parttables.find(table_id); it != m_rpd_parttables.end())
+      existing_partitions = std::static_pointer_cast<PartTable>(it->second);
+    entry_preexisted = existing_partitions || m_rpd_tables.count(table_id) > 0;
   }
   const auto cleanup_if = [&]() {
     if (!entry_preexisted) cleanup(table_id);
   };
 
-  try {
+  const auto load_and_finalize = [&] {
     const int rc = loader();
-    if (rc == ShannonBase::SHANNON_SUCCESS) {
-      finalize_load_statistics(table_id);
-      if (auto table = get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(table_id);
-          table && table->recovery_supported()) {  // do checkpoint if recovery is supported.
-        if (auto *scheduler = Recovery::CheckpointScheduler::global()) scheduler->enqueue(schema_name, table_name);
-      }
-    } else {
-      // A failed load must not leave its half-built table behind: it is unreachable through SECONDARY_UNLOAD (which
-      // resolves via shannon_loaded_tables, where a failed load was never registered), and create_table_memo()'s
-      // emplace() would not replace it, so the next SECONDARY_LOAD would append into the stale rows.
-      cleanup_if();
+    if (rc != SHANNON_SUCCESS) return rc;
+    finalize_load_statistics(table_id);
+    if (auto table = get_rpd_table<std::shared_ptr<RpdTable>>(table_id); table && table->recovery_supported()) {
+      if (auto *scheduler = Recovery::CheckpointScheduler::global()) scheduler->enqueue(schema_name, table_name);
     }
+    return rc;
+  };
+  try {
+    const int rc =
+        existing_partitions ? existing_partitions->guard_partition_load(load_and_finalize) : load_and_finalize();
+    if (rc != SHANNON_SUCCESS) cleanup_if();
     return rc;
   } catch (const std::bad_alloc &) {
     cleanup_if();
@@ -855,42 +861,18 @@ int Imcs::load_parttable_impl(const Rapid_load_context *context, const TABLE *so
   // those records instead of applying them a second time. Taken before the
   // partitions exist; see RpdTable::load_watermark().
   const uint64_t load_watermark = Populate::Populator::request_table_barrier(table_id).required_change_id;
-  if (create_parttable_memo(context, source, load_watermark)) {
-    std::ostringstream oss;
-    cleanup(table_id);
-    oss << "create table memo for " << context->m_schema_name << "." << context->m_table_name << " failed.";
-    my_error(ER_SECONDARY_ENGINE, MYF(0), oss.str().c_str());
-    return HA_ERR_GENERIC;
-  }
-
-  {
-    std::shared_lock lock(m_table_mutex);
-    ut_a(m_rpd_parttables.find(table_id) != m_rpd_parttables.end());
-  }
+  if (const int rc = create_parttable_memo(context, source, load_watermark)) return rc;
 
   auto *innopart = dynamic_cast<ha_innopart *>(source->file);
   if (innopart == nullptr) {
-    cleanup(table_id);
     my_error(ER_SECONDARY_ENGINE, MYF(0), "source handler is not a partitioned InnoDB handler");
     return HA_ERR_GENERIC;
   }
 
-  auto ret{ShannonBase::SHANNON_SUCCESS};
-  auto parall_scan =
-      (context->m_extra_info.m_partition_infos.size() > ShannonBase::shannon_rpd_engine_cfg.para_parttb_load_threshold)
-          ? true
-          : false;
-  if (ResMgmt::limits_execution(ResMgmt::work_governor().mode())) parall_scan = false;
-  ret = parall_scan ? load_innodbpart_parallel(context, innopart) : load_innodbpart(context, innopart);
-  if (ret) {
-    std::ostringstream oss;
-    cleanup(table_id);
-    oss << "load data from" << context->m_schema_name << "." << context->m_table_name << " failed.";
-    my_error(ER_SECONDARY_ENGINE, MYF(0), oss.str().c_str());
-    return HA_ERR_GENERIC;
-  }
-
-  return ret;
+  const bool parallel =
+      context->m_extra_info.m_partition_infos.size() > ShannonBase::shannon_rpd_engine_cfg.para_parttb_load_threshold &&
+      !ResMgmt::limits_execution(ResMgmt::work_governor().mode());
+  return parallel ? load_innodbpart_parallel(context, innopart) : load_innodbpart(context, innopart);
 }
 
 int Imcs::load_innodbpart(const Rapid_load_context *context, ha_innopart *file) {

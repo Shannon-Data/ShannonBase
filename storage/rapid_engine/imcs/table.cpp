@@ -1045,12 +1045,17 @@ Result<row_id_t> Table::insert_row(const Rapid_load_context *context, uchar *row
   SHANNON_THREAD_LOCAL RowBuffer row_data(m_metadata.num_columns);
   row_data.resize(m_metadata.num_columns);
 
-  if (context->m_extra_info.m_oper == Rapid_context::extra_info_t::OperType::LOAD)
-    row_data.zero_copy_from_mysql_fields(context, rowdata, m_metadata.fields, m_metadata.col_offsets.data(),
-                                         m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data());
-  else
-    row_data.copy_from_mysql_fields(context, rowdata, m_metadata.fields, m_metadata.col_offsets.data(),
-                                    m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data());
+  if (context->m_extra_info.m_oper == Rapid_context::extra_info_t::OperType::LOAD) {
+    if (row_data.zero_copy_from_mysql_fields(context, rowdata, m_metadata.fields, m_metadata.col_offsets.data(),
+                                             m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data()))
+      return {ErrorCode::INTERNAL, INVALID_ROW_ID};
+  } else {
+    if (row_data.copy_from_mysql_fields(context, rowdata, m_metadata.fields, m_metadata.col_offsets.data(),
+                                        m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data()))
+      return {ErrorCode::INTERNAL, INVALID_ROW_ID};
+    // Index encoding reads the raw record, including its off-page pointers.
+    Index::RapidKeyCodec::PatchDetachedOffPagePointers(context, m_metadata, rowdata, /*use_offpage_data1=*/false);
+  }
 
   for (unsigned attempt = 0;; ++attempt) {
     auto current_imcu = get_or_create_write_imcu();
@@ -1497,19 +1502,27 @@ int PartTable::register_transaction(Transaction *trx) {
   return ShannonBase::SHANNON_SUCCESS;
 }
 
+int PartTable::guard_partition_load(const std::function<int()> &load) {
+  // Load/unload DDL holds exclusive table MDL. Keep the existing objects,
+  // including any partition explicitly selected for reload, until success.
+  decltype(m_partitions) previous;
+  {
+    std::shared_lock lock(m_partitions_mutex);
+    previous = m_partitions;
+  }
+  auto rollback = create_scope_guard([&] {
+    std::unique_lock lock(m_partitions_mutex);
+    m_partitions.swap(previous);
+  });
+  const int rc = load();
+  if (rc == SHANNON_SUCCESS) rollback.release();
+  return rc;
+}
+
 int PartTable::build_partitions(const Rapid_load_context *context, uint64_t load_watermark) {
   auto ret{ShannonBase::SHANNON_SUCCESS};
   assert(context->m_table);
   m_part_key = context->m_sch_tb_name;
-
-  // Partitions are published as they are built, so a failure part-way through
-  // has to take back exactly the ones this call added; leaving them behind would
-  // make a failed load look like a partially loaded table.
-  std::vector<std::string> published_keys;
-  auto rollback_published = [&]() {
-    std::unique_lock lock(m_partitions_mutex);
-    for (const auto &key : published_keys) m_partitions.erase(key);
-  };
 
   // start to add partitions.
   for (auto &[part_name, part_id] : context->m_extra_info.m_partition_infos) {
@@ -1526,14 +1539,12 @@ int PartTable::build_partitions(const Rapid_load_context *context, uint64_t load
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
                "Out of Rapid memory while reserving a partition sub-pool. Raise rapid_memory_size_max or unload "
                "tables.");
-      rollback_published();
       return HA_ERR_GENERIC;
     }
 
     // step 1: build indexes.
     if ((ret = sub_part_table.get()->create_index_memo(context))) {
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Build indexes memo for partition failed");
-      rollback_published();
       return ret;
     }
 
@@ -1549,7 +1560,6 @@ int PartTable::build_partitions(const Rapid_load_context *context, uint64_t load
 
     std::unique_lock lock(m_partitions_mutex);
     m_partitions.insert_or_assign(part_key, std::shared_ptr<ShannonBase::Imcs::RpdTable>(std::move(sub_part_table)));
-    published_keys.push_back(part_key);
   }
 
   return ShannonBase::SHANNON_SUCCESS;
