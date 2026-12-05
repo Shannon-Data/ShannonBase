@@ -220,7 +220,8 @@ int ha_rapidpart::rnd_init(bool scan) {
 
 int ha_rapidpart::rnd_init_in_part(uint part_id, bool) {
   auto partition_ptr = find_partition(*m_cursor, part_id);
-  m_current_part_empty = partition_ptr == nullptr || !partition_ptr->meta().active_rows();
+  // A snapshot can still see physically deleted rows in a loaded partition.
+  m_current_part_empty = partition_ptr == nullptr;
   if (!m_current_part_empty) m_cursor->active_table(std::move(partition_ptr));
   return ShannonBase::SHANNON_SUCCESS;
 }
@@ -549,8 +550,31 @@ int ha_rapidpart::load_table(const TABLE &table, bool *skip_metadata_update) {
 
   collect_load_partitions(table, table_list, is_partition_load, context);
 
+  auto info = RpdMirror::Registry::find(context.m_sch_tb_name);
+  rpd_table_meta_info_t before_load;
+  // Only BEGIN and the scanner's progress fields belong to this load.
+  auto copy_load_progress = [](const rpd_table_meta_info_t &from, rpd_table_meta_info_t &to) {
+    to.snapshot_scn = from.snapshot_scn;
+    to.persisted_scn = from.persisted_scn;
+    to.nrows = from.nrows;
+    to.size_bytes = from.size_bytes;
+    to.load_start_stamp = from.load_start_stamp;
+    to.loading_progress = from.loading_progress;
+    to.recommended_read_threads = from.recommended_read_threads;
+  };
+  if (info)
+    info->with_meta([&](const rpd_table_meta_info_t &meta) {
+      copy_load_progress(meta, before_load);
+      before_load.load_status = meta.load_status;
+    });
+
   Utils::Util::update_rpd_meta_info(&context, &table, Utils::Util::STAGE::BEGIN);
   if (Imcs::Imcs::instance()->load_parttable(&context, mutable_table)) {
+    if (info)
+      info->with_meta([&](rpd_table_meta_info_t &meta) {
+        copy_load_progress(before_load, meta);
+        if (meta.load_status == load_status_t::LOADING_RPDGSTABSTATE) meta.load_status = before_load.load_status;
+      });
     // load_parttable() already raised a specific error and cleaned up its own state; only add one if it did not.
     int error = HA_ERR_GENERIC;
     if (!m_thd->is_error()) error = fail_secondary("load of " + context.m_sch_tb_name + " into Rapid failed");

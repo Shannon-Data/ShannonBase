@@ -178,7 +178,6 @@ std::vector<LoadedTableInfo> LoadedTables::snapshot() const {
   return result;
 }
 
-namespace {
 /*
   Two server error codes reach the client from this engine, and they are not
   interchangeable:
@@ -194,11 +193,11 @@ namespace {
   Both take exactly ONE argument. Passing two does not print the second, it
   leaves it to be read as whatever the format string did not consume.
 */
-[[nodiscard]] int secondary_error(const std::string &msg, int err_code) {
+[[nodiscard]] inline int secondary_error(const std::string &msg, int err_code) {
   my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), msg.c_str());
   return err_code;
 }
-}  // namespace
+
 ha_rapid::ha_rapid(handlerton *hton, TABLE_SHARE *table_share_arg)
     : handler(hton, table_share_arg), m_share(nullptr), m_thd(ha_thd()) {}
 
@@ -487,9 +486,9 @@ int ha_rapid::load_table(const TABLE &table_arg, bool *skip_metadata_update [[ma
   ut_ad(table_arg.file != nullptr && table_arg.s != nullptr);
 
 #ifndef NDEBUG
-  assert(m_thd != nullptr);
-  assert(m_thd->mdl_context.owns_equal_or_stronger_lock(MDL_key::TABLE, table_arg.s->db.str,
-                                                        table_arg.s->table_name.str, MDL_SHARED_READ));
+  ut_ad(m_thd != nullptr);
+  ut_ad(m_thd->mdl_context.owns_equal_or_stronger_lock(MDL_key::TABLE, table_arg.s->db.str, table_arg.s->table_name.str,
+                                                       MDL_SHARED_READ));
 #endif
 
   const char *db = table_arg.s->db.str;

@@ -140,6 +140,15 @@ ShannonBase::Imcs::RpdTable *resolve_change_target(const table_id_t &table_id, c
   return lifetime_guard->get();
 }
 
+// insert_row consumes a single row image through m_offpage_data0. Bind
+// that input to the captured UPDATE post-image for the destination insert.
+Result<row_id_t> insert_post_image(Imcs::RpdTable *destination, Rapid_load_context *context, const byte *new_start) {
+  auto *previous = context->m_offpage_data0;
+  context->m_offpage_data0 = context->m_offpage_data1;
+  auto restore = create_scope_guard([&] { context->m_offpage_data0 = previous; });
+  return destination->insert_row(context, const_cast<byte *>(new_start));
+}
+
 /**
  * @brief Apply an UPDATE that moves a row from one partition to another.
  *
@@ -182,7 +191,7 @@ int apply_cross_partition_update(Rapid_load_context *context, const table_id_t &
     return 0;
   }
 
-  const auto inserted = new_table->insert_row(context, (uchar *)new_start);
+  const auto inserted = insert_post_image(new_table, context, new_start);
   if (!inserted.ok()) {
     std::ostringstream oss;
     oss << "[popragate] cross-partition update (insert side) in rapid " << context->m_schema_name.c_str() << "."
@@ -314,7 +323,7 @@ int CopyInfoParser::parse_and_apply_update(Rapid_load_context *context, table_id
       return 0;
     }
 
-    if (!destination->insert_row(context, (uchar *)new_start).ok()) {
+    if (!insert_post_image(destination, context, new_start).ok()) {
       std::ostringstream oss;
       oss << "[popragate] cross-partition update (destination-only insert) in rapid " << context->m_schema_name.c_str()
           << "." << context->m_table_name.c_str() << " failed";
@@ -361,9 +370,11 @@ int CopyInfoParser::parse_and_apply_update(Rapid_load_context *context, table_id
   ShannonBase::Imcs::RowBuffer new_row_data(n_cols);
   // new_start is record[0]/m_buff1; its off-page BLOB/JSON/VECTOR data was
   // captured into m_offpage_data1, not m_offpage_data0 (old row).
-  new_row_data.copy_from_mysql_fields(context, const_cast<uchar *>(new_start), rpd_table->meta().fields,
-                                      rpd_table->meta().col_offsets.data(), rpd_table->meta().null_byte_offsets.data(),
-                                      rpd_table->meta().null_bitmasks.data(), /*use_offpage_data1=*/true);
+  if (new_row_data.copy_from_mysql_fields(context, const_cast<uchar *>(new_start), rpd_table->meta().fields,
+                                          rpd_table->meta().col_offsets.data(),
+                                          rpd_table->meta().null_byte_offsets.data(),
+                                          rpd_table->meta().null_bitmasks.data(), /*use_offpage_data1=*/true))
+    return 0;
 
   size_t row_size = old_end_ptr - old_start;
   std::unordered_map<uint32_t, ShannonBase::Imcs::RowBuffer::ColumnValue> updates;

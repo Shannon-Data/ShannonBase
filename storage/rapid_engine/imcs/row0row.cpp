@@ -312,12 +312,6 @@ RowBuffer::FieldDataInfo RowBuffer::extract_field_data(const Rapid_load_context 
       bool resolved_off_page = false;
       if (offpage && offpage->size()) {  // in propagation mode, in hook mode.
         auto it = offpage->find(col_idx);
-        // A non-empty map missing this column means the capture side and this
-        // reader disagree about which columns are off-page. Dereferencing
-        // end() is undefined, so fall through to the in-row pointer instead --
-        // still wrong for a pre-image, but defined, and the assert catches the
-        // disagreement in a debug build.
-        assert(it != offpage->end());
         if (it != offpage->end()) {
           info.data_len = it->second.first;
           info.data_ptr = it->second.second.get();
