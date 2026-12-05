@@ -776,6 +776,9 @@ class PartTable : public Table {
    */
   virtual int build_partitions(const Rapid_load_context *context, uint64_t load_watermark);
 
+  // Restore the previous partition objects if an incremental load fails.
+  int guard_partition_load(const std::function<int()> &load);
+
   virtual row_id_t rows(const Rapid_context *) override;
 
   virtual size_t garbage_collect(uint64 min_active_scn) override;

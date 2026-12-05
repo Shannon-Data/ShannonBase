@@ -570,38 +570,9 @@ int RapidCursor::next(uchar *buf) {
 }
 
 boost::asio::awaitable<int> RapidCursor::next_async(uchar *buf) {
-  ut_a(m_inited.load(std::memory_order_acquire));
-  if (!m_inited.load(std::memory_order_acquire)) init();
-
-  auto executor = co_await boost::asio::this_coro::executor;
-
-  // Refill the column-chunk batch asynchronously whenever the current one is exhausted.
-  while (m_scan_state.is_exhausted()) {
-    if (m_scan_state.exhausted.load(std::memory_order_acquire)) co_return HA_ERR_END_OF_FILE;
-
-    // Yield to the executor so other coroutines can run while we refill.
-    co_await boost::asio::post(executor, boost::asio::use_awaitable);
-
-    size_t read_cnt = 0;
-    int result = next(SHANNON_BATCH_NUM, m_col_chunks, read_cnt);
-    if (result == HA_ERR_END_OF_FILE) co_return HA_ERR_END_OF_FILE;
-    if (result != ShannonBase::SHANNON_SUCCESS) co_return result;
-    if (read_cnt == 0) continue;  // all filtered; retry
-
-    m_scan_state.commit_batch(read_cnt);
-    m_batch_fetch_count.fetch_add(1, std::memory_order_relaxed);
-    break;
-  }
-
-  if (m_scan_state.is_exhausted()) co_return HA_ERR_END_OF_FILE;
-
-  int status = populate_row_from_chunks(m_scan_state.row_in_batch);
-  if (status) co_return HA_ERR_GENERIC;
-
-  m_last_returned_rowid = m_batch_row_ids[m_scan_state.row_in_batch];
-  m_scan_state.advance_row();
-  m_total_rows_scanned.fetch_add(1, std::memory_order_relaxed);
-  co_return ShannonBase::SHANNON_SUCCESS;
+  // The handler schedules this coroutine on the reader pool. Use the same
+  // refill and row materialization as a synchronous scan.
+  co_return next(buf);
 }
 
 int RapidCursor::next(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &col_chunks,
