@@ -24,11 +24,8 @@
    The fundmental code for imcs.  It's based on mysql executor iterators.
 */
 /** The table scan iterator class for IMCS. All specific iterators are all inherited
- * from this.
- * vectorized table scan iterator impl for rapid engine.
- *
- * Vectorized, not parallelized: the whole executor is single-threaded, and
- * ColumnChunk is deliberately single-consumer (see iterator.h).
+ * from this. Vectorized, not parallelized: the executor is single-threaded and
+ * ColumnChunk is single-consumer (see iterator.h).
  */
 
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
@@ -36,7 +33,6 @@
 #include <algorithm>
 
 #include "include/my_base.h"
-
 #include "sql/dd/cache/dictionary_client.h"
 #include "sql/debug_sync.h"
 #include "sql/sql_class.h"
@@ -124,17 +120,25 @@ size_t VectorizedTableScanIterator::CalculateOptimalBatchSize(double expected_ro
   return AlignBatchRows(candidate);
 }
 
+bool VectorizedTableScanIterator::FieldRequired(uint field_idx) const {
+  Field *field = table()->field[field_idx];
+  if (field->is_flag_set(NOT_SECONDARY_FLAG)) return false;
+  if (bitmap_is_set(table()->read_set, field_idx)) return true;
+
+  return std::find(m_projected_columns.begin(), m_projected_columns.end(), field_idx) != m_projected_columns.end();
+}
+
 size_t VectorizedTableScanIterator::EstimateRowSize() const {
   // Size the batch by the chunk cell width (4 bytes for a dictionary-coded string),
   // not pack_length(), which overstates a VARCHAR(255) utf8mb4 column ~250x.
   size_t total_size = 0;
   for (uint idx = 0; idx < table()->s->fields; idx++) {
-    Field *field = *(table()->field + idx);
-    const bool explicitly_projected =
-        std::find(m_projected_columns.begin(), m_projected_columns.end(), idx) != m_projected_columns.end();
-    if ((bitmap_is_set(table()->read_set, idx) || explicitly_projected) && !field->is_flag_set(NOT_SECONDARY_FLAG))
-      total_size += std::max<size_t>(1, static_cast<size_t>(Utils::Util::normalized_length(field)));
+    if (!FieldRequired(idx)) continue;
+
+    Field *field = table()->field[idx];
+    total_size += std::max<size_t>(1, static_cast<size_t>(Utils::Util::normalized_length(field)));
   }
+
   return total_size > 0 ? total_size : 64;
 }
 
@@ -162,9 +166,8 @@ bool VectorizedTableScanIterator::Init() {
   spec.reverse = m_reverse;
   down_cast<ha_rapid *>(table()->file)->rnd_init(std::move(spec));
 
-  // Allocate row buffer for batch processing. to store data in mysql format in column format.
+  // Row adapters: MySQL Fields of the active projection plus their chunks.
   CacheActiveFields();
-
   if (PreallocateColumnChunks()) return true;
 
   m_curr_batch_size = 0;
@@ -182,6 +185,7 @@ bool VectorizedTableScanIterator::Init() {
   m_imcu_snapshot.clear();
   m_imcu_snapshot_valid = false;
 
+  // Bind the IMCS table backing this scan.
   m_share = ShannonBase::shannon_loaded_tables->get(table()->s->db.str, table()->s->table_name.str);
   if (!m_share) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid table metadata disappeared before scan initialization");
@@ -203,13 +207,10 @@ void VectorizedTableScanIterator::CacheActiveFields() {
   m_field_indices.clear();
 
   for (uint ind = 0; ind < table()->s->fields; ind++) {
-    Field *field = *(table()->field + ind);
-    const bool explicitly_projected =
-        std::find(m_projected_columns.begin(), m_projected_columns.end(), ind) != m_projected_columns.end();
-    if ((bitmap_is_set(table()->read_set, ind) || explicitly_projected) && !field->is_flag_set(NOT_SECONDARY_FLAG)) {
-      m_active_fields.push_back(field);
-      m_field_indices.push_back(ind);
-    }
+    if (!FieldRequired(ind)) continue;
+
+    m_active_fields.push_back(table()->field[ind]);
+    m_field_indices.push_back(ind);
   }
 
   m_fields_cached = true;
@@ -217,9 +218,7 @@ void VectorizedTableScanIterator::CacheActiveFields() {
 
 Imcs::Imcu *VectorizedTableScanIterator::LocateImcuForRow(row_id_t global_row_id) {
   const auto find_in_snapshot = [&]() -> Imcs::Imcu * {
-    // Table IMCUs are ordered by their non-overlapping global row ranges.
-    // Find the last start <= row id instead of scanning every IMCU for every
-    // off-page value materialized by the row iterator.
+    // IMCUs are ordered by non-overlapping row ranges: find the last start <= row id.
     auto it = std::upper_bound(
         m_imcu_snapshot.begin(), m_imcu_snapshot.end(), global_row_id,
         [](row_id_t row, const std::shared_ptr<Imcs::Imcu> &imcu) { return imcu && row < imcu->get_start_row(); });
@@ -255,18 +254,17 @@ bool VectorizedTableScanIterator::PreallocateColumnChunks() {
 
   uint valid_fields = 0;
   for (uint ind = 0; ind < table()->s->fields; ind++) {
+    if (!FieldRequired(ind)) continue;
+
     Field *field = table()->field[ind];
-    const bool explicitly_projected =
-        std::find(m_projected_columns.begin(), m_projected_columns.end(), ind) != m_projected_columns.end();
-    if ((bitmap_is_set(table()->read_set, ind) || explicitly_projected) && !field->is_flag_set(NOT_SECONDARY_FLAG)) {
-      m_col_chunks[ind] = ShannonBase::Executor::ColumnChunk(field, initial_capacity);
-      // A refused buffer cannot be told apart from an unprojected field later.
-      if (m_col_chunks[ind].failed()) {
-        my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid table scan auxiliary memory exhausted");
-        return true;
-      }
-      valid_fields++;
+    m_col_chunks[ind] = ShannonBase::Executor::ColumnChunk(field, initial_capacity);
+    // A refused buffer cannot be told apart from an unprojected field later.
+    if (m_col_chunks[ind].failed()) {
+      my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid table scan auxiliary memory exhausted");
+      return true;
     }
+
+    valid_fields++;
   }
 
   if (valid_fields == 0 && !m_active_fields.empty()) {
@@ -378,10 +376,7 @@ bool VectorizedTableScanIterator::ProcessStringField(Field *field, const Shannon
       return true;
     }
 
-    // Resolve the reference carried by the batch itself.  Using
-    // resolve_data(local_row_id) would jump to the current physical slot and
-    // return the post-UPDATE value even when the batch contains an older
-    // ReadView-visible VarlenReference.
+    // Resolve the batch's own reference, not the current physical slot (MVCC).
     auto data_guard = cu->resolve_data(ref);
     const uchar *data = data_guard.get();
     if (data && ref.length > 0 && ref.length != UNIV_SQL_NULL) {
@@ -494,12 +489,8 @@ int VectorizedTableScanIterator::Read() {
 }
 
 int VectorizedTableScanIterator::ReadNextBatch() {
-  // A row deleted under the scan makes the batch read come back empty-handed;
-  // retry a bounded number of times. The budget is per call and only
-  // HA_ERR_RECORD_DELETED spends it: it used to accumulate every error over the
-  // whole scan, so a long query died on its eleventh transient hiccup, and
-  // every non-retryable error was reported as HA_ERR_GENERIC once ten had gone
-  // by. Retrying in a loop also keeps the stack flat.
+  // A row deleted under the scan makes a batch come back empty; retry a bounded
+  // number of times. The budget is per call and only HA_ERR_RECORD_DELETED spends it.
   constexpr size_t kMaxRetries = 10;
   auto *file = down_cast<ha_rapid *>(table()->file);
 
@@ -556,6 +547,12 @@ std::shared_ptr<Compress::Dictionary> VectorizedTableScanIterator::Dictionary(co
 
 int VectorizedTableScanIterator::ReadBatch(std::pmr::vector<ColumnChunk> &col_chunks, size_t capacity,
                                            size_t &rows_read) {
+  return ReadScanBatch(col_chunks, capacity, rows_read, nullptr);
+}
+
+int VectorizedTableScanIterator::ReadScanBatch(std::pmr::vector<ColumnChunk> &col_chunks, size_t capacity,
+                                               size_t &rows_read,
+                                               const std::vector<std::unique_ptr<Imcs::Predicate>> *join_range) {
   rows_read = 0;
 
   // A plain read fills every projected column; drop any deferral left behind.
@@ -569,7 +566,7 @@ int VectorizedTableScanIterator::ReadBatch(std::pmr::vector<ColumnChunk> &col_ch
     m_batch_exhausted = true;
   }
 
-  // 1. Drain lookahead buffer first.
+  // Buffered rows come first: they were pushed back by a GROUP BY boundary.
   if (m_lookahead_count > 0) {
     size_t to_copy = std::min(m_lookahead_count, capacity);
     if (col_chunks.size() != m_lookahead_chunks.size()) return HA_ERR_GENERIC;
@@ -606,26 +603,23 @@ int VectorizedTableScanIterator::ReadBatch(std::pmr::vector<ColumnChunk> &col_ch
 
   // RapidCursor addresses chunks directly by Field::field_index().
   if (col_chunks.size() != table()->s->fields) return HA_ERR_GENERIC;
-  const auto field_required = [this](uint field_idx) {
-    Field *field = table()->field[field_idx];
-    return !field->is_flag_set(NOT_SECONDARY_FLAG) &&
-           (bitmap_is_set(table()->read_set, field_idx) ||
-            std::find(m_projected_columns.begin(), m_projected_columns.end(), field_idx) != m_projected_columns.end());
-  };
 
   for (uint field_idx = 0; field_idx < table()->s->fields; ++field_idx) {
-    if (!field_required(field_idx)) continue;
+    if (!FieldRequired(field_idx)) continue;
     if (!col_chunks[field_idx].valid() || col_chunks[field_idx].table() != table() ||
         col_chunks[field_idx].field_index() != field_idx)
       return HA_ERR_GENERIC;
   }
 
   auto *file = down_cast<ha_rapid *>(table()->file);
-  int result = file->rnd_next(col_chunks, capacity, rows_read);
+
+  // Fetch straight into the caller's chunks.
+  int result = file->rnd_next(col_chunks, capacity, rows_read, nullptr, join_range);
 
   if (result == HA_ERR_END_OF_FILE) {
     m_eof_reached = true;
-    // rows_read may be > 0 for a final partial batch — that is valid.
+
+    // rows_read may be > 0 for a final partial batch, which is valid.
     if (rows_read > 0) {
       m_operator_stats.rows_in += rows_read;
       m_operator_stats.rows_out += rows_read;
@@ -714,42 +708,30 @@ int VectorizedTableScanIterator::CompleteProjection(std::pmr::vector<ColumnChunk
   return down_cast<ha_rapid *>(table()->file)->rnd_next(chunks, selection.size(), rows, &selection);
 }
 
-// Compact in scan order, before the parent copies columns into probe storage.
-// This does not reduce storage reads; it avoids downstream copies/probes.
+// The join gathers selected rows directly into its probe storage.
 int VectorizedTableScanIterator::ReadFilteredBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity,
-                                                   size_t &rows_read, void *owner, RuntimeFilter filter) {
+                                                   size_t &rows_read, std::pmr::vector<uint32_t> &selection,
+                                                   void *owner, RuntimeFilter filter,
+                                                   const std::vector<std::unique_ptr<Imcs::Predicate>> *join_range) {
   if (!SupportsRuntimeFilter() || filter == nullptr || capacity == 0) return HA_ERR_GENERIC;
   for (;;) {
-    const int result = ReadBatch(chunks, capacity, rows_read);
+    const int result = ReadScanBatch(chunks, capacity, rows_read, join_range);
     if (result != 0 && result != HA_ERR_END_OF_FILE) return result;
     const size_t input_rows = rows_read;
-    size_t kept = 0;
+    selection.clear();
+    if (!Utils::Reserve(selection, input_rows)) return HA_ERR_OUT_OF_MEM;
     for (size_t row = 0; row < input_rows; ++row) {
       const int keep = filter(owner, chunks, row);
       if (keep < 0) return HA_ERR_GENERIC;
-      if (!keep) continue;
-      if (kept != row) {
-        for (auto &chunk : chunks) {
-          if (!chunk.valid()) continue;
-          const bool is_null = chunk.nullable_fast(row);
-          auto *mask = chunk.mutable_null_mask_data();
-          const uint8_t bit = uint8_t{1} << (kept & 7);
-          if (is_null)
-            mask[kept >> 3] |= bit;
-          else {
-            mask[kept >> 3] &= ~bit;
-            std::memmove(chunk.mutable_data(kept), chunk.data_fast(row), chunk.width());
-          }
-        }
-      }
-      ++kept;
+      if (keep) selection.push_back(static_cast<uint32_t>(row));
     }
-    for (auto &chunk : chunks)
-      if (chunk.valid()) chunk.resize(kept);
-    m_operator_stats.rows_out -= input_rows - kept;
-    rows_read = kept;
-    if (kept != 0 || result == HA_ERR_END_OF_FILE || input_rows == 0) return result;
-    // A fully rejected batch is not EOF. Continue to the next physical batch.
+    rows_read = selection.size();
+    if (rows_read == input_rows) selection.clear();  // Identity selection.
+    m_operator_stats.rows_out -= input_rows - rows_read;
+    if (rows_read || result == HA_ERR_END_OF_FILE || !input_rows) return result;
+    // ReadScanBatch appends to its output. Drop the rejected physical rows
+    // before refilling the same chunks.
+    for (auto &chunk : chunks) chunk.clear();
   }
 }
 
@@ -795,10 +777,9 @@ ParallelScan::ParallelScan(ResMgmt::BoundedMemoryResource *memory, const Rapid_s
     }
   }
   m_max_ordinal = ordinal ? ordinal - 1 : 0;
-  // Storage still uses ordinary vectors. Bound their live payload from the
-  // actual projection and predicate shape, including old/new MVCC slot overlap
-  // and recursive temporary masks, instead of a fixed 256 KiB guess. This
-  // reservation is for storage scratch; all pipeline buffers use PMR directly.
+
+  // Bound the storage scratch from the projection and predicate shape instead of
+  // a fixed guess; pipeline buffers use PMR directly.
   size_t projected_width = 0, max_width = 0, depth = 0;
   for (auto *field : fields) projected_width += Utils::Util::normalized_length(field);
   for (const auto &imcu : imcus) {
@@ -838,8 +819,6 @@ bool ParallelScan::ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memo
   context.limit = 0;
   std::pmr::vector<ColumnChunk> chunks(memory);
   std::pmr::vector<uint32_t> selection(memory);
-  // Scan compacts visible matches into dense chunks. FilterParallelSource may
-  // instead pass an explicit selection over its input chunks.
   std::pmr::vector<uint64_t> ordinals(memory);
   chunks.reserve(m_fields.size());
   ordinals.reserve(capacity);
@@ -847,11 +826,14 @@ bool ParallelScan::ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memo
     chunks.emplace_back(field, capacity, memory);
     if (chunks.back().failed()) return true;
   }
+
   Task parallel;
   while (!cancelled.load(std::memory_order_acquire) && m_queue.Claim(&parallel)) {
     context.rows_returned = 0;
+
     auto &imcu = m_imcus[parallel.partition];
     if (m_storage_index && !m_predicates.empty() && imcu->can_skip_imcu(m_predicates)) continue;
+
     for (size_t offset = 0; offset < parallel.count; offset += capacity) {
       if (cancelled.load(std::memory_order_acquire)) return false;
       for (auto &chunk : chunks) chunk.clear();
@@ -898,8 +880,9 @@ ParallelIndexScan::ParallelIndexScan(ResMgmt::BoundedMemoryResource *memory, con
 
   // Same storage scratch shape as ParallelScan: predicates and the row gather
   // are the only allocations a worker makes on top of the pipeline buffers.
-  size_t projected_width = 0, max_width = 0, depth = 0;
+  size_t projected_width{0}, max_width{0}, depth{0};
   for (auto *field : fields) projected_width += Utils::Util::normalized_length(field);
+
   for (const auto &imcu : imcus) {
     if (!imcu) continue;
     for (size_t col = 0; col < imcu->get_column_count(); ++col) {
@@ -1006,8 +989,8 @@ bool ParallelIndexScan::ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource 
       // given, so a single cursor over the run maps every callback back to the
       // ordinal that candidate had in index order.
       const uint32_t *offsets = m_offsets.data() + run.begin + offset;
-      size_t next_candidate = 0;
-      bool failed = false;
+      size_t next_candidate{0};
+      bool failed{false};
       gather.assign(offsets, offsets + count);
       imcu->scan_rows_vectorized(&context, gather, m_predicates, m_projection,
                                  [&](row_id_t id, const std::vector<const uchar *> &values) {

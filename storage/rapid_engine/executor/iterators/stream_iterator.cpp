@@ -26,8 +26,10 @@
    Copyright (c) 2023, Shannon Data AI and/or its affiliates.
 */
 #include "storage/rapid_engine/executor/iterators/stream_iterator.h"
+
 #include <algorithm>
 #include <cassert>
+
 #include "scope_guard.h"
 #include "sql/current_thd.h"
 #include "sql/iterators/timing_iterator.h"
@@ -128,10 +130,13 @@ bool VectorizedStreamIterator::Init() {
   m_bindings.clear();
   m_batch = nullptr;
   if (!m_reservation) return Error();
+
   m_input_slice = m_join->get_ref_item_slice();
   if (m_native.Init()) return true;
+
   auto *batch = dynamic_cast<BatchReadable *>(m_source->real_iterator());
   if (batch == nullptr || !batch->SupportsBatchRead() || !CanVectorize(m_param, m_table, m_provide_rowid)) return false;
+
   // Falling back to the row path must give back what the batch path reserved.
   const auto fall_back = [this] {
     m_input.clear();
@@ -141,11 +146,14 @@ bool VectorizedStreamIterator::Init() {
     m_batch = nullptr;
     return false;
   };
+
   if (!ShannonBase::Utils::Reserve(m_input, m_input_fields.size())) return Error();
   for (Field *field : m_input_fields) {
     m_input.emplace_back(field, field ? 1 : 0, &m_memory);
     if (m_input.back().failed()) return Error();
   }
+
+  // One binding per copied output field: source chunk, output field, dictionary.
   if (!ShannonBase::Utils::Reserve(m_bindings, m_param->items_to_copy->size())) return Error();
   for (const Func_ptr &copy : *m_param->items_to_copy) {
     Field *target = copy.result_field();
@@ -181,16 +189,15 @@ int VectorizedStreamIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, s
     if (rows != 0) RAPID_COUNT(query_vectorized_stream_batch_rows_total, rows);
   });
   if (m_batch == nullptr) return Error();
-  // ReadBatch mutates JOIN ref-slice state shared by every iterator of the
-  // query; it must only run on the thread that owns this iterator's THD.
+
+  // ReadBatch mutates JOIN ref-slice state shared by every iterator of the query,
+  // so it may only run on the thread owning this iterator's THD.
   assert(current_thd == thd());
   capacity = std::min(capacity, m_batch_capacity);
   if (capacity == 0) return 0;
+
   m_join->set_ref_item_slice(m_input_slice);
-  // The ref-item slice is shared by every iterator of the query, so leave the
-  // JOIN as it was found when this reader does not publish into a slice of its
-  // own. Keeping the input slice installed would change what other iterators
-  // read after the batch, and a negative output slice means "no own slice".
+  // Leave the JOIN as it was found unless this reader publishes into its own slice.
   const uint entry_slice = m_join->get_ref_item_slice();
   auto output_slice = create_scope_guard([&] {
     if (m_output_slice >= 0 && !m_join->ref_items[m_output_slice].is_null()) {
@@ -218,19 +225,18 @@ int VectorizedStreamIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, s
     if (binding == nullptr) return Error();
     const auto &input = m_input[binding->index];
     if (chunk.width() != input.width()) return Error();
-    // One bulk append per column: a dense batch is a single memcpy, a selective
-    // one walks the selection once. append_range_from() cannot be used here
-    // because the input and output chunks belong to different tables.
+
+    // One bulk append per column: dense batches are a single memcpy, selective ones
+    // walk the selection once (input and output chunks belong to different tables).
     if (!chunk.append_rows_from(input, m_input_selection.empty() ? nullptr : m_input_selection.data(), rows))
       return Error();
   }
   return result;
 }
 
-// BatchReadable contract: true means the tail could NOT be buffered and the
-// caller must fail the query. This inner source never buffers; the owning
-// VectorizedRecordIterator does (as for VectorizedLookup). Being called here is
-// a bug, so report it instead of returning a bare failure.
+// BatchReadable contract: true means the tail could NOT be buffered and the caller
+// must fail the query. This inner source never buffers (its owner does), so being
+// called here is a bug and is reported as an error.
 bool VectorizedStreamIterator::PushbackBatchTail(const std::pmr::vector<ColumnChunk> &, size_t, size_t) {
   return Error() != 0;
 }

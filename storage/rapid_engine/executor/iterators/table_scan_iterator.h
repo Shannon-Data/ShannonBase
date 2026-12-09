@@ -32,7 +32,6 @@
 #include "sql/iterators/basic_row_iterators.h"
 #include "sql/iterators/row_iterator.h"
 #include "sql/mem_root_array.h"
-
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/imcs/cu.h"
 #include "storage/rapid_engine/imcs/table.h"
@@ -82,20 +81,8 @@ class ParallelScan final : public ParallelSource {
   size_t m_storage_scratch_bytes{0};
 };
 
-/**
- * Index-driven variant of ParallelScan.
- *
- * The ART cursor is single-threaded and stateful, so the candidate walk stays
- * on the coordinator: it is turned into per-IMCU runs of physical offsets
- * before any worker starts. Workers then materialize one run each, which is
- * where the cost is, and hand rows back with the ordinal the candidate had in
- * index order. Consumers merge on that ordinal, so runs may finish in any
- * order.
- *
- * Only an index without versioned keys may use this: the serial path then has
- * nothing to verify per candidate (visible_index_key_matches() returns early),
- * so a run of offsets is equivalent to the same run of ART entries.
- */
+// Index-driven ParallelScan: the ART walk stays on the coordinator and becomes
+// per-IMCU offset runs that workers materialize independently.
 class ParallelIndexScan final : public ParallelSource {
  public:
   /// Upper bound on index candidates one source holds; create_parallel_source()
@@ -153,42 +140,12 @@ class ParallelIndexScan final : public ParallelSource {
 }  // namespace Morsel
 }  // namespace Executor
 }  // namespace ShannonBase
-/**
- * Usage:
- *
- * // 1. create and initialization.
- * auto iterator = std::make_unique<VectorizedTableScanIterator>(thd, table, expected_rows, &examined_rows);
- * if (iterator->Init()) {
- *   return HA_ERR_INITIALIZATION;
- * }
- *
- * // 2. read the data
- * while (true) {
- *   int result = iterator->Read();
- *   if (result == HA_ERR_END_OF_FILE) break;
- *   if (result != 0) return result;
- *
- *   // data has been fill up into table->field.
- *   ProcessRow(table);
- * }
- *
- * // 3. option：the performance metrics
- * size_t total_rows, total_batches;
- * double avg_batch_time, throughput;
- * iterator->GetPerformanceStats(&total_rows, &total_batches, &avg_batch_time, &throughput);
- */
 
 class TABLE;
 struct RapidShare;
 namespace ShannonBase {
 namespace Executor {
-/**
- * VectorizedTableScanIterator - A vectorized table scan iterator that processes data in batches
- *
- * This iterator implements a vectorized execution model for table scanning, where data is
- * processed in batches rather than row-by-row. It leverages columnar storage and SIMD
- * optimizations to improve cache locality and CPU efficiency.
- */
+// Batch-oriented table scan over columnar IMCU storage, with optional SIMD paths.
 class VectorizedTableScanIterator final : public TableRowIterator, public BatchReadable {
  public:
   bool PreservesBatchNullRows() const override { return true; }
@@ -208,13 +165,8 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
   bool Init() override;
   int Read() override;
 
-  /**
-   * Fill col_chunks with up to `capacity` rows directly from ha_rapid,
-   * bypassing table->field row-format conversion entirely.
-   * col_chunks must contain one slot per TABLE field in field-index order;
-   * unused fields are represented by invalid ColumnChunks.
-   * Drains internal lookahead buffer first if non-empty.
-   */
+  // Fills up to `capacity` rows straight from ha_rapid, bypassing the row format.
+  // One slot per TABLE field in field-index order; unprojected slots are invalid.
   int ReadBatch(std::pmr::vector<ColumnChunk> &col_chunks, size_t capacity, size_t &rows_read) override;
   bool SupportsLateMaterialization() const;
   int ReadPredicateBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows,
@@ -225,18 +177,16 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
   // 1 keeps the row, 0 rejects it, and -1 reports an execution error.
   using RuntimeFilter = int (*)(void *, const std::pmr::vector<ColumnChunk> &, size_t);
   bool SupportsRuntimeFilter() const { return m_limit == HA_POS_ERROR && m_offset == 0 && !m_filter; }
-  int ReadFilteredBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows_read, void *owner,
-                        RuntimeFilter filter);
+  int ReadFilteredBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows_read,
+                        std::pmr::vector<uint32_t> &selection, void *owner, RuntimeFilter filter,
+                        const std::vector<std::unique_ptr<Imcs::Predicate>> *join_range);
 
   std::shared_ptr<Compress::Dictionary> Dictionary(const Field *field) const override;
   std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
                                                                const std::pmr::vector<Field *> &fields) override;
 
-  /**
-   * Cache rows [from_row, total_rows) into lookahead buffer so the next
-   * ReadBatch() re-delivers them.  Called by VectorizedAggregateIterator
-   * when a GROUP BY boundary is found mid-batch.
-   */
+  // Buffers rows [from_row, total_rows) so the next ReadBatch() re-delivers them
+  // first; called when a GROUP BY boundary falls inside a batch.
   bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &chunks, size_t from_row, size_t total_rows) override;
 
   void set_filter(filter_func_t filter) { m_filter = filter; }
@@ -244,14 +194,14 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
   const VectorizedOperatorStats &GetOperatorStats() const { return m_operator_stats; }
 
  private:
+  int ReadScanBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows,
+                    const std::vector<std::unique_ptr<Imcs::Predicate>> *join_range);
   size_t EstimateRowSize() const;
 
-  /**
-   * Calculate the optimal batch size based on system characteristics
-   * Considers cache line size, row size, and expected row count
-   * @param expected_rows Estimated number of rows to process
-   * @return Optimal batch size in number of rows
-   */
+  // True when this field is part of the scan projection.
+  bool FieldRequired(uint field_idx) const;
+
+  // Optimal batch size from the cache line, row size and expected row count.
   size_t CalculateOptimalBatchSize(double expected_rows);
 
   void CacheActiveFields();
@@ -260,10 +210,7 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
   /// once if the current one does not contain it. Returns nullptr if unknown.
   Imcs::Imcu *LocateImcuForRow(row_id_t global_row_id);
 
-  /**
-   * Preallocate memory for column chunks to avoid runtime allocations
-   * Sets up the columnar storage buffers for batch processing
-   */
+  // Columnar storage buffers for batch processing.
   bool PreallocateColumnChunks();
 
   int ReadNextBatch();
@@ -281,19 +228,10 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
   /// Restart the slow-start ramp (Init / rescan).
   void ResetBatchRamp();
 
-  /**
-   * Populate the current row from batch data to MySQL row format
-   * @return 0 on success, error code on failure
-   */
+  // Fills table->field from the current batch row; returns 0 or an error code.
   int PopulateCurrentRow();
 
-  /**
-   * Process field data from column chunk to MySQL field format
-   * Dispatches to specialized handlers based on field type
-   * @param field MySQL field structure
-   * @param col_chunk Column chunk containing the data
-   * @param rowid Row index within the current batch
-   */
+  // Dispatches one chunk value to the string or fixed-width handler.
   /** @return false when the value could not be produced; the scan must fail. */
   inline bool ProcessFieldData(Field *field, const ShannonBase::Executor::ColumnChunk &col_chunk, size_t rowid) {
     if (Utils::Util::is_string(field->type()) || Utils::Util::is_off_page(field)) {
@@ -303,22 +241,10 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
     return true;
   }
 
-  /**
-   * Process string field data with dictionary encoding support
-   * Handles ENUM types and dictionary-encoded strings
-   * @param field MySQL field structure
-   * @param col_chunk Column chunk containing the data
-   * @param rowid Row index within the current batch
-   */
+  // Strings, ENUM/SET and off-page values; dictionary codes are decoded here.
   bool ProcessStringField(Field *field, const ShannonBase::Executor::ColumnChunk &col_chunk, size_t rowid);
 
-  /**
-   * Process fixed-width field data through the MySQL Field adapter
-   * Handles integer, float, and other fixed-width types efficiently
-   * @param field MySQL field structure
-   * @param col_chunk Column chunk containing the data
-   * @param rowid Row index within the current batch
-   */
+  // Fixed-width values go through the MySQL Field adapter.
   inline void ProcessNumericField(Field *field, const ShannonBase::Executor::ColumnChunk &col_chunk, size_t rowid) {
     ut_a(col_chunk.width() == field->pack_length());
     field->pack(field->field_ptr(), col_chunk.data_fast(rowid), col_chunk.width());
@@ -343,11 +269,8 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
   /// Caller-owned Rows_examined counter (slow log / EXPLAIN ANALYZE); may be null.
   ha_rows *m_examined_rows{nullptr};
 
-  /// Cached IMCU snapshot used to resolve out-of-line varlen references.
-  /// RpdTable::get_imcus() copies the whole vector (and bumps every shared_ptr
-  /// refcount) under a lock, so calling it per row made varlen materialization
-  /// O(rows x IMCUs) in allocations as well as comparisons. Refreshed lazily on
-  /// a lookup miss so IMCUs added by concurrent population are still found.
+  // Cached IMCU snapshot for out-of-line varlen lookups: get_imcus() copies the
+  // whole vector under a lock, so refresh lazily on a lookup miss only.
   std::vector<std::shared_ptr<Imcs::Imcu>> m_imcu_snapshot;
   bool m_imcu_snapshot_valid{false};
 
@@ -373,10 +296,7 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
   std::vector<uint> m_field_indices;     ///< Field indices for column mapping
   bool m_fields_cached{false};           ///< Flag indicating if field caching is complete
   std::string m_str_buf;
-  /**
-   * Performance metrics structure for monitoring and adaptive optimization
-   * Tracks timing, throughput, and error statistics for dynamic tuning
-   */
+  // Timing, throughput and error counters for adaptive tuning.
   struct PerformanceMetrics {
     std::chrono::high_resolution_clock::time_point start_time;       ///< Start time of current operation
     std::chrono::high_resolution_clock::time_point last_batch_time;  ///< Time when last batch completed
@@ -386,10 +306,7 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
     double avg_batch_time{0.0};                                      ///< Average time per batch in milliseconds
     double total_read_time{0.0};                                     ///< Total time spent reading data
 
-    /**
-     * Reset all metrics to initial state
-     * Typically called at the start of a new scanning operation
-     */
+    // Called at the start of a new scan.
     void reset() {
       start_time = std::chrono::high_resolution_clock::now();
       last_batch_time = start_time;

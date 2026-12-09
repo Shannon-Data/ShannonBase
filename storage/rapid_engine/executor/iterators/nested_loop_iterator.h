@@ -70,6 +70,9 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   bool BindOuter();
   bool Emit(std::pmr::vector<ColumnChunk> &output, bool complement);
   void FinishProbe();
+  // Physical row of the current outer/inner position in the fetched batch.
+  size_t CurrentOuterRow() const { return m_outer_selection.empty() ? m_outer_pos : m_outer_selection[m_outer_pos]; }
+  size_t CurrentInnerRow() const { return m_inner_selection.empty() ? m_inner_pos : m_inner_selection[m_inner_pos]; }
 
   unique_ptr_destroy_only<RowIterator> m_outer, m_inner;
   bool m_skip_outer_init{false};

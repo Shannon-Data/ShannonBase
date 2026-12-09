@@ -27,7 +27,6 @@
 */
 
 #include "storage/rapid_engine/executor/iterators/sort_iterator.h"
-#include "scope_guard.h"
 
 #include <algorithm>
 #include <cstring>
@@ -36,6 +35,7 @@
 #include <string_view>
 
 #include "my_dbug.h"
+#include "scope_guard.h"
 #include "sql/field.h"
 #include "sql/filesort.h"
 #include "sql/item.h"
@@ -43,7 +43,6 @@
 #include "sql/sort_param.h"
 #include "sql/sql_class.h"
 #include "sql/table.h"
-
 #include "storage/rapid_engine/imcs/imcs.h"
 #include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/include/rapid_config.h"
@@ -1009,6 +1008,8 @@ bool VectorizedSortIterator::InitImpl() {
   });
 
   if (ResetState()) return true;
+
+  // Sizing: one key descriptor per sort field, then the input-row image.
   if (m_key_parts.empty()) {
     for (uint i = 0; i < m_filesort->sort_order_length(); ++i) {
       const st_sort_field &sf = m_filesort->sortorder[i];
@@ -1018,11 +1019,13 @@ bool VectorizedSortIterator::InitImpl() {
       kp.reverse = sf.reverse;
       kp.maybe_null = kp.field->is_nullable() || kp.field->table->is_nullable();
       m_key_width += kp.width + (kp.maybe_null ? 1 : 0);
+
       if (!ShannonBase::Utils::Grow(m_key_parts, m_key_parts.size() + 1))
         return AllocationError("Rapid sort key descriptors allocation failed");
       m_key_parts.push_back(kp);
     }
   }
+
   // StoreFromTableBuffers() relies on the caller's reservation unless a BLOB is involved.
   const size_t input_bytes = pack_rows::ComputeRowSizeUpperBound(m_tables);
   if (input_bytes > m_memory_budget / 4) {
@@ -1037,11 +1040,14 @@ bool VectorizedSortIterator::InitImpl() {
 
   if (m_source->Init()) return true;
 
+  // Batch layout, then the retained row image and the DISTINCT key scratch.
   m_batch_eof = false;
   SetupBatch();
   if (thd()->is_error()) return true;
+
   if (!ShannonBase::Utils::Reserve(m_row_image, m_row_width))
     return AllocationError("Rapid sort row image allocation failed");
+
   m_limit = m_filesort->limit;
   if (m_filesort->m_remove_duplicates) {
     if (!ShannonBase::Utils::Reserve(m_distinct_key, m_key_width))
@@ -1049,8 +1055,10 @@ bool VectorizedSortIterator::InitImpl() {
     m_distinct_key.resize(m_key_width);
   }
 
+  // Consume the whole input: top-N keeps only `limit` rows, otherwise full sort.
   const bool top_n = CanUseTopN();
   const bool failed = top_n ? SinkTopN() : Sink();
+
   if (!failed) {
     Opt_trace_object wrapper(&thd()->opt_trace);
     Opt_trace_object trace(&thd()->opt_trace, "rapid_vectorized_sort");
@@ -1062,6 +1070,7 @@ bool VectorizedSortIterator::InitImpl() {
         .add("comparison_runs", static_cast<ulonglong>(m_comparison_runs))
         .add("spilled", m_spool_run_count != 0);
   }
+
   return failed;
 }
 

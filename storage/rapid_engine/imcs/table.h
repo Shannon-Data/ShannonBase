@@ -576,11 +576,11 @@ class Table : public RpdTable {
     m_imcu_index.clear();
     m_imcu_index.reserve(m_imcus.size());
 
-    for (auto &imcu : m_imcus) {
-      ImcuIndex idx(imcu->owner()->meta().num_columns);
-      idx.start_row = imcu->get_start_row();
-      idx.end_row = imcu->get_end_row();
-      idx.imcu = imcu;
+    for (auto &entry : m_imcus) {
+      ImcuIndex idx(entry->owner()->meta().num_columns);
+      idx.start_row = entry->get_start_row();
+      idx.end_row = entry->get_end_row();
+      idx.imcu = entry;
       m_imcu_index.push_back(idx);
     }
   }

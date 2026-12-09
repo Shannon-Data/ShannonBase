@@ -25,6 +25,8 @@ EXPLAIN FORMAT=TREE SELECT c.id,o.id FROM outer_push_customer c
 --echo # NULL comments, unmatched customers and customers with only rejected matches.
 --let $assert_digest = SELECT CONCAT(COUNT(*),':',IFNULL(GROUP_CONCAT(CONCAT(c.id,'/',IFNULL(o.id,'NULL')) ORDER BY c.id,o.id),'-')) FROM outer_push_customer c LEFT JOIN outer_push_orders o ON c.id=o.customer_id WHERE o.comment IS NULL
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_digest = SELECT COUNT(*) FROM outer_push_customer c LEFT JOIN outer_push_orders o ON c.id=o.customer_id WHERE o.amount>0 AND o.comment IS NULL
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 --replace_regex $elide_costs
 EXPLAIN FORMAT=TREE SELECT c.id,o.id FROM outer_push_customer c
  LEFT JOIN outer_push_orders o ON c.id=o.customer_id WHERE o.comment IS NULL;

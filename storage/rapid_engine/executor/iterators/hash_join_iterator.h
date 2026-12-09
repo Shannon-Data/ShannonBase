@@ -25,6 +25,7 @@
 */
 #ifndef __SHANNONBASE_HASH_JOIN_ITERATOR_H__
 #define __SHANNONBASE_HASH_JOIN_ITERATOR_H__
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -34,9 +35,6 @@
 #include <memory>
 #include <mutex>
 #include <vector>
-#include "storage/rapid_engine/optimizer/runtime_bloom_filter.h"
-#include "storage/rapid_engine/resource_management/io_scheduler.h"
-#include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 #include "sql/iterators/basic_row_iterators.h"
 #include "sql/iterators/hash_join_buffer.h"
@@ -45,6 +43,9 @@
 #include "sql/join_type.h"  //JoinType
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/imcs/cu.h"
+#include "storage/rapid_engine/optimizer/runtime_bloom_filter.h"
+#include "storage/rapid_engine/resource_management/io_scheduler.h"
+#include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 class Item_eq_base;
 namespace ShannonBase {
@@ -282,6 +283,9 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   bool InitializeColumnChunks(const pack_rows::TableCollection &tables, std::pmr::vector<ColumnChunk> &chunks,
                               size_t capacity, bool input_layout, bool row_image);
   bool SupportsDirectBatchInput(const pack_rows::TableCollection &tables, BatchReadable *source) const;
+  // Batch interface of one child, or nullptr when the child serves whole rows.
+  BatchReadable *ResolveBatchInput(unique_ptr_destroy_only<RowIterator> &input,
+                                   const pack_rows::TableCollection &tables) const;
   bool RestoreColumn(const ColumnChunk &chunk, size_t row, bool row_image);
   bool CopyBatchColumns(const std::pmr::vector<ColumnChunk> &source, size_t rows,
                         std::pmr::vector<ColumnChunk> &destination, const std::pmr::vector<uint32_t> &selection);
@@ -357,6 +361,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
 
   bool CheckCancelled();
   std::unique_ptr<SpillFile> CreateSpillFile();
+  // Returns the spill file in `slot`, creating it on demand; nullptr on failure.
+  SpillFile *EnsureSpillFile(std::unique_ptr<SpillFile> *slot);
   bool PrepareInputWorkspace();
   bool WriteSpillRaw(SpillFile *file, const void *data, size_t length);
   bool WriteSpillRow(SpillFile *file, const std::pmr::vector<ColumnChunk> &chunks, size_t row_idx);
@@ -494,6 +500,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   std::pmr::vector<uchar> m_hash_key_arena{&m_build_memory};
   Optimizer::Utils::RuntimeBloomFilter m_bloom{&m_build_memory};
 
+  std::vector<std::unique_ptr<Imcs::Predicate>> m_probe_range;
   bool m_bloom_active{false};
   bool m_probe_batch_filtered{false};
   bool m_bloom_pushdown_disabled{false};

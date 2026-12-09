@@ -45,6 +45,8 @@
 #include <utility>
 #include <vector>
 
+#include "storage/rapid_engine/include/rapid_arch_inf.h"
+
 class THD;
 namespace ShannonBase {
 namespace Utils {
@@ -62,12 +64,6 @@ enum class IsolationMode : unsigned long { OFF, OBSERVE, SOFT, STRICT_CPU, AUTO 
 inline constexpr unsigned long DEFAULT_AP_LIMIT = 4;
 inline constexpr unsigned long DEFAULT_SYNC_LIMIT = 2;
 inline constexpr unsigned long DEFAULT_MAINT_LIMIT = 1;
-
-// CPUs this process may actually run on, i.e. the affinity mask (which is what
-// a container CPU limit or a taskset wrapper changes) rather than the machine's
-// core count. Re-read on every call: the answer is a property of the running
-// environment, not of the build.
-size_t HardwareWorkers();
 
 class WorkGovernor {
  public:
@@ -144,7 +140,7 @@ class WorkGovernor {
     if (!count || m_stopping) return {};
     // 0 means "as many as this process can run" (see parallel_limit()); using
     // the raw field would reject every request in that configuration.
-    const size_t limit = m_parallel_limit ? m_parallel_limit : HardwareWorkers();
+    const size_t limit = m_parallel_limit ? m_parallel_limit : SHANNON_HARDWARE_WORKERS;
     if (count > limit || m_parallel_stats.active > limit - count) {
       ++m_parallel_stats.rejected;
       return {};
@@ -164,11 +160,10 @@ class WorkGovernor {
     return true;
   }
 
-  // Configured cap, or the machine's current capacity when unset. Derived per
-  // call so a CPU affinity or cgroup change is picked up without a restart.
+  // Configured cap, or the CPU count the build was configured for when unset.
   size_t parallel_limit() const {
     std::lock_guard lock(m_mutex);
-    return m_parallel_limit ? m_parallel_limit : HardwareWorkers();
+    return m_parallel_limit ? m_parallel_limit : SHANNON_HARDWARE_WORKERS;
   }
 
   Snapshot parallel_snapshot() const {

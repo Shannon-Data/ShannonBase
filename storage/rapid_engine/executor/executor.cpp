@@ -104,8 +104,6 @@ void RegisterParallelThreads() {
 #endif
 }
 
-size_t MaxParallelWorkers() { return ResMgmt::HardwareWorkers(); }
-
 ParallelRunResult RunParallelWorkers(
     THD *coordinator, size_t workers,
     const std::function<const char *(size_t, THD *, const std::atomic<bool> &)> &work) {
@@ -115,7 +113,7 @@ ParallelRunResult RunParallelWorkers(
   }
   // Capacity belongs to the running process, so an oversized request is
   // clamped: refusing would turn a busy machine into a failed query.
-  workers = std::min(workers, MaxParallelWorkers());
+  workers = std::min<size_t>(workers, SHANNON_HARDWARE_WORKERS);
   auto admission = ResMgmt::work_governor().try_acquire_parallel_workers(workers);
   if (!admission) return ParallelRunResult::RETRY;
   return RunParallelWorkers(coordinator, admission, work);
@@ -130,7 +128,7 @@ ParallelRunResult RunParallelWorkers(
              "Rapid parallel executor requires a coordinator and 1+ reserved workers");
     return ParallelRunResult::ERROR;
   }
-  const size_t workers = std::min(reserved, MaxParallelWorkers());
+  const size_t workers = std::min<size_t>(reserved, SHANNON_HARDWARE_WORKERS);
   RegisterParallelThreads();
   // Contract for `work`: it must not block on MDL or other locks that the
   // coordinator's statement can hold, because the coordinator waits on a

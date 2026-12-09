@@ -25,8 +25,10 @@
 */
 #ifndef __SHANNONBASE_RECORD_ITERATOR_H__
 #define __SHANNONBASE_RECORD_ITERATOR_H__
+
 #include "sql/pack_rows.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
+
 class AccessPath;
 struct Index_lookup;
 

@@ -331,16 +331,15 @@ class RapidCardinalityObservation : public ::testing::Test {
 
 using RapidRuleTrace = RapidCardinalityObservation;
 
-TEST_F(RapidRuleTrace, DisabledJoinReorderExplainsWhyPlanIsUnchanged) {
+TEST_F(RapidRuleTrace, IneligiblePlanShapeExplainsWhyPlanIsUnchanged) {
   using namespace ShannonBase::Optimizer;
   Plan plan = std::make_unique<ScanTable>();
   const auto *original = plan.get();
   const auto result = trace([&] { JoinReOrder().apply(plan); });
   EXPECT_EQ(original, plan.get());
   EXPECT_NE(std::string::npos, result.find("\"decision\": \"rapid_join_reorder\""));
-  EXPECT_NE(std::string::npos, result.find("\"enabled\": false"));
   EXPECT_NE(std::string::npos, result.find("\"applied\": false"));
-  EXPECT_NE(std::string::npos, result.find("reconstruction_semantics_not_proven"));
+  EXPECT_NE(std::string::npos, result.find("plan_shape_not_eligible"));
 }
 
 TEST_F(RapidCardinalityObservation, CompletesOnceAndResetsOnReexecution) {

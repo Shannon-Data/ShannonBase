@@ -1081,6 +1081,31 @@ if(NOT CACHE_L3 OR CACHE_L3 STREQUAL "")
 endif()
 MESSAGE(STATUS "L3 Cache Size: ${CACHE_L3} bytes")
 
+#get the CPU count this build may use (process affinity mask).
+set(_HW_WORKERS_BIN "${CMAKE_BINARY_DIR}/get_hardware_workers")
+execute_process(
+    COMMAND ${CMAKE_CXX_COMPILER}
+            -o "${_HW_WORKERS_BIN}"
+            "${CMAKE_SOURCE_DIR}/storage/rapid_engine/utils/cpu_hardware_workers.cpp"
+    RESULT_VARIABLE _HW_COMPILE_RESULT
+    ERROR_VARIABLE  _HW_COMPILE_ERROR
+)
+if(_HW_COMPILE_RESULT EQUAL 0)
+    execute_process(
+        COMMAND "${_HW_WORKERS_BIN}"
+        OUTPUT_VARIABLE HARDWARE_WORKERS_OUTPUT
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    string(REGEX MATCH "HARDWARE_WORKERS=([0-9]+)" _m_hw "${HARDWARE_WORKERS_OUTPUT}")
+    if(_m_hw)
+        set(HARDWARE_WORKERS "${CMAKE_MATCH_1}")
+    endif()
+endif()
+if(NOT HARDWARE_WORKERS OR HARDWARE_WORKERS STREQUAL "")
+    set(HARDWARE_WORKERS "1")
+endif()
+MESSAGE(STATUS "Hardware workers: ${HARDWARE_WORKERS}")
+
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm|ARM")
   # ARM/Apple: NEON/SVE dealing with in `rapid_arch_inf.h.in`
   set(SHANNON_VECT_LEVEL "0")

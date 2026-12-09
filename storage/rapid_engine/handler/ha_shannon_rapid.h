@@ -249,7 +249,8 @@ class ha_rapid : public handler {
 
   // Pulls the next chunk. A non-null `selection` materializes deferred columns instead.
   int rnd_next(std::pmr::vector<Executor::ColumnChunk> &chunks, size_t max_rows, size_t &rows,
-               const std::pmr::vector<uint32_t> *selection = nullptr);
+               const std::pmr::vector<uint32_t> *selection = nullptr,
+               const std::vector<std::unique_ptr<Imcs::Predicate>> *join_range = nullptr);
 
   const std::vector<row_id_t> &vector_row_ids() const;
 

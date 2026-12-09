@@ -46,12 +46,6 @@ namespace Executor {
 class ColumnChunk;
 
 namespace Morsel {
-// Upper bound on the workers one pipeline may use, taken from this process's
-// usable CPUs (its affinity mask, not the machine's core count). Asked per
-// pipeline rather than cached: the answer is a property of the environment the
-// process happens to run in. The governor's admission cap and the session knob
-// narrow it further; none of them is the source of truth on its own.
-size_t MaxParallelWorkers();
 
 struct Task {
   size_t partition{0};

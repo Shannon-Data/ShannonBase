@@ -576,7 +576,7 @@ boost::asio::awaitable<int> RapidCursor::next_async(uchar *buf) {
 }
 
 int RapidCursor::next(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &col_chunks,
-                      size_t &read_cnt) {
+                      size_t &read_cnt, const std::vector<std::unique_ptr<Predicate>> *join_range) {
   read_cnt = 0;
 
   // A deferred batch is completed later, which LIMIT/OFFSET and a missing scan
@@ -658,7 +658,7 @@ int RapidCursor::next(size_t batch_size, std::pmr::vector<ShannonBase::Executor:
     receiver.finalize_projection();
   }
 
-  scan_batch_internal(batch_size, receiver.effective_proj, receiver);
+  scan_batch_internal(batch_size, receiver.effective_proj, receiver, join_range);
   // A refused append means rows were already consumed from the IMCUs.
   if (receiver.append_failed) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid batch scan overflowed its output chunk");
@@ -1349,8 +1349,8 @@ row_id_t RapidCursor::find(uchar *buf) {
 }
 
 template <typename Reciever>
-size_t RapidCursor::scan_batch_internal(size_t batch_size, const std::vector<uint32_t> &projection_cols,
-                                        Reciever &recv) {
+size_t RapidCursor::scan_batch_internal(size_t batch_size, const std::vector<uint32_t> &projection_cols, Reciever &recv,
+                                        const std::vector<std::unique_ptr<Predicate>> *join_range) {
   auto &st = m_scan_state;
   size_t remaining = batch_size;
 
@@ -1368,9 +1368,10 @@ size_t RapidCursor::scan_batch_internal(size_t batch_size, const std::vector<uin
     }
 
     // Storage Index pruning
-    if (m_use_storage_index && !m_scan_predicates.empty()) {
+    if (join_range || (m_use_storage_index && !m_scan_predicates.empty())) {
       std::lock_guard<std::mutex> lock(m_predicate_mutex);
-      if (imcu->can_skip_imcu(m_scan_predicates)) {
+      if ((join_range && imcu->can_skip_imcu(*join_range)) ||
+          (m_use_storage_index && !m_scan_predicates.empty() && imcu->can_skip_imcu(m_scan_predicates))) {
         // The zone map proved this IMCU unsatisfiable: no row of it is read.
         RAPID_COUNT(query_storage_index_skipped_imcus_total, 1);
         st.curr_imcu_idx++;

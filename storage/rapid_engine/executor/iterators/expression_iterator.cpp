@@ -27,6 +27,7 @@
 
 #include <cstring>
 #include <limits>
+
 #include "sql/item_cmpfunc.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/utils/decimal_sum.h"
@@ -35,11 +36,8 @@
 namespace ShannonBase {
 namespace Executor {
 namespace {
-// An int128 holds 38 decimal digits exactly. A DECIMAL column wider than that
-// still often stores values that fit, because the packed format keeps leading
-// zero groups, so fields are accepted and DecodePackedDecimal128() refuses the
-// individual batches that do not fit. A wide constant or computed result has no
-// such slack: its precision describes the value itself, so it is refused here.
+// int128 holds 38 decimal digits exactly. Wider DECIMAL columns are accepted and
+// the batches whose values do not fit are refused by DecodePackedDecimal128().
 constexpr unsigned kMaxExactPrecision = 38;
 
 bool Rescale(int128_t value, unsigned scale, int128_t *result) {
@@ -126,10 +124,7 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
       case MYSQL_TYPE_LONGLONG:
         break;
       case MYSQL_TYPE_NEWDECIMAL:
-        // Any declared precision up to DECIMAL_MAX_PRECISION is accepted: the
-        // column may hold values that fit int128 exactly, and the ones that do
-        // not make Evaluate() decline for that batch instead of failing a
-        // compile that would otherwise be usable.
+        // Accepted at any precision; Evaluate() refuses the batches that do not fit.
         break;
       default:
         return false;
@@ -315,10 +310,8 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
         return false;
     }
 
-    // One tight loop per operator: the opcode is loop-invariant, and dispatching
-    // it per row keeps the compiler from specializing the body.
-    // Integer-only nodes need no scale alignment and fit in int64, so they take
-    // a 64-bit overflow check instead of 128-bit arithmetic.
+    // One tight loop per operator: the opcode is loop-invariant, so dispatching
+    // it per row is what the compiler needs to specialize the body.
     const bool narrow = node.integer && m_nodes[node.left].integer && m_nodes[node.right].integer && left_factor == 1 &&
                         right_factor == 1;
     const auto run = [&](auto &&apply) -> bool {
@@ -342,34 +335,39 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
       }
       return true;
     };
+    // Integer-only nodes take a 64-bit overflow check; the rest need int128.
+    const auto add_narrow = [](int128_t a, int128_t b, int128_t *r) {
+      int64_t v;
+      if (SHANNON_ADD_OVERFLOW(static_cast<int64_t>(a), static_cast<int64_t>(b), &v)) return false;
+      *r = v;
+      return true;
+    };
+    const auto add_wide = [](int128_t a, int128_t b, int128_t *r) { return !SHANNON_ADD_OVERFLOW(a, b, r); };
+    const auto sub_narrow = [](int128_t a, int128_t b, int128_t *r) {
+      int64_t v;
+      if (SHANNON_SUB_OVERFLOW(static_cast<int64_t>(a), static_cast<int64_t>(b), &v)) return false;
+      *r = v;
+      return true;
+    };
+    const auto sub_wide = [](int128_t a, int128_t b, int128_t *r) { return !SHANNON_SUB_OVERFLOW(a, b, r); };
+    const auto mul_narrow = [](int128_t a, int128_t b, int128_t *r) {
+      int64_t v;
+      if (SHANNON_MUL_OVERFLOW(static_cast<int64_t>(a), static_cast<int64_t>(b), &v)) return false;
+      *r = v;
+      return true;
+    };
+    const auto mul_wide = [](int128_t a, int128_t b, int128_t *r) { return !SHANNON_MUL_OVERFLOW(a, b, r); };
+
     bool ok = false;
     switch (node.op) {
       case Op::ADD:
-        ok = narrow ? run([](int128_t a, int128_t b, int128_t *r) {
-          int64_t v;
-          if (SHANNON_ADD_OVERFLOW(static_cast<int64_t>(a), static_cast<int64_t>(b), &v)) return false;
-          *r = v;
-          return true;
-        })
-                    : run([](int128_t a, int128_t b, int128_t *r) { return !SHANNON_ADD_OVERFLOW(a, b, r); });
+        ok = narrow ? run(add_narrow) : run(add_wide);
         break;
       case Op::SUBTRACT:
-        ok = narrow ? run([](int128_t a, int128_t b, int128_t *r) {
-          int64_t v;
-          if (SHANNON_SUB_OVERFLOW(static_cast<int64_t>(a), static_cast<int64_t>(b), &v)) return false;
-          *r = v;
-          return true;
-        })
-                    : run([](int128_t a, int128_t b, int128_t *r) { return !SHANNON_SUB_OVERFLOW(a, b, r); });
+        ok = narrow ? run(sub_narrow) : run(sub_wide);
         break;
       case Op::MULTIPLY:
-        ok = narrow ? run([](int128_t a, int128_t b, int128_t *r) {
-          int64_t v;
-          if (SHANNON_MUL_OVERFLOW(static_cast<int64_t>(a), static_cast<int64_t>(b), &v)) return false;
-          *r = v;
-          return true;
-        })
-                    : run([](int128_t a, int128_t b, int128_t *r) { return !SHANNON_MUL_OVERFLOW(a, b, r); });
+        ok = narrow ? run(mul_narrow) : run(mul_wide);
         break;
       case Op::NEGATE:
         ok = run([](int128_t a, int128_t, int128_t *r) { return !SHANNON_SUB_OVERFLOW(int128_t{0}, a, r); });

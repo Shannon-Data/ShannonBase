@@ -34,7 +34,6 @@
 #include "storage/rapid_engine/executor/iterators/hash_join_iterator.h"
 
 #include <xxhash.h>
-
 #include <array>
 #include <climits>
 #include <cstdio>
@@ -53,6 +52,7 @@
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
 #include "storage/rapid_engine/utils/utils.h"
+
 namespace ShannonBase {
 namespace Executor {
 namespace {
@@ -137,10 +137,8 @@ size_t GrowthCapacity(size_t current, size_t required) {
 }
 }  // namespace
 
-// Final columns remain partitioned: Combine never copies all tuples through
-// the foreground. Buckets/slots keep the existing probe format. Low hash bits
-// assign each bucket to exactly one finalize task; its matching rows retain
-// source ordinal order, including duplicate keys.
+// Final columns stay partitioned: low hash bits pick the finalize task, and each
+// bucket keeps source ordinal order, including duplicate keys.
 struct VectorizedHashJoinIterator::ParallelBuildState {
   struct Partition {
     explicit Partition(ResMgmt::BoundedMemoryResource *memory) : columns(memory) {}
@@ -237,9 +235,7 @@ VectorizedHashJoinIterator::~VectorizedHashJoinIterator() {
 
 size_t VectorizedHashJoinIterator::Evict(size_t target) {
   size_t freed{0};
-  // The runtime bloom filter is a pure optimization: dropping it cannot change
-  // a single result row, so it is the one buffer that can be reclaimed at any
-  // point in this operator's life.
+  // The runtime bloom filter is optional: dropping it cannot change a result row.
   if (m_bloom_active && m_bloom.bytes() != 0) {
     freed = m_bloom.bytes();
     m_bloom.reset();
@@ -254,9 +250,7 @@ size_t VectorizedHashJoinIterator::Evict(size_t target) {
 
   if (freed >= target) return freed;
 
-  // Everything else -- retained build chunks and the hash table -- backs rows
-  // being probed. Report the pressure so the build loop spills at its next
-  // capacity check instead of growing further.
+  // Retained build chunks back rows being probed; report the pressure instead.
   if (!m_spilled && m_in_build_loop) m_evict_requested = true;
   return freed;
 }
@@ -379,14 +373,8 @@ bool VectorizedHashJoinIterator::Init() {
   m_spill_rows = 0;
   m_spill_bytes = 0;
 
-  // This operator spills, but only through its own order-preserving protocol
-  // (grace-hash partitioning plus an ordinal merge), entered on demand from
-  // BuildHashTable(). It does not implement MySQL's unordered
-  // chunk-file protocol, which is what allow_spill_to_disk selects and which
-  // the optimizer routes to the server's own iterator instead
-  // (CreateIteratorFromAccessPath only picks this class when the flag is off).
-  // Keep the invariant explicit so a future caller cannot route a plan built
-  // for the unordered protocol into this implementation.
+  // Only the ordered spill protocol is implemented; the optimizer routes the
+  // unordered protocol to the server's own iterator.
   if (m_allow_spill_to_disk) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
              "Rapid vectorized hash join implements only ordered spill-to-disk, not the unordered protocol");
@@ -417,45 +405,17 @@ bool VectorizedHashJoinIterator::Init() {
   if (m_build_input->Init() || m_probe_input->Init()) return true;
   m_parallel_build.reset();
 
-  m_build_batch_input = dynamic_cast<BatchReadable *>(m_build_input.get());
-  if (m_build_batch_input == nullptr)
-    m_build_batch_input = dynamic_cast<BatchReadable *>(m_build_input->real_iterator());
+  // Encoded payloads keep the input's dictionary for the whole execution.
+  m_build_batch_input = ResolveBatchInput(m_build_input, m_build_input_tables);
+  m_probe_batch_input = ResolveBatchInput(m_probe_input, m_probe_input_tables);
 
-  m_probe_batch_input = dynamic_cast<BatchReadable *>(m_probe_input.get());
-
-  if (m_probe_batch_input == nullptr)
-    m_probe_batch_input = dynamic_cast<BatchReadable *>(m_probe_input->real_iterator());
-
-  // Encoded payloads retain the input's dictionary for the lifetime of the
-  // execution, including spill replay. Only SQL row boundaries decode them.
-  if (!SupportsDirectBatchInput(m_build_input_tables, m_build_batch_input)) m_build_batch_input = nullptr;
-  if (!SupportsDirectBatchInput(m_probe_input_tables, m_probe_batch_input)) m_probe_batch_input = nullptr;
-  // A child may implement BatchReadable yet be unable to serve batches for this
-  // execution (e.g. a nested hash join holding record images).
-  if (m_build_batch_input != nullptr && !m_build_batch_input->SupportsBatchRead()) m_build_batch_input = nullptr;
-  if (m_probe_batch_input != nullptr && !m_probe_batch_input->SupportsBatchRead()) m_probe_batch_input = nullptr;
-
-  // When join conditions are empty (NLJ→HashJoin conversion from old
-  // optimizer), produce a cartesian product: all build rows match all
-  // probe rows.  BuildJoinKey() returns OK with an empty key, which
-  // causes every row to land in the same hash bucket.
-  if (m_join_conditions.empty()) {
-    // Nothing to validate — empty-key hash join is well-defined.
-  }
-
-  // Initialize column chunks
-  // Start small and grow from actual input. Cardinality is an estimate, not a
-  // correctness boundary, and may be wrong by orders of magnitude.
-  // A row-mode input is captured from Field::field_ptr(), i.e. a MySQL record
-  // image, so its retained chunks must be pack_length()-wide. Sizing them by
-  // Util::normalized_length() truncates every VARCHAR/CHAR value to the 4-byte
-  // dictionary-id width and restores it over a stale record buffer.
+  // Empty join conditions mean a cartesian product: every row shares the empty key.
+  // Start small and grow from actual input: a row-mode input retains full MySQL
+  // record images, so its chunks are pack_length()-wide.
   const bool build_row_image = (m_build_batch_input == nullptr);
   const bool probe_row_image = (m_probe_batch_input == nullptr);
   m_columns_hold_row_images = build_row_image || probe_row_image;
-  // Remembered per side: the two can differ (one input batch-mode, the other
-  // row-mode), and the spill merge must rebuild its scratch rows with exactly
-  // the layout each side was written with.
+  // The two sides can differ; spill replay must rebuild each with its own layout.
   m_build_row_image = build_row_image;
   m_probe_row_image = probe_row_image;
 
@@ -513,9 +473,8 @@ bool VectorizedHashJoinIterator::Init() {
 }
 
 bool VectorizedHashJoinIterator::PrepareInputWorkspace() {
-  // Bound fixed input chunks before allocation. The build-side retained chunks
-  // have their own budget; probe and child batch chunks share this allowance.
-  // Half of this workspace remains available for keys, merge and lookahead.
+  // Probe and child batch chunks share half of this workspace; the rest is for
+  // keys, merge state and lookahead.
   const size_t limit = m_memory_reservation.bytes() / kInputWorkspaceDivisor;
   const auto fits = [&](size_t capacity) {
     size_t used{0};
@@ -660,10 +619,8 @@ bool VectorizedHashJoinIterator::EnsureBuildCapacity(size_t required_rows) {
 
   if (required_rows <= current_capacity) return false;
 
-  // ColumnChunk::grow() allocates the replacement data/null buffers before the
-  // old buffers are released. Simulate that transient allocation for every
-  // column, not merely the retained delta, so join_buffer_size remains a real
-  // build-side allocation boundary even during growth.
+  // grow() holds the old buffers while allocating the new ones, so simulate that
+  // transient peak: join_buffer_size must stay a real allocation boundary.
   auto growth_fits = [&](size_t new_capacity) -> bool {
     if (m_max_memory_available == 0) return true;
     size_t simulated = CurrentBuildMemoryUsage();
@@ -731,13 +688,8 @@ VectorizedHashJoinIterator::SpillFile::SpillFile(const void *query, ResMgmt::Mem
 }
 
 std::unique_ptr<VectorizedHashJoinIterator::SpillFile> VectorizedHashJoinIterator::CreateSpillFile() {
-  // Covers FILE state and allocator overhead. Run/merge vector allocations
-  // are charged separately through m_aux_memory.
-  // Reserve before allocating the object so even a rejected run cannot exceed
-  // the workspace transiently. All nested partitions share this same budget.
-  // sizeof(SpillFile) already includes its owned 4096-byte stdio buffer.
-  // Charging that buffer twice exhausted the workspace while retaining many
-  // ordered runs, even though the actual buffers still fit the grant.
+  // Charge FILE state plus allocator overhead before allocating the object, so a
+  // rejected run cannot exceed the workspace; sizeof(SpillFile) covers its buffer.
   constexpr size_t bytes = sizeof(SpillFile) + sizeof(std::FILE) + kAllocatorOverheadAllowance;
   ResMgmt::MemoryBudget::Reservation memory;
   if (!ShannonBase::Utils::TryAllocation([&] { memory = m_spill_memory.reserve(nullptr, bytes, bytes); })) {
@@ -753,6 +705,17 @@ std::unique_ptr<VectorizedHashJoinIterator::SpillFile> VectorizedHashJoinIterato
   auto file = std::unique_ptr<SpillFile>(new (std::nothrow) SpillFile(thd(), std::move(memory)));
   if (!file) AllocationError("Rapid hash join spill descriptor allocation failed");
   return file;
+}
+
+VectorizedHashJoinIterator::SpillFile *VectorizedHashJoinIterator::EnsureSpillFile(std::unique_ptr<SpillFile> *slot) {
+  if (*slot != nullptr) return slot->get();
+
+  *slot = CreateSpillFile();
+  if (!*slot || !(*slot)->valid()) {
+    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join could not create a spill file");
+    return nullptr;
+  }
+  return slot->get();
 }
 
 bool VectorizedHashJoinIterator::SpillFile::RewindForRead() {
@@ -787,9 +750,7 @@ bool VectorizedHashJoinIterator::WriteSpillRaw(SpillFile *file, const void *data
     return true;
   }
   file->bytes_written += length;
-  // Deliberately not m_stats.bytes_copied: that counter means "bytes moved
-  // between in-memory chunks" everywhere else. Spill traffic is reported
-  // separately as spill_bytes.
+  // Spill traffic is reported as spill_bytes, not as chunk-to-chunk bytes_copied.
   m_spill_bytes += length;
   return false;
 }
@@ -803,9 +764,7 @@ bool VectorizedHashJoinIterator::WriteSpillRow(SpillFile *file, const std::pmr::
   size_t offset{0};
   for (const ColumnChunk &chunk : chunks) {
     m_spill_row_buffer[offset++] = chunk.nullable(row_idx) ? 1 : 0;
-    // The payload is written even for a NULL so every row occupies the same
-    // number of bytes; a variable-length encoding would buy little here and
-    // would make a short read impossible to distinguish from corruption.
+    // NULLs keep the fixed-width layout, so a short read means corruption.
     if (chunk.width() > 0) {
       std::memcpy(m_spill_row_buffer.data() + offset, chunk.data(row_idx), chunk.width());
       offset += chunk.width();
@@ -884,11 +843,8 @@ void VectorizedHashJoinIterator::UpdateBuildMemoryPeak() {
 bool VectorizedHashJoinIterator::EnsureHashCapacity(size_t required_slots, size_t required_keys, bool *overflowed) {
   if (required_slots <= m_hash_slots.capacity() && required_keys <= m_hash_key_arena.capacity()) return false;
 
-  // Grow to the largest capacity the budget can actually hold rather than to
-  // the exact required size. Reserve(size) used to be called with the exact
-  // requirement whenever the next power-of-two step did not fit; the vector
-  // then had room for exactly one more row, so every following row reallocated
-  // and copied the whole table (O(n^2): 18.8k rows x ~5 MB here).
+  // Grow to the largest capacity that fits, not the exact requirement: exact-fit
+  // growth reallocated and copied the whole table per row (O(n^2)).
   const size_t limit = m_build_memory.limit();
   const size_t used = CurrentBuildMemoryUsage();
   const size_t slot_bytes = m_hash_slots.capacity() * sizeof(HashSlot);
@@ -912,9 +868,7 @@ bool VectorizedHashJoinIterator::EnsureHashCapacity(size_t required_slots, size_
   const bool grow_slots = required_slots > new_slots;
   const bool grow_keys = required_keys > m_hash_key_arena.capacity();
   if (grow_slots) {
-    // Slot growth must leave room for the key of the same row. Taking every
-    // available byte for spare slots can make even the first key fail under a
-    // small grant, including when processing a spilled partition blockwise.
+    // Leave room for the key of the same row, or even the first key can fail.
     const size_t key_growth = grow_keys ? required_keys : 0;
     const size_t after_releasing_slots = used - slot_bytes;
     const size_t max_slots = key_growth > limit - after_releasing_slots
@@ -947,10 +901,7 @@ bool VectorizedHashJoinIterator::EnsureHashCapacity(size_t required_slots, size_
     return ReportBuildMemoryLimit();
   }
 
-  // A refused reserve leaves both vectors untouched, so the table is still
-  // valid: spill now instead of failing the statement. The budget accounting
-  // and the resource's own counter can disagree slightly (allocation rounding),
-  // and a statement must not die for that.
+  // A refused reserve leaves the table valid, so spill instead of failing.
   if (!ShannonBase::Utils::Reserve(m_hash_slots, new_slots) ||
       !ShannonBase::Utils::Reserve(m_hash_key_arena, new_keys)) {
     if (m_build_memory.last_failure() == ResMgmt::AllocationFailure::kPoolExhausted) {
@@ -984,6 +935,16 @@ bool VectorizedHashJoinIterator::SupportsDirectBatchInput(const pack_rows::Table
     }
   }
   return true;
+}
+
+BatchReadable *VectorizedHashJoinIterator::ResolveBatchInput(unique_ptr_destroy_only<RowIterator> &input,
+                                                             const pack_rows::TableCollection &tables) const {
+  auto *source = dynamic_cast<BatchReadable *>(input.get());
+  if (source == nullptr) source = dynamic_cast<BatchReadable *>(input->real_iterator());
+
+  // Direct batch input needs a child that can actually serve batches for this layout.
+  if (!SupportsDirectBatchInput(tables, source)) return nullptr;
+  return source;
 }
 
 std::shared_ptr<Compress::Dictionary> VectorizedHashJoinIterator::Dictionary(const Field *field) const {
@@ -1101,19 +1062,7 @@ int VectorizedHashJoinIterator::ReadImpl() {
     if (output_row.is_null_complemented) {
       m_build_input->SetNullRowFlag(true);
     } else {
-      // Clear the previous row's null-row state BEFORE loading, not after.
-      // This build row may itself be null-complemented further down -- an
-      // anti-join is planned as LEFT JOIN + "IS NULL", so when that left join
-      // feeds this one as its build side, the chunks carry NULL for columns
-      // the temp table declares NOT NULL, and LoadRowFromColumnChunks()
-      // represents that with TABLE::set_null_row(). Clearing afterwards wiped
-      // exactly that flag, the IS NULL test then read the marker column as
-      // non-NULL for every row, and the anti-join returned the empty set
-      // (TPC-H Q22).
-      // Clear before loading, not after: this build row may itself be
-      // null-complemented further down (an anti-join is LEFT JOIN + IS NULL),
-      // and LoadRowFromColumnChunks() records that with set_null_row().
-      // Clearing afterwards wiped it, emptying the anti-join -- TPC-H Q22.
+      // Clear before loading: this row may itself be null-complemented (TPC-H Q22).
       m_build_input->SetNullRowFlag(false);
       size_t build_row = output_row.build_row_idx;
       const auto &columns = BuildColumns(&build_row);
@@ -1159,12 +1108,6 @@ bool VectorizedHashJoinIterator::ResetHashTable(double expected_rows) {
   return false;
 }
 
-/**
- * Index one already-resident build row into the hash table.
- *
- * `overflowed` distinguishes "this row does not fit in the budget" from a hard
- * error, so the caller can choose to start spilling rather than fail.
- */
 void VectorizedHashJoinIterator::GrowHashTableIfNeeded() {
   if (m_hash_table_size == 0 || m_hash_table_size >= kMaxHashBuckets) return;
   const size_t rows = m_hash_slots.size();
@@ -1176,17 +1119,12 @@ void VectorizedHashJoinIterator::GrowHashTableIfNeeded() {
   while (new_size < desired && new_size < kMaxHashBuckets) new_size <<= 1;
   if (new_size == m_hash_table_size) return;
 
-  // Both tables are live at once while the new ones are filled, so the budget
-  // has to cover the new pair on top of the old -- not just the delta.
-  // Refusing to grow is fine: longer chains are slower, not wrong.
+  // Both tables are live during the rebuild, so charge the new pair, not the delta.
   const size_t extra = new_size * kBucketConstructionArrays * sizeof(size_t);
   if (BuildMemoryWouldExceed(extra)) return;
 
-  // Built beside the live tables and committed with swap(). assign()-ing the
-  // members in place cleared every bucket head before the second allocation
-  // could fail, and the early return then left a valid, in-bounds, and
-  // completely empty table: every build row already in m_hash_slots became
-  // unreachable, so the join silently returned too few rows.
+  // Build beside the live tables and commit with swap(), so a failure cannot
+  // publish an empty table over reachable build rows.
   std::pmr::vector<size_t> new_buckets(&m_build_memory);
   std::pmr::vector<size_t> new_tails(&m_build_memory);
   if (!ShannonBase::Utils::Reserve(new_buckets, new_size) || !ShannonBase::Utils::Reserve(new_tails, new_size)) return;
@@ -1211,6 +1149,7 @@ void VectorizedHashJoinIterator::GrowHashTableIfNeeded() {
   UpdateBuildMemoryPeak();
 }
 
+// Indexes one resident build row; *overflowed means "does not fit", not an error.
 bool VectorizedHashJoinIterator::IndexBuildRow(size_t row_idx, bool *overflowed, uint64_t *out_hash) {
   if (overflowed != nullptr) *overflowed = false;
 
@@ -1267,9 +1206,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
       isolation == ResMgmt::IsolationMode::STRICT_CPU)
     return -1;
 
-  // A refusal before publication is still speculative work, so the serial path
-  // simply rebuilds; after publication it is a hard error. Report both through
-  // the return value instead of unwinding out of this function.
+  // -1 lets the serial path rebuild; after publication the same refusal is fatal.
   const auto allocation_failure = [&]() -> int {
     if (!m_parallel_build && (m_build_memory.last_failure() == ResMgmt::AllocationFailure::kBudgetExhausted ||
                               m_aux_memory.last_failure() == ResMgmt::AllocationFailure::kBudgetExhausted)) {
@@ -1344,9 +1281,8 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
     const LocalRow *row;
     const LocalBatch *batch;
   };
-  // Cover local payloads + final columns/index + row-reference Combine metadata.
-  // Growth happens before any worker runs, through the existing operator grant.
-  // The estimate only guides growth; all real allocations remain hard bounded.
+  // Covers local payloads, final columns/index and row-reference metadata; this
+  // only guides growth, real allocations stay hard bounded.
   constexpr size_t batch_rows = Morsel::ParallelSource::kBatchRows;
   constexpr size_t list_links_bytes = 2 * sizeof(void *);
   const size_t batch_metadata = sizeof(LocalBatch) + list_links_bytes;
@@ -1421,10 +1357,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
 
         auto &local = *locals[index];
         ResMgmt::BoundedMemoryResource scratch(scratch_bytes);
-        // Test hook: charge the whole worker share, so the next reservation is
-        // genuinely refused. Merely reporting a refusal would be forgotten by
-        // the following successful allocation, and the build would silently
-        // succeed instead of exercising the serial-replay path.
+        // Test hook: hold the whole worker share so the next reservation really fails.
         std::optional<ResMgmt::BoundedMemoryResource::Reservation> withhold;
         if (refuse_build) withhold.emplace(&local.memory, local.memory.limit() - local.memory.used());
 
@@ -1511,9 +1444,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
   local_charge.reset();
   local_charge = ResMgmt::BoundedMemoryResource::Reservation(&m_build_memory, local_used);
 
-  // The charge reservation inside the constructor can refuse and throw, while
-  // `nothrow` only covers the allocation itself: a tight budget must fall back
-  // to the serial replay instead of terminating the server.
+  // The constructor's charge can throw; fall back to the serial replay instead.
   std::unique_ptr<ParallelBuildState> candidate;
   try {
     candidate.reset(new ParallelBuildState(&m_build_memory));
@@ -1527,8 +1458,8 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
   if (refuse_finalize) withhold_finalize.emplace(&m_build_memory, m_build_memory.limit() - m_build_memory.used());
   const size_t cache_bytes = std::max<size_t>(1, CACHE_L2_BYTES / kFinalizeCacheDivisor);
   const size_t cache_partitions = CeilDivide(SaturatingMultiply(rows, final_row_bytes), cache_bytes);
-  // Enough independent work for workers, without shrinking partitions below
-  // an input batch merely to chase the cache-size estimate.
+
+  // Enough parallel work, without shrinking partitions below one input batch.
   const size_t useful_partitions = std::max(workers, CeilDivide(rows, batch_rows));
   const size_t target_partitions = std::min(useful_partitions, std::max(workers, cache_partitions));
   size_t partitions = 1;
@@ -1540,29 +1471,33 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
       });
   if (!partitions_ready) return allocation_failure();
 
+  // Count the rows of each partition, then lay out their disjoint slices of refs.
   for (size_t i = 0; i < workers; ++i) {
     for (const auto &batch : locals[i]->batches) {
       for (const auto &row : batch.rows) ++candidate->partitions[row.hash & (partitions - 1)].count;
     }
   }
+
   size_t begin{0};
   std::pmr::vector<size_t> next(&m_build_memory);
   if (!ShannonBase::Utils::Reserve(next, partitions) ||
       !ShannonBase::Utils::TryAllocation([&] { next.assign(partitions, 0); }))
     return allocation_failure();
+
   for (size_t p = 0; p < partitions; ++p) {
     auto &part = candidate->partitions[p];
     part.begin = next[p] = begin;
     begin += part.count;
     if (!part.count) continue;
-    // The worker appends into these columns; their capacity is fixed here so a
-    // worker never grows a buffer on its own thread.
+
+    // Fixed capacity: a worker must never grow a buffer on its own thread.
     if (!ShannonBase::Utils::Reserve(part.columns, fields.size()) || !ShannonBase::Utils::TryAllocation([&] {
           for (Field *field : fields) part.columns.emplace_back(field, part.count, &m_build_memory);
         }) ||
         part.columns.back().failed())
       return allocation_failure();
   }
+
   std::pmr::vector<RowRef> refs(&m_build_memory);
   if (!ShannonBase::Utils::TryAllocation([&] { refs.resize(rows); })) return allocation_failure();
   for (size_t i = 0; i < workers; ++i) {
@@ -1570,8 +1505,11 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
       for (const auto &row : batch.rows) refs[next[row.hash & (partitions - 1)]++] = {&row, &batch};
     }
   }
+
+  // Final storage: buckets, slots and keys sized for the whole build.
   size_t bucket_count = std::max(kMinHashBuckets, partitions);
   while (bucket_count < rows / kTargetLoadFactor && bucket_count < kMaxHashBuckets) bucket_count <<= 1;
+
   std::pmr::vector<size_t> buckets(&m_build_memory), tails(&m_build_memory);
   std::pmr::vector<HashSlot> slots(&m_build_memory);
   std::pmr::vector<uchar> keys(&m_build_memory);
@@ -1582,6 +1520,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
     keys.resize(rows * key_bytes);
   });
   if (!finalize_ready) return allocation_failure();
+
   std::atomic<size_t> next_partition{0};
   DEBUG_SYNC(thd(), "rapid_before_parallel_join_finalize");
   const auto finalized = Morsel::RunParallelWorkers(
@@ -1676,9 +1615,7 @@ bool VectorizedHashJoinIterator::BuildHashTable() {
   if (parallel >= 0) return parallel != 0;
 
   size_t total_build_rows = 0;
-  // Another operator's eviction pass must not mutate the build from its frame;
-  // it arms m_evict_requested and this loop reacts at the next capacity check,
-  // which is where the ordered spill protocol is safe to enter.
+  // An eviction request only arms a flag; this loop reacts at the next capacity check.
   struct BuildLoopScope {
     bool &in_loop;
     explicit BuildLoopScope(bool &flag) : in_loop(flag) { in_loop = true; }
@@ -1749,6 +1686,7 @@ bool VectorizedHashJoinIterator::BuildHashTable() {
 }
 
 void VectorizedHashJoinIterator::BuildRuntimeFilter() {
+  m_probe_range.clear();
   m_bloom.reset();
   m_bloom_active = false;
   // A partition-local filter must never reject rows for an unseen partition.
@@ -1764,6 +1702,35 @@ void VectorizedHashJoinIterator::BuildRuntimeFilter() {
   if (!m_bloom.prepare(m_hash_slots.size(), policy.max_bytes)) return;
 
   for (const auto &slot : m_hash_slots) m_bloom.insert(slot.hash);
+
+  // INT zone maps are exact. Read build values from the retained column
+  // (including parallel builds), independently of the hash key encoding.
+  if (!m_build_row_image && m_join_conditions.size() == 1 && CanPushRuntimeFilter() &&
+      dynamic_cast<VectorizedTableScanIterator *>(m_probe_batch_input)) {
+    auto *eq = m_join_conditions.front().join_condition();
+    auto *probe = down_cast<Item_field *>(eq->arguments()[0]->real_item())->field;
+    auto *build = down_cast<Item_field *>(eq->arguments()[1]->real_item())->field;
+    if (probe->table != m_probe_input_tables.tables()[0].table) std::swap(probe, build);
+    if (probe->type() == MYSQL_TYPE_LONG) {
+      for (const auto &chunk : m_build_columns) {
+        if (!chunk.valid() || chunk.source_field() != build || chunk.width() != sizeof(int32_t)) continue;
+        int32_t low = INT32_MAX, high = INT32_MIN;
+        for (const auto &slot : m_hash_slots) {
+          int32_t v;
+          std::memcpy(&v, chunk.data_fast(slot.build_row_idx), sizeof(v));
+          low = std::min(low, v);
+          high = std::max(high, v);
+        }
+        // Optional acceleration. Allocation failure leaves the Bloom path usable.
+        Utils::TryAllocation([&] {
+          m_probe_range.push_back(
+              std::make_unique<Imcs::Simple_Predicate>(probe->field_index(), Imcs::PredicateValue(int64_t(low)),
+                                                       Imcs::PredicateValue(int64_t(high)), probe->type()));
+        });
+        break;
+      }
+    }
+  }
 
   m_bloom_active = true;  // publish only after all build keys are included
   m_stats.bloom_bytes = m_bloom.bytes();
@@ -1868,9 +1835,7 @@ int VectorizedHashJoinIterator::FilterScanRow(void *owner, const std::pmr::vecto
 }
 
 size_t VectorizedHashJoinIterator::SpillPartitionIndex(uint64_t hash, size_t depth) const {
-  // Partition on the high bits and bucket on the low bits, so the two uses of
-  // the same hash stay independent. Each recursion level consumes the next
-  // nibble, which redistributes a partition that was too skewed to fit.
+  // Partition on high bits, bucket on low bits; each level consumes the next nibble.
   const unsigned shift = depth == 0 ? kSpillHashBitOffset
                                     : kSpillHashBitOffset + m_initial_spill_bits +
                                           static_cast<unsigned>(kSpillPartitionBits * (depth - 1));
@@ -1887,22 +1852,15 @@ bool VectorizedHashJoinIterator::SpillBuildRange(size_t first_row, size_t row_co
 
     const uint64_t hash = XXH64(m_join_key_buffer.ptr(), m_join_key_buffer.length(), 0);
     const size_t partition = SpillPartitionIndex(hash, 0);
-    if (m_build_partitions[partition] == nullptr) {
-      m_build_partitions[partition] = CreateSpillFile();
-      if (!m_build_partitions[partition] || !m_build_partitions[partition]->valid()) {
-        my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join could not create a spill file");
-        return true;
-      }
-    }
-    if (WriteSpillRow(m_build_partitions[partition].get(), m_build_columns, i)) return true;
+
+    SpillFile *target = EnsureSpillFile(&m_build_partitions[partition]);
+    if (target == nullptr || WriteSpillRow(target, m_build_columns, i)) return true;
   }
   return false;
 }
 
 bool VectorizedHashJoinIterator::BeginBuildSpill(size_t buffered_rows) {
-  // Use the measured retained width, including hash metadata. At least twice
-  // the observed rows avoids trusting an optimizer underestimate at overflow.
-  // Freeze the first radix here: changing it while draining input loses pairs.
+  // Size the first radix from the measured width; freezing it here keeps pairs intact.
   const double rows = std::max(1.0, static_cast<double>(buffered_rows));
   const double estimated_bytes = static_cast<double>(m_build_memory.used()) / rows *
                                  std::max(m_estimated_build_rows, rows * kCapacityGrowthFactor);
@@ -1910,21 +1868,14 @@ bool VectorizedHashJoinIterator::BeginBuildSpill(size_t buffered_rows) {
   m_initial_spill_bits = 0;
   for (size_t n = m_initial_spill_fanout; n > 1; n >>= 1) ++m_initial_spill_bits;
   m_spilled = true;
-  // Counted in m_stats only: build_memory_limit_hits records that the operator
-  // had to partition, and spill_rows/spill_bytes below record how much moved.
-  // Nothing about the spill is published outside the operator.
   ++m_stats.build_memory_limit_hits;
 
-  // Stand-in image for the build side of a null-complemented row. Its size is
-  // fixed by the build column layout, so build it once for the whole spill
-  // rather than per emitted row.
+  // Null-complemented build image, built once for the whole spill.
   if (AllocateJoinAux([&] { m_spill_zero_build.assign(SerializedRowBytes(m_build_columns), 0); })) return true;
 
   if (SpillBuildRange(0, buffered_rows)) return true;
 
-  // The in-memory table is now redundant: every build row lives in a
-  // partition. Release it so the per-partition rebuild starts from an empty
-  // budget instead of inheriting this one.
+  // Every build row now lives in a partition; release the in-memory table.
   decltype(m_hash_buckets)(&m_build_memory).swap(m_hash_buckets);
   decltype(m_hash_bucket_tails)(&m_build_memory).swap(m_hash_bucket_tails);
   decltype(m_hash_slots)(&m_build_memory).swap(m_hash_slots);
@@ -1933,11 +1884,7 @@ bool VectorizedHashJoinIterator::BeginBuildSpill(size_t buffered_rows) {
   return false;
 }
 
-/**
- * Drain the probe input once, in order, writing each row to the partition its
- * join key hashes to. The ordinal recorded with the row is its position in the
- * original probe stream; that is what later restores probe order.
- */
+// Drains the probe input in order; the recorded ordinal restores probe order.
 bool VectorizedHashJoinIterator::PartitionProbeInput() {
   DBUG_SIGNAL_WAIT_FOR(thd(), "rapid_pause_hash_spill", "rapid_hash_spill_ready", "rapid_hash_spill_continue");
   DBUG_SIGNAL_WAIT_FOR(thd(), "rapid_reservation_hold_a", "rapid_reservation_a_ready", "rapid_reservation_continue_a");
@@ -1961,29 +1908,17 @@ bool VectorizedHashJoinIterator::PartitionProbeInput() {
 
       SpillFile *target = nullptr;
       if (key_result == JoinKeyResult::NULL_KEY) {
-        // Never matches. Only OUTER/ANTI still owe an output for it, and that
-        // output has to land at this ordinal, so it goes to the run that is
-        // merged alongside the partition results.
+        // Never matches; OUTER/ANTI still owe an output at this ordinal.
         if (m_join_type != JoinType::OUTER && m_join_type != JoinType::ANTI) continue;
-        if (m_unmatched_run == nullptr) {
-          m_unmatched_run = CreateSpillFile();
-          if (!m_unmatched_run || !m_unmatched_run->valid()) {
-            my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join could not create a spill file");
-            return true;
-          }
-        }
-        target = m_unmatched_run.get();
+
+        target = EnsureSpillFile(&m_unmatched_run);
+        if (target == nullptr) return true;
       } else {
         const uint64_t hash = XXH64(m_join_key_buffer.ptr(), m_join_key_buffer.length(), 0);
         const size_t partition = SpillPartitionIndex(hash, 0);
-        if (m_probe_partitions[partition] == nullptr) {
-          m_probe_partitions[partition] = CreateSpillFile();
-          if (!m_probe_partitions[partition] || !m_probe_partitions[partition]->valid()) {
-            my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join could not create a spill file");
-            return true;
-          }
-        }
-        target = m_probe_partitions[partition].get();
+
+        target = EnsureSpillFile(&m_probe_partitions[partition]);
+        if (target == nullptr) return true;
       }
 
       if (WriteSpillRaw(target, &ordinal, sizeof(ordinal))) return true;
@@ -1993,9 +1928,7 @@ bool VectorizedHashJoinIterator::PartitionProbeInput() {
       }
       if (WriteSpillRow(target, m_probe_columns, row)) return true;
       if (target == m_unmatched_run.get()) {
-        // Keep the unmatched run record-compatible with an output run: a
-        // zero-filled build image follows, so the merge can read every run the
-        // same way.
+        // Zero-filled build image keeps this run readable like an output run.
         if (!m_spill_zero_build.empty() && WriteSpillRaw(target, m_spill_zero_build.data(), m_spill_zero_build.size()))
           return true;
       }
@@ -2005,14 +1938,6 @@ bool VectorizedHashJoinIterator::PartitionProbeInput() {
   return false;
 }
 
-/**
- * Join one build/probe partition pair in memory and append the results to
- * `output`, each tagged with its probe ordinal.
- *
- * When the build side of a partition still does not fit, the partition is
- * split again on the next nibble of the hash (bounded by kMaxSpillDepth) --
- * the standard recursive grace-hash response to skew.
- */
 VectorizedHashJoinIterator::SpillFile *VectorizedHashJoinIterator::NewOutputRun() {
   auto run = CreateSpillFile();
   if (!run || !run->valid()) {
@@ -2023,6 +1948,8 @@ VectorizedHashJoinIterator::SpillFile *VectorizedHashJoinIterator::NewOutputRun(
   return m_output_runs.back().get();
 }
 
+// Joins one build/probe pair in memory; a pair that still does not fit is split
+// again on the next hash nibble, up to kMaxSpillDepth.
 int VectorizedHashJoinIterator::ProcessPartitionPair(SpillFile *build_file, SpillFile *probe_file, size_t depth) {
   if (probe_file == nullptr || probe_file->records == 0) return 0;  // nothing can match
   if (build_file == nullptr || build_file->records == 0) {
@@ -2066,10 +1993,7 @@ int VectorizedHashJoinIterator::ProcessPartitionPair(SpillFile *build_file, Spil
 
   if (build_overflowed) {
     if (depth + 1 >= kMaxSpillDepth) {
-      // Re-splitting redistributes distinct keys, so it cannot break up a
-      // partition whose rows all share one join key -- the depth limit is
-      // where skew stops being a partitioning problem. Finish the pair by
-      // consuming the build side in blocks instead.
+      // Re-splitting cannot split one key; consume the build side in blocks.
       return ProcessPartitionPairBlockwise(build_file, probe_file);
     }
     return RepartitionAndProcess(build_file, probe_file, depth + 1);
@@ -2122,16 +2046,12 @@ int VectorizedHashJoinIterator::WriteOutputRecord(SpillFile *output, uint64_t or
   return 0;
 }
 
-/**
- * Join `probe_file` against the build rows currently resident in the hash
- * table, appending every result to a run of this call's own.
- */
+// Joins the probe partition against the resident build rows, appending to this
+// call's own run.
 int VectorizedHashJoinIterator::StreamProbePartition(SpillFile *probe_file, SpillFile *in_flags, SpillFile *out_flags,
                                                      JoinType logical_type) {
-  // Rows enter the run in probe order, so it is ordinal-ascending by
-  // construction and the merge can rely on that. The run is created on the
-  // first output, so a pass that emits nothing -- an ANTI block pass, or a
-  // partition with no matches -- leaves no empty run behind.
+  // Rows enter the run in probe order, so it is ordinal-ascending; the run is
+  // created on the first output, so an empty pass leaves no empty run behind.
   SpillFile *output = nullptr;
   const bool track_matches = (out_flags != nullptr);
 
@@ -2164,9 +2084,7 @@ int VectorizedHashJoinIterator::StreamProbePartition(SpillFile *probe_file, Spil
 
       bool emit = true;
       if (track_matches) {
-        // The blockwise caller runs NextProbeOutput() as an INNER join, so
-        // what comes back is a raw match. Every per-type decision is made
-        // here instead, from state that spans all the blocks.
+        // NextProbeOutput() ran as INNER, so this is a raw match: decide per type.
         const bool matched_earlier = m_block_prev_flags[out.probe_row_idx] != 0;
         switch (logical_type) {
           case JoinType::ANTI:
@@ -2208,11 +2126,6 @@ int VectorizedHashJoinIterator::StreamProbePartition(SpillFile *probe_file, Spil
   return 0;
 }
 
-/**
- * Emit what OUTER/ANTI owe to probe rows that matched in no block: one
- * null-complemented row each, at their own ordinal. Written in partition
- * order, so this run is ordinal-ascending like any other.
- */
 int VectorizedHashJoinIterator::EmitUnmatchedProbeRows(SpillFile *probe_file, SpillFile *flags) {
   if (probe_file->RewindForRead() || (flags != nullptr && flags->RewindForRead())) return 1;
 
@@ -2242,26 +2155,9 @@ int VectorizedHashJoinIterator::EmitUnmatchedProbeRows(SpillFile *probe_file, Sp
   return 0;
 }
 
-/**
- * Finish a partition pair that re-splitting cannot break up -- in practice a
- * single join-key value whose build rows alone outgrow the join buffer.
- *
- * The build partition is consumed in memory-sized blocks; the probe partition
- * is streamed once per block, into a run of that block's own. Every run is
- * still ordinal-ascending, because each pass reads the probe partition in
- * ordinal order, so the merge restores exact probe order as usual. Rows of one
- * probe row that matched in different blocks land in different runs, but they
- * share an ordinal and therefore still come out adjacent.
- *
- * OUTER/SEMI/ANTI need something an individual block cannot answer: whether a
- * probe row matched *anywhere*. That is carried between blocks as one byte per
- * probe row of the partition, written in partition order, so it costs
- * sequential I/O rather than memory proportional to the partition: each pass
- * reads the previous block's flags and writes their union with its own
- * matches. OUTER and ANTI then owe a null-complemented row to whatever the
- * final flags still leave at zero, and SEMI uses the flags to emit one row per
- * matching probe row rather than one per block that matched.
- */
+// Finishes a pair that re-splitting cannot break up: the build side is consumed
+// in memory-sized blocks, and one byte per probe row carries "matched somewhere"
+// between blocks so OUTER/SEMI/ANTI stay correct.
 int VectorizedHashJoinIterator::ProcessPartitionPairBlockwise(SpillFile *build_file, SpillFile *probe_file) {
   if (build_file == nullptr || build_file->records == 0) return 0;  // nothing can match
   if (probe_file == nullptr || probe_file->records == 0) return 0;
@@ -2270,10 +2166,7 @@ int VectorizedHashJoinIterator::ProcessPartitionPairBlockwise(SpillFile *build_f
   if (build_file->RewindForRead()) return 1;
 
   const JoinType logical_type = m_join_type;
-  // A block sees only part of the build side, so it can decide nothing except
-  // "these rows match". Run the probe passes as an INNER join and let
-  // StreamProbePartition() apply the real semantics from the flags; restore
-  // the type on every exit path.
+  // A block only knows "these rows match", so probe as INNER and restore the type.
   struct JoinTypeRestorer {
     VectorizedHashJoinIterator *self;
     JoinType saved;
@@ -2338,13 +2231,7 @@ int VectorizedHashJoinIterator::ProcessPartitionPairBlockwise(SpillFile *build_f
     decltype(m_hash_bucket_tails)(&m_build_memory).swap(m_hash_bucket_tails);
 
     std::unique_ptr<SpillFile> next_flags;
-    if (needs_flags) {
-      next_flags = CreateSpillFile();
-      if (!next_flags || !next_flags->valid()) {
-        my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join could not create a spill file");
-        return 1;
-      }
-    }
+    if (needs_flags && EnsureSpillFile(&next_flags) == nullptr) return 1;
 
     const int rc = StreamProbePartition(probe_file, matched_flags.get(), next_flags.get(), logical_type);
     if (rc != 0) return rc;
@@ -2358,26 +2245,11 @@ int VectorizedHashJoinIterator::ProcessPartitionPairBlockwise(SpillFile *build_f
   return 0;
 }
 
-/**
- * Split one skewed partition pair on the next nibble of the hash and process
- * the children. Rows are re-read one at a time, so this needs no more memory
- * than a single row plus the child file handles.
- */
+// Splits a skewed pair on the next hash nibble; memory stays at one row.
 int VectorizedHashJoinIterator::RepartitionAndProcess(SpillFile *build_file, SpillFile *probe_file, size_t depth) {
   ++m_stats.build_memory_limit_hits;
   std::array<std::unique_ptr<SpillFile>, kSpillFanout> child_build;
   std::array<std::unique_ptr<SpillFile>, kSpillFanout> child_probe;
-
-  auto ensure = [&](std::array<std::unique_ptr<SpillFile>, kSpillFanout> &slots, size_t idx) -> SpillFile * {
-    if (slots[idx] == nullptr) {
-      slots[idx] = CreateSpillFile();
-      if (!slots[idx] || !slots[idx]->valid()) {
-        my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join could not create a spill file");
-        return nullptr;
-      }
-    }
-    return slots[idx].get();
-  };
 
   if (build_file != nullptr && build_file->records > 0) {
     if (build_file->RewindForRead()) return 1;
@@ -2393,7 +2265,7 @@ int VectorizedHashJoinIterator::RepartitionAndProcess(SpillFile *build_file, Spi
       if (key_result == JoinKeyResult::NULL_KEY) continue;
 
       const uint64_t hash = XXH64(m_join_key_buffer.ptr(), m_join_key_buffer.length(), 0);
-      SpillFile *dest = ensure(child_build, SpillPartitionIndex(hash, depth));
+      SpillFile *dest = EnsureSpillFile(&child_build[SpillPartitionIndex(hash, depth)]);
       if (dest == nullptr || WriteSpillRow(dest, m_build_columns, 0)) return 1;
     }
   }
@@ -2419,7 +2291,7 @@ int VectorizedHashJoinIterator::RepartitionAndProcess(SpillFile *build_file, Spi
     if (key_result == JoinKeyResult::NULL_KEY) continue;  // already routed to the unmatched run
 
     const uint64_t hash = XXH64(m_join_key_buffer.ptr(), m_join_key_buffer.length(), 0);
-    SpillFile *dest = ensure(child_probe, SpillPartitionIndex(hash, depth));
+    SpillFile *dest = EnsureSpillFile(&child_probe[SpillPartitionIndex(hash, depth)]);
     if (dest == nullptr || WriteSpillRaw(dest, &ordinal, sizeof(ordinal))) return 1;
     if (WriteSpillRow(dest, m_probe_columns, 0)) return 1;
   }
@@ -2468,13 +2340,7 @@ int VectorizedHashJoinIterator::ProcessSpilledPartitions() {
     if (RefillMergeHead(&head)) return 1;
   }
 
-  // Single-row scratch used to rehydrate a merged record.
-  // Must mirror the per-side layout used when the rows were written. Using the
-  // OR of the two flags here made the scratch chunks a different width from
-  // m_build_columns/m_probe_columns whenever the two inputs disagreed, which
-  // desynchronised the record stream: each read consumed the wrong number of
-  // bytes, so the next header picked up payload as if it were an ordinal and
-  // the merge saw plausible-looking but wrong ordinals.
+  // Scratch rows must mirror each side's write layout, or the stream desynchronises.
   if (InitializeColumnChunks(m_probe_input_tables, m_merge_probe_row, 1, false, m_probe_row_image) ||
       InitializeColumnChunks(m_build_input_tables, m_merge_build_row, 1, false, m_build_row_image))
     return 1;
@@ -2619,12 +2485,7 @@ bool VectorizedHashJoinIterator::ReadBuildBatch() {
 }
 
 int VectorizedHashJoinIterator::ReadProbeBatch() {
-  // A row-mode probe can be a nested loop paused partway through its inner
-  // scan. Its next Read() reuses the outer TABLE buffers. Probing this batch
-  // (or a parent consuming our output) may have replaced those buffers with
-  // an earlier matching row, especially when the batch ends in nonmatches.
-  // Restore the last INPUT row, not the last join output, before resuming it.
-  // The existing chunks retain that row even after m_curr_probe_size is reset.
+  // A paused row-mode child needs its last INPUT row back, not the last output.
   if (m_probe_resume_row != kInvalidHashSlot) {
     if (LoadRowFromColumnChunks(m_probe_columns, m_probe_resume_row, m_probe_input_tables)) return 1;
     m_probe_resume_row = kInvalidHashSlot;
@@ -2650,7 +2511,8 @@ int VectorizedHashJoinIterator::ReadProbeBatch() {
 
     m_probe_selection.clear();
     const int result =
-        pushdown ? scan->ReadFilteredBatch(m_probe_batch_columns, m_batch_size, rows, this, FilterScanRow)
+        pushdown ? scan->ReadFilteredBatch(m_probe_batch_columns, m_batch_size, rows, m_probe_selection, this,
+                                           FilterScanRow, m_probe_range.empty() ? nullptr : &m_probe_range)
                  : m_probe_batch_input->ReadSelectedBatch(m_probe_batch_columns, m_batch_size, rows, m_probe_selection);
     m_probe_batch_filtered = pushdown;
 
@@ -2701,9 +2563,7 @@ int VectorizedHashJoinIterator::NextProbeOutput(OutputRow *out) {
   ut_a(out != nullptr);
   if (CheckCancelled()) return 1;
 
-  // Probe-major order is preserved exactly: finish every build match for one
-  // probe row before advancing. Return after one output and retain the next
-  // hash slot so join fanout never becomes materialized operator state.
+  // Probe-major order: emit one match at a time and keep the next slot in state.
   while (m_probe_cursor_row < m_curr_probe_size) {
     const size_t probe_idx = m_probe_cursor_row;
 
@@ -2837,9 +2697,7 @@ bool VectorizedHashJoinIterator::LoadRowFromColumnChunks(const std::pmr::vector<
         if (field->is_nullable()) {
           field->set_null();
         } else if (table.table != nullptr) {
-          // set_null() is a no-op on a NOT NULL column (no null bit), so the
-          // field would read back as 0. An upstream outer join's NULL is
-          // carried by the table's null_row flag instead.
+          // A NULL in a NOT NULL column lives in the table's null_row flag.
           table.table->set_null_row();
         }
       } else {
@@ -2971,10 +2829,7 @@ void VectorizedHashJoinIterator::UnlockRow() {
 
 bool VectorizedHashJoinIterator::SupportsBatchRead() const {
   if (m_columns_hold_row_images) return false;
-  // pack_rows snapshots read_set_internal, whereas schema-wide batch consumers
-  // construct their requests from read_set. Optimizer-proven constant fields
-  // (e.g. a.v under WHERE a.v IS NULL) may exist only in the latter. They are
-  // not retained join columns, so preserve them through the scalar SQL path.
+  // Batch consumers read read_set, which can hold columns the join does not keep.
   const auto complete = [](const pack_rows::TableCollection &tables) {
     for (const auto &entry : tables.tables()) {
       TABLE *table = entry.table;
@@ -3080,11 +2935,7 @@ int VectorizedHashJoinIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &col
   if (m_state == State::BUILDING_HASH_TABLE) {
     if (BuildHashTable()) return 1;
     if (m_spilled) {
-      // Same ordered-spill protocol as Read(). It has to be handled here as
-      // well: the parent decided to consume batches back in its own Init(),
-      // when nothing had been read yet and no spill could have happened, so
-      // there is no falling back to Read() now. Probing the hash table instead
-      // would index the buckets BeginBuildSpill() has already released.
+      // The parent already committed to batches, so spill here as Read() does.
       if (RunSpilledJoin() != 0) return 1;
     }
     m_state = State::PROBING_HASH_TABLE;
@@ -3097,10 +2948,7 @@ int VectorizedHashJoinIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &col
     if (m_state == State::END_OF_ROWS) break;
 
     OutputRow out;
-    // Where this output row's columns live. On the spilled path the merge
-    // rehydrates one row at a time into scratch chunks that mirror the layout
-    // of m_build_columns/m_probe_columns, so the chunk map built above stays
-    // valid; only the vector and the row index differ.
+    // Spilled rows are rehydrated into scratch chunks with the same layout.
     const std::pmr::vector<ColumnChunk> *build_source = &m_build_columns;
     const std::pmr::vector<ColumnChunk> *probe_source = &m_probe_columns;
 
@@ -3253,6 +3101,7 @@ bool VectorizedHashJoinIterator::JoinParallelSource::ExecuteImpl(THD *worker, Re
   std::pmr::vector<bool> from_build(memory);
   PerformanceStats local_stats;
 
+  // Map every requested output field to a probe column or a build column.
   for (auto *field : output_fields) {
     output.emplace_back(field, Morsel::ParallelSource::kBatchRows, memory);
     if (output.back().failed()) return true;
@@ -3270,6 +3119,7 @@ bool VectorizedHashJoinIterator::JoinParallelSource::ExecuteImpl(THD *worker, Re
     }
   }
 
+  // Join keys must be probe-side fields.
   for (auto *field : key_fields) {
     auto it = std::find(probe_fields.begin(), probe_fields.end(), field);
     if (it == probe_fields.end()) return true;
@@ -3283,6 +3133,8 @@ bool VectorizedHashJoinIterator::JoinParallelSource::ExecuteImpl(THD *worker, Re
     for (auto &chunk : output) chunk.clear();
     return false;
   };
+  // Stream the child's batches and probe the published table, emitting in
+  // probe-major then build order.
   const bool error = child->Execute(
       worker, memory, cancelled,
       [&](const std::pmr::vector<ColumnChunk> &chunks, size_t rows, const std::pmr::vector<uint32_t> &selection,

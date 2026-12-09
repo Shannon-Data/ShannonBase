@@ -695,10 +695,9 @@ void Optimizer::AddDefaultRules() {
   // Last structural rule: relocates a LocalAgg below its HashJoin child only where HashJoin::join_type and
   // HashJoin::child_multiplicity prove it changes nothing (see AggregationPushDown::apply).
   m_optimize_rules.emplace_back(std::make_unique<AggregationPushDown>());
+  m_optimize_rules.emplace_back(std::make_unique<JoinReOrder>());
   // Re-estimate the final Rapid plan after all structural rewrites.
   m_optimize_rules.emplace_back(std::make_unique<CostRefinement>());
-  // JoinReOrder remains experimental: reconstruction does not yet preserve wrapper operators,
-  // original AccessPath metadata, join types and STRAIGHT_JOIN constraints (see JoinReOrder::apply).
   m_registered.store(true, std::memory_order_relaxed);
 }
 

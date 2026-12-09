@@ -39,12 +39,12 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 #include "sql/iterators/row_iterator.h"
 #include "sql/pack_rows.h"
 #include "sql_string.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
+#include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 class Filesort;
 class Field;
@@ -153,16 +153,9 @@ inline void SortFixedDistinctKeys(uint32_t *order, size_t rows, const unsigned c
   RadixDistinctKeys(order, rows, keys, width, 0, scratch);
 }
 
-/**
- * ORDER BY for Rapid plans, replacing MySQL's SortingIterator.
- *
- * Only the ORDER BY columns are sorted: each input row becomes one fixed-width,
- * byte-comparable key (Field::make_sort_key, bytes inverted for DESC) and a
- * packed payload of the columns the query reads (pack_rows, which follows each
- * table's read_set). Keys are sorted as (key, row index) pairs and the payload
- * is gathered in that order on output. With a LIMIT, a bounded heap keeps only
- * the best rows. Past the memory budget, sorted runs go to disk and are merged.
- */
+// ORDER BY for Rapid plans: rows become (byte-comparable key, packed payload) and
+// keys sort as (key, row index) pairs. A LIMIT uses a bounded heap; past the memory
+// budget sorted runs go to disk and are merged.
 class VectorizedSortIterator final : public RowIterator, public BatchReadable {
   // Declared first so the reservation outlives all retained buffers.
   ResMgmt::MemoryBudget::Reservation m_memory_reservation;

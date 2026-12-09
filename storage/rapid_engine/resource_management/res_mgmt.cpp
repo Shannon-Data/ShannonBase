@@ -341,22 +341,6 @@ char *ap_resource_group = nullptr;
 char *sync_resource_group = nullptr;
 char *maint_resource_group = nullptr;
 char *maint_user_resource_group = nullptr;
-size_t HardwareWorkers() {
-  // Platform capability comes from rapid_arch_inf.h, like every other OS/CPU
-  // check in this file, instead of a raw compiler macro.
-#ifdef SHANNON_LINUX_PLATFORM
-  // The affinity mask is what a CPU-limited container or taskset changes; the
-  // machine's core count would overstate what this process can run.
-  cpu_set_t set;
-  CPU_ZERO(&set);
-  if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-    const int cpus = CPU_COUNT(&set);
-    if (cpus > 0) return static_cast<size_t>(cpus);
-  }
-#endif
-  const unsigned cores = std::thread::hardware_concurrency();
-  return cores ? static_cast<size_t>(cores) : 1;
-}
 
 WorkGovernor &work_governor() {
   static WorkGovernor governor;
