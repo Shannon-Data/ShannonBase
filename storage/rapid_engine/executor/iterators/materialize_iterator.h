@@ -25,7 +25,9 @@
 */
 #ifndef __SHANNONBASE_MATERIALIZE_ITERATOR_H__
 #define __SHANNONBASE_MATERIALIZE_ITERATOR_H__
+
 #include "storage/rapid_engine/executor/iterators/iterator.h"
+
 class AccessPath;
 
 namespace ShannonBase {
@@ -79,17 +81,8 @@ class VectorizedMaterializeIterator final : public RowIterator, public BatchRead
 };
 
 namespace Morsel {
-/**
- * Serves a resident, immutable block of columns to parallel workers.
- *
- * The block is filled once by the coordinator and never mutated afterwards, so
- * workers only copy row ranges out of it. Ordinals are the serial row positions,
- * which is what a consumer merges on when tasks finish out of order.
- *
- * Two consumers need this shape: an operator that materializes its input
- * (derived tables) and a nested loop join that must rescan its inner side once
- * per outer row. `Replay()` is what makes the second one possible.
- */
+// Serves a resident, immutable column block to parallel workers; ordinals are the
+// serial row positions, and Replay() lets a nested loop rescan one inner block.
 class MaterializedSource final : public ParallelSource, public ReplayableParallelSource {
  public:
   MaterializedSource(ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<ColumnChunk> &rows,

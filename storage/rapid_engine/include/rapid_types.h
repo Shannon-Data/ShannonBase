@@ -30,6 +30,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <type_traits>
 #include <utility>
 
 #include "field_types.h"          //for MYSQL_TYPE_XXX
@@ -42,6 +43,58 @@
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 namespace ShannonBase {
+namespace Arch {
+// Portable overflow checks: *r gets the wrapped result, true means overflow.
+// Always compiled so the code stays type-checked where the builtins are used.
+template <typename T, typename U, typename R>
+inline bool add_overflow(T a, U b, R *r) {
+  using C = typename std::common_type<T, U, R>::type;
+  const C x = static_cast<C>(a), y = static_cast<C>(b);
+  if constexpr (std::is_signed<C>::value) {
+    if ((y > 0 && x > (std::numeric_limits<C>::max)() - y) || (y < 0 && x < (std::numeric_limits<C>::min)() - y))
+      return true;
+  } else if (x > (std::numeric_limits<C>::max)() - y) {
+    return true;
+  }
+  *r = static_cast<R>(x + y);
+  return false;
+}
+
+template <typename T, typename U, typename R>
+inline bool sub_overflow(T a, U b, R *r) {
+  using C = typename std::common_type<T, U, R>::type;
+  const C x = static_cast<C>(a), y = static_cast<C>(b);
+  if constexpr (std::is_signed<C>::value) {
+    if ((y > 0 && x < (std::numeric_limits<C>::min)() + y) || (y < 0 && x > (std::numeric_limits<C>::max)() + y))
+      return true;
+  } else if (x < y) {
+    return true;
+  }
+  *r = static_cast<R>(x - y);
+  return false;
+}
+
+template <typename T, typename U, typename R>
+inline bool mul_overflow(T a, U b, R *r) {
+  using C = typename std::common_type<T, U, R>::type;
+  const C x = static_cast<C>(a), y = static_cast<C>(b);
+  const C max = (std::numeric_limits<C>::max)();
+  if constexpr (std::is_signed<C>::value) {
+    const C min = (std::numeric_limits<C>::min)();
+    if (x == 0 || y == 0) {
+      *r = 0;
+      return false;
+    }
+    if ((x == -1 && y == min) || (y == -1 && x == min)) return true;
+    if (x > 0 ? (y > 0 ? x > max / y : y < min / x) : (y > 0 ? x < min / y : y < max / x)) return true;
+  } else if (y != 0 && x > max / y) {
+    return true;
+  }
+  *r = static_cast<R>(x * y);
+  return false;
+}
+}  // namespace Arch
+
 // used for SHANNON_DB_TRX_ID FIELD.
 class Mock_field_trxid : public Field_longlong {
  public:

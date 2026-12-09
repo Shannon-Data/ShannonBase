@@ -24,7 +24,9 @@
    The fundmental code for imcs.
 */
 #include "storage/rapid_engine/executor/iterators/record_iterator.h"
+
 #include <utility>
+
 #include "scope_guard.h"
 #include "sql/iterators/timing_iterator.h"
 #include "sql/join_optimizer/access_path.h"
@@ -91,10 +93,8 @@ bool CanBatchRecords(TABLE *table) {
 }
 
 namespace {
-// ha_rapid's direct batch probes use one cursor. Partition_helper owns
-// pruning, per-partition cursors and ordered merges for partitioned lookups;
-// its native row interface must keep driving that state. Record encoding is
-// a separate capability, so CanBatchRecords() remains usable at row boundaries.
+// Partition_helper owns pruning, per-partition cursors and ordered merges, so its
+// native row interface must keep driving that state.
 bool HasDirectLookupCursor(const TABLE *table) { return table != nullptr && table->part_info == nullptr; }
 }  // namespace
 
@@ -138,10 +138,7 @@ bool SelectVectorizedLookup(THD *thd, AccessPath *path, bool costed_batch_consum
       std::min<size_t>(Utils::Util::hash_join_memory_budget(thd), 2 * SHANNON_MB), RapidCostConstants::kHashBuildPerRow,
       RapidCostConstants::kVectorDecompCostPerCell, RapidCostConstants::kHashLookupPerRow,
       RapidCostConstants::kArtRangeSetupCost, RapidCostConstants::kHashBuildCopyPerByte);
-  // A selected batch NLJ already prices transport for all of its probes.
-  // Requiring each single-key EQ_REF to amortize a whole batch's setup would
-  // undo that decision and force the parent to restore/re-encode SQL rows.
-  // Keep layout, memory and explicit disable checks in both cases.
+  // A selected batch NLJ already priced transport, so do not re-price per probe.
   return costed_batch_consumer ? work.valid : work.choose_batches();
 }
 

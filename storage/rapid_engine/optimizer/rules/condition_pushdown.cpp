@@ -313,7 +313,8 @@ Plan PredicatePushDown::push_below_join(Plan &join, std::vector<Item *> &pending
         ++referencing;
         if (is_null_rejecting(filter, null_tables)) ++rejecting;
       }
-      const bool simplify = referencing > 0 && referencing == rejecting;
+      // pending_filters contains the conjuncts of one WHERE condition.
+      const bool simplify = rejecting > 0;
       if (simplify) {
         auto *path = new (current_thd->mem_root) AccessPath(*source);
         // Like MoveFilterPredicatesIntoHashJoinCondition(), rebuild the

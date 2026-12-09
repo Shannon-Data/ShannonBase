@@ -50,6 +50,19 @@ while ($mode) {
  SET debug='-d,rapid_disable_scaled_aggregate';
  --dec $mode
 }
+# A narrow DECIMAL fits the scaled kernel for every input. With the fast
+# path disabled this statement must exercise the scalar decimal accumulator.
+SET rapid_parallel_workers=1;
+SET debug='+d,rapid_disable_scaled_aggregate';
+--let $rapid_stats_action = begin
+--source suite/secondary_engine/include/rapid_stats_check.inc
+--disable_query_log
+SELECT g,SUM(d18) FROM scaled_decimal_aggregate GROUP BY g;
+--let $rapid_stats_action = end
+--let $rapid_stats_field = aggregate_scalar_decimal_values
+--source suite/secondary_engine/include/rapid_stats_check.inc
+--disable_query_log
+SET debug='-d,rapid_disable_scaled_aggregate';
 SET use_secondary_engine=OFF;
 DROP TABLE scaled_decimal_aggregate;
 --let $assert_warnings_off =

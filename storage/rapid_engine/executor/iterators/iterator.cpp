@@ -28,8 +28,6 @@
  */
 
 #include "storage/rapid_engine/executor/iterators/iterator.h"
-#include "storage/rapid_engine/monitor/rapid_monitor.h"
-#include "storage/rapid_engine/utils/utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -47,15 +45,14 @@
 #include "sql/table.h"  // TABLE
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
+#include "storage/rapid_engine/monitor/rapid_monitor.h"
 #include "storage/rapid_engine/optimizer/optimizer.h"
 #include "storage/rapid_engine/utils/decimal64.h"
+#include "storage/rapid_engine/utils/utils.h"
 
 namespace {
-// Per-row cost of the second pass, expressed in bytes so that it shares a unit
-// with the deferred column width: the surviving row is addressed again and its
-// deferred columns are copied out of the gather buffer. The break-even survival
-// rate of a two-phase read is width / (width + cost), so this number is what
-// makes a narrow projection give up long before a wide one does.
+// Per-row cost of the second pass, in bytes: a two-phase read pays off only above
+// a width / (width + cost) survival rate.
 constexpr size_t kLateSecondPassCost = 16;
 }  // namespace
 
@@ -79,17 +76,19 @@ void CardinalityObservation::Finish(THD *thd, const char *operator_name, size_t 
   Opt_trace_object wrapper(&thd->opt_trace);
   Opt_trace_object observation(&thd->opt_trace, "rapid_cardinality_observation");
   observation.add_alnum("operator", operator_name).add("actual_rows", static_cast<ulonglong>(rows));
+
   const bool valid = std::isfinite(m_estimate) && m_estimate >= 0.0;
   observation.add("estimate_known", valid);
   if (valid) {
     observation.add("estimated_rows", m_estimate);
+
     // Clamp both sides to one: empty results remain finite and inspectable.
     const double actual = std::max(1.0, static_cast<double>(rows));
     const double estimated = std::max(1.0, m_estimate);
     observation.add("q_error", std::max(actual, estimated) / std::min(actual, estimated));
   }
-  // The two-phase read decision travels with the cardinality observation: it is
-  // the other half of "what did this operator actually do".
+
+  // The two-phase read decision is the other half of what the operator did.
   if (m_deferred_recorded) {
     Opt_trace_object deferred(&thd->opt_trace, "rapid_late_materialization");
     const double observed = m_deferred_input_rows == 0 ? 0.0
@@ -575,15 +574,7 @@ size_t ColumnChunk::compact() {
 }
 
 /**
- * @brief Calculate scale factor: 10^scale, or 0 when 10^scale is not
- * representable as int64_t.
- *
- * 10^19 already exceeds INT64_MAX, so the old fallback loop (`factor *= 10`)
- * was signed overflow -- undefined behaviour -- for scale >= 19. No caller can
- * reach that today: every one of them is gated on can_use_int64_for_decimal(),
- * which caps precision at 18, and a DECIMAL's scale never exceeds its
- * precision. The bound is enforced here anyway so that a future caller gets a
- * 0 it must handle rather than a silently wrong factor.
+ * @brief 10^scale as int64_t, or 0 when it does not fit (scale >= 19).
  */
 static int64_t get_scale_factor(uint scale) {
   static const int64_t scale_factors[] = {
@@ -614,7 +605,7 @@ static int64_t get_scale_factor(uint scale) {
 }
 
 /**
- * @brief Get the scale (number of decimal places) from Field
+ * @brief Scale (decimal places) of a DECIMAL field, 0 otherwise.
  */
 static inline uint get_decimal_scale(Field *field) {
   if (field && field->type() == MYSQL_TYPE_NEWDECIMAL) {
@@ -625,7 +616,7 @@ static inline uint get_decimal_scale(Field *field) {
 }
 
 /**
- * @brief Get the precision (total number of digits) from Field
+ * @brief Precision (total digits) of a DECIMAL field, 0 otherwise.
  */
 static uint get_decimal_precision(Field *field) {
   if (field && field->type() == MYSQL_TYPE_NEWDECIMAL) {
@@ -636,23 +627,16 @@ static uint get_decimal_precision(Field *field) {
 }
 
 /**
- * @brief Check if decimal type can be safely represented using int64_t
- * @note int64_t range is [-9223372036854775808, 9223372036854775807]
- *       which corresponds to approximately 18-19 decimal digits
+ * @brief True when the DECIMAL fits int64_t exactly (precision <= 18).
  */
 static bool can_use_int64_for_decimal(Field *field) {
   if (!field || field->type() != MYSQL_TYPE_NEWDECIMAL) return false;
 
-  uint precision = get_decimal_precision(field);
-  // Conservative estimate: precision <= 18 can safely use int64_t
-  return precision <= 18;
+  return get_decimal_precision(field) <= 18;
 }
 
 /**
- * @brief Convert int64_t back to my_decimal
- * @param val - input integer value
- * @param scale - number of decimal places
- * @param dec - output decimal value
+ * @brief Convert a scaled int64_t back to my_decimal.
  */
 static void int64_to_my_decimal(int64_t val, uint scale, my_decimal *dec) {
   if (scale == 0) {
@@ -1447,6 +1431,8 @@ bool VectorizedFilterIterator::Init() {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid iterator allocation failure");
     return true;
   });
+
+  // Buffered rows and scratch buffers never survive an execution.
   m_lookahead_start = 0;
   m_lookahead_count = 0;
   for (ColumnChunk &chunk : m_lookahead_chunks) chunk.clear();
@@ -1456,9 +1442,9 @@ bool VectorizedFilterIterator::Init() {
   m_batch_nulls.clear();
   m_lookahead_nulls.clear();
   m_simd_selection.clear();
+
   m_stats = VectorizedOperatorStats{};
-  // A re-Init starts a new execution; the two-phase decision must not leak in
-  // from the previous one.
+  // A re-Init must not inherit the previous execution's two-phase decision.
   m_late_input_rows = 0;
   m_late_kept_rows = 0;
   m_late_width = 0;
@@ -1467,13 +1453,15 @@ bool VectorizedFilterIterator::Init() {
   m_late_disabled = false;
 
   if (m_source->Init()) return true;
+
   m_batch_source = dynamic_cast<BatchReadable *>(m_source.get());
   if (m_batch_source == nullptr) m_batch_source = dynamic_cast<BatchReadable *>(m_source->real_iterator());
-  // Implementing BatchReadable is not the same as being able to serve batches
-  // in this execution; see BatchReadable::SupportsBatchRead().
+  // Implementing BatchReadable does not mean this execution can serve a batch.
   if (m_batch_source != nullptr && !m_batch_source->SupportsBatchRead()) m_batch_source = nullptr;
   if (m_batch_source && (!m_reservation || CollectConditionFields()))
     return AllocationError("Rapid filter condition fields allocation failed");
+
+  // Pick the cheapest predicate evaluator this condition allows.
   m_dictionary_predicate.reset();
   m_dictionary_field = nullptr;
   m_dictionary_residual = false;
@@ -1483,7 +1471,31 @@ bool VectorizedFilterIterator::Init() {
   }
   CompileSimplePredicate();
   m_expression.Compile(m_simple_predicate.valid ? nullptr : m_condition);
+
   return false;
+}
+
+// Materializes one chunk value into its Field: a dictionary code or a packed image.
+bool VectorizedFilterIterator::StoreChunkValue(Field *field, const ColumnChunk &chunk, size_t row, bool pack_image) {
+  if (auto dictionary = Dictionary(field)) {
+    if (!ShannonBase::Utils::Reserve(m_condition_decode, field->pack_length())) return false;
+    m_condition_decode.resize(field->pack_length());
+
+    uint32_t code;
+    std::memcpy(&code, chunk.data_fast(row), sizeof(code));
+    const auto length = dictionary->get(code, m_condition_decode.data(), m_condition_decode.size());
+    if (!length) return false;
+
+    Utils::ColumnMapGuard write_guard(field->table, Utils::ColumnMapGuard::TYPE::WRITE);
+    return field->store(m_condition_decode.data(), *length, field->charset()) == TYPE_OK;
+  }
+
+  if (pack_image) {
+    field->pack(const_cast<uchar *>(field->data_ptr()), chunk.data_fast(row), chunk.width());
+  } else {
+    std::memcpy(field->field_ptr(), chunk.data_fast(row), chunk.width());
+  }
+  return true;
 }
 
 int VectorizedFilterIterator::Read() {
@@ -1503,19 +1515,8 @@ int VectorizedFilterIterator::Read() {
         continue;
       }
       field->set_notnull();
-      auto dictionary = Dictionary(field);
-      if (dictionary) {
-        if (!ShannonBase::Utils::Reserve(m_condition_decode, field->pack_length()))
-          return AllocationError("Rapid filter replay decode allocation failed");
-        m_condition_decode.resize(field->pack_length());
-        uint32_t code;
-        std::memcpy(&code, chunk.data_fast(row), sizeof(code));
-        const auto length = dictionary->get(code, m_condition_decode.data(), m_condition_decode.size());
-        Utils::ColumnMapGuard write_guard(field->table, Utils::ColumnMapGuard::TYPE::WRITE);
-        if (!length || field->store(m_condition_decode.data(), *length, field->charset()) != TYPE_OK)
-          return AllocationError("Rapid filter could not decode its replay row");
-      } else
-        std::memcpy(field->field_ptr(), chunk.data_fast(row), chunk.width());
+      if (!StoreChunkValue(field, chunk, row, false))
+        return AllocationError("Rapid filter could not decode its replay row");
     }
     ++m_lookahead_start;
     --m_lookahead_count;
@@ -1611,15 +1612,8 @@ bool VectorizedFilterIterator::MaterializeConditionRow(const std::pmr::vector<Co
       continue;
     }
     field->set_notnull();
-    auto dictionary = Dictionary(field);
-    if (dictionary) {
-      uint32 code;
-      std::memcpy(&code, chunk.data_fast(row), sizeof(code));
-      const auto length = dictionary->get(code, m_condition_decode.data(), m_condition_decode.size());
-      Utils::ColumnMapGuard write_guard(field->table, Utils::ColumnMapGuard::TYPE::WRITE);
-      if (!length || field->store(m_condition_decode.data(), *length, field->charset()) != TYPE_OK) return true;
-    } else
-      field->pack(const_cast<uchar *>(field->data_ptr()), chunk.data_fast(row), chunk.width());
+    if (!StoreChunkValue(field, chunk, row, true)) return true;
+
     m_stats.bytes_copied += chunk.width();
   }
   ++m_stats.row_materializations;
@@ -1654,10 +1648,7 @@ bool VectorizedFilterIterator::DrainLookahead(std::pmr::vector<ColumnChunk> &col
   return true;
 }
 
-/*
- * Row fallback for ReadBatch(): re-materializes each surviving row into the
- * caller's chunks.
- */
+// Row fallback for ReadBatch(): re-materializes each surviving row into the caller's chunks.
 int VectorizedFilterIterator::ReadBatchViaRows(std::pmr::vector<ColumnChunk> &col_chunks, size_t capacity,
                                                size_t &rows_read) {
   rows_read = 0;
@@ -1753,9 +1744,10 @@ int VectorizedFilterIterator::ReadSelectedBatchImpl(std::pmr::vector<ColumnChunk
   selection.clear();
   rows_read = 0;
   if (capacity == 0) return 0;
+
+  // Bound the batch by the row width so the predicate shapes always fit.
   size_t width = 4 * sizeof(uint64_t);
   width += m_expression.row_bytes();
-
   for (const auto &chunk : col_chunks) {
     if (chunk.valid()) width += chunk.width() + 1;
   }
@@ -1768,6 +1760,7 @@ int VectorizedFilterIterator::ReadSelectedBatchImpl(std::pmr::vector<ColumnChunk
   m_batch_nulls.clear();
   m_null_tables.clear();
 
+  // The tables whose null-row flags travel with each output row.
   if (!ShannonBase::Utils::Reserve(m_null_tables, std::min<size_t>(64, col_chunks.size())) ||
       !ShannonBase::Utils::Reserve(m_batch_nulls, capacity))
     return 1;
@@ -1781,12 +1774,15 @@ int VectorizedFilterIterator::ReadSelectedBatchImpl(std::pmr::vector<ColumnChunk
   }
   if (m_null_tables.size() > 64) return 1;
   if (capacity == 0) return 0;
+
+  // Buffered rows from a previous batch come first.
   if (m_lookahead_count != 0) {
     if (!DrainLookahead(col_chunks, capacity, &rows_read)) return 1;
     ++m_stats.batches;
     return 0;
   }
 
+  // Direct batch input needs every condition field present in the projection.
   const bool direct_batch = m_batch_source != nullptr && BuildConditionChunkMap(col_chunks);
   if (thd()->is_error()) return 1;
   if (!direct_batch) {
@@ -1804,6 +1800,8 @@ int VectorizedFilterIterator::ReadSelectedBatchImpl(std::pmr::vector<ColumnChunk
     // either, so the filter decides here rather than in SupportsLateMaterialization().
     bool late = scan && !m_late_disabled && scan->SupportsLateMaterialization() && HasDeferredColumn(col_chunks);
     m_input_selection.clear();
+
+    // Read one batch, then validate the selection it reports.
     int result = late ? scan->ReadPredicateBatch(col_chunks, capacity, input_rows, m_condition_fields)
                       : m_batch_source->ReadSelectedBatch(col_chunks, capacity, input_rows, m_input_selection);
     // WRONG_COMMAND is a preflight rejection: neither the scan nor the cursor
@@ -1830,6 +1828,8 @@ int VectorizedFilterIterator::ReadSelectedBatchImpl(std::pmr::vector<ColumnChunk
     m_stats.rows_in += input_rows;
     ++m_stats.batches;
 
+    // Predicate evaluation: dictionary mask, then SIMD compare, then expression,
+    // then scalar row semantics as the last resort.
     bool used_vector_predicate = EvaluateDictionaryPredicateBatch(col_chunks, input_rows);
     if (thd()->is_error()) return 1;
     if (!used_vector_predicate) used_vector_predicate = EvaluateSimplePredicateBatch(col_chunks, input_rows);
@@ -1858,13 +1858,8 @@ int VectorizedFilterIterator::ReadSelectedBatchImpl(std::pmr::vector<ColumnChunk
     }
 
     if (late) {
-      // The dense boundary below copies every surviving row's every column, so
-      // a high survival rate makes the second pass a net loss. Deferring W bytes
-      // per row costs W*input eagerly and (W + cost)*kept in two phases, so the
-      // break-even survival rate is W / (W + cost): a 400-byte VARCHAR tolerates
-      // a rate a 16-byte column cannot.
-      // Decide once the sample is wide enough, then hold it: a skewed tail must
-      // not flip the plan back and forth for the rest of the statement.
+      // A high survival rate makes the second pass a net loss, so decide once the
+      // sample is wide enough and then hold the answer for the statement.
       if (m_late_width == 0) m_late_width = DeferredBytesPerRow(col_chunks);
       m_late_input_rows += input_rows;
       m_late_kept_rows += m_selection.size();
@@ -1885,6 +1880,7 @@ int VectorizedFilterIterator::ReadSelectedBatchImpl(std::pmr::vector<ColumnChunk
                                        !m_late_disabled, m_late_dictionary_columns);
     }
 
+    // Emit the surviving rows together with their null-row flags.
     if (!m_selection.empty()) {
       if (late && scan->CompleteProjection(col_chunks, m_selection)) return 1;
       if (!ShannonBase::Utils::Reserve(selection, m_selection.size())) return 1;
@@ -1918,10 +1914,8 @@ bool PushbackBatchTailShared(const std::pmr::vector<ColumnChunk> &chunks, size_t
   if (from_row >= total_rows) return false;
   const size_t tail = total_rows - from_row;
   if (*lookahead_count != 0) {
-    // ReadBatch may have drained only part of a previously buffered batch.
-    // The caller's unused tail precedes those unread rows; replacing the
-    // buffer here drops them (e.g. scalar Read -> small ReadBatch -> GROUP BY
-    // pushback on an ART scan). Build the combined buffer before committing.
+    // The caller's unused tail precedes any rows already buffered here, so build
+    // the combined buffer before committing.
     const size_t pending = *lookahead_count;
     if (tail > std::numeric_limits<size_t>::max() - pending || lookahead_chunks->size() != chunks.size()) return true;
     std::pmr::vector<ColumnChunk> merged(lookahead_chunks->get_allocator());
@@ -1954,6 +1948,7 @@ bool PushbackBatchTailShared(const std::pmr::vector<ColumnChunk> &chunks, size_t
     if (bytes_copied) *bytes_copied += copied;
     return false;
   }
+  // Fast path: reuse the retained buffers when the layout is unchanged.
   bool rebuild = lookahead_chunks->size() != chunks.size();
   for (size_t idx = 0; !rebuild && idx < chunks.size(); ++idx) {
     if (chunks[idx].valid() != (*lookahead_chunks)[idx].valid()) {
@@ -1984,8 +1979,7 @@ bool PushbackBatchTailShared(const std::pmr::vector<ColumnChunk> &chunks, size_t
     if (!chunks[col].valid()) continue;
     for (size_t row = from_row; row < total_rows; ++row) {
       if (!(*lookahead_chunks)[col].append_from(chunks[col], row)) {
-        // Rows that cannot be buffered would otherwise vanish from the result.
-        // Report the failure instead of silently truncating the input stream.
+        // Never truncate the input stream silently on allocation failure.
         *lookahead_start = 0;
         *lookahead_count = 0;
         return AllocationError("Rapid lookahead column allocation failed");

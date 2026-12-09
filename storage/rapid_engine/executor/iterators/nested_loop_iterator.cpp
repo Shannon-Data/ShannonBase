@@ -24,8 +24,6 @@
    The fundmental code for imcs.
 */
 #include "storage/rapid_engine/executor/iterators/nested_loop_iterator.h"
-#include "storage/rapid_engine/executor/iterators/materialize_iterator.h"
-#include "storage/rapid_engine/utils/utils.h"
 
 #include <utility>
 
@@ -35,8 +33,10 @@
 #include "sql/opt_trace.h"
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/cost/cost.h"
+#include "storage/rapid_engine/executor/iterators/materialize_iterator.h"
 #include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/optimizer/utils.h"
+#include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
 namespace Executor {
@@ -52,9 +52,7 @@ bool VectorizedNestedLoopIterator::CanVectorize(AccessPath *path) {
   WalkTablesUnderAccessPath(
       path,
       [&](TABLE *table) {
-        // Partition_helper supplies native rows for scans and lookups. Price
-        // that boundary up front instead of selecting a batch core that will
-        // fall back to a native NLJ during Init().
+        // Partition_helper rows are native, so price that boundary up front.
         if (!table || !table->s || !table->read_set || table->part_info != nullptr || ++tables > 64) {
           supported = false;
           return false;
@@ -165,15 +163,15 @@ bool BatchNestedLoop::Init() {
   m_inner_active = nullptr;
   m_outer_batch = dynamic_cast<BatchReadable *>(m_outer->real_iterator());
   m_inner_batch = dynamic_cast<BatchReadable *>(m_inner->real_iterator());
-  // The inner side is initialized per outer row. Its execution-dependent
-  // SupportsBatchRead() is checked then; no input may be consumed before it.
+
+  // The inner side is initialized per outer row; its SupportsBatchRead() is
+  // checked then, so nothing may consume input before that.
   if (m_outer_tables.tables().empty() || m_inner_tables.tables().empty() || !m_outer_batch || !m_inner_batch)
     return m_native.Init();
 
   if (m_outer->Init()) return true;
 
-  // Capability negotiation already initialized the outer input. A native
-  // fallback must reuse that execution, including any Init() side effects.
+  // A native fallback must reuse this execution, including its Init() side effects.
   m_skip_outer_init = true;
   if (!m_outer_batch->SupportsBatchRead()) return m_native.Init();
 
@@ -252,9 +250,8 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
   m_output_nulls.clear();
   capacity = std::min(capacity, m_capacity);
   if (capacity == 0) return 0;
-  // Consumers may change their projection or column order between calls.
-  // Bind by Field identity once per batch, not by scanning both input schemas
-  // for every emitted row. Store indices so input-buffer growth is harmless.
+  // Consumers may change their projection between calls, so bind by Field
+  // identity once per batch and store indices, never pointers.
   m_output_columns.clear();
   if (!ShannonBase::Utils::Reserve(m_output_columns, chunks.size()))
     return AllocationError("Rapid nested loop output mapping allocation failed");
@@ -278,6 +275,8 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
       thd()->send_kill_message();
       return 1;
     }
+
+    // Start probing the next outer row: bind it, then re-init the inner side.
     if (!m_probe) {
       if (m_outer_pos == m_outer_rows) {
         if (m_outer_eof) return HA_ERR_END_OF_FILE;
@@ -302,6 +301,7 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
     if (m_inner_pos == m_inner_rows && !m_inner_eof) {
       // A consumer may overwrite every TABLE buffer after each output batch.
       if (BindOuter()) return 1;
+
       const int error = m_inner_active ? Fetch(m_inner_active, m_inner_chunks, m_inner_selection, m_inner_nulls,
                                                m_inner_rows, m_inner_eof)
                                        : FetchInnerRows();
@@ -472,7 +472,9 @@ int BatchNestedLoop::FetchInnerRows() {
 }
 
 bool BatchNestedLoop::BindOuter() {
-  const size_t row = m_outer_selection.empty() ? m_outer_pos : m_outer_selection[m_outer_pos];
+  const size_t row = CurrentOuterRow();
+
+  // Bind the table-level NULL flags of the outer row first.
   size_t bit{0};
   for (const auto &entry : m_tables.tables()) {
     bool outer{false};
@@ -511,18 +513,20 @@ bool BatchNestedLoop::BindOuter() {
 }
 
 bool BatchNestedLoop::Emit(std::pmr::vector<ColumnChunk> &output, bool complement) {
-  const size_t outer_row = m_outer_selection.empty() ? m_outer_pos : m_outer_selection[m_outer_pos];
-  const size_t inner_row = complement ? 0 : m_inner_selection.empty() ? m_inner_pos : m_inner_selection[m_inner_pos];
+  const size_t outer_row = CurrentOuterRow();
+  const size_t inner_row = complement ? 0 : CurrentInnerRow();
   for (const auto &column : m_output_columns) {
     auto &target = output[column.target];
     const auto &source = column.inner ? m_inner_chunks[column.source] : m_outer_chunks[column.source];
     if (column.inner && complement) {
+      // Null-complemented row: the inner side contributes NULLs.
       if (!target.add(nullptr, 0, true)) return false;
     } else if (!target.append_from(source, column.inner ? inner_row : outer_row)) {
       return false;
     }
   }
 
+  // Merge the per-table NULL flags of both sides into one output word.
   uint64_t flags = m_outer_nulls[m_outer_pos];
   if (complement) {
     size_t bit = 0;
@@ -546,10 +550,8 @@ void BatchNestedLoop::FinishProbe() {
 }
 
 namespace {
-// DuckDB's shape for a parallel nested loop: materialize the inner side once,
-// then let each worker rescan that immutable block with its own position. The
-// outer side supplies the parallelism and the ordinals; the inner side is pure
-// data, so no cursor is ever shared and none has to be cloned.
+// DuckDB's shape for a parallel nested loop: materialize the inner side once, then
+// let each worker rescan that immutable block with its own position.
 class ParallelNestedLoop final : public Morsel::ParallelSource {
  public:
   struct OutputColumn {
@@ -618,8 +620,8 @@ class ParallelNestedLoop final : public Morsel::ParallelSource {
             if (cancelled.load(std::memory_order_acquire)) return true;
             const size_t outer_row = chosen.empty() ? position : chosen[position];
             const uint64_t base = outer_ordinals[position] * m_inner_rows;
-            // The inner block can be larger than one transport batch, so it is
-            // replayed in slices; each slice refills only the inner chunks.
+
+            // The inner block can exceed one transport batch, so replay it in slices.
             for (size_t start = 0; start < m_inner_rows; start += capacity) {
               const size_t count = std::min(capacity, m_inner_rows - start);
               for (auto &chunk : inner_chunks) chunk.clear();
@@ -666,13 +668,12 @@ class ParallelNestedLoop final : public Morsel::ParallelSource {
 std::unique_ptr<Morsel::ParallelSource> BatchNestedLoop::CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
                                                                               const std::pmr::vector<Field *> &fields) {
   const auto isolation = ResMgmt::work_governor().mode();
-  // Only a fresh inner-join probe: OUTER/ANTI also emit complement rows, and a
-  // started probe has already consumed outer rows the runs would redo.
+  // Only a fresh inner-join probe qualifies: OUTER/ANTI emit complement rows too.
   if (isolation == ResMgmt::IsolationMode::AUTO || isolation == ResMgmt::IsolationMode::STRICT_CPU || !m_enabled ||
       m_type != JoinType::INNER || m_probe || m_outer_pos != 0 || m_outer_rows != 0 || m_outer_eof)
     return {};
-  // The parallel transport has no per-row table NULL channel, so any table that
-  // could produce NULL rows would be silently wrong here.
+
+  // The parallel transport has no per-row table NULL channel.
   for (const auto &entry : m_outer_tables.tables())
     if (entry.table->is_nullable()) return {};
   for (const auto &entry : m_inner_tables.tables())
@@ -702,19 +703,16 @@ std::unique_ptr<Morsel::ParallelSource> BatchNestedLoop::CreateParallelSource(Re
   auto outer = m_outer_batch->CreateParallelSource(memory, outer_fields);
   if (!outer || outer->tasks() < 2) return {};
 
-  // Materializing the inner side once is exactly what makes the rescan safe:
-  // the block is immutable and outer-independent by construction (the batch
-  // materializer refuses rematerialize/correlated shapes).
+  // Materializing the inner side once is what makes the rescan safe: the block is
+  // immutable and outer-independent by construction.
   if (m_inner->Init()) return {};
   std::unique_ptr<Morsel::ParallelSource> inner = m_inner_batch->CreateParallelSource(memory, inner_fields);
-  // No split at all means the inner is a per-outer-row lookup: it must be
-  // re-driven for every outer row, so nothing here may be materialized.
+
+  // No split at all means a per-outer-row lookup: nothing may be materialized here.
   if (inner == nullptr) return {};
   auto *replay = dynamic_cast<Morsel::ReplayableParallelSource *>(inner.get());
   if (replay == nullptr || replay->replay_row_count() < 1) {
-    // Stream-shaped inner. Only a correlation-free inner is BatchReadable here:
-    // REF and dependent-subquery inners are not, so those stay native. Drain it
-    // once, as a hash join drains its build side, and let workers replay a block.
+    // Stream-shaped inner: drain it once, as a hash join drains its build side.
     inner.reset();
     if (!MaterializeInnerBlock()) return {};
     inner = std::make_unique<Morsel::MaterializedSource>(memory, m_inner_block, m_inner_block_rows, inner_fields);

@@ -38,17 +38,15 @@
 #include "sql/sql_class.h"
 #include "sql/sql_executor.h"   // copy_funcs
 #include "sql/sql_optimizer.h"  // JOIN, Switch_ref_item_slice
-
 #include "sql/table.h"
 #include "sql/temp_table_param.h"
 #include "sql/window.h"
 #include "sql/window_lex.h"
 #include "storage/rapid_engine/include/rapid_config.h"
-#include "storage/rapid_engine/resource_management/io_scheduler.h"
-#include "storage/rapid_engine/utils/utils.h"
-
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
+#include "storage/rapid_engine/resource_management/io_scheduler.h"
 #include "storage/rapid_engine/utils/SIMD.h"
+#include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
 namespace Executor {
@@ -71,15 +69,8 @@ inline bool GetNullBit(const bit_array_t &bits, size_t index) {
   return Utils::Util::bit_array_get(const_cast<bit_array_t *>(&bits), index);
 }
 
-/**
- * Whether the bits for [from, to) are all clear, i.e. the segment holds no NULL.
- *
- * ArgColumn::null_count answers that for the whole buffered pass, but a segment
- * is one peer group, so a single NULL anywhere in the pass would otherwise push
- * every segment of that pass onto the scalar kernels. Testing just this range
- * keeps the SIMD path available to the segments that really are NULL-free, at
- * the cost of one byte scan that stops at the first NULL it finds.
- */
+// Whether the bits for [from, to) are all clear. A segment is one peer group, so
+// testing just that range keeps NULL-free segments on the SIMD path.
 bool SegmentHasNoNulls(const bit_array_t &bits, size_t from, size_t to) {
   assert(from < to);
   const size_t first = from >> 3;
@@ -139,16 +130,8 @@ bool IsNarrowInteger(enum_field_types type) {
   }
 }
 
-/**
- * Argument types this operator reads through val_int()/val_real()/val_decimal()
- * without losing anything.
- *
- * Item_result is too coarse to decide this on its own: a DATETIME(6) argument
- * reports INT_RESULT, but its val_int() drops the fractional seconds that
- * MySQL's own accumulation keeps. The same goes for YEAR, BIT and ENUM, whose
- * value and storage representations differ. Restrict to the types where the
- * value read back is the value stored.
- */
+// Argument types whose val_int()/val_real()/val_decimal() is lossless. Item_result
+// is too coarse: DATETIME(6) reports INT_RESULT but drops fractional seconds.
 bool IsNumericArgumentType(enum_field_types type, Item_result result_type) {
   switch (type) {
     case MYSQL_TYPE_TINY:
@@ -163,6 +146,56 @@ bool IsNumericArgumentType(enum_field_types type, Item_result result_type) {
     case MYSQL_TYPE_DECIMAL:
     case MYSQL_TYPE_NEWDECIMAL:
       return result_type == DECIMAL_RESULT;
+    default:
+      return false;
+  }
+}
+
+// Frames evaluated in one pass: start at the partition head, end at the current row
+// or at the partition end.
+bool IsSupportedFrame(const PT_frame *frame) {
+  if (frame == nullptr || frame->m_from == nullptr || frame->m_to == nullptr) return false;
+  if (frame->m_exclusion != nullptr) return false;
+  if (frame->m_query_expression != WFU_ROWS && frame->m_query_expression != WFU_RANGE) return false;
+  if (frame->m_from->m_border_type != WBT_UNBOUNDED_PRECEDING) return false;
+
+  return frame->m_to->m_border_type == WBT_CURRENT_ROW || frame->m_to->m_border_type == WBT_UNBOUNDED_FOLLOWING;
+}
+
+// Window functions the single-pass accumulators can evaluate exactly.
+bool IsSupportedWindowSum(const Item_sum *item) {
+  if (item->has_with_distinct() || item->needs_partition_cardinality() || item->uses_only_one_row()) return false;
+
+  for (uint arg_idx = 0; arg_idx < item->argument_count(); ++arg_idx) {
+    const Item *arg = item->get_arg(arg_idx);
+    if (arg != nullptr && (arg->used_tables() & RAND_TABLE_BIT) != 0) return false;
+  }
+
+  switch (item->sum_func()) {
+    case Item_sum::ROW_NUMBER_FUNC:
+    case Item_sum::RANK_FUNC:
+    case Item_sum::DENSE_RANK_FUNC:
+      return true;
+    case Item_sum::COUNT_FUNC:
+      return item->argument_count() == 1;
+    case Item_sum::SUM_FUNC:
+    case Item_sum::AVG_FUNC: {
+      if (item->argument_count() != 1) return false;
+      if (item->result_type() != DECIMAL_RESULT && item->result_type() != REAL_RESULT) return false;
+
+      const Item *arg = item->get_arg(0);
+      return IsNumericArgumentType(arg->data_type(), arg->result_type());
+    }
+    case Item_sum::MIN_FUNC:
+    case Item_sum::MAX_FUNC: {
+      if (item->argument_count() != 1) return false;
+
+      const Item *arg = item->get_arg(0);
+      if (!IsNumericArgumentType(arg->data_type(), arg->result_type())) return false;
+
+      // The result is stored straight into the result field, so types must match.
+      return item->result_type() == arg->result_type();
+    }
     default:
       return false;
   }
@@ -327,9 +360,7 @@ void VectorizedWindowIterator::PublishStats() {
 }
 
 bool VectorizedWindowIterator::CanVectorize(const Temp_table_param *param) {
-  // Lets a test run the very same Rapid plan with this operator out of the way,
-  // so the two window implementations can be compared against each other rather
-  // than only against InnoDB.
+  // Lets a test run the same plan with this operator out of the way.
   DBUG_EXECUTE_IF("rapid_disable_vectorized_window", return false;);
 
   if (param == nullptr || param->items_to_copy == nullptr) return false;
@@ -337,32 +368,12 @@ bool VectorizedWindowIterator::CanVectorize(const Temp_table_param *param) {
   const Window *w = param->m_window;
   if (w == nullptr) return false;
 
-  // A window that does not buffer is already streamed by MySQL's WindowIterator
-  // at essentially no cost; there is nothing to win by taking it over.
+  // A window that does not buffer is already streamed by MySQL's WindowIterator.
   if (!w->needs_buffering()) return false;
 
-  const PT_frame *frame = w->frame();
-  if (frame == nullptr || frame->m_from == nullptr || frame->m_to == nullptr) return false;
-  if (frame->m_exclusion != nullptr) return false;
-  if (frame->m_query_expression != WFU_ROWS && frame->m_query_expression != WFU_RANGE) return false;
-
-  // Frames that start anywhere but at the partition head need rows to leave the
-  // frame again, which is exactly what the single-pass accumulators here cannot
-  // express.
-  if (frame->m_from->m_border_type != WBT_UNBOUNDED_PRECEDING) return false;
-  if (frame->m_to->m_border_type != WBT_CURRENT_ROW && frame->m_to->m_border_type != WBT_UNBOUNDED_FOLLOWING) {
-    return false;
-  }
-
-  /*
-    Note which frames actually get here. Item_sum::check_wf_semantics1() clears
-    needs_buffer for exactly "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
-    and none of the functions accepted below sets it again, so such a window
-    fails the needs_buffering() test above and stays on MySQL's non-buffering
-    WindowIterator -- which already streams it in one pass. What reaches this
-    operator is therefore the RANGE running frame (the implicit frame of an
-    aggregate with ORDER BY) and both whole-partition frames.
-  */
+  // What reaches this operator is the RANGE running frame and whole-partition
+  // frames: the ROWS ... CURRENT ROW frame clears needs_buffering() above.
+  if (!IsSupportedFrame(w->frame())) return false;
 
   const TABLE *out_table = nullptr;
   bool saw_window_function = false;
@@ -371,48 +382,11 @@ bool VectorizedWindowIterator::CanVectorize(const Temp_table_param *param) {
     if (!func.should_copy(CFT_WF)) continue;
     saw_window_function = true;
 
-    const Item_sum *item = down_cast<Item_sum *>(func.func());
-    if (item->has_with_distinct()) return false;
-    if (item->needs_partition_cardinality()) return false;
-    if (item->uses_only_one_row()) return false;
-
-    for (uint arg_idx = 0; arg_idx < item->argument_count(); ++arg_idx) {
-      const Item *arg = item->get_arg(arg_idx);
-      if (arg != nullptr && (arg->used_tables() & RAND_TABLE_BIT) != 0) return false;
-    }
-
-    switch (item->sum_func()) {
-      case Item_sum::ROW_NUMBER_FUNC:
-      case Item_sum::RANK_FUNC:
-      case Item_sum::DENSE_RANK_FUNC:
-        break;
-      case Item_sum::COUNT_FUNC:
-        if (item->argument_count() != 1) return false;
-        break;
-      case Item_sum::SUM_FUNC:
-      case Item_sum::AVG_FUNC: {
-        if (item->argument_count() != 1) return false;
-        if (item->result_type() != DECIMAL_RESULT && item->result_type() != REAL_RESULT) return false;
-        const Item *arg = item->get_arg(0);
-        if (!IsNumericArgumentType(arg->data_type(), arg->result_type())) return false;
-        break;
-      }
-      case Item_sum::MIN_FUNC:
-      case Item_sum::MAX_FUNC: {
-        if (item->argument_count() != 1) return false;
-        const Item *arg = item->get_arg(0);
-        if (!IsNumericArgumentType(arg->data_type(), arg->result_type())) return false;
-        // The result is stored straight into the result field, so the
-        // aggregate's own type must be the argument's.
-        if (item->result_type() != arg->result_type()) return false;
-        break;
-      }
-      default:
-        return false;
-    }
+    if (!IsSupportedWindowSum(down_cast<Item_sum *>(func.func()))) return false;
 
     const Field *field = func.result_field();
     if (field == nullptr || field->table == nullptr) return false;
+
     if (out_table == nullptr) {
       out_table = field->table;
     } else if (out_table != field->table) {
@@ -422,16 +396,14 @@ bool VectorizedWindowIterator::CanVectorize(const Temp_table_param *param) {
 
   if (!saw_window_function || out_table == nullptr) return false;
 
-  // Buffered rows are kept as raw output-record images. That is only safe when
-  // every value lives inside record[0]; a BLOB/TEXT/JSON/GEOMETRY column stores
-  // a pointer there instead, so those layouts stay on the native iterator.
+  // Buffered rows are raw record images, so BLOB/TEXT/JSON/GEOMETRY are excluded.
   if (out_table->s == nullptr || out_table->s->blob_fields != 0) return false;
   if (out_table->record[0] == nullptr) return false;
 
-  // All non-window expressions of the step must be writable into that same
-  // record, otherwise restoring a buffered row would not restore the whole row.
+  // Every non-window expression must write into the same record.
   for (const Func_ptr &func : *param->items_to_copy) {
     if (func.should_copy(CFT_WF)) continue;
+
     const Field *field = func.result_field();
     if (field == nullptr || field->table != out_table) return false;
   }

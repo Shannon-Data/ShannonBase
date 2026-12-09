@@ -27,6 +27,7 @@
 */
 #ifndef __SHANNONBASE_STREAM_ITERATOR_H__
 #define __SHANNONBASE_STREAM_ITERATOR_H__
+
 #include "sql/iterators/composite_iterators.h"
 #include "storage/rapid_engine/executor/iterators/record_iterator.h"
 

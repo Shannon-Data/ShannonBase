@@ -27,8 +27,10 @@
 
 #include "sql/item.h"
 #include "sql/item_cmpfunc.h"
+#include "sql/opt_hints.h"
 #include "sql/opt_trace.h"
 #include "sql/sql_class.h"
+#include "sql/sql_optimizer.h"
 
 #include "storage/rapid_engine/cost/cost.h"
 #include "storage/rapid_engine/imcs/table.h"
@@ -37,78 +39,109 @@
 
 namespace ShannonBase {
 namespace Optimizer {
-/**
- * JoinReOrder Rule Implementation for IMCS (In-Memory Columnar Storage)
- *
- * CRITICAL CONTEXT:
- * - MySQL SQL layer has ALREADY optimized the query (including join order)
- * - This rule runs AFTER MySQL optimizer in RapidOptimize()
- * - Goal: Re-evaluate join order using IMCS-specific statistics and capabilities
- *
- * Why Re-optimize After MySQL?
- * 1. MySQL optimizer uses InnoDB statistics (row-based, disk-oriented)
- * 2. IMCS has different characteristics:
- *    - Storage Index enables IMCU-level pruning (1000x reduction possible)
- *    - Vectorized hash joins have different cost profile than InnoDB
- *    - Column statistics (NDV, min/max) are more accurate in IMCS
- * 3. MySQL doesn't know about IMCU pruning selectivity
- *
- * Conservative Strategy (avoid regression):
- * - Only reorder if IMCS cost model shows >20% improvement
- * - Respect MySQL's join type hints (STRAIGHT_JOIN, force index)
- * - Keep MySQL order as baseline, only deviate when confident
- * - Validate cardinality estimates against MySQL's estimates
- *
- * Optimization Strategy:
- * 1. Extract current join order from MySQL's AccessPath
- * 2. Re-estimate cardinalities using IMCS Storage Index
- * 3. Calculate IMCS-specific costs (vectorized hash join model)
- * 4. Reorder only if new plan is significantly better
- * 5. Prefer small adjustments over complete reordering
- *
- * Example Scenario Where Reordering Helps:
- *
- * MySQL's Plan (based on InnoDB stats):
- *   HashJoin (orders ⋈ customers)
- *     ├─ Scan(orders) [10M rows, InnoDB estimate]
- *     └─ Scan(customers) [1M rows]
- *
- *   MySQL cost: Build(1M) + Probe(10M) = 6M
- *
- * IMCS Re-evaluation:
- *   Filter pushdown + Storage Index:
- *     orders: 10M → 500K (via IMCU pruning)
- *
- *   Same join order, but IMCS cost: Build(1M) + Probe(500K) = 1.25M
- *   Better order: Build(500K) + Probe(1M) = 1M (20% better!)
- *
- * Reordered Plan:
- *   HashJoin (customers ⋈ filtered_orders)
- *     ├─ Scan(customers) [1M rows]
- *     └─ Filter + Scan(orders) [10M → 500K via Storage Index]
- */
-/**
- * Main entry point for join reordering optimization
- *
- * Conservative approach:
- * 1. Extract MySQL's join order from the plan
- * 2. Re-estimate cardinalities using IMCS statistics
- * 3. Calculate cost with both MySQL order and alternative orders
- * 4. Only reorder if improvement > REORDER_BENEFIT_THRESHOLD (20%)
- */
+namespace {
+// One trace object per call: the rule's decision plus why the plan was kept.
+void DeclineReorder(const char *cause) {
+  if (!current_thd || !current_thd->opt_trace.is_started()) return;
+
+  Opt_trace_object trace(&current_thd->opt_trace);
+  trace.add_alnum("decision", "rapid_join_reorder").add("applied", false).add_alnum("cause", cause);
+}
+
+// Rotate only two independent unique-key dimension joins around the same
+// fact scan. Keeping the fact as probe also preserves its row order.
+HashJoin *StarEdge(PlanNode *node) {
+  if (!node || node->type() != PlanNode::Type::HASH_JOIN || node->children.size() != 2) return nullptr;
+  auto *join = static_cast<HashJoin *>(node);
+  auto *path = join->original_path;
+  if (!path || path->type != AccessPath::HASH_JOIN || join->allow_spill || join->preserves_probe_order ||
+      join->join_type != JoinType::INNER || path->parameter_tables || path->ordering_state ||
+      join->child_multiplicity[1] != JoinMultiplicity::kAtMostOne || join->join_conditions.size() != 1 ||
+      !Utils::is_simple_equijoin(join->join_conditions.front()))
+    return nullptr;
+  const auto &hash = path->hash_join();
+  if (hash.store_rowids || hash.rewrite_semi_to_inner || !hash.join_predicate) return nullptr;
+  const auto *expr = hash.join_predicate->expr;
+  if (!expr || expr->type != RelationalExpression::INNER_JOIN || !expr->join_conditions.empty() ||
+      expr->equijoin_conditions.size() != 1 || expr->equijoin_conditions[0] != join->join_conditions.front())
+    return nullptr;
+  return join;
+}
+
+ScanTable *StarScan(PlanNode *node) {
+  if (!node || node->type() != PlanNode::Type::SCAN) return nullptr;
+  auto *scan = static_cast<ScanTable *>(node);
+  if (!scan->source_table || !scan->source_table->pos_in_table_list || !scan->original_path ||
+      scan->original_path->parameter_tables || scan->has_required_order || scan->limit != HA_POS_ERROR ||
+      scan->offset || !scan->vectorized || !scan->rpd_table || !scan->estimated_rows ||
+      scan->estimated_rows == HA_POS_ERROR)
+    return nullptr;
+  return scan;
+}
+}  // namespace
+
 void JoinReOrder::apply(Plan &root) {
-  // Intentionally a no-op, and the rule is not registered in RapidOptimize().
-  // The helpers below are kept as the basis for the real implementation; see
-  // the class comment in join_reorder.h for the four things reconstruction
-  // must preserve before this may rewrite anything. A no-op beats a cost-based
-  // rewrite that can change what the query returns.
-  if (current_thd && current_thd->opt_trace.is_started()) {
+  if (!root) return DeclineReorder("no_plan");
+  if (root->type() != PlanNode::Type::LOCAL_AGGREGATE || root->children.size() != 1)
+    return DeclineReorder("plan_shape_not_eligible");
+  auto *agg = static_cast<LocalAgg *>(root.get());
+  if (!agg->join || !agg->join->query_block || !agg->group_by.empty() || agg->temptable_src)
+    return DeclineReorder("aggregate_not_eligible");
+  auto *block = agg->join->query_block;
+  const auto *hints = block->opt_hints_qb;
+  if ((block->active_options() & SELECT_STRAIGHT_JOIN) ||
+      (hints && (hints->is_specified(JOIN_ORDER_HINT_ENUM) || hints->is_specified(JOIN_PREFIX_HINT_ENUM) ||
+                 hints->is_specified(JOIN_SUFFIX_HINT_ENUM))))
+    return DeclineReorder("join_order_fixed_by_hint_or_straight_join");
+  for (auto *table = block->leaf_tables; table; table = table->next_leaf)
+    if (table->straight || table->dep_tables) return DeclineReorder("table_dependency");
+
+  auto *upper = StarEdge(root->children[0].get());
+  if (!upper) return DeclineReorder("upper_join_not_reorderable");
+  auto *lower = StarEdge(upper->children[0].get());
+  if (!lower) return DeclineReorder("lower_join_not_reorderable");
+  auto *fact = StarScan(lower->children[0].get());
+  auto *first = StarScan(lower->children[1].get());
+  auto *second = StarScan(upper->children[1].get());
+  if (!fact || !first || !second || !second->prune_predicate) return DeclineReorder("dimension_not_eligible");
+  const auto bindings = [fact](ScanTable *dimension) {
+    return fact->source_table->pos_in_table_list->map() | dimension->source_table->pos_in_table_list->map();
+  };
+  if (lower->join_conditions[0]->used_tables() != bindings(first) ||
+      upper->join_conditions[0]->used_tables() != bindings(second))
+    return DeclineReorder("join_condition_not_bound_to_fact_and_dimension");
+
+  const auto fraction = [](ScanTable *scan) {
+    const auto base = scan->rpd_table->meta().total_rows.load();
+    return base ? std::min(1.0, static_cast<double>(scan->estimated_rows) / base) : 0.0;
+  };
+  const double before = fraction(first), after = fraction(second);
+  if (after <= 0 || after >= before * (1.0 - REORDER_BENEFIT_THRESHOLD))
+    return DeclineReorder("insufficient_cost_benefit");
+
+  // Each original path remains valid for fallback and for other candidates.
+  // Copy the two edges, retaining their position-specific output metadata.
+  auto *low_path = new (current_thd->mem_root) AccessPath(*lower->original_path);
+  auto *high_path = new (current_thd->mem_root) AccessPath(*upper->original_path);
+  std::swap(low_path->hash_join().join_predicate, high_path->hash_join().join_predicate);
+  low_path->hash_join().outer = fact->original_path;
+  low_path->hash_join().inner = second->original_path;
+  high_path->hash_join().outer = low_path;
+  high_path->hash_join().inner = first->original_path;
+  lower->original_path = low_path;
+  upper->original_path = high_path;
+  std::swap(lower->children[1], upper->children[1]);
+  std::swap(lower->join_conditions, upper->join_conditions);
+  lower->child_multiplicity[0] = Utils::prove_at_most_one(fact, lower->join_conditions);
+  lower->estimated_rows = std::max<ha_rows>(1, static_cast<ha_rows>(fact->estimated_rows * after));
+  low_path->set_num_output_rows(lower->estimated_rows);
+  if (current_thd->opt_trace.is_started()) {
     Opt_trace_object trace(&current_thd->opt_trace);
     trace.add_alnum("decision", "rapid_join_reorder")
-        .add("has_plan", root != nullptr)
-        .add("enabled", false)
-        .add("applied", false)
-        .add_alnum("cause", "reconstruction_semantics_not_proven");
+        .add("applied", true)
+        .add_utf8("first_dimension", second->source_table->alias)
+        .add("previous_fraction", before)
+        .add("first_fraction", after);
   }
 }
 

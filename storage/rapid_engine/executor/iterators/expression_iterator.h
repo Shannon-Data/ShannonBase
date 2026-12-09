@@ -37,15 +37,11 @@ class Item;
 namespace ShannonBase {
 namespace Executor {
 class ColumnChunk;
-// Exact numeric expressions compiled once, executed one instruction over a
-// column at a time. Evaluation is speculative: unsupported values/overflow
-// return false without changing Fields, Items, or SQL diagnostics. The caller
-// can then evaluate the original Item to preserve MySQL's error semantics.
-//
-// Return convention: these methods return true on SUCCESS, the opposite of the
-// MySQL/RowIterator "true == error" rule used by the surrounding operators, so a
-// call site reads as "if (!Compile(...)) fall back". Compile() may be called for
-// its side effect only; callers then check compiled().
+// Exact numeric expressions compiled once and executed one instruction over a whole
+// column. Evaluation is speculative: unsupported values or overflow return false
+// without touching Fields, Items or SQL diagnostics, so the caller can fall back to
+// the original Item. NOTE: these methods return true on SUCCESS, the opposite of the
+// "true == error" convention used elsewhere in the executor.
 class VectorizedExpression {
  public:
   explicit VectorizedExpression(std::pmr::memory_resource *memory)

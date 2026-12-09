@@ -42,56 +42,7 @@ class Item_field;
 
 namespace ShannonBase {
 namespace Optimizer {
-/**
- * JoinReOrder Rule - Header File
- *
- * CONTEXT: Runs AFTER MySQL optimizer in RapidOptimize()
- *
- * Key Challenge:
- * - MySQL has already optimized join order using InnoDB statistics
- * - We need to re-evaluate using IMCS-specific capabilities
- *
- * Conservative Strategy:
- * - Keep MySQL order as baseline (cost_mysql)
- * - Only reorder if IMCS cost improvement > 20% threshold
- * - Use IMCS Storage Index selectivity (MySQL doesn't know about IMCU pruning)
- * - Account for vectorized execution costs
- *
- * When to Reorder:
- * ✓ Storage Index reduces cardinality significantly (>2x vs MySQL estimate)
- * ✓ Small table with high NDV joins large filtered table
- * ✓ IMCS cost model shows >20% improvement
- *
- * When NOT to Reorder:
- * ✗ STRAIGHT_JOIN hint present
- * ✗ Improvement < 20% threshold (avoid risk of regression)
- * ✗ Query uses features MySQL optimized well (e.g., covering index)
- */
-/**
- * JoinReOrder Rule
- *
- * Re-evaluates MySQL's join order using IMCS-specific statistics
- */
-/**
- * STATUS: not wired up. Kept on purpose, for the work described below.
- *
- * This rule is NOT in RapidOptimize()'s m_optimize_rules list, and apply() is
- * a deliberate no-op even if something registers it. Everything under apply()
- * -- the join-graph builder, the DP and greedy searches, the IMCS cost model,
- * the Storage Index selectivity estimate -- is the groundwork for that rule
- * and is retained as the starting point, not as dead weight to be deleted.
- *
- * Before apply() may do anything, plan reconstruction has to preserve:
- *   - wrapper operators around the joins it rebuilds,
- *   - the original AccessPath metadata (costs, row estimates, parameters),
- *   - join TYPE: an inner/outer/semi/anti join is not reorderable the way an
- *     inner join is, and rebuilding one as another changes the result set,
- *   - STRAIGHT_JOIN and join-order hints, which are user instructions and not
- *     suggestions for a cost model to overrule.
- *
- * Until all four hold, a cost-based rewrite here can change what a query
- * RETURNS, not just how fast it returns it -- which is why the no-op stands.
- */
+/** Reorder proven independent dimension joins after predicate pushdown. */
 class JoinReOrder : public Rule {
  public:
   JoinReOrder() = default;
@@ -99,7 +50,6 @@ class JoinReOrder : public Rule {
 
   std::string name() override { return std::string("JoinReOrder"); }
 
-  /** No-op. See the class comment for what must land before it is enabled. */
   void apply(Plan &root) override;
 
   /**

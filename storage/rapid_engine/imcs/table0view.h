@@ -232,7 +232,8 @@ class RapidCursor : public MemoryObject {
   size_t rows_per_imcu() const;
 
   // read the data in data in batch mode. Vectorised / batch scan
-  int next(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &data, size_t &read_cnt);
+  int next(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &data, size_t &read_cnt,
+           const std::vector<std::unique_ptr<Predicate>> *join_range = nullptr);
 
   // Gathers the deferred columns for the surviving rows; run before the next read.
   int complete_projection(std::pmr::vector<Executor::ColumnChunk> &chunks, const std::pmr::vector<uint32_t> &selection);
@@ -331,7 +332,8 @@ class RapidCursor : public MemoryObject {
   int locate(row_id_t start_row_id);
 
   template <typename Reciever>
-  size_t scan_batch_internal(size_t batch_size, const std::vector<uint32_t> &projection_cols, Reciever &sink);
+  size_t scan_batch_internal(size_t batch_size, const std::vector<uint32_t> &projection_cols, Reciever &sink,
+                             const std::vector<std::unique_ptr<Predicate>> *join_range = nullptr);
   void switch_scan_imcus(RpdTable *new_table);
   bool bind_active_index_iterator();
   void reset_index_runtime_state(bool clear_active_index);

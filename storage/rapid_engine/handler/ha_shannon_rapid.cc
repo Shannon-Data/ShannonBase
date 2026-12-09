@@ -223,6 +223,7 @@ int ha_rapid::open(const char *name, int, uint open_flags, const dd::Table *tabl
 int ha_rapid::close() {
   if (m_cursor == nullptr) return ShannonBase::SHANNON_SUCCESS;
   if (auto ret = m_cursor->close(); ret) return ret;  // close failed.
+
   m_cursor.reset(nullptr);
   m_share.reset();
 
@@ -309,7 +310,7 @@ using ShannonBase::Populate::TablePropagationState;
 using ShannonBase::Populate::TablePropagationWaitResult;
 using Barrier = decltype(Populator::request_table_barrier(table_id_t{}));
 
-enum RapidErrMsgIndex {
+enum class RapidErrMsgIndex {
   BROKEN_INITIAL = 0,
   BROKEN_WAITING,
   BROKEN_RECAPTURE,
@@ -326,7 +327,11 @@ constexpr const char *RapidErrMsg[] = {
     "Rapid table is being unloaded; the count cannot be served from the secondary engine",
     "Rapid table was unloaded while waiting for the query watermark; reload required",
     "Rapid change propagation is not running; reload the table before secondary-engine reads"};
-static_assert(sizeof(RapidErrMsg) / sizeof(RapidErrMsg[0]) == RAPID_ERR_MSG_COUNT);
+static_assert(sizeof(RapidErrMsg) / sizeof(RapidErrMsg[0]) ==
+              static_cast<size_t>(RapidErrMsgIndex::RAPID_ERR_MSG_COUNT));
+
+// Typed lookup: the single place where the scoped enum becomes an array subscript.
+constexpr const char *rapid_err_msg(RapidErrMsgIndex idx) { return RapidErrMsg[static_cast<size_t>(idx)]; }
 
 std::optional<std::string> check_loadable(const TABLE &table) {
   const char *db = table.s->db.str;
@@ -380,7 +385,7 @@ int ha_rapid::records(ha_rows *num_rows) {
   auto *execution = dynamic_cast<Rapid_execution_context *>(current_thd->lex->secondary_engine_execution_context());
   if (execution && execution->m_committed_binlog_view) {
     if (Populate::IsPropagationBroken(share->m_tableid))
-      return secondary_error(RapidErrMsg[BROKEN_INITIAL], HA_ERR_GENERIC);
+      return secondary_error(rapid_err_msg(RapidErrMsgIndex::BROKEN_INITIAL), HA_ERR_GENERIC);
     *num_rows = static_cast<ha_rows>(rpd_tb->count_visible_rows(&scan_context));
     return ShannonBase::SHANNON_SUCCESS;
   }
@@ -389,7 +394,7 @@ int ha_rapid::records(ha_rows *num_rows) {
   // table's changes was detached, so there is no live watermark a read could wait for.
   const auto barrier_error = [](const Barrier &b, const char *broken_msg) -> const char * {
     if (b.state == TablePropagationState::BROKEN) return broken_msg;
-    if (b.state == TablePropagationState::GONE) return RapidErrMsg[UNLOADING];
+    if (b.state == TablePropagationState::GONE) return rapid_err_msg(RapidErrMsgIndex::UNLOADING);
     return nullptr;
   };
 
@@ -413,7 +418,7 @@ int ha_rapid::records(ha_rows *num_rows) {
       // A stopped populator can never advance the apply watermark; waiting would spin forever.
       bool populator_running = Populator::active();
       DBUG_EXECUTE_IF("secondary_engine_rapid_barrier_populator_stopped", populator_running = false;);
-      if (!populator_running) return {false, RapidErrMsg[POPULATOR_STOPPED]};
+      if (!populator_running) return {false, rapid_err_msg(RapidErrMsgIndex::POPULATOR_STOPPED)};
 
       const auto wait_ms = std::max<int64_t>(
           1, std::min<int64_t>(
@@ -425,16 +430,17 @@ int ha_rapid::records(ha_rows *num_rows) {
         case TablePropagationWaitResult::APPLIED:
           return {true, nullptr};
         case TablePropagationWaitResult::BROKEN:
-          return {false, RapidErrMsg[BROKEN_WAITING]};
+          return {false, rapid_err_msg(RapidErrMsgIndex::BROKEN_WAITING)};
         case TablePropagationWaitResult::GONE: {
           auto share = shannon_loaded_tables->get(table_share->db.str, table_share->table_name.str);
-          if (share == nullptr) return {false, RapidErrMsg[UNLOADED_WAITING]};
+          if (share == nullptr) return {false, rapid_err_msg(RapidErrMsgIndex::UNLOADED_WAITING)};
           rpd_tb =
               Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(share->m_tableid);
-          if (rpd_tb == nullptr) return {false, RapidErrMsg[UNLOADED_WAITING]};
+          if (rpd_tb == nullptr) return {false, rapid_err_msg(RapidErrMsgIndex::UNLOADED_WAITING)};
 
           barrier = Populator::request_table_barrier(rpd_tb->meta().table_id);
-          if (const char *e = barrier_error(barrier, RapidErrMsg[BROKEN_RECAPTURE])) return {false, e};
+          if (const char *e = barrier_error(barrier, rapid_err_msg(RapidErrMsgIndex::BROKEN_RECAPTURE)))
+            return {false, e};
           break;  // READY leaves the loop via needs_wait(); PENDING waits on the fresh watermark.
         }
         default:
@@ -445,7 +451,8 @@ int ha_rapid::records(ha_rows *num_rows) {
   };
 
   auto barrier = Populator::request_table_barrier(rpd_tb->meta().table_id);
-  if (const char *e = barrier_error(barrier, RapidErrMsg[BROKEN_INITIAL])) return secondary_error(e, HA_ERR_GENERIC);
+  if (const char *e = barrier_error(barrier, rapid_err_msg(RapidErrMsgIndex::BROKEN_INITIAL)))
+    return secondary_error(e, HA_ERR_GENERIC);
 
   if (const auto w = wait_for_query_watermark(barrier); !w.ok)
     return w.msg ? secondary_error(w.msg, HA_ERR_GENERIC) : HA_ERR_GENERIC;
@@ -673,7 +680,8 @@ static inline void count_batch_rows(const TABLE *table, ulonglong System_status_
 }
 
 int ha_rapid::rnd_next(std::pmr::vector<ShannonBase::Executor::ColumnChunk> &chunks, size_t max_rows, size_t &rows,
-                       const std::pmr::vector<uint32_t> *selection) {
+                       const std::pmr::vector<uint32_t> *selection,
+                       const std::vector<std::unique_ptr<Imcs::Predicate>> *join_range) {
   rows = 0;
 
   // Second phase of a late-materialized read: complete the deferred columns of the selected rows only.
@@ -685,7 +693,7 @@ int ha_rapid::rnd_next(std::pmr::vector<ShannonBase::Executor::ColumnChunk> &chu
   if (max_rows == 0) return HA_ERR_WRONG_COMMAND;
 
   if (inited == handler::RND) {
-    const int error = m_cursor->next(max_rows, chunks, rows);
+    const int error = m_cursor->next(max_rows, chunks, rows, join_range);
     if (error == ShannonBase::SHANNON_SUCCESS)
       count_batch_rows(table, &System_status_var::ha_read_rnd_next_count, rows);
     return error;
@@ -2363,7 +2371,7 @@ unsigned ShannonBase::Executor::Morsel::ParallelWorkers(THD *thd) {
   const void *slot = sysvar.resolve(thd, sysvar.offset);
   if (slot == nullptr) return 1;
   return static_cast<unsigned>(
-      std::min<size_t>(*static_cast<const uint *>(slot), ShannonBase::Executor::Morsel::MaxParallelWorkers()));
+      std::min<size_t>(*static_cast<const uint *>(slot), SHANNON_HARDWARE_WORKERS));
 }
 
 static MYSQL_SYSVAR_ULONG(memory_size_max,

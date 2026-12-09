@@ -175,8 +175,9 @@ TEST_F(RapidPredicatePushdown, NullAcceptingAndAntiJoinsRetainTheirFilter) {
     Plan mixed = MakeJoin(hash, RelationalExpression::LEFT_JOIN,
                           new Item_cond_and(Equal(right.get()), new Item_func_isnull(Field(right.get()))));
     PredicatePushDown{}.apply(mixed);
-    ASSERT_EQ(PlanNode::Type::FILTER, mixed->type());
-    EXPECT_FALSE(Utils::is_provably_inner_join(mixed->children[0].get()));
+    // One null-rejecting conjunct eliminates null-extended rows, so this is INNER.
+    EXPECT_NE(PlanNode::Type::FILTER, mixed->type());
+    EXPECT_TRUE(Utils::is_provably_inner_join(mixed.get()));
   }
 }
 }  // namespace

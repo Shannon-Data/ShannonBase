@@ -40,15 +40,12 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include "storage/rapid_engine/resource_management/io_scheduler.h"
-#include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 #include "sql/item_sum.h"
 #include "sql/iterators/basic_row_iterators.h"
 #include "sql/iterators/row_iterator.h"
 #include "sql/mem_root_array.h"
 #include "sql/pack_rows.h"
-
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/imcs/cu.h"
 #include "storage/rapid_engine/imcs/table.h"
@@ -56,32 +53,12 @@
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
 #include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/include/rapid_types.h"
+#include "storage/rapid_engine/resource_management/io_scheduler.h"
+#include "storage/rapid_engine/resource_management/res_mgmt.h"
 #include "storage/rapid_engine/utils/decimal_sum.h"
-/**
- * Usage:
- *
- * // 1. create and initialization.
- * auto iterator = std::make_unique<VectorizedTableScanIterator>(thd, table, expected_rows, &examined_rows);
- * if (iterator->Init()) {
- *   return HA_ERR_INITIALIZATION;
- * }
- *
- * // 2. read the data
- * while (true) {
- *   int result = iterator->Read();
- *   if (result == HA_ERR_END_OF_FILE) break;
- *   if (result != 0) return result;
- *
- *   // data has been fill up into table->field.
- *   ProcessRow(table);
- * }
- *
- * // 3. option：the performance metrics
- * size_t total_rows, total_batches;
- * double avg_batch_time, throughput;
- * iterator->GetPerformanceStats(&total_rows, &total_batches, &avg_batch_time, &throughput);
- */
 
+// Callers drive this like any other RowIterator: Init(), then Read() until
+// HA_ERR_END_OF_FILE. BatchRead is used when the source is a BatchReadable.
 class TABLE;
 namespace ShannonBase {
 enum class AggregateStrategy : uint8_t;
@@ -199,6 +176,8 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
  public:
   static constexpr int kFatalError = 1;
   static constexpr int kHashNeedSpill = 2;
+
+  static constexpr size_t kInvalidGroupIndex = static_cast<size_t>(-1);
 
   static constexpr size_t kHashSpillFanout = 16;
   static constexpr size_t kHashMaxSpillDepth = 8;
@@ -647,6 +626,12 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
 
   std::unique_ptr<HashArena> CreateHashArena();
   bool InitImpl();
+  // Clears every per-execution state so that Init() can run again.
+  void ResetExecutionState();
+  // Probes the child for batch capability; row-only children keep HASH semantics.
+  void DetectBatchSource();
+  // Prepares the HASH strategy: input mode, aggregate analysis, arena, batch layout.
+  bool InitHashStrategy();
   int ReadImpl();
   bool SaveNextGroupRow();
   // Core processing methods
@@ -654,9 +639,21 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
 
   int ProcessCurrentGroupTraditional();
   int ProcessGroupVectorized();
+  // Fills the next chunk of input rows for the current group.
+  int ReadGroupChunk(bool use_batch, bool do_group_by, size_t *rows_read, bool *is_eof, bool *next_group_row);
+  // Number of rows of the chunk that belong to the current group.
+  int FindGroupBoundary(bool use_batch, bool do_group_by, size_t rows_read, size_t *boundary);
+  // Feeds one group's rows to the vectorized accumulators.
+  int ProcessGroupRows(bool use_batch, size_t boundary);
+  // Publishes the final group and moves to DONE_OUTPUTTING_ROWS.
+  int FinishGroupInput();
   int ProcessGroupScalar();
   bool ValidateHashAggregatePlan() const;
   int ReadHashAggregate();
+  // Builds the groups once per execution and finalizes the output order.
+  int EnsureHashGroupsBuilt();
+  // Emits the next group of a spilled build.
+  int EmitSpilledGroup();
   /*
    * Return-value convention for the hash build helpers below:
    *
@@ -692,6 +689,16 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // matter which order the rows reach the hash table in.
   int ConsumeHashRow(size_t packed_row_capacity, uint64_t input_ordinal = UINT64_MAX);
   int ConsumeHashBatchRow(size_t row_idx, size_t packed_row_capacity, uint64_t input_ordinal = UINT64_MAX);
+  // 0 with *group_index set, or kInvalidGroupIndex when the key has no group.
+  int FindHashGroup(uint64_t hash, std::string_view key, size_t *group_index);
+  // Inserts a group for `key`; the table buffers must already hold its row.
+  // Returns 0, kHashNeedSpill or kFatalError and never leaves a half-built group.
+  int InsertHashGroup(std::string_view key, uint64_t hash, size_t packed_row_capacity, uint64_t input_ordinal,
+                      size_t *group_index);
+  // Undoes InsertHashGroup() once the first update of the new group failed.
+  void RemoveHashGroup(uint64_t hash, size_t group_index);
+  // Stores the current table row as the group's representative image.
+  int CaptureRepresentativeRow(HashGroupState *group, size_t packed_row_capacity);
   // Gives an existing group the representative row of an earlier input row.
   int AdoptEarlierRepresentative(HashGroupState *group, uint64_t input_ordinal);
   // Classifies a failed arena allocation: pool exhaustion is fatal, a budget
@@ -720,6 +727,10 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   int RepartitionHashSpillFile(HashSpillFile *source, size_t depth,
                                std::array<std::unique_ptr<HashSpillFile>, kHashSpillFanout> *children);
   int LoadHashSpillState(const SpillGroupState &state);
+  // Merges a replayed spill state into the group that already owns its key.
+  int MergeSpillStateInto(HashGroupState *group, const SpillGroupState &state);
+  // Inserts a group for a replayed spill state, or reports a budget refusal.
+  int InsertSpillState(const SpillGroupState &state, uint64_t hash);
   int AccumulateOrderedSpillRun(std::unique_ptr<HashSpillFile> run, std::unique_ptr<HashSpillFile> *ordered_output);
   int MergeSortedSpillRuns(std::unique_ptr<HashSpillFile> left, std::unique_ptr<HashSpillFile> right,
                            std::unique_ptr<HashSpillFile> *merged);
@@ -742,8 +753,23 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   size_t HashSpillPartitionForKey(std::string_view key, size_t depth) const;
   bool SpillGroupLess(const SpillGroupState &left, const SpillGroupState &right) const;
   int MaterializeSpillGroup(const SpillGroupState &group);
+  // One aggregate's accumulated state, in the form both materializers emit it.
+  struct AccumulatedAggregate {
+    uint64_t count{0};
+    bool has_value{false};
+    bool decimal_value{false};
+    double real_sum{0.0};
+    const my_decimal *decimal_total{nullptr};
+    const uchar *extremum{nullptr};
+    size_t extremum_size{0};
+  };
+  // Writes one accumulated aggregate state back into its Item_sum.
+  int EmitAggregateState(const VectorizedGroupProcessor::AggregateInfo &info, const AccumulatedAggregate &state);
   int ReportHashSpillError(const char *reason);
   std::unique_ptr<HashSpillFile> CreateHashSpillFile();
+  // Returns the spill partition at `partition_idx`, creating the file on first use.
+  HashSpillFile *EnsureSpillPartition(std::array<std::unique_ptr<HashSpillFile>, kHashSpillFanout> *partitions,
+                                      size_t partition_idx);
 
   bool HashKeysEqual(const std::pmr::string &left, std::string_view right) const;
   bool RestoreHashBatchRow(size_t row_idx, Field *already_restored = nullptr);
@@ -771,18 +797,22 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // Vectorization setup and analysis
   void InitializeVectorization();
   bool AnalyzeAggregatesForVectorization();
+  // Evaluates an expression argument into a synthetic field; false when the
+  // aggregate has no expression argument or the allocation failed.
+  bool TryCreateExpressionField(Item_sum *item, VectorizedGroupProcessor::AggregateInfo *info);
   bool SetupColumnChunks();
   bool EnsureBatchCapacity(size_t capacity);
   void UpdateBatchSizeFromPerformance(double processing_time_ms);
 
   bool SetupBatchChunks();
+  // Fields the batch layout must expose: projection, GROUP BY keys, arguments.
+  bool CollectBatchFields(std::pmr::vector<Field *> *required_fields);
+  // One ColumnChunk per batch column, aligned with the source schema.
+  bool BuildBatchChunks(const std::pmr::vector<Field *> &required_fields);
   void ResolveGroupKeyFields();
 
-  /**
-   * Ask the batch source to reduce a bit-packed column instead of materialising
-   * it, for the columns whose only consumers are COUNT/SUM/MIN/MAX. Grouping
-   * keys, expressions and anything non-vectorizable keep the value path.
-   */
+  // Ask the batch source to reduce a bit-packed column instead of materialising
+  // it, for the columns whose only consumers are COUNT/SUM/MIN/MAX.
   void RequestPackedReductions();
 
   /** Fold one batch that arrived as a reduction rather than as values. */
@@ -790,10 +820,8 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   bool RestoreGroupKeyField(size_t row_idx);
 
   // Batch processing
-  int ReadRowsIntoCurrentBatch();
   int ProcessVectorizedAggregates();
   int ProcessVectorizedAggregates(const std::pmr::vector<ColumnChunk> &col_chunks, size_t row_count);
-  void RestoreFirstRowOfCurrentGroup();
   void RestoreRowFromBatch(size_t row_idx, size_t agg_idx);
 
   // Aggregate type handlers
