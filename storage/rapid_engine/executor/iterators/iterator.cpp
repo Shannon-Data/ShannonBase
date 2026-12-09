@@ -139,6 +139,17 @@ ColumnChunk::ColumnChunk(Field *mysql_fld, size_t chunk_size, size_t field_width
   initialize_buffers();
 }
 
+ColumnChunk ColumnChunk::Deferred(Field *mysql_fld) {
+  ColumnChunk chunk(mysql_fld, 0);
+  chunk.defer();
+  return chunk;
+}
+
+void ColumnChunk::defer() noexcept {
+  m_deferred = true;
+  m_current_size = 0;
+}
+
 ColumnChunk::ColumnChunk(const ColumnChunk &other)
     : m_source_fld(nullptr),
       m_field_index(0),
@@ -174,7 +185,8 @@ ColumnChunk::ColumnChunk(ColumnChunk &&other) noexcept
       m_null_mask(std::move(other.m_null_mask)),
       m_null_mask_data(other.m_null_mask_data),
       m_reduce_mask(other.m_reduce_mask),
-      m_reduction(other.m_reduction) {
+      m_reduction(other.m_reduction),
+      m_deferred(other.m_deferred) {
   other.m_source_fld = nullptr;
   other.m_type = MYSQL_TYPE_NULL;
   other.m_field_width = 0;
@@ -186,6 +198,7 @@ ColumnChunk::ColumnChunk(ColumnChunk &&other) noexcept
   other.m_null_mask_data = nullptr;
   other.m_reduce_mask = 0;
   other.m_reduction.reset();
+  other.m_deferred = false;
 }
 
 ColumnChunk &ColumnChunk::operator=(ColumnChunk &&other) noexcept {
@@ -212,6 +225,7 @@ void ColumnChunk::swap(ColumnChunk &other) {
   std::swap(m_null_mask_data, other.m_null_mask_data);
   std::swap(m_reduce_mask, other.m_reduce_mask);
   std::swap(m_reduction, other.m_reduction);
+  std::swap(m_deferred, other.m_deferred);
 }
 
 ColumnChunk::Buffer ColumnChunk::allocate_buffer(size_t capacity) {
@@ -270,6 +284,7 @@ void ColumnChunk::copy_from(const ColumnChunk &other) {
   m_current_size = other.m_current_size;
   m_reduce_mask = other.m_reduce_mask;
   m_reduction = other.m_reduction;
+  m_deferred = other.m_deferred;
 
   // A failed allocation leaves this copy invalid; checked by valid().
   if (!initialize_buffers()) return;
@@ -289,6 +304,7 @@ bool ColumnChunk::reset(Field *mysql_fld, size_t chunk_size) {
   if ((mysql_fld == m_source_fld) && (chunk_size == m_chunk_size)) {
     // Fast path: logical reset only. append() overwrites each touched null bit.
     m_current_size = 0;
+    m_deferred = false;
     return true;
   }
 
@@ -308,6 +324,7 @@ bool ColumnChunk::reset(Field *mysql_fld, size_t chunk_size) {
   }
 
   m_current_size = 0;
+  m_deferred = false;
   return initialize_buffers();  // realloc only when necessary
 }
 

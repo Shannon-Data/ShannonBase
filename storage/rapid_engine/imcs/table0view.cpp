@@ -28,6 +28,7 @@
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 #include "storage/rapid_engine/populate/log_binlog_parser.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -578,6 +579,19 @@ boost::asio::awaitable<int> RapidCursor::next_async(uchar *buf) {
 int RapidCursor::next(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &col_chunks,
                       size_t &read_cnt) {
   read_cnt = 0;
+
+  // A deferred batch is completed later, which LIMIT/OFFSET and a missing scan
+  // context cannot support. Reject before any cursor movement.
+  const bool any_deferred = std::any_of(col_chunks.begin(), col_chunks.end(),
+                                        [](const Executor::ColumnChunk &chunk) { return chunk.deferred(); });
+  DBUG_EXECUTE_IF("rapid_late_read_unsupported", {
+    if (any_deferred) return HA_ERR_WRONG_COMMAND;
+  });
+  if (any_deferred && (m_scan_limit != HA_POS_ERROR || m_scan_offset != 0 || !m_scan_context))
+    return HA_ERR_WRONG_COMMAND;
+
+  if (col_chunks.size() != m_data_source->s->fields) return HA_ERR_GENERIC;
+
   // Fast-path: source already drained.
   if (m_scan_state.exhausted.load(std::memory_order_acquire)) return HA_ERR_END_OF_FILE;
 
@@ -619,15 +633,14 @@ int RapidCursor::next(size_t batch_size, std::pmr::vector<ShannonBase::Executor:
     if (static_cast<ha_rows>(batch_size) > remaining_quota) batch_size = static_cast<size_t>(remaining_quota);
   }
 
-  // Phase 3: columnar batch fetch
-  // By reference: the list is rebuilt only when m_proj_cols_dirty is set.
-  const std::vector<uint32_t> &projection_cols = projection_columns();
-
-#ifndef NDEBUG
-  for (uint32_t col_id : projection_cols) {
-    ut_a(col_id < col_chunks.size() && col_chunks[col_id].valid());
+  // Phase 3: columnar batch fetch. The chunk vector is the projection: a valid,
+  // non-deferred chunk is a column this read must fill.
+  std::vector<uint32_t> projection_cols;
+  projection_cols.reserve(col_chunks.size());
+  for (size_t col = 0; col < col_chunks.size(); ++col) {
+    if (!col_chunks[col].valid() || col_chunks[col].deferred()) continue;
+    projection_cols.push_back(static_cast<uint32_t>(col));
   }
-#endif
 
   batch_size = std::min(batch_size, ChunkRoom(col_chunks, projection_cols));
   if (batch_size == 0) {
@@ -652,6 +665,12 @@ int RapidCursor::next(size_t batch_size, std::pmr::vector<ShannonBase::Executor:
     return HA_ERR_GENERIC;
   }
   if (receiver.reduction_gap) return HA_ERR_GENERIC;
+#ifndef NDEBUG
+  if (read_cnt > 0) {
+    for (uint32_t col : projection_cols)
+      if (!col_chunks[col].has_reduction()) ut_a(col_chunks[col].size() == read_cnt);
+  }
+#endif
   if (QueryKilled(m_scan_context.get())) return HA_ERR_QUERY_INTERRUPTED;
   if (read_cnt > 0) {
     m_rows_returned += static_cast<ha_rows>(read_cnt);
@@ -725,33 +744,12 @@ std::unique_ptr<Executor::Morsel::ParallelSource> RapidCursor::create_parallel_s
                                                           fields, m_use_storage_index);
 }
 
-int RapidCursor::next_projected(size_t capacity, std::pmr::vector<Executor::ColumnChunk> &chunks, size_t &rows,
-                                const std::vector<uint32_t> &projection) {
-  rows = 0;
-  // Every WRONG_COMMAND return precedes any cursor movement or chunk write.
-  DBUG_EXECUTE_IF("rapid_late_read_unsupported", { return HA_ERR_WRONG_COMMAND; });
-  if (m_scan_limit != HA_POS_ERROR || m_scan_offset != 0 || !m_scan_context) return HA_ERR_WRONG_COMMAND;
-  if (m_scan_state.exhausted.load(std::memory_order_acquire)) return HA_ERR_END_OF_FILE;
-  for (uint32_t col : projection)
-    if (col >= chunks.size() || !chunks[col].valid()) return HA_ERR_GENERIC;
-  capacity = std::min(capacity, ChunkRoom(chunks, projection));
-  if (capacity == 0) return HA_ERR_GENERIC;
-  ColumnChunkRecv receiver{this, projection, chunks, m_batch_row_ids, rows};
-  scan_batch_internal(capacity, projection, receiver);
-  if (receiver.append_failed) return HA_ERR_GENERIC;
-  if (QueryKilled(m_scan_context.get())) return HA_ERR_QUERY_INTERRUPTED;
-  for (uint32_t col : projection)
-    if (chunks[col].failed() || chunks[col].size() != rows) return HA_ERR_GENERIC;
-  m_rows_returned += rows;
-  return rows ? 0 : HA_ERR_END_OF_FILE;
-}
-
 int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &chunks,
                                      const std::pmr::vector<uint32_t> &selection) {
   if (!m_scan_context || selection.empty()) return HA_ERR_GENERIC;
   std::vector<uint32_t> projection;
   for (size_t col = 0; col < chunks.size(); ++col)
-    if (chunks[col].valid() && chunks[col].size() == 0) projection.push_back(col);
+    if (chunks[col].deferred() && !chunks[col].has_reduction()) projection.push_back(col);
   if (projection.empty()) return 0;
   const size_t extent = size_t(selection.back()) + 1;
   if (extent > m_batch_row_ids.size()) return HA_ERR_GENERIC;
@@ -761,6 +759,7 @@ int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &ch
       return HA_ERR_GENERIC;
     chunk.resize(extent);
     std::memset(chunk.mutable_null_mask_data(), 0xff, (extent + 7) / 8);
+    chunk.undefer();
   }
   const size_t rows_per_imcu = m_rpd_table->meta().rows_per_imcu;
   const std::vector<std::unique_ptr<Predicate>> no_predicates;

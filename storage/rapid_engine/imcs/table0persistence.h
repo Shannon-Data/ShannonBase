@@ -34,6 +34,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include "my_base.h"
 #include "storage/rapid_engine/imcs/cu.h"
 #include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/include/rapid_notification_tracker.h"
@@ -92,33 +93,44 @@ class TablePersistenceManager {
  public:
   TablePersistenceManager(const std::string &data_dir, const std::string &db, const std::string &table);
   ~TablePersistenceManager() = default;
+
   bool open();
   void close() {}
   bool reset_epoch();
   bool checkpoint_table_state(uint64_t table_id);
   bool persist_table_state(const RecoveryTableState &state);
-  Result<RecoveryTableState> load_table_state() const;
+
+  // SHANNON_SUCCESS or an HA_ERR_* code; *state is untouched on failure.
+  int load_table_state(RecoveryTableState *state) const;
   std::filesystem::path table_state_path() const { return m_partition_dir / "table_state.checkpoint"; }
   bool erase_store() { return m_store->erase(m_db_name, m_tbl_name); }
   bool enable_notifications() { return reset_epoch(); }
   NotificationTracker *notifications() { return &m_notifications; }
+
   // Serialize recovery jobs for this table; source callbacks do not take it.
   std::mutex &recovery_mutex() { return m_recovery_mutex; }
   // deferred is true only for a retryable concurrent source change.
   bool checkpoint(Imcu *trigger, uint64_t sequence = 0, bool *deferred = nullptr);
-  Result<uint64_t> load_snapshot(Imcu *imcu, uint64_t generation);
-  Result<size_t> recover(const std::vector<Imcu *> &imcus, uint64_t *restored_generation = nullptr);
+  int load_snapshot(Imcu *imcu, uint64_t generation, uint64_t *snapshot_lsn);
+
+  // SHANNON_SUCCESS, or HA_ERR_KEY_NOT_FOUND / HA_ERR_TABLE_DEF_CHANGED /
+  // HA_ERR_TABLE_CORRUPT. The out-params are untouched on failure.
+  int recover(const std::vector<Imcu *> &imcus, uint64_t *restored_generation = nullptr,
+              size_t *loaded_snapshots = nullptr);
+
   std::filesystem::path snap_path(uint64_t generation, uint32_t imcu_id) const;
   std::filesystem::path manifest_path(uint64_t generation) const;
   uint64_t latest_generation() const;
   std::vector<uint64_t> list_manifest_generations() const;
-  Result<RecoveryManifest> load_manifest(uint64_t generation) const;
+
+  int load_manifest(uint64_t generation, RecoveryManifest *manifest) const;
   bool remove_generation(uint64_t generation);
   bool recovery_required() const { return m_recovery_required.load(); }
   void require_recovery() { m_recovery_required.store(true); }
   // Fence live recovery first; provider and persistence errors return false.
   bool revoke_fast_recovery() noexcept;
   bool mark_recovery_taint() noexcept;
+
   bool recovery_tainted() const;
   void clear_recovery_taint();
   std::filesystem::path recovery_taint_path() const { return m_partition_dir / "reload_required"; }
@@ -129,9 +141,10 @@ class TablePersistenceManager {
  private:
   std::mutex m_recovery_mutex;
   bool persist_table_state_locked(RecoveryTableState state);
-  Result<uint64_t> load_snapshot_with_dictionary(CU::DictionaryRestoreContext *dictionaries, Imcu *imcu,
-                                                 uint64_t generation);
-  Result<uint64_t> load_snapshot_impl(CU::DictionaryRestoreContext *dictionaries, Imcu *imcu, uint64_t generation);
+  int load_snapshot_with_dictionary(CU::DictionaryRestoreContext *dictionaries, Imcu *imcu, uint64_t generation,
+                                    uint64_t *snapshot_lsn);
+  int load_snapshot_impl(CU::DictionaryRestoreContext *dictionaries, Imcu *imcu, uint64_t generation,
+                         uint64_t *snapshot_lsn);
   bool persist_manifest(const RecoveryManifest &manifest);
   bool write_snap_header(std::ostream &out, uint32_t imcu_id, uint32_t cols, uint64_t sequence) const;
   bool read_snap_header(std::istream &in, uint32_t &imcu_id, uint32_t &cols, uint64_t &sequence) const;
@@ -139,6 +152,7 @@ class TablePersistenceManager {
   bool read_imcu_metadata(std::istream &in, Imcu *imcu) const;
   bool serialize_imcu(Imcu *imcu, uint64_t sequence, std::ostream &out) const;
   void gc_old_generations();
+
   std::string m_db_name, m_tbl_name;
   std::filesystem::path m_partition_dir, m_recovery_taint_root;
   mutable std::mutex m_checkpoint_mutex;

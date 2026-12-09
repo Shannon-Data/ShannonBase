@@ -32,7 +32,7 @@
 #include <memory>
 #include <string>
 #include <vector>
-//#include "LightGBM/c_api.h"  //lightgbm
+// #include "LightGBM/c_api.h"  //lightgbm
 
 class THD;
 class JOIN;

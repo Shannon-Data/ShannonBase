@@ -1321,8 +1321,7 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
   return static_cast<int>(PROPAGATION_FAILED::BUFFER_FULL);
 }
 
-void PopulatorImpl::print_info_impl(FILE *file) { /* in: output stream */
-}
+void PopulatorImpl::print_info_impl(FILE *file) { /* in: output stream */ }
 
 bool PopulatorImpl::is_loaded_table_impl(std::string sch_name, std::string table_name) {
   auto share = ShannonBase::shannon_loaded_tables->get(sch_name.c_str(), table_name.c_str());

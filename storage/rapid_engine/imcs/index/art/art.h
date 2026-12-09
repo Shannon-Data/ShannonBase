@@ -82,8 +82,7 @@ class ART {
   ART(const ART &) = delete;
   ART &operator=(const ART &) = delete;
 
-  ART(ART &&other)
-  noexcept
+  ART(ART &&other) noexcept
       : m_tree(std::move(other.m_tree)), m_inited(other.m_inited.load()), m_allocator(std::move(other.m_allocator)) {
     other.m_inited = false;
   }

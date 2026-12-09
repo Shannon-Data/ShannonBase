@@ -603,7 +603,7 @@ int VectorizedLookup::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t ca
     if (error) return Error(error);
   }
   for (;;) {
-    const int result = m_handler->index_next_batch(m_unique ? 1 : capacity, chunks, rows, m_reverse);
+    const int result = m_handler->rnd_next(chunks, m_unique ? 1 : capacity, rows);
     if (result != 0 && result != HA_ERR_END_OF_FILE && result != HA_ERR_KEY_NOT_FOUND) return Error(result);
     if (rows) {
       if (m_examined) *m_examined += rows;
@@ -633,10 +633,7 @@ int VectorizedLookup::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t ca
   }
 }
 
-int VectorizedLookup::Start() {
-  m_handler->set_scan_limit(HA_POS_ERROR, 0);
-  return m_handler->index_lookup_batch_start(m_ref->key_buff, m_ref->key_length, m_reverse);
-}
+int VectorizedLookup::Start() { return m_handler->rnd_pos(m_ref->key_buff, m_ref->key_length, m_reverse); }
 
 int VectorizedLookup::Error(int error) {
   m_table->file->print_error(error, MYF(0));

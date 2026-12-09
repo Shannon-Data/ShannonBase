@@ -1041,25 +1041,25 @@ int Table::insert_load_batch(const Rapid_load_context *context, uchar *rows, siz
   return SHANNON_SUCCESS;
 }
 
-Result<row_id_t> Table::insert_row(const Rapid_load_context *context, uchar *rowdata) {
+int Table::insert_row(const Rapid_load_context *context, uchar *rowdata, row_id_t *row_id) {
   SHANNON_THREAD_LOCAL RowBuffer row_data(m_metadata.num_columns);
   row_data.resize(m_metadata.num_columns);
 
   if (context->m_extra_info.m_oper == Rapid_context::extra_info_t::OperType::LOAD) {
     if (row_data.zero_copy_from_mysql_fields(context, rowdata, m_metadata.fields, m_metadata.col_offsets.data(),
                                              m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data()))
-      return {ErrorCode::INTERNAL, INVALID_ROW_ID};
+      return HA_ERR_INTERNAL_ERROR;
   } else {
     if (row_data.copy_from_mysql_fields(context, rowdata, m_metadata.fields, m_metadata.col_offsets.data(),
                                         m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data()))
-      return {ErrorCode::INTERNAL, INVALID_ROW_ID};
+      return HA_ERR_INTERNAL_ERROR;
     // Index encoding reads the raw record, including its off-page pointers.
     Index::RapidKeyCodec::PatchDetachedOffPagePointers(context, m_metadata, rowdata, /*use_offpage_data1=*/false);
   }
 
   for (unsigned attempt = 0;; ++attempt) {
     auto current_imcu = get_or_create_write_imcu();
-    if (!current_imcu) return {ErrorCode::NO_SPACE, INVALID_ROW_ID};
+    if (!current_imcu) return HA_ERR_GENERIC;
 
     if (!current_imcu->try_acquire_reader()) {
       backoff_for_imcu_pin(attempt);
@@ -1069,7 +1069,7 @@ Result<row_id_t> Table::insert_row(const Rapid_load_context *context, uchar *row
     auto unpin = create_scope_guard([&] { current_imcu->release_reader(); });
     row_id_t local_row_id = current_imcu->insert_row(context, row_data);
     if (local_row_id == INVALID_ROW_ID) {
-      if (!current_imcu->is_full()) return {ErrorCode::INTERNAL, INVALID_ROW_ID};
+      if (!current_imcu->is_full()) return HA_ERR_GENERIC;
       continue;
     }
 
@@ -1123,11 +1123,11 @@ Result<row_id_t> Table::insert_row(const Rapid_load_context *context, uchar *row
         // The propagation caller fences the table after this failed apply.
         current_imcu->rollback_inserted_row(local_row_id);
       }
-      return {ErrorCode::INTERNAL, INVALID_ROW_ID};
+      return HA_ERR_GENERIC;
     }
 
     unpin.reset();
-    if (!record_applied_imcu(context, current_imcu)) return {ErrorCode::INTERNAL, INVALID_ROW_ID};
+    if (!record_applied_imcu(context, current_imcu)) return HA_ERR_GENERIC;
 
     m_metadata.total_rows.fetch_add(1);
     if (context->m_extra_info.m_oper == Rapid_context::extra_info_t::OperType::LOAD) {
@@ -1135,7 +1135,8 @@ Result<row_id_t> Table::insert_row(const Rapid_load_context *context, uchar *row
     } else {
       m_metadata.update_stat_n_rows();
     }
-    return {ErrorCode::OK, rowid};
+    if (row_id) *row_id = rowid;
+    return ShannonBase::SHANNON_SUCCESS;
   }
 }
 

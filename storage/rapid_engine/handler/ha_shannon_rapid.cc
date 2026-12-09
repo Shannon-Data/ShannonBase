@@ -259,24 +259,15 @@ int ha_rapid::info(unsigned int flags) {
   return ShannonBase::SHANNON_SUCCESS;
 }
 
-void ha_rapid::set_predicate(std::unique_ptr<Imcs::Predicate> predicate) {
+void ha_rapid::rnd_init(VectorSpec spec) {
   ut_a(m_cursor);
-  m_cursor->set_scan_predicates(predicate.get() ? std::move(predicate) : nullptr);
-}
+  // A null predicate keeps whatever is already installed: Init() can run more than once per handler.
+  if (spec.predicate) m_cursor->set_scan_predicates(std::move(spec.predicate));
+  if (spec.projection) m_cursor->set_projection_columns(*spec.projection);
 
-void ha_rapid::set_projection(const std::vector<uint32_t> &columns) {
-  ut_a(m_cursor);
-  m_cursor->set_projection_columns(columns);
-}
-
-void ha_rapid::set_scan_limit(ha_rows limit, ha_rows offset) {
-  ut_a(m_cursor);
-  m_cursor->set_scan_limit(limit, offset);
-}
-
-void ha_rapid::set_storage_index(bool use_storage_index) {
-  ut_a(m_cursor);
-  m_cursor->set_storage_index(use_storage_index);
+  m_cursor->set_scan_limit(spec.limit, spec.offset);
+  m_cursor->set_storage_index(spec.storage_index);
+  m_vector_reverse = spec.reverse;
 }
 
 handler::Table_flags ha_rapid::table_flags() const {
@@ -677,29 +668,44 @@ static inline void count_batch_rows(const TABLE *table, ulonglong System_status_
   if (rows != 0 && table != nullptr && table->in_use != nullptr) table->in_use->status_var.*counter += rows;
 }
 
-int ha_rapid::rnd_next_batch(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &data,
-                             size_t &read_cnt) {
-  read_cnt = 0;
-  if (inited != handler::RND || batch_size == 0) return HA_ERR_WRONG_COMMAND;
+int ha_rapid::rnd_next(std::pmr::vector<ShannonBase::Executor::ColumnChunk> &chunks, size_t max_rows, size_t &rows,
+                       const std::pmr::vector<uint32_t> *selection) {
+  rows = 0;
 
-  const int error = m_cursor->next(batch_size, data, read_cnt);
-  if (error == ShannonBase::SHANNON_SUCCESS)
-    count_batch_rows(table, &System_status_var::ha_read_rnd_next_count, read_cnt);
-  return error;
+  // Second phase of a late-materialized read: complete the deferred columns of the selected rows only.
+  if (selection != nullptr) {
+    if (inited != handler::RND) return HA_ERR_WRONG_COMMAND;
+    return m_cursor->complete_projection(chunks, *selection);
+  }
+
+  if (max_rows == 0) return HA_ERR_WRONG_COMMAND;
+
+  if (inited == handler::RND) {
+    const int error = m_cursor->next(max_rows, chunks, rows);
+    if (error == ShannonBase::SHANNON_SUCCESS)
+      count_batch_rows(table, &System_status_var::ha_read_rnd_next_count, rows);
+    return error;
+  }
+
+  if (inited == handler::INDEX) {
+    const int error = m_cursor->index_next_batch(max_rows, chunks, rows, m_vector_reverse);
+    if (error == ShannonBase::SHANNON_SUCCESS) count_batch_rows(table, &System_status_var::ha_read_next_count, rows);
+    return error;
+  }
+
+  return HA_ERR_WRONG_COMMAND;
 }
 
-int ha_rapid::rnd_next_projected_batch(size_t capacity, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &chunks,
-                                       size_t &rows, const std::vector<uint32_t> &projection) {
-  if (inited != handler::RND) return HA_ERR_WRONG_COMMAND;
-  const int error = m_cursor->next_projected(capacity, chunks, rows, projection);
-  if (!error) count_batch_rows(table, &System_status_var::ha_read_rnd_next_count, rows);
-  return error;
-}
+int ha_rapid::rnd_pos(const uchar *key, uint length, bool reverse) {
+  if (inited != handler::INDEX) return HA_ERR_WRONG_COMMAND;
 
-int ha_rapid::complete_batch_projection(std::pmr::vector<ShannonBase::Executor::ColumnChunk> &chunks,
-                                        const std::pmr::vector<uint32_t> &selection) {
-  if (inited != handler::RND) return HA_ERR_WRONG_COMMAND;
-  return m_cursor->complete_projection(chunks, selection);
+  // An equality probe reads one key range, so a pushed LIMIT does not apply to it.
+  m_cursor->set_scan_limit(HA_POS_ERROR, 0);
+  m_vector_reverse = reverse;
+
+  const int error = m_cursor->index_seek(key, length, reverse);
+  if (!error) ha_statistic_increment(&System_status_var::ha_read_key_count);
+  return error;
 }
 
 std::unique_ptr<ShannonBase::Executor::Morsel::ParallelSource> ha_rapid::create_parallel_source(
@@ -708,25 +714,9 @@ std::unique_ptr<ShannonBase::Executor::Morsel::ParallelSource> ha_rapid::create_
   return m_cursor->create_parallel_source(memory, fields, index_reverse);
 }
 
-int ha_rapid::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &data,
-                               size_t &read_cnt, bool reverse) {
-  if (inited != handler::INDEX) return HA_ERR_END_OF_FILE;
+const std::vector<row_id_t> &ha_rapid::vector_row_ids() const { return m_cursor->last_batch_row_ids(); }
 
-  const int error = m_cursor->index_next_batch(batch_size, data, read_cnt, reverse);
-  if (error == ShannonBase::SHANNON_SUCCESS) count_batch_rows(table, &System_status_var::ha_read_next_count, read_cnt);
-  return error;
-}
-
-int ha_rapid::index_lookup_batch_start(const uchar *key, uint length, bool reverse) {
-  if (inited != handler::INDEX) return HA_ERR_WRONG_COMMAND;
-  const int error = m_cursor->index_seek(key, length, reverse);
-  if (!error) ha_statistic_increment(&System_status_var::ha_read_key_count);
-  return error;
-}
-
-const std::vector<row_id_t> &ha_rapid::last_batch_row_ids() const { return m_cursor->last_batch_row_ids(); }
-
-void ha_rapid::set_last_returned_rowid(row_id_t rid) { m_cursor->set_last_returned_rowid(rid); }
+void ha_rapid::set_vector_rowid(row_id_t rid) { m_cursor->set_last_returned_rowid(rid); }
 
 int ha_rapid::index_init(uint keynr, bool sorted) {
   DBUG_TRACE;
@@ -1108,37 +1098,19 @@ SecondaryEngineGraphSimplificationRequestParameters SecondaryEngineCheckOptimize
   return params;
 }
 
-/**
-  Keep a DDL notification hook from leaving an error on the running statement.
+// Advisory hooks return void (or always false), so an error raised underneath one would
+// survive into my_ok() and assert in Diagnostics_area::set_ok_status(). Drop it here.
+Notify_hook_da_guard::Notify_hook_da_guard() : m_thd(current_thd) {
+  if (m_thd) m_thd->push_diagnostics_area(&m_da, /*copy_conditions=*/false);
+}
 
-  These hooks are advisory: they return void (or always false), so the DDL
-  reports success no matter what they do. An error raised underneath one -- the
-  ML embedder failing to find its model, say -- therefore survives into
-  my_ok(), where Diagnostics_area::set_ok_status() asserts on it. Conditions
-  raised inside the guarded scope land in a scratch area and are dropped.
-*/
-namespace {
-class Notify_hook_da_guard {
- public:
-  Notify_hook_da_guard() : m_thd(current_thd), m_da(false) {
-    if (m_thd) m_thd->push_diagnostics_area(&m_da, /*copy_conditions=*/false);
-  }
-  ~Notify_hook_da_guard() {
-    if (!m_thd) return;
-    if (m_da.is_error())
-      LogErr(WARNING_LEVEL, ER_LOG_PRINTF_MSG,
-             (std::string("Rapid DDL notification hook raised an error, ignored: ") + m_da.message_text()).c_str());
-    m_thd->pop_diagnostics_area();
-  }
-
-  Notify_hook_da_guard(const Notify_hook_da_guard &) = delete;
-  Notify_hook_da_guard &operator=(const Notify_hook_da_guard &) = delete;
-
- private:
-  THD *m_thd;
-  Diagnostics_area m_da;
-};
-}  // namespace
+Notify_hook_da_guard::~Notify_hook_da_guard() {
+  if (!m_thd) return;
+  if (m_da.is_error())
+    LogErr(WARNING_LEVEL, ER_LOG_PRINTF_MSG,
+           (std::string("Rapid DDL notification hook raised an error, ignored: ") + m_da.message_text()).c_str());
+  m_thd->pop_diagnostics_area();
+}
 
 void NotifyCreateTable(struct HA_CREATE_INFO *create_info, const char *db, const char *table_name) {
   if (dd::get_dictionary()->is_dd_schema_name(db) || dd::get_dictionary()->is_system_table_name(db, table_name)) return;

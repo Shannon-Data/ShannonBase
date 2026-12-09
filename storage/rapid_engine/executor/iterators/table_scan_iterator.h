@@ -407,7 +407,7 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
 
   // When VectorizedAggregateIterator detects a GROUP BY boundary mid-batch,
   // it pushes the tail rows back here.  The next ReadBatch() drains this
-  // buffer before issuing a new rnd_next_batch() to the handler.
+  // buffer before issuing a new rnd_next() to the handler.
   std::pmr::vector<ColumnChunk> m_lookahead_chunks;  ///< Copy of pushed-back chunk tails
   size_t m_lookahead_start{0};                       ///< First unconsumed row in lookahead
   size_t m_lookahead_count{0};                       ///< Number of rows remaining in lookahead
