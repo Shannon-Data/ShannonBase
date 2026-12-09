@@ -551,6 +551,15 @@ TARGET_INCLUDE_DIRECTORIES(llm_kv_cache-t SYSTEM PRIVATE ${ONNXRUNTIME_INCLUDE_D
 TARGET_COMPILE_DEFINITIONS(llm_kv_cache-t PRIVATE
   LLM_KV_TEST_MODEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/secondary_engine/fixtures/llm_kv")
 
+# Header-only streaming text helpers; no model, tokenizer or server library.
+MYSQL_ADD_EXECUTABLE(ml_stream_text-t ml_stream_text-t.cc
+  ENABLE_EXPORTS
+  EXCLUDE_FROM_ALL
+  LINK_LIBRARIES gunit_small
+  SKIP_INSTALL
+  ADD_TEST ml_stream_text
+)
+
 ADD_LIBRARY(rpl_channel_credentials_lib STATIC
   ${CMAKE_SOURCE_DIR}/sql/rpl_channel_credentials.cc
 )

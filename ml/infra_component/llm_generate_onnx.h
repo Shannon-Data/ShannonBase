@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -105,6 +106,11 @@ class TextGenerator {
     int64_t completion_tokens{-1};
 
     std::string raw_response;
+
+    // Stage timings in milliseconds; -1 when the stage was not reached.
+    double prefill_ms{-1.0};
+    double ttft_ms{-1.0};
+    double decode_ms{-1.0};
   };
 
   enum class InputMode {
@@ -149,10 +155,20 @@ class TextGenerator {
 
   Result Generate(const std::string &userPrompt, int maxNewTokens = 2048);
 
+  // Streams each delta on the generating thread; returning false cancels.
+  // Result::output remains authoritative if streaming had to stop early.
+  // The callback must not call back into this generator.
+  using TokenSink = std::function<bool(int64_t token, const std::string &delta)>;
+  Result GenerateStream(const std::string &userPrompt, int maxNewTokens, const TokenSink &on_token);
+
   void SetVocabularySize(size_t size) { m_vocabularySize = size; }
   size_t GetMaxSequenceLength() const;
 
  private:
+  // Shared body of Generate() and GenerateStream().
+  Result GenerateImpl(const std::string &userPrompt, int maxNewTokens, const TokenSink *on_token);
+  bool EmitStreamDelta(const TokenSink &sink, const std::vector<int64_t> &tokens, bool final);
+
   bool InitializeONNX();
   bool InitializeTokenizer();
   bool LoadTokenizerConfig();
@@ -168,6 +184,10 @@ class TextGenerator {
 
   bool InitializeKVCache(int max_seq);
   void ClearKVCache();
+  // Rewinds the cache to a previously cached prefix so it can be reused.
+  bool RewindKVCache(size_t seq);
+  // Enlarges the cache without discarding the cached prefix.
+  bool GrowKVCache(int capacity);
   KVShapeInfo DetectKVShapeLayout(const std::vector<int64_t> &shape);
   inline void KVCache_Reset() { ClearKVCache(); }
 
@@ -218,7 +238,8 @@ class TextGenerator {
 
  private:
   std::string m_system_prompt{"An AI assistant that provides clear and concise explanations."};
-  std::string m_lastPrompt;
+  // Token ids currently resident in the KV cache, for cross-call prefix reuse.
+  std::vector<int64_t> m_cacheTokens;
   std::string m_error_string;
 
   GenerationOptions m_gen_option;
@@ -307,6 +328,12 @@ class TextGenerator {
   std::set<size_t> m_attentionLayerIndices;
 
   int m_positionIdsDims{2};
+
+  // Streaming detokenisation state, reset per call.
+  std::string m_stream_emitted;
+  std::vector<uint32_t> m_stream_ids;
+  size_t m_stream_holdback{0};
+  bool m_stream_disabled{false};
 };
 
 }  // namespace LLM_Generate

@@ -382,6 +382,13 @@ std::string ML_generate_row::text_generation_task(const std::string &text,
     w.Int64(r.prompt_tokens);
     w.Key("completion_tokens");
     w.Int64(r.completion_tokens);
+    // -1 when the provider did not measure a stage; local inference always does.
+    w.Key("ttft_ms");
+    w.Double(r.ttft_ms);
+    w.Key("prefill_ms");
+    w.Double(r.prefill_ms);
+    w.Key("decode_ms");
+    w.Double(r.decode_ms);
     if (want_raw) {
       w.Key("raw");
       w.String(r.raw_response.c_str(), static_cast<rapidjson::SizeType>(r.raw_response.size()));

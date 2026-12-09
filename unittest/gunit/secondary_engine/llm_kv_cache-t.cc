@@ -195,4 +195,89 @@ TEST(LlmKVCache, InvalidCapacityDoesNotPublishAnyLayer) {
   EXPECT_EQ(0, cache.seq_len());
   EXPECT_EQ(64u * 8 * 64, cache.layers[1].present_value.size());
 }
+
+namespace {
+// Address of (head, token, channel) in a committed cache of `seq` tokens.
+size_t ElementIndex(int layout_mode, int heads, int head_dim, int seq, int head, int token, int channel) {
+  switch (layout_mode) {
+    case 0:  // [seq][heads][dim]
+      return (static_cast<size_t>(token) * heads + head) * head_dim + channel;
+    case 1:  // [heads][seq][dim]
+      return (static_cast<size_t>(head) * seq + token) * head_dim + channel;
+    default:  // [heads][dim][seq]
+      return (static_cast<size_t>(head) * head_dim + channel) * seq + token;
+  }
+}
+
+// Publishes a cache whose every element encodes (head, token, channel).
+template <typename T>
+void PublishPattern(KVCacheManager<T> &cache, int seq, int layout_mode) {
+  for (int h = 0; h < cache.num_heads; ++h) {
+    for (int t = 0; t < seq; ++t) {
+      for (int d = 0; d < cache.head_dim; ++d) {
+        const size_t at = ElementIndex(layout_mode, cache.num_heads, cache.head_dim, seq, h, t, d);
+        const int value = (h * 100 + t) * 10 + d;
+        cache.present_key_data(0)[at] = static_cast<T>(value);
+        cache.present_value_data(0)[at] = static_cast<T>(value * 2);
+      }
+    }
+  }
+  cache.commit_present(seq);
+}
+
+template <typename T>
+void ExpectPrefixPreserved(KVCacheManager<T> &cache, int seq, int layout_mode) {
+  for (int h = 0; h < cache.num_heads; ++h) {
+    for (int t = 0; t < seq; ++t) {
+      for (int d = 0; d < cache.head_dim; ++d) {
+        const size_t at = ElementIndex(layout_mode, cache.num_heads, cache.head_dim, seq, h, t, d);
+        const int value = (h * 100 + t) * 10 + d;
+        EXPECT_EQ(value, static_cast<int>(cache.key_data(0)[at]))
+            << "mode=" << layout_mode << " h=" << h << " t=" << t << " d=" << d;
+        EXPECT_EQ(value * 2, static_cast<int>(cache.value_data(0)[at]))
+            << "mode=" << layout_mode << " h=" << h << " t=" << t << " d=" << d;
+      }
+    }
+  }
+}
+}  // namespace
+
+// Rewinding must keep the surviving prefix at the new stride, for every layout.
+TEST(LlmKVCache, RewindKeepsPrefixInEveryLayout) {
+  for (int mode : {0, 1, 2}) {
+    KVCacheManager<float> cache;
+    cache.init(1, 2, 4, 32);
+    PublishPattern(cache, 12, mode);
+
+    cache.rewind(5, mode);
+
+    EXPECT_EQ(5, cache.seq_len());
+    ExpectPrefixPreserved(cache, 5, mode);
+  }
+}
+
+TEST(LlmKVCache, RewindToZeroEmptiesTheCache) {
+  KVCacheManager<float> cache;
+  cache.init(1, 2, 4, 32);
+  PublishPattern(cache, 6, 1);
+
+  cache.rewind(0, 1);
+
+  EXPECT_EQ(0, cache.seq_len());
+}
+
+// Growing for a longer request must not discard the cached prefix.
+TEST(LlmKVCache, GrowPreservesPrefixInEveryLayout) {
+  for (int mode : {0, 1, 2}) {
+    KVCacheManager<float> cache;
+    cache.init(1, 2, 4, 16);
+    PublishPattern(cache, 7, mode);
+
+    ASSERT_TRUE(cache.grow(48));
+
+    EXPECT_EQ(48, cache.max_seq_len);
+    EXPECT_EQ(7, cache.seq_len());
+    ExpectPrefixPreserved(cache, 7, mode);
+  }
+}
 }  // namespace
