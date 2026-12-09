@@ -219,7 +219,7 @@ class Imcs : public MemoryObject {
     // # of rows scan in this thread.
     std::atomic<size_t> n_rows{0};
 
-    //# of column and row len of a row in this thread work.
+    // # of column and row len of a row in this thread work.
     std::atomic<ulong> n_cols{0}, row_len{0};
     std::vector<ulong> col_offsets;
     std::vector<ulong> null_byte_offsets;

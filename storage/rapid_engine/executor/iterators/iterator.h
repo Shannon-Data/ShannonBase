@@ -242,6 +242,12 @@ class ColumnChunk {
   inline bool valid() const { return m_source_fld && (m_cols_buffer.get() != nullptr); }
   // An empty chunk is valid input; a failed one must stop the operator.
   inline bool failed() const { return m_source_fld != nullptr && m_cols_buffer.get() == nullptr; }
+
+  // A deferred chunk keeps its column identity but carries no values for this batch.
+  static ColumnChunk Deferred(Field *mysql_fld);
+  inline bool deferred() const noexcept { return m_deferred; }
+  void defer() noexcept;
+  inline void undefer() noexcept { m_deferred = false; }
   // set the row-indexth is null.
   inline void set_null(size_t index) {
     assert(m_null_mask.get());
@@ -344,6 +350,7 @@ class ColumnChunk {
   inline void clear() noexcept {
     m_current_size = 0;
     m_reduction.reset();
+    m_deferred = false;
   }
 
   /**
@@ -471,6 +478,9 @@ class ColumnChunk {
   // the producer accumulated for the current batch.
   uint8_t m_reduce_mask{0};
   PackedReduction m_reduction;
+
+  // Set while the batch deliberately leaves this column to complete_projection().
+  bool m_deferred{false};
 };
 
 /**

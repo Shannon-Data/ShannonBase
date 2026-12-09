@@ -142,11 +142,12 @@ ShannonBase::Imcs::RpdTable *resolve_change_target(const table_id_t &table_id, c
 
 // insert_row consumes a single row image through m_offpage_data0. Bind
 // that input to the captured UPDATE post-image for the destination insert.
-Result<row_id_t> insert_post_image(Imcs::RpdTable *destination, Rapid_load_context *context, const byte *new_start) {
+int insert_post_image(Imcs::RpdTable *destination, Rapid_load_context *context, const byte *new_start,
+                      row_id_t *row_id) {
   auto *previous = context->m_offpage_data0;
   context->m_offpage_data0 = context->m_offpage_data1;
   auto restore = create_scope_guard([&] { context->m_offpage_data0 = previous; });
-  return destination->insert_row(context, const_cast<byte *>(new_start));
+  return destination->insert_row(context, const_cast<byte *>(new_start), row_id);
 }
 
 /**
@@ -191,8 +192,8 @@ int apply_cross_partition_update(Rapid_load_context *context, const table_id_t &
     return 0;
   }
 
-  const auto inserted = insert_post_image(new_table, context, new_start);
-  if (!inserted.ok()) {
+  row_id_t inserted{INVALID_ROW_ID};
+  if (insert_post_image(new_table, context, new_start, &inserted) != ShannonBase::SHANNON_SUCCESS) {
     std::ostringstream oss;
     oss << "[popragate] cross-partition update (insert side) in rapid " << context->m_schema_name.c_str() << "."
         << context->m_table_name.c_str() << " failed";
@@ -210,7 +211,7 @@ int apply_cross_partition_update(Rapid_load_context *context, const table_id_t &
     bool rollback_failed{false};
     DBUG_EXECUTE_IF("rapid_cross_partition_rollback_failure", { rollback_failed = true; });
 
-    const bool rollback_ok = !rollback_failed && !new_table->delete_row(context, inserted.value);
+    const bool rollback_ok = !rollback_failed && !new_table->delete_row(context, inserted);
     if (!rollback_ok) {
       // The destination still contains this change. Replaying it can duplicate
       // rows and index entries; quarantine instead of retrying uncertain state.
@@ -323,7 +324,7 @@ int CopyInfoParser::parse_and_apply_update(Rapid_load_context *context, table_id
       return 0;
     }
 
-    if (!insert_post_image(destination, context, new_start).ok()) {
+    if (insert_post_image(destination, context, new_start, nullptr) != ShannonBase::SHANNON_SUCCESS) {
       std::ostringstream oss;
       oss << "[popragate] cross-partition update (destination-only insert) in rapid " << context->m_schema_name.c_str()
           << "." << context->m_table_name.c_str() << " failed";
@@ -492,7 +493,7 @@ int CopyInfoParser::parse_and_apply_insert(Rapid_load_context *context, table_id
   }
 
   size_t row_size = end_ptr - start;
-  if (!rpd_table->insert_row(context, (uchar *)start).ok()) {
+  if (rpd_table->insert_row(context, (uchar *)start) != ShannonBase::SHANNON_SUCCESS) {
     std::ostringstream oss;
     oss << "[popragate] inset into rapid " << context->m_schema_name.c_str() << "." << context->m_table_name.c_str()
         << " to imcs failed";

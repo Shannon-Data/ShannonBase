@@ -400,8 +400,8 @@ byte *LogParser::parse_tablespace_redo_rename(byte *ptr, const byte *end, const 
   std::string space_name;
 
   if (from_len == to_len && strncmp(to_name, from_name, to_len) == 0) {
-    ib::error(ER_IB_MSG_360) << "MLOG_FILE_RENAME: The from and to name are the"
-                             << " same: '" << from_name << "', '" << to_name << "'";
+    ib::error(ER_IB_MSG_360) << "MLOG_FILE_RENAME: The from and to name are the" << " same: '" << from_name << "', '"
+                             << to_name << "'";
 
     return nullptr;
   }
@@ -431,10 +431,8 @@ byte *LogParser::parse_tablespace_redo_delete(byte *ptr, const byte *end, const 
 
       snprintf(name, sizeof(name), "%.*s", (int)len, ptr);
 
-      ib::error(ER_IB_MSG_362) << "MLOG_FILE_DELETE : Invalid file name."
-                               << " Length (" << len << ") must be >= 5"
-                               << " and end in '.ibd'. File name in the"
-                               << " redo log is '" << name << "'";
+      ib::error(ER_IB_MSG_362) << "MLOG_FILE_DELETE : Invalid file name." << " Length (" << len << ") must be >= 5"
+                               << " and end in '.ibd'. File name in the" << " redo log is '" << name << "'";
     }
 
     return nullptr;
@@ -475,10 +473,8 @@ byte *LogParser::parse_tablespace_redo_create(byte *ptr, const byte *end, const 
 
       snprintf(name, sizeof(name), "%.*s", (int)len, ptr);
 
-      ib::error(ER_IB_MSG_355) << "MLOG_FILE_CREATE : Invalid file name."
-                               << " Length (" << len << ") must be >= 5"
-                               << " and end in '.ibd'. File name in the"
-                               << " redo log is '" << name << "'";
+      ib::error(ER_IB_MSG_355) << "MLOG_FILE_CREATE : Invalid file name." << " Length (" << len << ") must be >= 5"
+                               << " and end in '.ibd'. File name in the" << " redo log is '" << name << "'";
     }
 
     return nullptr;
@@ -871,7 +867,7 @@ int LogParser::parse_cur_rec_change_apply_low(Rapid_load_context *context, const
       res = rpd_tb->delete_row(context, rowid);
     } break;
     case MLOG_REC_INSERT: {
-      res = rpd_tb->insert_row(context, mysql_rec).ok() ? ShannonBase::SHANNON_SUCCESS : HA_ERR_GENERIC;
+      res = rpd_tb->insert_row(context, mysql_rec);
     } break;
     case MLOG_REC_UPDATE_IN_PLACE: {
       ut_a(upd);

@@ -153,10 +153,14 @@ bool VectorizedTableScanIterator::Init() {
     return true;
   }
 
-  if (m_pushed_predicate) down_cast<ha_rapid *>(table()->file)->set_predicate(std::move(m_pushed_predicate));
-  down_cast<ha_rapid *>(table()->file)->set_projection(m_projected_columns);
-  down_cast<ha_rapid *>(table()->file)->set_scan_limit(m_limit, m_offset);
-  down_cast<ha_rapid *>(table()->file)->set_storage_index(m_use_storage_index);
+  ha_rapid::VectorSpec spec;
+  spec.predicate = std::move(m_pushed_predicate);
+  spec.projection = &m_projected_columns;
+  spec.limit = m_limit;
+  spec.offset = m_offset;
+  spec.storage_index = m_use_storage_index;
+  spec.reverse = m_reverse;
+  down_cast<ha_rapid *>(table()->file)->rnd_init(std::move(spec));
 
   // Allocate row buffer for batch processing. to store data in mysql format in column format.
   CacheActiveFields();
@@ -473,7 +477,7 @@ int VectorizedTableScanIterator::Read() {
   // Update cursor position for filesort / ORDER BY so rnd_pos() later
   // can re-read the correct row.
   if (m_curr_row_in_batch < m_batch_row_ids.size()) {
-    down_cast<ha_rapid *>(table()->file)->set_last_returned_rowid(m_batch_row_ids[m_curr_row_in_batch]);
+    down_cast<ha_rapid *>(table()->file)->set_vector_rowid(m_batch_row_ids[m_curr_row_in_batch]);
   }
 
   // move to the next row.
@@ -505,8 +509,7 @@ int VectorizedTableScanIterator::ReadNextBatch() {
     ClearBatchData();
 
     size_t read_cnt = 0;
-    const int result = m_index_no >= 0 ? file->index_next_batch(m_batch_size, m_col_chunks, read_cnt, m_reverse)
-                                       : file->rnd_next_batch(m_batch_size, m_col_chunks, read_cnt);
+    const int result = file->rnd_next(m_col_chunks, m_batch_size, read_cnt);
     if (result != 0) {
       if (result == HA_ERR_END_OF_FILE) {
         m_eof_reached = true;
@@ -528,7 +531,7 @@ int VectorizedTableScanIterator::ReadNextBatch() {
       return HA_ERR_END_OF_FILE;
     }
 
-    m_batch_row_ids = file->last_batch_row_ids();
+    m_batch_row_ids = file->vector_row_ids();
     m_curr_batch_size = read_cnt;
     m_curr_row_in_batch = 0;
     m_batch_exhausted = false;
@@ -554,6 +557,9 @@ std::shared_ptr<Compress::Dictionary> VectorizedTableScanIterator::Dictionary(co
 int VectorizedTableScanIterator::ReadBatch(std::pmr::vector<ColumnChunk> &col_chunks, size_t capacity,
                                            size_t &rows_read) {
   rows_read = 0;
+
+  // A plain read fills every projected column; drop any deferral left behind.
+  for (ColumnChunk &chunk : col_chunks) chunk.undefer();
 
   if (m_lookahead_count == 0 && !m_batch_exhausted && m_curr_row_in_batch < m_curr_batch_size) {
     // Push rows [m_curr_row_in_batch, m_curr_batch_size) into lookahead.
@@ -615,8 +621,7 @@ int VectorizedTableScanIterator::ReadBatch(std::pmr::vector<ColumnChunk> &col_ch
   }
 
   auto *file = down_cast<ha_rapid *>(table()->file);
-  int result = m_index_no >= 0 ? file->index_next_batch(capacity, col_chunks, rows_read, m_reverse)
-                               : file->rnd_next_batch(capacity, col_chunks, rows_read);
+  int result = file->rnd_next(col_chunks, capacity, rows_read);
 
   if (result == HA_ERR_END_OF_FILE) {
     m_eof_reached = true;
@@ -669,15 +674,27 @@ int VectorizedTableScanIterator::ReadPredicateBatch(std::pmr::vector<ColumnChunk
   rows = 0;
   if (!SupportsLateMaterialization() || chunks.size() != table()->s->fields) return HA_ERR_WRONG_COMMAND;
   if (m_eof_reached) return HA_ERR_END_OF_FILE;
-  std::vector<uint32_t> projection;
-  for (Field *field : fields) {
-    if (field->table != table()) continue;  // Bound outer parameters are not scan columns.
-    const uint32_t col = field->field_index();
-    if (col >= chunks.size() || !chunks[col].valid() || chunks[col].source_field() != field) return HA_ERR_GENERIC;
-    projection.push_back(col);
+
+  // The chunk vector is the projection: condition columns are read now, the rest
+  // are deferred until the selection is known.
+  for (size_t col = 0; col < chunks.size(); ++col) {
+    ColumnChunk &chunk = chunks[col];
+    Field *field = chunk.source_field();
+    if (field == nullptr || field->table != table()) continue;
+    if (std::find(fields.begin(), fields.end(), field) != fields.end()) {
+      if (!chunk.valid()) return HA_ERR_GENERIC;
+      chunk.undefer();
+    } else {
+      chunk.defer();
+    }
   }
-  const int result = down_cast<ha_rapid *>(table()->file)->rnd_next_projected_batch(capacity, chunks, rows, projection);
-  if (result != 0 && result != HA_ERR_END_OF_FILE) return result;
+
+  const int result = down_cast<ha_rapid *>(table()->file)->rnd_next(chunks, capacity, rows);
+  if (result != 0 && result != HA_ERR_END_OF_FILE) {
+    // A rejected read consumed nothing; the caller may retry on the plain path.
+    for (ColumnChunk &chunk : chunks) chunk.undefer();
+    return result;
+  }
   if (result == HA_ERR_END_OF_FILE) m_eof_reached = true;
   m_operator_stats.rows_in += rows;
   m_operator_stats.rows_out += rows;
@@ -693,7 +710,8 @@ int VectorizedTableScanIterator::ReadPredicateBatch(std::pmr::vector<ColumnChunk
 
 int VectorizedTableScanIterator::CompleteProjection(std::pmr::vector<ColumnChunk> &chunks,
                                                     const std::pmr::vector<uint32_t> &selection) {
-  return down_cast<ha_rapid *>(table()->file)->complete_batch_projection(chunks, selection);
+  size_t rows = 0;
+  return down_cast<ha_rapid *>(table()->file)->rnd_next(chunks, selection.size(), rows, &selection);
 }
 
 // Compact in scan order, before the parent copies columns into probe storage.

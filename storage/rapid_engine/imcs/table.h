@@ -182,9 +182,10 @@ class RpdTable : public MemoryObject {
    * @brief write supporting precomputed offsets and bitmaps.
    * @param[in] context Rapid context.
    * @param[in] rowdata Row data buffer.
-   * @return: Inserted global row_id, returns INVALID_ROW_ID on failure.
+   * @param[out] row_id Inserted global row id, left untouched on failure.
+   * @return SHANNON_SUCCESS on success, an error code otherwise.
    */
-  virtual Result<row_id_t> insert_row(const Rapid_load_context *context, uchar *rowdata) = 0;
+  virtual int insert_row(const Rapid_load_context *context, uchar *rowdata, row_id_t *row_id = nullptr) = 0;
 
   /**
    * Delete row (Core: row-level marking)
@@ -421,7 +422,7 @@ class Table : public RpdTable {
 
   virtual int create_index_memo(const Rapid_load_context *context) override;
 
-  virtual Result<row_id_t> insert_row(const Rapid_load_context *context, uchar *rowdata) override;
+  virtual int insert_row(const Rapid_load_context *context, uchar *rowdata, row_id_t *row_id = nullptr) override;
 
   // The parallel loader reserves capacity in target before inserting a batch.
   int insert_load_batch(const Rapid_load_context *context, uchar *rows, size_t stride, size_t count,

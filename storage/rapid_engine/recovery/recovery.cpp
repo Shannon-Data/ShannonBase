@@ -127,9 +127,9 @@ bool RecoveryManager::load_from_snapshots(const std::string &db, const std::stri
   {
     const auto gens = mgr->list_manifest_generations();  // ascending
     for (auto it = gens.rbegin(); it != gens.rend() && imcu_ids.empty(); ++it) {
-      auto mres = mgr->load_manifest(*it);
-      if (mres.ok())
-        for (const auto &e : mres.value.imcus) imcu_ids.push_back(e.imcu_id);
+      Imcs::RecoveryManifest manifest;
+      if (mgr->load_manifest(*it, &manifest) != 0) continue;
+      for (const auto &e : manifest.imcus) imcu_ids.push_back(e.imcu_id);
     }
     if (imcu_ids.empty()) return false;  // no valid checkpoint generation → slow lane
   }
@@ -153,9 +153,10 @@ bool RecoveryManager::load_from_snapshots(const std::string &db, const std::stri
   }
 
   // recover() validates and loads the entire native column generation.
-  auto recover_result = mgr->recover(imcu_ptrs, restored_generation);
+  size_t restored_snapshots = 0;
+  const int recover_error = mgr->recover(imcu_ptrs, restored_generation, &restored_snapshots);
 
-  if (!recover_result.ok()) {
+  if (recover_error != 0) {
     DBUG_PRINT("recovery",
                ("RecoveryManager: %s.%s — checkpoint validation failed, recovery failed", db.c_str(), tbl.c_str()));
     return false;
@@ -169,7 +170,7 @@ bool RecoveryManager::load_from_snapshots(const std::string &db, const std::stri
   rpd_table->update_statistics(true);
 
   DBUG_PRINT("recovery", ("RecoveryManager: %s.%s — %zu IMCU(s), %zu snapshot(s) restored", db.c_str(), tbl.c_str(),
-                          imcu_ptrs.size(), recover_result.value));
+                          imcu_ptrs.size(), restored_snapshots));
   return true;
 }
 

@@ -1122,9 +1122,9 @@ double RpdCostEstimator::get_vectorization_efficiency_factor() {
   }
 #elif defined(SHANNON_ARM_PLATFORM)
 #ifdef SHANNON_ARM_VECT_SUPPORTED
-  factor = 0.75;                  // NEON vectorization
+  factor = 0.75;  // NEON vectorization
 #else
-  factor = 0.95;                  // Limited vectorization
+  factor = 0.95;  // Limited vectorization
 #endif
 #else
   factor = 0.95;  // Generic platform
@@ -1711,7 +1711,7 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
   double index_cost = 0.0;
   // Native REF/EQ_REF iterators reconstruct projected TABLE fields one row at
   // a time. A returned row pays for every projected cell, even when its ART
-  // lookup is cheap. Do not price these as index_next_batch().
+  // lookup is cheap. Do not price these as rnd_next().
   const size_t projected_cols = table->read_set ? std::max<uint>(1, bitmap_bits_set(table->read_set))
                                                 : (table_meta ? std::max<size_t>(1, table_meta->fields.size()) : 1);
 

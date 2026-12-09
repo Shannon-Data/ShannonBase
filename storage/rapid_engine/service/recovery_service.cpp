@@ -389,10 +389,10 @@ bool RecoveryJob::try_snapshot_recovery(THD *thd) {
   // Restore committed column state before applying committed source changes.
   uint64_t generation = 0;
   if (!mgr->load_from_snapshots(info.schema_name, info.table_name, rpd_table.get(), &generation)) return false;
-  auto manifest = table_manager->load_manifest(generation);
-  if (!manifest.ok()) return false;
+  Imcs::RecoveryManifest manifest;
+  if (table_manager->load_manifest(generation, &manifest) != 0) return false;
 
-  TransactionCoordinator::instance().observe_commit_scn(manifest.value.persisted_scn);
+  TransactionCoordinator::instance().observe_commit_scn(manifest.persisted_scn);
 
   // Reconnect Field* (cannot be serialised; patch from live TABLE).
   TABLE *patched_src = nullptr;
@@ -423,8 +423,8 @@ bool RecoveryJob::try_snapshot_recovery(THD *thd) {
   });
   ShannonBase::Populate::DML::CopyInfoParser parser;
   ctx.m_table = patched_src;
-  bool replayed = Populate::BinlogReplay::replay(
-      thd, patched_src, manifest.value.binlog, [&](Populate::change_record_buff_t &record) {
+  bool replayed =
+      Populate::BinlogReplay::replay(thd, patched_src, manifest.binlog, [&](Populate::change_record_buff_t &record) {
         record.m_table_id = table_id;
         record.m_source_trx_id = 0;  // recovered committed system version, not a live writer
         return parser.apply_change(ctx, record, 0).status == Populate::ChangeApplyResult::Status::APPLIED;
@@ -436,7 +436,7 @@ bool RecoveryJob::try_snapshot_recovery(THD *thd) {
     validation.validator.reset();
   });
   const SourceValidationContext validation_context{
-      thd, patched_src, rpd_table.get(), &manifest.value,
+      thd, patched_src, rpd_table.get(), &manifest,
       std::chrono::steady_clock::now() + std::chrono::milliseconds(shannon_rpd_engine_cfg.query_sync_timeout_ms)};
   auto validation_result = validation.validate(validation_context);
   if (validation_result == SourceValidationResult::SKIPPED)
@@ -454,8 +454,8 @@ bool RecoveryJob::try_snapshot_recovery(THD *thd) {
     auto mirror = RpdMirror::Registry::find(info.schema_name + "." + info.table_name);
     if (mirror)
       mirror->with_meta([&](rpd_table_meta_info_t &meta) {
-        meta.snapshot_scn = manifest.value.snapshot_scn;
-        meta.persisted_scn = manifest.value.persisted_scn;
+        meta.snapshot_scn = manifest.snapshot_scn;
+        meta.persisted_scn = manifest.persisted_scn;
       });
   }
   return published;

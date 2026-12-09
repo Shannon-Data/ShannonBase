@@ -209,7 +209,7 @@ int Imcs::initialize() {
 
   BkgWorkerPool::instance();
 
-  DBUG_EXECUTE_IF("rapid_imcs_init_failure", { return static_cast<int>(ErrorCode::INTERNAL); });
+  DBUG_EXECUTE_IF("rapid_imcs_init_failure", { return HA_ERR_INTERNAL_ERROR; });
   return ShannonBase::SHANNON_SUCCESS;
 }
 
@@ -496,12 +496,15 @@ int Imcs::guard_load(const table_id_t &table_id, const char *schema_name, const 
   const auto load_and_finalize = [&] {
     const int rc = loader();
     if (rc != SHANNON_SUCCESS) return rc;
+
     finalize_load_statistics(table_id);
+
     if (auto table = get_rpd_table<std::shared_ptr<RpdTable>>(table_id); table && table->recovery_supported()) {
       if (auto *scheduler = Recovery::CheckpointScheduler::global()) scheduler->enqueue(schema_name, table_name);
     }
     return rc;
   };
+
   try {
     const int rc =
         existing_partitions ? existing_partitions->guard_partition_load(load_and_finalize) : load_and_finalize();
@@ -634,8 +637,7 @@ int Imcs::load_innodb(const Rapid_load_context *context, ha_innobase *file) {
     }
 
     // ref to `row_sel_store_row_id_to_prebuilt` in row0sel.cc
-    auto insert_result = rpd_table_ptr->insert_row(context, context->m_table->record[0]);
-    if (!insert_result.ok()) {
+    if (rpd_table_ptr->insert_row(context, context->m_table->record[0]) != ShannonBase::SHANNON_SUCCESS) {
       std::ostringstream oss;
       oss << "load data from " << context->m_schema_name.c_str() << "." << context->m_table_name.c_str()
           << " to rapid failed";
@@ -948,7 +950,7 @@ int Imcs::load_innodbpart(const Rapid_load_context *context, ha_innopart *file) 
       });
 
       // ref to `row_sel_store_row_id_to_prebuilt` in row0sel.cc
-      if (!partition_ptr->insert_row(context, context->m_table->record[0]).ok()) {
+      if (partition_ptr->insert_row(context, context->m_table->record[0]) != ShannonBase::SHANNON_SUCCESS) {
         file->rnd_end_in_part(part_id, true);
         std::ostringstream oss;
         oss << "load data from " << context->m_schema_name << "." << context->m_table_name << "." << partkey
@@ -1108,7 +1110,7 @@ int Imcs::load_innodbpart_parallel(const Rapid_load_context *context, ha_innopar
       });
 
       // parttable is shared_ptr/unique_ptr to PartTable
-      if (!partition_ptr->insert_row(context, rec_buff).ok()) {
+      if (partition_ptr->insert_row(context, rec_buff) != ShannonBase::SHANNON_SUCCESS) {
         std::lock_guard<std::mutex> lock(error_mutex);
         if (!has_error.load()) {
           task.error_msg = "load data from " + context->m_schema_name + "." + context->m_table_name + "." +

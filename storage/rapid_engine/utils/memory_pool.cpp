@@ -834,9 +834,8 @@ void MemoryPool::insert_free_block(SubPool *subpool, FreeBlock block) {
 void MemoryPool::merge_adjacent_free_blocks(SubPool *subpool) {
   if (subpool->free_blocks.size() < 2) return;  // Need at least 2 blocks to merge
 
-  std::sort(
-      subpool->free_blocks.begin(), subpool->free_blocks.end(),
-      [](const FreeBlock &a, const FreeBlock &b) constexpr { return a.offset < b.offset; });
+  std::sort(subpool->free_blocks.begin(), subpool->free_blocks.end(),
+            [](const FreeBlock &a, const FreeBlock &b) constexpr { return a.offset < b.offset; });
 
   std::vector<FreeBlock> merged;
   merged.reserve(subpool->free_blocks.size());

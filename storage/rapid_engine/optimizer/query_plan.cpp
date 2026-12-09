@@ -162,7 +162,7 @@ AccessPath *ScanTable::ToAccessPath(THD *thd) {
   assert(this->source_table);
   auto *path = new (thd->mem_root) AccessPath();
   // An ordered scan is driven by the ART index, not by rowid order, so emit the
-  // path type that says so: the iterator calls ha_index_init()/index_next_batch()
+  // path type that says so: the iterator calls ha_index_init()/rnd_next()
   // and EXPLAIN names the index it walks.
   const bool index_driven = this->has_required_order && this->index_no >= 0;
   if (index_driven) {
@@ -188,7 +188,7 @@ AccessPath *ScanTable::ToAccessPath(THD *thd) {
     path->vectorized = false;
   }
 
-  // Without the vectorized iterator nothing reads index_next_batch(), so an
+  // Without the vectorized iterator nothing reads rnd_next(), so an
   // INDEX_SCAN path would be served by the native iterator against a cursor
   // this plan never positioned. Fall back to the table scan shape.
   if (index_driven && !path->vectorized) {

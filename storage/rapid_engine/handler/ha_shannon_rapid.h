@@ -33,6 +33,7 @@
 
 #include "my_base.h"
 #include "sql/handler.h"
+#include "sql/sql_error.h"
 #include "thr_lock.h"
 
 #include "storage/rapid_engine/executor/iterators/iterator.h"
@@ -47,6 +48,21 @@ struct TABLE_SHARE;
 // declared here so other Rapid TUs (e.g. cost/cost.cpp) can report offload failures too.
 bool SetSecondaryEngineOffloadFailedReason(const THD *thd, std::string_view msg, bool raise_error = true);
 
+// Keeps an advisory DDL notification hook from leaving an error on the running statement.
+// Conditions it raises are logged and dropped instead of surviving into my_ok().
+class Notify_hook_da_guard {
+ public:
+  Notify_hook_da_guard();
+  ~Notify_hook_da_guard();
+
+  Notify_hook_da_guard(const Notify_hook_da_guard &) = delete;
+  Notify_hook_da_guard &operator=(const Notify_hook_da_guard &) = delete;
+
+ private:
+  THD *m_thd{nullptr};
+  Diagnostics_area m_da{false};
+};
+
 namespace dd {
 class Table;
 }
@@ -60,6 +76,14 @@ class Predicate;
 }  // namespace Imcs
 
 class ha_rapidpart;
+
+namespace Executor {
+class VectorizedTableScanIterator;
+class VectorizedRecordIterator;
+namespace detail {
+class VectorizedLookup;
+}  // namespace detail
+}  // namespace Executor
 
 struct RapidShare {
   THR_LOCK lock;
@@ -100,33 +124,8 @@ class ha_rapid : public handler {
  public:
   ha_rapid(handlerton *hton, TABLE_SHARE *table_share);
 
-  void set_predicate(std::unique_ptr<Imcs::Predicate> predicate);
-  void set_projection(const std::vector<uint32_t> &columns);
-  void set_scan_limit(ha_rows limit, ha_rows offset);
-  void set_storage_index(bool use_storage_index = true);
-
   /** Store extra description for EXPLAIN output (predicates, etc.). */
   void set_extra_description(const std::string &desc) { m_extra_description = desc; }
-
-  int rnd_next_batch(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &data, size_t &read_cnt);
-
-  /** Batched ordered index read; `reverse` walks the index backwards. */
-  int rnd_next_projected_batch(size_t capacity, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &chunks,
-                               size_t &rows, const std::vector<uint32_t> &projection);
-  int complete_batch_projection(std::pmr::vector<ShannonBase::Executor::ColumnChunk> &chunks,
-                                const std::pmr::vector<uint32_t> &selection);
-  std::unique_ptr<ShannonBase::Executor::Morsel::ParallelSource> create_parallel_source(
-      ShannonBase::ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields,
-      bool index_reverse = false);
-
-  int index_next_batch(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &data, size_t &read_cnt,
-                       bool reverse = false);
-
-  // Position an equality prefix without reading a TABLE record.
-  int index_lookup_batch_start(const uchar *key, uint length, bool reverse);
-
-  const std::vector<row_id_t> &last_batch_row_ids() const;
-  void set_last_returned_rowid(row_id_t rid);
 
  protected:
   ShannonBase::Imcs::RpdTable *m_rpd_table{nullptr};
@@ -223,6 +222,39 @@ class ha_rapid : public handler {
 
   int start_stmt(THD *const thd, thr_lock_type lock_type) override MY_ATTRIBUTE((__warn_unused_result__));
 
+  // Vector calling convention: the same cursor read as columnar chunks instead of one row at a time.
+  // The verbs keep the rnd_* names and are told apart from the row-wise handler API by signature.
+  // The vectorized iterators are the only callers, so this stays private and they are friends.
+  struct VectorSpec {
+    std::unique_ptr<Imcs::Predicate> predicate;  // null keeps the installed one
+    const std::vector<uint32_t> *projection{nullptr};
+    ha_rows limit{HA_POS_ERROR};
+    ha_rows offset{0};
+    bool storage_index{false};
+    bool reverse{false};
+  };
+
+  void rnd_init(VectorSpec spec);
+
+  // Positions an equality prefix without reading a TABLE record.
+  int rnd_pos(const uchar *key, uint length, bool reverse);
+
+  // Pulls the next chunk. A non-null `selection` materializes deferred columns instead.
+  int rnd_next(std::pmr::vector<Executor::ColumnChunk> &chunks, size_t max_rows, size_t &rows,
+               const std::pmr::vector<uint32_t> *selection = nullptr);
+
+  const std::vector<row_id_t> &vector_row_ids() const;
+
+  void set_vector_rowid(row_id_t rid);
+
+  std::unique_ptr<Executor::Morsel::ParallelSource> create_parallel_source(ResMgmt::BoundedMemoryResource *memory,
+                                                                           const std::pmr::vector<Field *> &fields,
+                                                                           bool index_reverse = false);
+
+  friend class Executor::VectorizedTableScanIterator;
+  friend class Executor::VectorizedRecordIterator;
+  friend class Executor::detail::VectorizedLookup;
+
   THR_LOCK_DATA m_lock;
 
   std::shared_ptr<RapidShare> m_share;
@@ -231,6 +263,9 @@ class ha_rapid : public handler {
 
   /** Extra description for EXPLAIN output (predicates, etc.). */
   std::string m_extra_description;
+
+  /** Direction of the index vector read, fixed by rnd_init(VectorSpec) or rnd_pos(key). */
+  bool m_vector_reverse{false};
 
   std::string m_failed_reason;
 

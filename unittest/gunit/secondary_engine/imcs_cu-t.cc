@@ -803,7 +803,7 @@ TEST(PredicateValueTest, NumericCoercionReportsFailureWithoutExceptions) {
   EXPECT_TRUE(std::isnan(value));
 }
 
-// A manifest whose leading magic is wrong must be rejected as CORRUPTION,
+// A manifest whose leading magic is wrong must be rejected as HA_ERR_TABLE_CORRUPT,
 // not parsed. load_manifest() first reads and validates MANIFEST_MAGIC and
 // MANIFEST_FORMAT_VER before trusting the rest of the file, so a truncated or
 // bit-flipped file must not produce a bogus RecoveryManifest.
@@ -825,12 +825,11 @@ TEST(TablePersistenceManagerTest, LoadManifestBadMagicIsRejected) {
     out.write(reinterpret_cast<const char *>(&bad_magic), sizeof(bad_magic));
   }
 
-  auto res = mgr.load_manifest(1);
-  EXPECT_FALSE(res.ok());
-  EXPECT_EQ(res.error, ErrorCode::CORRUPTION);
+  RecoveryManifest parsed;
+  EXPECT_EQ(HA_ERR_TABLE_CORRUPT, mgr.load_manifest(1, &parsed));
 }
 
-// A generation with no manifest at all is NOT_FOUND, not CORRUPTION.
+// A generation with no manifest at all is HA_ERR_KEY_NOT_FOUND, not a corrupt table.
 TEST(TablePersistenceManagerTest, LoadManifestMissingIsNotFound) {
   namespace fs = std::filesystem;
   const fs::path base = "/tmp/shannon_cu_missing_manifest";
@@ -838,9 +837,8 @@ TEST(TablePersistenceManagerTest, LoadManifestMissingIsNotFound) {
   fs::remove_all(base, ec);
 
   TablePersistenceManager mgr(base.string(), "db", "tbl");
-  auto res = mgr.load_manifest(1);
-  EXPECT_FALSE(res.ok());
-  EXPECT_EQ(res.error, ErrorCode::NOT_FOUND);
+  RecoveryManifest manifest;
+  EXPECT_EQ(HA_ERR_KEY_NOT_FOUND, mgr.load_manifest(1, &manifest));
 }
 
 // Generation selection / fallback relies on enumerating exactly the
@@ -919,15 +917,14 @@ TEST(TablePersistenceManagerTest, FallsBackToOlderGenerationWhenNewestCorrupt) {
     out.write(reinterpret_cast<const char *>(&bad_magic), sizeof(bad_magic));
   }
 
-  auto newer = mgr.load_manifest(2);
-  EXPECT_FALSE(newer.ok());
-  EXPECT_EQ(newer.error, ErrorCode::CORRUPTION);
+  RecoveryManifest newer;
+  EXPECT_EQ(HA_ERR_TABLE_CORRUPT, mgr.load_manifest(2, &newer));
 
-  auto older = mgr.load_manifest(1);
-  EXPECT_TRUE(older.ok());
-  EXPECT_EQ(older.value.generation, 1u);
-  EXPECT_EQ(older.value.binlog.file, "binlog.000001");
-  EXPECT_EQ(older.value.binlog.offset, 4u);
+  RecoveryManifest older;
+  EXPECT_EQ(0, mgr.load_manifest(1, &older));
+  EXPECT_EQ(older.generation, 1u);
+  EXPECT_EQ(older.binlog.file, "binlog.000001");
+  EXPECT_EQ(older.binlog.offset, 4u);
 }
 
 }  // namespace Imcs

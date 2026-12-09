@@ -356,8 +356,7 @@ class WorkScope {
   ~WorkScope();
   WorkScope(const WorkScope &) = delete;
   WorkScope &operator=(const WorkScope &) = delete;
-  const char *enter(
-      THD *thd, WorkClass kind, bool wait, const std::function<bool()> &cancelled = [] { return false; });
+  const char *enter(THD *thd, WorkClass kind, bool wait, const std::function<bool()> &cancelled = [] { return false; });
   void reset();
 
  private:
