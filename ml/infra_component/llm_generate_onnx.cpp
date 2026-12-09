@@ -25,9 +25,11 @@
 */
 
 #include "ml/infra_component/llm_generate_onnx.h"
+#include "ml/infra_component/llm_stream_text.h"
 #include "ml/infra_component/ort_runtime.h"
 #include "my_rapidjson_size_t.h"
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -49,6 +51,15 @@
 namespace ShannonBase {
 namespace ML {
 namespace LLM_Generate {
+
+namespace {
+// Caps the stop-string holdback so a long stop string cannot stall delivery.
+constexpr size_t kMaxStopHoldback = 32;
+
+double Milliseconds(std::chrono::steady_clock::duration elapsed) {
+  return std::chrono::duration<double, std::milli>(elapsed).count();
+}
+}  // namespace
 
 template <>
 KVCacheManager<float> *TextGenerator::get_cache_manager<float>() {
@@ -766,6 +777,9 @@ bool TextGenerator::InitializeKVCache(int max_seq) {
     remaining /= factor;
   }
 
+  // Growing keeps the cached prefix; re-initialising would discard it.
+  if (m_kvCacheInitialized && GrowKVCache(capacity)) return true;
+
   try {
     switch (m_cacheDataType) {
       case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
@@ -789,6 +803,7 @@ bool TextGenerator::InitializeKVCache(int max_seq) {
 
   DBUG_PRINT("info", ("KV Cache initialized: layers=%ld, heads=%ld, head_dim=%ld, max_seq=%d", m_numLayers,
                       m_numKVHeads, m_headDim, std::max(m_gen_option.max_tokens, max_seq)));
+  m_cacheTokens.clear();
   m_kvCacheInitialized = true;
   return true;
 }
@@ -809,7 +824,71 @@ void TextGenerator::ClearKVCache() {
   }
   // Also zero out Mamba recurrent states so the next conversation starts clean.
   for (auto &st : m_opaqueStates) std::fill(st.data.begin(), st.data.end(), uint8_t{0});
+  m_cacheTokens.clear();
   m_kvCacheInitialized = false;
+}
+
+bool TextGenerator::GrowKVCache(int capacity) {
+  switch (m_cacheDataType) {
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
+      if (m_floatCache.num_layers == static_cast<int>(m_numLayers) &&
+          m_floatCache.num_heads == static_cast<int>(m_numKVHeads) &&
+          m_floatCache.head_dim == static_cast<int>(m_headDim))
+        return m_floatCache.grow(capacity);
+      return false;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
+      if (m_fp16Cache.num_layers == static_cast<int>(m_numLayers) &&
+          m_fp16Cache.num_heads == static_cast<int>(m_numKVHeads) &&
+          m_fp16Cache.head_dim == static_cast<int>(m_headDim))
+        return m_fp16Cache.grow(capacity);
+      return false;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
+      if (m_int8Cache.num_layers == static_cast<int>(m_numLayers) &&
+          m_int8Cache.num_heads == static_cast<int>(m_numKVHeads) &&
+          m_int8Cache.head_dim == static_cast<int>(m_headDim))
+        return m_int8Cache.grow(capacity);
+      return false;
+    default:
+      return false;
+  }
+}
+
+bool TextGenerator::RewindKVCache(size_t seq) {
+  if (seq > static_cast<size_t>(std::numeric_limits<int>::max())) return false;
+
+  int layout_mode = 0;
+  switch (m_kvCacheLayout) {
+    case KVCacheLayout::BSHD:
+      layout_mode = 0;
+      break;
+    case KVCacheLayout::BHSD:
+      layout_mode = 1;
+      break;
+    case KVCacheLayout::BHDS:
+      layout_mode = 2;
+      break;
+    default:
+      return false;
+  }
+
+  try {
+    switch (m_cacheDataType) {
+      case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
+        m_floatCache.rewind(static_cast<int>(seq), layout_mode);
+        break;
+      case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
+        m_fp16Cache.rewind(static_cast<int>(seq), layout_mode);
+        break;
+      case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
+        m_int8Cache.rewind(static_cast<int>(seq), layout_mode);
+        break;
+      default:
+        return false;
+    }
+  } catch (const std::out_of_range &) {
+    return false;
+  }
+  return true;
 }
 
 std::pair<size_t, bool> TextGenerator::ParseKVCacheInputName(const std::string &name) const {
@@ -1426,6 +1505,17 @@ void TextGenerator::NamesInitialized() {
 }
 
 TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int maxNewTokens) {
+  return GenerateImpl(userPrompt, maxNewTokens, nullptr);
+}
+
+TextGenerator::Result TextGenerator::GenerateStream(const std::string &userPrompt, int maxNewTokens,
+                                                    const TokenSink &on_token) {
+  if (!on_token) return Generate(userPrompt, maxNewTokens);
+  return GenerateImpl(userPrompt, maxNewTokens, &on_token);
+}
+
+TextGenerator::Result TextGenerator::GenerateImpl(const std::string &userPrompt, int maxNewTokens,
+                                                  const TokenSink *on_token) {
   Result result;
   if (!Initialized() || !m_gen_option.validate()) return result;
   m_error_string.clear();
@@ -1436,10 +1526,21 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
   m_stepFloatBuffers.clear();
   m_stepInt64Buffers.clear();
 
-  if (m_lastPrompt != userPrompt) {
-    KVCache_Reset();
-    m_lastPrompt = userPrompt;
+  // Reset the per-call streaming state; nothing has been delivered yet.
+  m_stream_emitted.clear();
+  m_stream_ids.clear();
+  m_stream_disabled = false;
+  m_stream_holdback = 0;
+  if (on_token != nullptr) {
+    for (const auto &stop : m_gen_option.stop_sequences)
+      if (stop.size() > 1) m_stream_holdback = std::max(m_stream_holdback, std::min(stop.size() - 1, kMaxStopHoldback));
   }
+
+  // Start of the user-visible request: TTFT includes tokenisation and prefill.
+  const auto request_begin = std::chrono::steady_clock::now();
+  std::chrono::steady_clock::time_point first_token_at{};
+  // A cancelled sink is never called again, not even for the final flush.
+  bool stream_cancelled = false;
 
   // 1. encoding prompt
   std::string promptInput =
@@ -1499,6 +1600,19 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
     return result;
   }
 
+  // Longest prompt prefix already resident in the KV cache; recurrent-state models cannot rewind.
+  size_t cachedPrefix = 0;
+  if (m_opaqueStates.empty() && m_kvCacheInitialized) {
+    const size_t cached = static_cast<size_t>(std::max(GetCurrentCacheSeq(), 0));
+    if (cached > 0 && cached == m_cacheTokens.size()) {
+      const size_t limit = std::min(cached, inputIds64.size());
+      while (cachedPrefix < limit && m_cacheTokens[cachedPrefix] == inputIds64[cachedPrefix]) ++cachedPrefix;
+      // The model needs at least one new token to predict from.
+      if (cachedPrefix == inputIds64.size() && !inputIds64.empty()) cachedPrefix = inputIds64.size() - 1;
+      if (cachedPrefix < cached && !RewindKVCache(cachedPrefix)) cachedPrefix = 0;
+    }
+  }
+
   // 4. build up IoBinding
   if (!m_ioBinding) {
     m_ioBinding = std::make_unique<Ort::IoBinding>(*m_session);
@@ -1533,8 +1647,8 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
     m_stepFloatBuffers.reserve(reserveSize);
     m_stepInt64Buffers.reserve(reserveSize);
 
-    const size_t pastSeqLen = (step == 0) ? 0 : static_cast<size_t>(GetCurrentCacheSeq());
-    const size_t currentInputLen = (step == 0) ? generatedTokens.size() : 1;
+    const size_t pastSeqLen = (step == 0) ? cachedPrefix : static_cast<size_t>(GetCurrentCacheSeq());
+    const size_t currentInputLen = (step == 0) ? generatedTokens.size() - cachedPrefix : 1;
     const size_t totalSeqLen = pastSeqLen + currentInputLen;
 
     // 5.1 bind（input_ids|inputs_embeds / attention_mask / position_ids / KV cache / opaque states）
@@ -1563,7 +1677,8 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
       if (inputName == "input_ids" || inputName == "inputs" || inputName == "input") {
         // INPUT_IDS mode
         std::vector<int64_t> currentInput =
-            (step == 0) ? generatedTokens : std::vector<int64_t>{generatedTokens.back()};
+            (step == 0) ? std::vector<int64_t>(generatedTokens.begin() + cachedPrefix, generatedTokens.end())
+                        : std::vector<int64_t>{generatedTokens.back()};
         m_stepInt64Buffers.push_back(std::move(currentInput));
         auto &buf = m_stepInt64Buffers.back();
         std::vector<int64_t> shape = {1, static_cast<int64_t>(buf.size())};
@@ -1573,7 +1688,9 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
         // INPUTS_EMBEDS mode
         // Convert the current token(s) to embedding vectors via the companion
         // embed_tokens session (or zero-fill as fallback).
-        std::vector<int64_t> currentIds = (step == 0) ? generatedTokens : std::vector<int64_t>{generatedTokens.back()};
+        std::vector<int64_t> currentIds =
+            (step == 0) ? std::vector<int64_t>(generatedTokens.begin() + cachedPrefix, generatedTokens.end())
+                        : std::vector<int64_t>{generatedTokens.back()};
         auto embeddings = TokensToEmbeddings(currentIds);
 
         m_stepFloatBuffers.push_back(std::move(embeddings));
@@ -1597,7 +1714,7 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
         std::vector<int64_t> posIds;
         if (step == 0) {
           posIds.resize(currentInputLen);
-          for (size_t pi = 0; pi < currentInputLen; ++pi) posIds[pi] = static_cast<int64_t>(pi);
+          for (size_t pi = 0; pi < currentInputLen; ++pi) posIds[pi] = static_cast<int64_t>(pastSeqLen + pi);
         } else {
           posIds = {static_cast<int64_t>(pastSeqLen + currentInputLen - 1)};
         }
@@ -1672,6 +1789,8 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
       BindKVCacheDirect(binding, outputNames, totalSeqLen, memInfo);
       m_session->Run(Ort::RunOptions{nullptr}, binding);
       CommitKVCache(totalSeqLen);
+      // Prefill is the first forward pass only.
+      if (step == 0) result.prefill_ms = Milliseconds(std::chrono::steady_clock::now() - request_begin);
     } catch (const std::exception &e) {
       DBUG_PRINT("error", ("ORT Run failed at step %d: %s", step, e.what()));
       m_error_string = std::string("[ORT Run] step ") + std::to_string(step) + ": " + e.what();
@@ -1764,6 +1883,17 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
     newTokens.push_back(nextToken);
     UpdateTokenTracking(nextToken);
 
+    if (step == 0) {
+      first_token_at = std::chrono::steady_clock::now();
+      result.ttft_ms = Milliseconds(first_token_at - request_begin);
+    }
+    // Deliver before the stop checks: the token that ends the answer still belongs to it.
+    if (on_token != nullptr && !EmitStreamDelta(*on_token, newTokens, false)) {
+      stream_cancelled = true;
+      result.finish_reason = "cancelled";
+      break;
+    }
+
     bool eosHit = std::find(m_stopTokenIds.begin(), m_stopTokenIds.end(), nextToken) != m_stopTokenIds.end();
     bool minReached = (static_cast<int>(newTokens.size()) >= m_gen_option.min_new_tokens);
     if (minReached && eosHit) {
@@ -1789,6 +1919,9 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
   */
   if (result.finish_reason.empty()) result.finish_reason = "length";
 
+  // decode_ms covers the token loop only, not the detokenisation below.
+  if (result.ttft_ms >= 0) result.decode_ms = Milliseconds(std::chrono::steady_clock::now() - first_token_at);
+
   // 6. decoding and return result
   if (!newTokens.empty()) {
     std::vector<uint32_t> decodeTokens;
@@ -1799,6 +1932,13 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
     result.output = "[No tokens generated: possibly EOS or empty output]";
   }
 
+  // Flush the pending tail; Result::output stays authoritative.
+  if (on_token != nullptr && !stream_cancelled) (void)EmitStreamDelta(*on_token, newTokens, true);
+
+  // Remember what the cache holds so the next call can reuse the common prefix.
+  const size_t cachedNow = static_cast<size_t>(std::max(GetCurrentCacheSeq(), 0));
+  m_cacheTokens.assign(generatedTokens.begin(), generatedTokens.begin() + std::min(cachedNow, generatedTokens.size()));
+
   /* The local path counts tokens exactly, so the caller never has to fall
      back to estimating them here. */
   result.completion_tokens = static_cast<int64_t>(newTokens.size());
@@ -1806,6 +1946,29 @@ TextGenerator::Result TextGenerator::Generate(const std::string &userPrompt, int
 
   result.tokens = std::move(generatedTokens);
   return result;
+}
+
+bool TextGenerator::EmitStreamDelta(const TokenSink &sink, const std::vector<int64_t> &tokens, bool final) {
+  if (m_stream_disabled || tokens.empty()) return true;
+
+  m_stream_ids.resize(tokens.size());
+  for (size_t i = 0; i < tokens.size(); ++i) m_stream_ids[i] = static_cast<uint32_t>(tokens[i]);
+
+  // Decode the whole prefix: decoders are not composable per token.
+  const std::string text = m_tokenizer->decode(m_stream_ids, true);
+  // A decoder that rewrites delivered text disables streaming for this call.
+  if (!StreamText::IsAppendOnly(text, m_stream_emitted)) {
+    m_stream_disabled = true;
+    return true;
+  }
+
+  // Keep the tail pending until it can no longer change.
+  const size_t emit_end = StreamText::StablePrefix(text, m_stream_emitted.size(), m_stream_holdback, final);
+  if (emit_end <= m_stream_emitted.size()) return true;
+
+  std::string delta = text.substr(m_stream_emitted.size(), emit_end - m_stream_emitted.size());
+  m_stream_emitted.append(delta);
+  return sink(tokens.back(), delta);
 }
 }  // namespace LLM_Generate
 }  // namespace ML

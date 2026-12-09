@@ -27,6 +27,7 @@
 */
 #include "ml/infra_component/llm_generate_ollama.h"
 
+#include <chrono>
 #include <sstream>
 #include <stdexcept>
 
@@ -143,7 +144,7 @@ void splice_extra_body(rapidjson::Writer<rapidjson::StringBuffer> &w, const std:
 }
 }  // namespace
 
-std::string OllamaGenerator::BuildRequestBody(const std::string &prompt, int maxNewTokens) const {
+std::string OllamaGenerator::BuildRequestBody(const std::string &prompt, int maxNewTokens, bool stream) const {
   const int num_predict = (maxNewTokens > 0) ? maxNewTokens : m_opts.max_tokens;
 
   rapidjson::StringBuffer sb;
@@ -155,7 +156,7 @@ std::string OllamaGenerator::BuildRequestBody(const std::string &prompt, int max
   w.Key("prompt");
   w.String(prompt.c_str());
   w.Key("stream");
-  w.Bool(false);  // synchronous — simpler for UDF context
+  w.Bool(stream);
   w.Key("options");
   w.StartObject();
   w.Key("temperature");
@@ -179,7 +180,7 @@ std::string OllamaGenerator::BuildRequestBody(const std::string &prompt, int max
  * BuildOpenAIRequestBody — OpenAI /chat/completions format
  * Used for all cloud providers: openai, dashscope, qianfan, deepseek.
  */
-std::string OllamaGenerator::BuildOpenAIRequestBody(const std::string &prompt, int maxNewTokens) const {
+std::string OllamaGenerator::BuildOpenAIRequestBody(const std::string &prompt, int maxNewTokens, bool stream) const {
   rapidjson::StringBuffer sb;
   rapidjson::Writer<rapidjson::StringBuffer> w(sb);
 
@@ -187,7 +188,7 @@ std::string OllamaGenerator::BuildOpenAIRequestBody(const std::string &prompt, i
   w.Key("model");
   w.String(m_opts.model_id.c_str());
   w.Key("stream");
-  w.Bool(false);
+  w.Bool(stream);
 
   // messages array
   w.Key("messages");
@@ -240,7 +241,7 @@ std::string OllamaGenerator::BuildOpenAIRequestBody(const std::string &prompt, i
   return sb.GetString();
 }
 
-std::string OllamaGenerator::BuildAnthropicRequestBody(const std::string &prompt, int maxNewTokens) const {
+std::string OllamaGenerator::BuildAnthropicRequestBody(const std::string &prompt, int maxNewTokens, bool stream) const {
   rapidjson::StringBuffer sb;
   rapidjson::Writer<rapidjson::StringBuffer> w(sb);
 
@@ -248,6 +249,9 @@ std::string OllamaGenerator::BuildAnthropicRequestBody(const std::string &prompt
 
   w.Key("model");
   w.String(m_opts.model_id.c_str());
+
+  w.Key("stream");
+  w.Bool(stream);
 
   w.Key("max_tokens");
   w.Int(maxNewTokens > 0 ? maxNewTokens : m_opts.max_tokens);
@@ -504,6 +508,262 @@ std::string OllamaGenerator::HttpPost(const std::string &url, const std::string 
   return response_body;
 }
 
+namespace {
+double ElapsedMs(std::chrono::steady_clock::time_point from) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+}
+
+// Incremental SSE (OpenAI/Anthropic) and NDJSON (Ollama) stream state.
+struct StreamState {
+  const OllamaGenerator::TokenSink *sink{nullptr};
+  OllamaGenerator::Result *result{nullptr};
+  std::string pending;
+  std::string head;
+  bool cancelled{false};
+  bool done{false};
+  bool first_delta{false};
+  std::chrono::steady_clock::time_point started;
+  std::chrono::steady_clock::time_point first_delta_at;
+  std::string error;
+};
+
+bool EmitDelta(StreamState &st, const std::string &delta) {
+  if (delta.empty()) return true;
+
+  if (!st.first_delta) {
+    st.first_delta = true;
+    st.first_delta_at = std::chrono::steady_clock::now();
+    st.result->ttft_ms = ElapsedMs(st.started);
+  }
+  st.result->output += delta;
+
+  if (st.sink != nullptr && !(*st.sink)(-1, delta)) {
+    st.cancelled = true;
+    return false;
+  }
+  return true;
+}
+
+// Parses one payload; false aborts the transfer.
+bool HandleStreamPayload(StreamState &st, const std::string &payload) {
+  rapidjson::Document doc;
+  doc.Parse(payload.c_str(), payload.size());
+  if (doc.HasParseError() || !doc.IsObject()) return true;
+
+  if (doc.HasMember("error")) {
+    if (doc["error"].IsObject() && doc["error"].HasMember("message") && doc["error"]["message"].IsString())
+      st.error = std::string("[OllamaGenerator] API error: ") + doc["error"]["message"].GetString();
+    else if (doc["error"].IsString())
+      st.error = std::string("[OllamaGenerator] API error: ") + doc["error"].GetString();
+    else
+      st.error = "[OllamaGenerator] API error";
+    return false;
+  }
+
+  extract_usage(doc, *st.result);
+
+  // OpenAI-compatible chat/completions chunks.
+  if (doc.HasMember("choices") && doc["choices"].IsArray() && !doc["choices"].Empty()) {
+    const auto &choice = doc["choices"][0];
+    if (choice.IsObject()) {
+      if (choice.HasMember("finish_reason") && choice["finish_reason"].IsString())
+        st.result->finish_reason = normalise_finish_reason(choice["finish_reason"].GetString());
+      if (choice.HasMember("delta") && choice["delta"].IsObject()) {
+        const auto &delta = choice["delta"];
+        if (delta.HasMember("content") && delta["content"].IsString() && !EmitDelta(st, delta["content"].GetString()))
+          return false;
+      }
+      if (choice.HasMember("text") && choice["text"].IsString() && !EmitDelta(st, choice["text"].GetString()))
+        return false;
+    }
+  }
+
+  // Anthropic content_block_delta / message_delta.
+  if (doc.HasMember("delta") && doc["delta"].IsObject()) {
+    const auto &delta = doc["delta"];
+    if (delta.HasMember("text") && delta["text"].IsString() && !EmitDelta(st, delta["text"].GetString())) return false;
+    if (delta.HasMember("stop_reason") && delta["stop_reason"].IsString())
+      st.result->finish_reason = normalise_finish_reason(delta["stop_reason"].GetString());
+  }
+
+  // Ollama /api/generate NDJSON.
+  if (doc.HasMember("response") && doc["response"].IsString() && !EmitDelta(st, doc["response"].GetString()))
+    return false;
+  if (doc.HasMember("done_reason") && doc["done_reason"].IsString())
+    st.result->finish_reason = normalise_finish_reason(doc["done_reason"].GetString());
+  if (doc.HasMember("done") && doc["done"].IsBool() && doc["done"].GetBool()) st.done = true;
+  return true;
+}
+
+bool HandleStreamLine(StreamState &st, const std::string &line) {
+  if (line.empty() || line[0] == ':') return true;
+
+  if (line.rfind("data:", 0) == 0) {
+    size_t begin = 5;
+    while (begin < line.size() && line[begin] == ' ') ++begin;
+    const std::string payload = line.substr(begin);
+    if (payload.empty()) return true;
+    if (payload == "[DONE]") {
+      st.done = true;
+      return true;
+    }
+    return HandleStreamPayload(st, payload);
+  }
+  if (line.rfind("event:", 0) == 0 || line.rfind("id:", 0) == 0) return true;
+  if (line.find('{') != std::string::npos) return HandleStreamPayload(st, line);
+  return true;
+}
+
+size_t curl_stream_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+  auto *st = static_cast<StreamState *>(userdata);
+  const size_t bytes = size * nmemb;
+
+  if (st->head.size() < 1024) st->head.append(ptr, std::min(bytes, 1024 - st->head.size()));
+  st->pending.append(ptr, bytes);
+
+  size_t start = 0;
+  for (;;) {
+    const size_t newline = st->pending.find('\n', start);
+    if (newline == std::string::npos) break;
+    std::string line = st->pending.substr(start, newline - start);
+    start = newline + 1;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (!HandleStreamLine(*st, line)) return 0;  // -> CURLE_WRITE_ERROR
+  }
+  st->pending.erase(0, start);
+  return bytes;
+}
+}  // namespace
+
+void OllamaGenerator::BuildRequest(const std::string &prompt, int maxNewTokens, bool stream, std::string *url,
+                                   std::string *body) const {
+  std::string ep = m_opts.endpoint;
+  if (!ep.empty() && ep.back() == '/') ep.pop_back();
+
+  if (m_opts.provider == MLProvider::OLLAMA) {
+    *url = m_generate_url;
+    *body = BuildRequestBody(prompt, maxNewTokens, stream);
+  } else if (m_opts.provider == MLProvider::ANTHROPIC) {
+    *url = ep + "/messages";
+    *body = BuildAnthropicRequestBody(prompt, maxNewTokens, stream);
+  } else {
+    *url = ep + "/chat/completions";
+    *body = BuildOpenAIRequestBody(prompt, maxNewTokens, stream);
+  }
+}
+
+bool OllamaGenerator::HttpPostStream(const std::string &url, const std::string &body, Result &result,
+                                     const TokenSink &sink) {
+  std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
+  if (!curl) {
+    result.finish_reason = "error";
+    m_error_string = "[OllamaGenerator] curl_easy_init() failed";
+    return false;
+  }
+
+  const bool is_cloud_provider = (m_opts.provider != MLProvider::OLLAMA);
+  if (is_cloud_provider) {
+    if (url.rfind("https://", 0) != 0) {
+      result.finish_reason = "error";
+      m_error_string =
+          "[OllamaGenerator] Refusing to send credentials over plain HTTP to a cloud provider endpoint: " + url;
+      return false;
+    }
+    curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(curl.get(), CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2));
+  } else if (url.rfind("https://", 0) == 0) {
+    curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYHOST, 2L);
+  }
+
+  struct curl_slist *headers = nullptr;
+  headers = curl_slist_append(headers, "Content-Type: application/json");
+  headers = curl_slist_append(headers, "Accept: text/event-stream");
+
+  if (m_opts.provider == MLProvider::ANTHROPIC) {
+    if (!m_opts.api_key.empty()) {
+      const std::string xkey = "x-api-key: " + m_opts.api_key;
+      headers = curl_slist_append(headers, xkey.c_str());
+    }
+    headers = curl_slist_append(headers, "anthropic-version: 2023-06-01");
+  } else if (!m_opts.api_key.empty()) {
+    const std::string auth = "Authorization: Bearer " + m_opts.api_key;
+    headers = curl_slist_append(headers, auth.c_str());
+  }
+
+  StreamState st;
+  st.sink = &sink;
+  st.result = &result;
+  st.started = std::chrono::steady_clock::now();
+
+  curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+  curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers);
+  curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, body.c_str());
+  curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+  curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, curl_stream_cb);
+  curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &st);
+  curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS,
+                   static_cast<long>(m_opts.http_timeout_ms > 0 ? m_opts.http_timeout_ms : 120000L));
+  curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+  curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+
+  if (is_cloud_provider) {
+    curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 0L);
+  } else {
+    curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_MAXREDIRS, 3L);
+  }
+
+  curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+  curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, curl_killed_cb);
+
+  const CURLcode rc = curl_easy_perform(curl.get());
+  curl_slist_free_all(headers);
+
+  // Some providers omit the final newline; resolve the last line either way.
+  if (!st.pending.empty()) {
+    std::string line = st.pending;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    HandleStreamLine(st, line);
+    st.pending.clear();
+  }
+
+  if (st.first_delta) result.decode_ms = ElapsedMs(st.first_delta_at);
+  // Streaming keeps only the first 1 KiB for diagnostics; the deltas are the output.
+  if (m_opts.want_raw_response) result.raw_response = st.head;
+
+  if (st.cancelled) {
+    result.finish_reason = "cancelled";
+    return true;
+  }
+  if (!st.error.empty()) {
+    result.finish_reason = "error";
+    m_error_string = st.error;
+    return false;
+  }
+  if (rc == CURLE_ABORTED_BY_CALLBACK) {
+    result.finish_reason = "cancelled";
+    m_error_string = "[OllamaGenerator] cancelled by KILL QUERY";
+    return true;
+  }
+  if (rc != CURLE_OK) {
+    result.finish_reason = "error";
+    m_error_string = std::string("[OllamaGenerator] curl error: ") + curl_easy_strerror(rc);
+    return false;
+  }
+
+  long http_code = 0;
+  curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &http_code);
+  if (http_code != 200) {
+    result.finish_reason = "error";
+    m_error_string =
+        "[OllamaGenerator] HTTP " + std::to_string(http_code) + " from " + url + "\nBody: " + st.head.substr(0, 512);
+    return false;
+  }
+  return true;
+}
+
 /** Generate — main entry point
  * Routes to Ollama /api/generate  or  OpenAI /chat/completions
  * depending on the resolved provider.
@@ -518,21 +778,8 @@ OllamaGenerator::Result OllamaGenerator::Generate(const std::string &prompt, int
     return result;
   }
 
-  std::string ep = m_opts.endpoint;
-  if (!ep.empty() && ep.back() == '/') ep.pop_back();
-
   std::string url, body;
-  if (m_opts.provider == MLProvider::OLLAMA) {
-    url = m_generate_url;  // ep + "/api/generate"
-    body = BuildRequestBody(prompt, maxNewTokens);
-  } else if (m_opts.provider == MLProvider::ANTHROPIC) {
-    url = ep + "/messages";  // https://api.anthropic.com/v1/messages
-    body = BuildAnthropicRequestBody(prompt, maxNewTokens);
-  } else {
-    // openai / dashscope / qianfan / deepseek → OpenAI /chat/completions
-    url = ep + "/chat/completions";
-    body = BuildOpenAIRequestBody(prompt, maxNewTokens);
-  }
+  BuildRequest(prompt, maxNewTokens, false, &url, &body);
 
   DBUG_PRINT("info", ("[OllamaGenerator] Generate → provider=%d url=%s model=%s", static_cast<int>(m_opts.provider),
                       url.c_str(), m_opts.model_id.c_str()));
@@ -554,6 +801,23 @@ OllamaGenerator::Result OllamaGenerator::Generate(const std::string &prompt, int
   }
 
   result.output = text;
+  return result;
+}
+
+OllamaGenerator::Result OllamaGenerator::GenerateStream(const std::string &prompt, int maxNewTokens,
+                                                        const TokenSink &on_token) {
+  Result result;
+  if (!on_token) return Generate(prompt, maxNewTokens);
+
+  if (!m_initialized) return result;
+
+  std::string url, body;
+  BuildRequest(prompt, maxNewTokens, true, &url, &body);
+
+  DBUG_PRINT("info", ("[OllamaGenerator] GenerateStream → provider=%d url=%s model=%s",
+                      static_cast<int>(m_opts.provider), url.c_str(), m_opts.model_id.c_str()));
+
+  HttpPostStream(url, body, result, on_token);
   return result;
 }
 }  // namespace LLM_Generate

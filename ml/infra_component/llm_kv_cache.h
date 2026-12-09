@@ -81,6 +81,17 @@ struct KVLayerCache {
 
   inline size_t token_stride() const { return (size_t)heads * head_dim; }
 
+  // Enlarges the backing buffers while keeping the cached prefix intact.
+  void grow(int new_max_seq) {
+    if (new_max_seq <= max_seq) return;
+    const size_t total = static_cast<size_t>(heads) * new_max_seq * head_dim;
+    key.resize(total);
+    value.resize(total);
+    present_key.resize(total);
+    present_value.resize(total);
+    max_seq = new_max_seq;
+  }
+
   inline T *key_ptr(int token_index) { return key.data() + token_index * token_stride(); }
 
   inline T *value_ptr(int token_index) { return value.data() + token_index * token_stride(); }
@@ -136,6 +147,33 @@ struct KVLayerCache {
            key.size() == (size_t)heads * max_seq * head_dim && value.size() == (size_t)heads * max_seq * head_dim;
   }
 
+  // Rewinds to new_seq, re-packing the prefix when the layout is head-major.
+  // layout_mode: 0 = [seq][heads][dim], 1 = [heads][seq][dim], 2 = [heads][dim][seq].
+  void rewind(int new_seq, int layout_mode) {
+    if (new_seq < 0 || new_seq > seq) return;
+
+    if (new_seq < seq) {
+      if (layout_mode == 1) {
+        for (int h = 0; h < heads; ++h) {
+          const size_t src = static_cast<size_t>(h) * seq * head_dim;
+          const size_t dst = static_cast<size_t>(h) * new_seq * head_dim;
+          std::memmove(key.data() + dst, key.data() + src, static_cast<size_t>(new_seq) * head_dim * sizeof(T));
+          std::memmove(value.data() + dst, value.data() + src, static_cast<size_t>(new_seq) * head_dim * sizeof(T));
+        }
+      } else if (layout_mode == 2) {
+        for (int h = 0; h < heads; ++h) {
+          for (int d = 0; d < head_dim; ++d) {
+            const size_t src = (static_cast<size_t>(h) * head_dim + d) * seq;
+            const size_t dst = (static_cast<size_t>(h) * head_dim + d) * new_seq;
+            std::memmove(key.data() + dst, key.data() + src, static_cast<size_t>(new_seq) * sizeof(T));
+            std::memmove(value.data() + dst, value.data() + src, static_cast<size_t>(new_seq) * sizeof(T));
+          }
+        }
+      }
+    }
+    seq = new_seq;
+  }
+
   void clear() { seq = 0; }
 };
 
@@ -166,6 +204,15 @@ class KVCacheManager {
 
   // Check if cache is initialized
   bool is_initialized() const { return !layers.empty() && layers[0].heads > 0; }
+
+  // Grows every layer without discarding the cached prefix.
+  bool grow(int new_max_seq) {
+    if (!is_initialized()) return false;
+    if (new_max_seq <= max_seq_len) return true;
+    for (auto &l : layers) l.grow(new_max_seq);
+    max_seq_len = new_max_seq;
+    return true;
+  }
 
   void clear() {
     for (auto &l : layers) l.clear();
@@ -219,6 +266,12 @@ class KVCacheManager {
       layer.value.swap(layer.present_value);
       layer.seq = seq;
     }
+  }
+
+  // Rewinds every layer to `seq`, re-packing head-major layouts.
+  void rewind(int seq, int layout_mode) {
+    if (seq < 0 || seq > max_seq_len) throw std::out_of_range("Invalid KV cache length");
+    for (auto &layer : layers) layer.rewind(seq, layout_mode);
   }
 
   // Get pointer to specific token's keys

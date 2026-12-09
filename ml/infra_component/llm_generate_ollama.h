@@ -66,6 +66,7 @@ namespace LLM_Generate {
 class OllamaGenerator {
  public:
   using Result = TextGenerator::Result;
+  using TokenSink = TextGenerator::TokenSink;
   explicit OllamaGenerator(const GenerationOptions &opts);
   ~OllamaGenerator() = default;
 
@@ -79,15 +80,21 @@ class OllamaGenerator {
 
   Result Generate(const std::string &userPrompt, int maxNewTokens = -1);
 
+  // Streams provider deltas (SSE for OpenAI-compatible/Anthropic, NDJSON for Ollama).
+  Result GenerateStream(const std::string &userPrompt, int maxNewTokens, const TokenSink &on_token);
+
  private:
-  std::string BuildRequestBody(const std::string &prompt, int maxNewTokens) const;
-  std::string BuildOpenAIRequestBody(const std::string &prompt, int maxNewTokens) const;
-  std::string BuildAnthropicRequestBody(const std::string &prompt, int maxNewTokens) const;
+  std::string BuildRequestBody(const std::string &prompt, int maxNewTokens, bool stream) const;
+  std::string BuildOpenAIRequestBody(const std::string &prompt, int maxNewTokens, bool stream) const;
+  std::string BuildAnthropicRequestBody(const std::string &prompt, int maxNewTokens, bool stream) const;
+  void BuildRequest(const std::string &prompt, int maxNewTokens, bool stream, std::string *url,
+                    std::string *body) const;
   /* Fills `meta` with finish_reason and usage alongside returning the text;
      see TextGenerator::Result for what the values mean and why they are
      normalised here rather than at the call site. */
   std::string ParseResponse(const std::string &raw_json, Result &meta);
   std::string HttpPost(const std::string &url, const std::string &body);
+  bool HttpPostStream(const std::string &url, const std::string &body, Result &result, const TokenSink &sink);
 
   GenerationOptions m_opts;
   bool m_initialized{false};
