@@ -544,22 +544,7 @@ bool TablePersistenceManager::write_imcu_metadata(std::ostream &out, const Imcu 
   write_pod(out, static_cast<uint64_t>(imcu->get_capacity()));
   write_pod(out, static_cast<uint8_t>(imcu->get_status()));
 
-  // Delete mask (bit_array_t: rows, byte-size, then bytes).
-  const bit_array_t *del = imcu->get_del_mask();
-  write_pod(out, static_cast<uint64_t>(del ? del->rows : 0));
-  write_pod(out, static_cast<uint64_t>(del ? del->size : 0));
-  if (del && del->size > 0) out.write(reinterpret_cast<const char *>(del->data), del->size);
-
-  // Per-column NULL masks.
-  const auto &null_masks = imcu->get_null_masks();
-  write_pod(out, static_cast<uint64_t>(null_masks.size()));
-  for (const auto &nm : null_masks) {
-    write_pod(out, static_cast<uint64_t>(nm ? nm->rows : 0));
-    write_pod(out, static_cast<uint64_t>(nm ? nm->size : 0));
-    if (nm && nm->size > 0) out.write(reinterpret_cast<const char *>(nm->data), nm->size);
-  }
-
-  return out.good();
+  return imcu->write_visibility_masks(out);
 }
 
 bool TablePersistenceManager::read_imcu_metadata(std::istream &in, Imcu *imcu) const {
@@ -579,41 +564,26 @@ bool TablePersistenceManager::read_imcu_metadata(std::istream &in, Imcu *imcu) c
     return false;
   }
 
-  uint64_t del_rows = 0, del_bytes = 0;
-  if (!read_pod(in, del_rows)) return false;
-  if (!read_pod(in, del_bytes)) return false;
-  bit_array_t *del = imcu->get_del_mask();
-  if (!del || del->rows != del_rows || del->size != del_bytes) return false;
-  std::vector<uint8_t> del_data(static_cast<size_t>(del_bytes));
-  if (del_bytes > 0 && !in.read(reinterpret_cast<char *>(del_data.data()), static_cast<std::streamsize>(del_bytes)))
-    return false;
-
-  uint64_t null_mask_count = 0;
-  if (!read_pod(in, null_mask_count)) return false;
-  auto &null_masks = imcu->get_null_masks();
-  if (null_mask_count != null_masks.size()) return false;
-
-  struct NullMaskImage {
-    uint64_t rows{0};
-    uint64_t bytes{0};
-    std::vector<uint8_t> data;
+  // V2 writers emit full-size zero maps for older readers. Also accept the
+  // zero-length representation used by early lazy-bitmap writers.
+  auto read_mask = [&](bool tracked, std::vector<uint8_t> &data) {
+    uint64_t rows, bytes;
+    if (!read_pod(in, rows) || !read_pod(in, bytes)) return false;
+    if (rows == 0 && bytes == 0) return true;
+    if (!tracked || rows != capacity || bytes != (capacity + 7) / 8) return false;
+    std::vector<uint8_t> payload(bytes);
+    if (!in.read(reinterpret_cast<char *>(payload.data()), bytes)) return false;
+    if (std::any_of(payload.begin(), payload.end(), [](uint8_t byte) { return byte != 0; })) data = std::move(payload);
+    return true;
   };
-  std::vector<NullMaskImage> images(null_masks.size());
-  for (size_t i = 0; i < images.size(); ++i) {
-    auto &img = images[i];
-    if (!read_pod(in, img.rows)) return false;
-    if (!read_pod(in, img.bytes)) return false;
 
-    if (null_masks[i]) {
-      if (null_masks[i]->rows != img.rows || null_masks[i]->size != img.bytes) return false;
-    } else if (img.rows != 0 || img.bytes != 0) {
-      return false;
-    }
-
-    img.data.resize(static_cast<size_t>(img.bytes));
-    if (img.bytes > 0 && !in.read(reinterpret_cast<char *>(img.data.data()), static_cast<std::streamsize>(img.bytes)))
-      return false;
-  }
+  std::vector<uint8_t> del_data;
+  if (!read_mask(true, del_data)) return false;
+  uint64_t null_mask_count = 0;
+  if (!read_pod(in, null_mask_count) || null_mask_count != imcu->get_null_masks().size()) return false;
+  std::vector<std::vector<uint8_t>> images(null_mask_count);
+  for (size_t i = 0; i < images.size(); ++i)
+    if (!read_mask(imcu->get_cu(i) != nullptr, images[i])) return false;
 
   // Apply only after the complete metadata image has been validated/read, so a
   // corrupt tail never leaves a partially mutated live IMCU.
@@ -621,10 +591,15 @@ bool TablePersistenceManager::read_imcu_metadata(std::istream &in, Imcu *imcu) c
   imcu->set_end_row(static_cast<row_id_t>(end_row));
   imcu->set_current_rows(static_cast<size_t>(current_rows));
   imcu->set_status(static_cast<Imcu::imcu_header_t::Status>(status));
-  if (del_bytes > 0) std::memcpy(del->data, del_data.data(), static_cast<size_t>(del_bytes));
+  if (!del_data.empty())
+    std::memcpy(imcu->ensure_del_mask()->data, del_data.data(), del_data.size());
+  else if (auto *del = imcu->get_del_mask())
+    del->reset();
   for (size_t i = 0; i < images.size(); ++i) {
-    if (null_masks[i] && images[i].bytes > 0)
-      std::memcpy(null_masks[i]->data, images[i].data.data(), static_cast<size_t>(images[i].bytes));
+    if (!images[i].empty())
+      std::memcpy(imcu->ensure_null_mask(i)->data, images[i].data(), images[i].size());
+    else
+      imcu->get_null_masks()[i].reset();
   }
 
   imcu->rebuild_tombstone_counter();

@@ -560,6 +560,7 @@ bool VectorizedAggregateIterator::InitImpl() {
 
   // Clear stats
   m_stats = VectorizationStats{};
+  m_hash_next_ordinal = 0;
   if (m_strategy == AggregateStrategy::HASH) {
     m_stats.hash_memory_limit_bytes = m_hash_memory_limit;
     m_hash_stats_guard.emplace(&m_stats, &m_hash_arena);
@@ -900,12 +901,13 @@ bool VectorizedAggregateIterator::ReadHashSpillDecimal(HashSpillFile *file, my_d
 }
 
 bool VectorizedAggregateIterator::WriteHashSpillRow(HashSpillFile *file, std::string_view key, const uchar *row,
-                                                    size_t row_length) {
+                                                    size_t row_length, uint64_t ordinal) {
   const uint8_t record_type = static_cast<uint8_t>(HashSpillRecordType::ROW);
   const uint64_t key_length = static_cast<uint64_t>(key.size());
   if (WriteHashSpillRaw(file, &record_type, sizeof(record_type)) ||
       WriteHashSpillRaw(file, &key_length, sizeof(key_length)) ||
-      (key_length != 0 && WriteHashSpillRaw(file, key.data(), key.size())) || WriteHashSpillBlob(file, row, row_length))
+      (key_length != 0 && WriteHashSpillRaw(file, key.data(), key.size())) ||
+      WriteHashSpillRaw(file, &ordinal, sizeof(ordinal)) || WriteHashSpillBlob(file, row, row_length))
     return true;
 
   ++file->records;
@@ -1005,7 +1007,12 @@ bool VectorizedAggregateIterator::ReadHashSpillRecord(HashSpillFile *file, HashS
 
   if (ReadHashSpillString(file, &state->key)) return true;
 
-  if (*type == HashSpillRecordType::ROW) return ReadHashSpillBlob(file, row);
+  if (*type == HashSpillRecordType::ROW) {
+    // The replay keeps the row's scan position so it can still adopt the same
+    // representative an in-memory build would have chosen.
+    if (ReadHashSpillRaw(file, &state->first_ordinal, sizeof(state->first_ordinal))) return true;
+    return ReadHashSpillBlob(file, row);
+  }
 
   if (ReadHashSpillBlob(file, &state->representative_row) ||
       ReadHashSpillRaw(file, &state->first_ordinal, sizeof(state->first_ordinal)))
@@ -1064,8 +1071,9 @@ size_t VectorizedAggregateIterator::HashSpillPartitionForKey(std::string_view ke
   return static_cast<size_t>(hash) & (fanout - 1);
 }
 
-int VectorizedAggregateIterator::BeginHashSpill(size_t packed_row_capacity, bool spill_current_row) {
-  if (m_hash_spilled) return spill_current_row ? SpillCurrentInputRow(packed_row_capacity) : 0;
+int VectorizedAggregateIterator::BeginHashSpill(size_t packed_row_capacity, bool spill_current_row,
+                                                uint64_t current_ordinal) {
+  if (m_hash_spilled) return spill_current_row ? SpillCurrentInputRow(packed_row_capacity, current_ordinal) : 0;
   if (m_hash_arena == nullptr) return ReportHashSpillError("bounded arena disappeared before spill");
 
   if (m_hash_arena->groups.empty())
@@ -1095,10 +1103,10 @@ int VectorizedAggregateIterator::BeginHashSpill(size_t packed_row_capacity, bool
   m_hash_spilled = true;
   m_hash_arena.reset();
   if (m_evict_requested) ReclaimHashBudget();
-  return spill_current_row ? SpillCurrentInputRow(packed_row_capacity) : 0;
+  return spill_current_row ? SpillCurrentInputRow(packed_row_capacity, current_ordinal) : 0;
 }
 
-int VectorizedAggregateIterator::SpillCurrentInputRow(size_t packed_row_capacity) {
+int VectorizedAggregateIterator::SpillCurrentInputRow(size_t packed_row_capacity, uint64_t input_ordinal) {
   std::pmr::string key(&m_aux_memory);
   if (BuildHashGroupKey(&key)) return 1;
 
@@ -1118,7 +1126,7 @@ int VectorizedAggregateIterator::SpillCurrentInputRow(size_t packed_row_capacity
   }
 
   if (WriteHashSpillRow(m_hash_spill_partitions[partition_idx].get(), key,
-                        pointer_cast<const uchar *>(packed_row.ptr()), packed_row.length()))
+                        pointer_cast<const uchar *>(packed_row.ptr()), packed_row.length(), input_ordinal))
     return ReportHashSpillError("could not write an input row to spill");
 
   ++m_stats.hash_spill_rows;
@@ -1247,10 +1255,10 @@ int VectorizedAggregateIterator::RepartitionHashSpillFile(
       ++m_stats.hash_spill_partitions;
     }
 
-    const bool write_error =
-        type == HashSpillRecordType::STATE
-            ? WriteHashSpillState((*children)[partition_idx].get(), state)
-            : WriteHashSpillRow((*children)[partition_idx].get(), state.key, row.data(), row.size());
+    const bool write_error = type == HashSpillRecordType::STATE
+                                 ? WriteHashSpillState((*children)[partition_idx].get(), state)
+                                 : WriteHashSpillRow((*children)[partition_idx].get(), state.key, row.data(),
+                                                     row.size(), state.first_ordinal);
     if (write_error) return ReportHashSpillError("could not write a recursive spill partition");
   }
 
@@ -1383,7 +1391,7 @@ int VectorizedAggregateIterator::ProcessHashSpillPartition(std::unique_ptr<HashS
     } else {
       if (row.empty()) return ReportHashSpillError("encountered an empty packed row in spill");
       LoadIntoTableBuffers(m_tables, row.data());
-      result = ConsumeHashRow(packed_row_capacity);
+      result = ConsumeHashRow(packed_row_capacity, state.first_ordinal);
     }
 
     if (result == kHashNeedSpill) {
@@ -1566,24 +1574,25 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
 
     for (size_t logical = 0; logical < rows; ++logical) {
       const size_t row = m_hash_batch_selection.empty() ? logical : m_hash_batch_selection[logical];
+      const uint64_t ordinal = m_hash_next_ordinal++;
       if (m_hash_spilled) {
         // Spill format intentionally stays row-compatible so recursive rebuild
         // reuses the exact scalar semantics. Spill is the exceptional path.
         if (RestoreHashBatchRow(row)) return 1;
         ++m_stats.hash_row_materializations;
-        if (SpillCurrentInputRow(packed_row_capacity) != 0) return 1;
+        if (SpillCurrentInputRow(packed_row_capacity, ordinal) != 0) return 1;
         continue;
       }
 
       m_in_hash_update = true;
-      const int consume_result = ConsumeHashBatchRow(row, packed_row_capacity);
+      const int consume_result = ConsumeHashBatchRow(row, packed_row_capacity, ordinal);
       m_in_hash_update = false;
       if (consume_result == kHashNeedSpill) {
         // The failed direct update may not have materialized the whole row.
         // BeginHashSpill() serializes the current input row, so restore it once.
         if (RestoreHashBatchRow(row)) return 1;
         ++m_stats.hash_row_materializations;
-        if (BeginHashSpill(packed_row_capacity) != 0) return 1;
+        if (BeginHashSpill(packed_row_capacity, true, ordinal) != 0) return 1;
       } else if (consume_result != 0) {
         return consume_result;
       }
@@ -1623,14 +1632,15 @@ int VectorizedAggregateIterator::BuildHashGroupsRow() {
      * TABLE/Field buffers, so no ColumnChunk restore is required. The hash
      * algorithm below is identical to the batch path.
      */
+    const uint64_t ordinal = m_hash_next_ordinal++;
     if (m_hash_spilled) {
-      if (SpillCurrentInputRow(packed_row_capacity) != 0) return 1;
+      if (SpillCurrentInputRow(packed_row_capacity, ordinal) != 0) return 1;
     } else {
       m_in_hash_update = true;
-      const int consume_result = ConsumeHashRow(packed_row_capacity);
+      const int consume_result = ConsumeHashRow(packed_row_capacity, ordinal);
       m_in_hash_update = false;
       if (consume_result == kHashNeedSpill) {
-        if (BeginHashSpill(packed_row_capacity) != 0) return 1;
+        if (BeginHashSpill(packed_row_capacity, true, ordinal) != 0) return 1;
       } else if (consume_result != 0) {
         return consume_result;
       }
@@ -1645,7 +1655,7 @@ int VectorizedAggregateIterator::BuildHashGroupsRow() {
   return SHANNON_SUCCESS;
 }
 
-int VectorizedAggregateIterator::ConsumeHashRow(size_t packed_row_capacity) {
+int VectorizedAggregateIterator::ConsumeHashRow(size_t packed_row_capacity, uint64_t input_ordinal) {
   if (m_hash_arena == nullptr) return 1;
 
   // BuildHashGroupKey() charges its one-row scratch to the auxiliary budget. Every retained
@@ -1709,6 +1719,7 @@ int VectorizedAggregateIterator::ConsumeHashRow(size_t packed_row_capacity) {
       return HashMemoryLimitExceeded();
     }
     group.representative_row.assign(begin, begin + representative.length());
+    group.first_ordinal = input_ordinal;
 
     if (!ShannonBase::Utils::Reserve(group.aggregates, m_vectorizer.aggregate_infos.size())) {
       rollback();
@@ -1736,12 +1747,35 @@ int VectorizedAggregateIterator::ConsumeHashRow(size_t packed_row_capacity) {
     return SHANNON_SUCCESS;
   }
 
-  return UpdateHashGroup(&m_hash_arena->groups[group_index]);
+  auto &existing = m_hash_arena->groups[group_index];
+  if (input_ordinal < existing.first_ordinal) {
+    const int adopt_result = AdoptEarlierRepresentative(&existing, input_ordinal);
+    if (adopt_result != 0) return adopt_result;
+  }
+  return UpdateHashGroup(&existing);
+}
 
+int VectorizedAggregateIterator::AdoptEarlierRepresentative(HashGroupState *group, uint64_t input_ordinal) {
+  if (group == nullptr) return 1;
+
+  // The row image of the current input row is already in the table buffers;
+  // only the earliest row may supply a collation-equal group's value.
+  String &representative = m_hash_representative_scratch;
+  if (!PrepareBudgetedString(&representative, &m_hash_representative_storage,
+                             std::max(ComputeRowSizeUpperBound(m_tables), group->representative_row.size())))
+    return HashMemoryLimitExceeded();
+  if (StoreFromTableBuffers(m_tables, &representative)) return 1;
+
+  const auto *begin = pointer_cast<const uchar *>(representative.ptr());
+  if (!ShannonBase::Utils::Reserve(group->representative_row, representative.length()))
+    return HashMemoryLimitExceeded();
+  group->representative_row.assign(begin, begin + representative.length());
+  group->first_ordinal = input_ordinal;
   return SHANNON_SUCCESS;
 }
 
-int VectorizedAggregateIterator::ConsumeHashBatchRow(size_t row_idx, size_t packed_row_capacity) {
+int VectorizedAggregateIterator::ConsumeHashBatchRow(size_t row_idx, size_t packed_row_capacity,
+                                                     uint64_t input_ordinal) {
   if (m_hash_arena == nullptr) return 1;
 
   bool have_code{false};
@@ -1756,8 +1790,14 @@ int VectorizedAggregateIterator::ConsumeHashBatchRow(size_t row_idx, size_t pack
         const auto cached = m_hash_arena->code_index.find(code);
         if (cached != m_hash_arena->code_index.end()) {
           if (cached->second >= m_hash_arena->groups.size()) return 1;
+          HashGroupState &cached_group = m_hash_arena->groups[cached->second];
+          if (input_ordinal < cached_group.first_ordinal) {
+            if (RestoreHashBatchRow(row_idx)) return 1;
+            const int adopt_result = AdoptEarlierRepresentative(&cached_group, input_ordinal);
+            if (adopt_result != 0) return adopt_result;
+          }
           ++m_stats.dict_code_cache_hits;
-          const int result = UpdateHashGroupFromBatch(&m_hash_arena->groups[cached->second], row_idx);
+          const int result = UpdateHashGroupFromBatch(&cached_group, row_idx);
           if (result != 0) return result;
           ++m_stats.hash_batch_direct_rows;
           return SHANNON_SUCCESS;
@@ -1848,6 +1888,7 @@ int VectorizedAggregateIterator::ConsumeHashBatchRow(size_t row_idx, size_t pack
         return HashMemoryLimitExceeded();
       }
       group.representative_row.assign(begin, begin + representative.length());
+      group.first_ordinal = input_ordinal;
 
       if (!ShannonBase::Utils::Reserve(group.aggregates, m_vectorizer.aggregate_infos.size())) {
         rollback();
@@ -1874,7 +1915,13 @@ int VectorizedAggregateIterator::ConsumeHashBatchRow(size_t row_idx, size_t pack
       return SHANNON_SUCCESS;
     }
 
-    const int update_result = UpdateHashGroupFromBatch(&m_hash_arena->groups[group_index], row_idx, group_index,
+    HashGroupState &existing = m_hash_arena->groups[group_index];
+    if (input_ordinal < existing.first_ordinal) {
+      if (RestoreHashBatchRow(row_idx)) return 1;
+      const int adopt_result = AdoptEarlierRepresentative(&existing, input_ordinal);
+      if (adopt_result != 0) return adopt_result;
+    }
+    const int update_result = UpdateHashGroupFromBatch(&existing, row_idx, group_index,
                                                        have_code && !m_dict_code_cache_disabled ? &code : nullptr);
     if (update_result != 0) return update_result;
     ++m_stats.hash_batch_direct_rows;

@@ -175,6 +175,9 @@ class CU : public MemoryObject {
 
   bool has_version_in_range(row_id_t start_row, size_t count) const;
 
+  bool versions_reclaimable(uint64_t scn_limit, uint64_t source_limit) const {
+    return m_version_manager->all_reclaimable(scn_limit, source_limit);
+  }
   inline size_t get_version_count(const Rapid_context *) const { return m_version_manager->get_version_count(); }
   size_t purge_versions(const Rapid_context *context, uint64_t min_active_scn, size_t limit = SIZE_MAX,
                         uint64_t source_trx_limit = UINT64_MAX);
@@ -327,7 +330,17 @@ class CU : public MemoryObject {
   inline enum_field_types real_type() const { return m_header.field_desc.real_type(); }
   inline Compress::Dictionary *dictionary() const { return m_header.field_desc.dictionary.get(); }
   inline std::shared_ptr<Compress::Dictionary> shared_dictionary() const { return m_header.field_desc.dictionary; }
+  bool uses_dictionary_encoding() const {
+    return m_header.field_desc.dictionary && m_header.field_desc.real_type() != MYSQL_TYPE_ENUM &&
+           m_header.field_desc.real_type() != MYSQL_TYPE_SET && !is_blob_like();
+  }
   inline size_t get_normalized_length() const { return m_header.field_desc.normalized_length; }
+
+  /**
+    Mark this CU as being rewritten from its own base image. Tier-1 zone maps
+    keep tracking the data; the table-level HLL/histogram is skipped.
+  */
+  inline void set_bulk_copy(bool on) { m_bulk_copy.store(on, std::memory_order_relaxed); }
   inline Field *get_source_field() const { return m_header.field_desc.src_field; }
 
   inline double get_min_value() const { return m_header.min_value.load(); }
@@ -500,11 +513,6 @@ class CU : public MemoryObject {
                     DecodedSnapshot &snapshot) const;
   int restore_snapshot(const DecodedSnapshot &snapshot);
 
-  bool uses_dictionary_encoding() const {
-    return m_header.field_desc.dictionary && m_header.field_desc.real_type() != MYSQL_TYPE_ENUM &&
-           m_header.field_desc.real_type() != MYSQL_TYPE_SET && !is_blob_like();
-  }
-
   /** Decompress without locking.  Caller MUST hold m_data_mutex write-lock. */
   int decompress_locked();
 
@@ -580,6 +588,10 @@ class CU : public MemoryObject {
   std::atomic<bool> m_stripes_valid{false};
 
   std::atomic<bool> m_is_compressed{false};
+  // Set while a whole base image is being rewritten (IMCU repopulation): the
+  // CU-local zone map still has to be rebuilt, but the table-level
+  // ColumnStatistics (HLL/histogram) must not see the same row twice.
+  std::atomic<bool> m_bulk_copy{false};
   std::atomic<size_t> m_original_data_size{0};    // uncompressed byte count
   std::atomic<size_t> m_compressed_data_size{0};  // compressed byte count in m_data
   std::atomic<uint8_t> m_compress_algo_used{      // algo that produced payload
@@ -616,6 +628,10 @@ class CU : public MemoryObject {
       // so that untracking one node is O(1) rather than a scan of the whole
       // transaction's active list.  Meaningless once scn != 0.
       size_t active_idx{0};
+
+      bool reclaimable(uint64_t scn_limit, uint64_t source_limit) const {
+        return scn != 0 && scn < scn_limit && (txn_id == 0 || txn_id < source_limit);
+      }
 
       void retire_retained_ref() {
         if (!owns_varlen_ref || retained_pool == nullptr || old_slot.empty()) return;
@@ -710,6 +726,15 @@ class CU : public MemoryObject {
                           Transaction::ID reader_txn_id = Transaction::MAX_ID) const;
 
     size_t purge(uint64_t min_active_scn, size_t limit = SIZE_MAX, uint64_t source_trx_limit = UINT64_MAX);
+
+    bool all_reclaimable(uint64_t scn_limit, uint64_t source_limit) const {
+      if (!has_any_version()) return true;
+      std::shared_lock lock(m_mutex);
+      for (const auto &[row, head] : m_versions)
+        for (auto *version = head.get(); version; version = version->prev.get())
+          if (!version->reclaimable(scn_limit, source_limit)) return false;
+      return true;
+    }
 
     size_t get_version_count() const {
       std::shared_lock lock(m_mutex);

@@ -73,27 +73,6 @@ namespace Imcs {
 class RpdTable;
 class Imcu;
 struct TableMetadata;
-class DeferGuard {
- public:
-  explicit DeferGuard(std::function<void()> fn) : m_fn(std::move(fn)), m_active(true) {}
-
-  DeferGuard(const DeferGuard &) = delete;
-  DeferGuard &operator=(const DeferGuard &) = delete;
-
-  DeferGuard(DeferGuard &&other) noexcept : m_fn(std::move(other.m_fn)), m_active(other.m_active) {
-    other.m_active = false;
-  }
-
-  ~DeferGuard() {
-    if (m_active && m_fn) m_fn();
-  }
-
-  void dismiss() noexcept { m_active = false; }
-
- private:
-  std::function<void()> m_fn;
-  bool m_active;
-};
 
 /**
  * RowBuffer (Row Buffer)
@@ -204,13 +183,6 @@ class RowBuffer {
    */
   void set_column_zero_copy(uint32 col_idx, const uchar *data, size_t length, enum_field_types type = MYSQL_TYPE_NULL);
 
-  /**
-   * Batch set column values (zero-copy)
-   * @param data_ptrs: Array of data pointers
-   * @param lengths: Array of lengths (optional)
-   */
-  void set_columns_zero_copy(const uchar **data_ptrs, const size_t *lengths = nullptr);
-
   // Column Value Setting (Copy)
   /**
    * Set column value (copy mode)
@@ -261,25 +233,6 @@ class RowBuffer {
     return m_columns[col_idx].length;
   }
 
-  // Type Conversion
-  /**
-   * Get column integer value
-   */
-  int64_t get_column_int(uint32 col_idx) const;
-
-  /**
-   * Get column floating-point value
-   */
-  double get_column_double(uint32 col_idx) const;
-
-  /**
-   * Get column string value
-   * @param buffer: Output buffer
-   * @param buffer_size: Buffer size
-   * @return: Actual length
-   */
-  size_t get_column_string(uint32 col_idx, char *buffer, size_t buffer_size) const;
-
   // Batch Operations
   /**
    * Clear all column values
@@ -297,25 +250,6 @@ class RowBuffer {
     m_field_metadata = field_metadata;
     m_is_all_zero_copy = true;
   }
-  /**
-   * Convert to fully owned mode (for cross-IMCU transfer)
-   */
-  void convert_to_owned();
-
-  // Serialization and Deserialization
-  /**
-   * Serialize to binary format
-   * @param out: Output stream
-   * @return: Returns true if successful
-   */
-  bool serialize(std::ostream &out) const;
-
-  /**
-   * Deserialize from binary format
-   * @param in: Input stream
-   * @return: Returns true if successful
-   */
-  bool deserialize(std::istream &in);
 
   /**
    * Read data from MySQL Field array
@@ -340,26 +274,6 @@ class RowBuffer {
                                   const std::vector<FieldMetadata> &fields, ulong *col_offsets,
                                   ulong *null_byte_offsets, ulong *null_bitmasks, bool use_offpage_data1 = false);
 
-  // MySQL Compatibility Interface
-  /**
-   * Copy row data to MySQL Field array
-   * @param to: MySQL TABLE
-   * @param meta: MySQL TABLE metadata
-   */
-  int copy_to_mysql_fields(const TABLE *to, const TableMetadata *meta) const;
-
-  // MySQL Compatibility Interface, async version with parallel column processing
-  /**
-   * Copy row data to MySQL Field array
-   * @param to: MySQL TABLE
-   * @param meta: MySQL TABLE metadata
-   * @param executor: executor.
-   * @param max_batch_size: batch size.
-   */
-  boost::asio::awaitable<int> copy_to_mysql_fields_async(const TABLE *to, const TableMetadata *meta,
-                                                         boost::asio::any_io_executor &executor,
-                                                         size_t max_batch_size = 32) const;
-
   // Statistics and Debugging
   /**
    * Get number of columns
@@ -372,17 +286,6 @@ class RowBuffer {
   inline bool is_all_zero_copy() const { return m_is_all_zero_copy; }
 
   /**
-   * Get total data size (bytes)
-   */
-  inline size_t get_total_size() const {
-    size_t total = 0;
-    for (const auto &col : m_columns) {
-      if (!col.flags.is_null) total += col.length;
-    }
-    return total;
-  }
-
-  /**
    * Get owned memory size (excluding zero-copy parts)
    */
   inline size_t get_owned_memory_size() const {
@@ -392,16 +295,6 @@ class RowBuffer {
     }
     return total;
   }
-
-  /**
-   * Print row content (for debugging)
-   */
-  void dump(std::ostream &out) const;
-
-  /**
-   * Validate row data integrity
-   */
-  bool validate() const;
 
   inline bool is_field_null(int field_index, const uchar *rowdata, const ulong *null_byte_offsets,
                             const ulong *null_bitmasks) {
@@ -444,303 +337,6 @@ class RowBuffer {
   const std::vector<Field *> *m_field_metadata;
 };
 
-// Auxiliary Type Definitions
-/**
- * RowCallback (Row Callback Function Type)
- * Used for scan operation callbacks
- */
-using RowCallback = std::function<void(row_id_t row_id, const std::vector<const uchar *> &row_data)>;
-
-/**
- * RowBufferPool (Row Buffer Pool)
- * Used to reduce RowBuffer allocation overhead
- */
-class RowBufferPool {
- private:
-  std::vector<std::unique_ptr<RowBuffer>> m_buffers;
-  std::mutex m_mutex;
-  size_t m_num_columns;
-  const std::vector<Field *> *m_field_metadata;
-
- public:
-  RowBufferPool(size_t num_columns, const std::vector<Field *> *field_metadata = nullptr)
-      : m_num_columns(num_columns), m_field_metadata(field_metadata) {}
-  /**
-   * Acquire a row buffer
-   */
-  std::unique_ptr<RowBuffer> acquire() {
-    std::lock_guard lock(m_mutex);
-    if (!m_buffers.empty()) {
-      auto buffer = std::move(m_buffers.back());
-      m_buffers.pop_back();
-      buffer->reset();
-      return buffer;
-    }
-
-    return std::make_unique<RowBuffer>(m_num_columns, m_field_metadata);
-  }
-
-  /**
-   * Release row buffer
-   */
-  void release(std::unique_ptr<RowBuffer> buffer) {
-    if (!buffer) return;
-
-    std::lock_guard lock(m_mutex);
-    // Limit pool size
-    if (m_buffers.size() < 64) {
-      buffer->clear();
-      m_buffers.push_back(std::move(buffer));
-    }
-  }
-
-  /**
-   * Clear pool
-   */
-  void clear() {
-    std::lock_guard lock(m_mutex);
-    m_buffers.clear();
-  }
-};
-
-/**
- * RowDirectory (Row Directory)
- *
- * Purpose:
- * 1. Quickly locate data positions of variable-length columns
- * 2. Support offset lookup after row-level compression
- * 3. Optimize column access for wide tables
- *
- * Usage Scenarios:
- * - Contains multiple variable-length columns (VARCHAR, TEXT, BLOB)
- * - Row-level compression is enabled
- * - Requires fast random access
- */
-class RowDirectory {
- public:
-  /**
-   * Row Entry
-   * - Records metadata for each row in the IMCU
-   */
-  struct RowEntry {
-    // Row start offset (relative to CU base address)
-    uint32 offset;
-    // Actual row length (after compression or variable-length encoding)
-    uint32 length;
-    // Row flags
-    struct Flags {
-      uint8_t is_compressed : 1;  // Whether compressed
-      uint8_t is_deleted : 1;     // Whether deleted (redundant, for quick checking)
-      uint8_t has_null : 1;       // Whether contains NULL
-      uint8_t is_overflow : 1;    // Whether has overflow page
-      uint8_t reserved : 4;       // Reserved bits
-    } flags;
-
-    // Checksum (optional, for data integrity checking)
-    uint32 checksum;
-    RowEntry() : offset(0), length(0), checksum(0) { std::memset(&flags, 0, sizeof(flags)); }
-  };
-
-  /**
-   * Column Offset Table (Optional)
-   * - Used to quickly locate individual columns within a row
-   * - Suitable for wide tables or scenarios with many variable-length columns
-   */
-  struct SHANNON_ALIGNAS ColumnOffsetTable {
-    // Relative offset of each column within the row
-    std::vector<uint16> column_offsets;
-    // Actual length of each column
-    std::vector<size_t> column_lengths;
-    ColumnOffsetTable(size_t num_columns) {
-      column_offsets.reserve(num_columns);
-      column_lengths.reserve(num_columns);
-    }
-  };
-
- private:
-  // Row entry array (fixed size, consistent with IMCU capacity)
-  std::unique_ptr<RowEntry[]> m_entries;
-  size_t m_capacity{0};  // IMCU capacity (number of rows)
-
-  static constexpr size_t NUM_SHARDS = 64;
-  struct alignas(CACHE_LINE_SIZE) RowDirShard {
-    mutable std::shared_mutex mutex;
-  };
-  std::unique_ptr<RowDirShard[]> m_shards;
-
-  size_t shard_of(row_id_t row_id) const { return row_id % NUM_SHARDS; }
-
-  std::array<std::unordered_map<row_id_t, std::unique_ptr<ColumnOffsetTable>>, NUM_SHARDS> m_column_offset_tables;
-
-  // Whether column offset tables are enabled
-  bool m_enable_column_offsets;
-
-  // Number of columns (for initializing column offset tables)
-  size_t m_num_columns;
-
-  std::atomic<size_t> m_total_data_size{0};       // Total data size
-  std::atomic<size_t> m_compressed_data_size{0};  // Compressed data size
-  std::atomic<size_t> m_overflow_count{0};        // Overflow row count
-
- public:
-  /**
-   * Constructor
-   * @param capacity: IMCU capacity (number of rows)
-   * @param num_columns: Number of columns
-   * @param enable_column_offsets: Whether to enable column offset tables
-   */
-  RowDirectory(size_t capacity, size_t num_columns, bool enable_column_offsets = false)
-      : m_capacity(capacity), m_enable_column_offsets(enable_column_offsets), m_num_columns(num_columns) {
-    m_entries = std::make_unique<RowEntry[]>(capacity);
-    m_shards = std::make_unique<RowDirShard[]>(NUM_SHARDS);
-
-    for (size_t i = 0; i < capacity; i++) {
-      m_entries[i] = RowEntry();
-    }
-  }
-
-  // Delete copy constructor and assignment operator
-  RowDirectory(const RowDirectory &) = delete;
-  RowDirectory &operator=(const RowDirectory &) = delete;
-
-  // Allow move operations
-  RowDirectory(RowDirectory &&other) noexcept;
-  RowDirectory &operator=(RowDirectory &&other) noexcept;
-
-  ~RowDirectory() = default;
-  /**
-   * Set row entry
-   * @param row_id: Row ID
-   * @param offset: Start offset
-   * @param length: Data length
-   * @param is_compressed: Whether compressed
-   */
-  void set_row_entry(row_id_t row_id, uint32 offset, uint32 length, bool is_compressed = false);
-
-  /**
-   * Mark row as deleted
-   */
-  void mark_deleted(row_id_t row_id);
-
-  /**
-   * Clear the deleted flag (used on transaction rollback).
-   */
-  void clear_deleted(row_id_t row_id);
-
-  /**
-   * Mark row as containing NULL
-   */
-  void mark_has_null(row_id_t row_id);
-
-  /**
-   * Mark row as having overflow page
-   */
-  void mark_overflow(row_id_t row_id);
-
-  /**
-   * Build column offset table (for wide tables with many variable-length columns)
-   * @param row_id: Row ID
-   * @param column_offsets: Column offset array
-   * @param column_lengths: Column length array
-   */
-  void build_column_offset_table(row_id_t row_id, const std::vector<uint16> &column_offsets,
-                                 const std::vector<size_t> &column_lengths);
-
-  /**
-   * Get column offset within row (fast path)
-   * @param row_id: Row ID
-   * @param col_idx: Column index
-   * @return: Column offset, returns UINT16_MAX on failure
-   */
-  uint16 get_column_offset(row_id_t row_id, uint32 col_idx) const;
-
-  /**
-   * Get actual column length
-   * @param row_id: Row ID
-   * @param col_idx: Column index
-   * @return: Column length, returns 0 on failure
-   */
-  size_t get_column_length(row_id_t row_id, uint32 col_idx) const;
-
-  /** Update the logical payload length after a committed UPDATE. */
-  void set_column_length(row_id_t row_id, uint32 col_idx, size_t length);
-
-  /**
-   * Batch get row offsets (for vectorized scanning)
-   * @param start_row: Start row
-   * @param count: Number of rows
-   * @param offsets: Output offset array (pre-allocated)
-   * @param lengths: Output length array (pre-allocated)
-   */
-  void get_batch_offsets(row_id_t start_row, size_t count, uint32 *offsets, uint32 *lengths) const;
-
-  /**
-   * Batch get row offsets for arbitrary (non-contiguous) row_id lists.
-   * Groups row_ids by shard for single-lock-per-shard access, same
-   * amortized O(min(NUM_SHARDS, row_ids.size())) locking as the
-   * contiguous variant.
-   * @param row_ids: list of row IDs (any order, may span multiple IMCU offsets)
-   * @param offsets: output offset array (pre-allocated, size >= row_ids.size())
-   * @param lengths: output length array (pre-allocated, size >= row_ids.size())
-   */
-  void get_offsets_for_rows(const std::vector<row_id_t> &row_ids, uint32 *offsets, uint32 *lengths) const;
-
-  /**
-   * Update compression statistics
-   * @param row_id: Row ID
-   * @param original_size: Original size
-   * @param compressed_size: Compressed size
-   */
-  void update_compression_stats(row_id_t row_id, size_t original_size, size_t compressed_size);
-
-  /**
-   * Get compression ratio
-   * @return: Compression ratio [0.0, 1.0]
-   */
-  double get_compression_ratio() const;
-
-  /**
-   * Get directory size (bytes)
-   */
-  size_t get_directory_size() const;
-
-  /**
-   * Get total data size
-   */
-  size_t get_total_data_size() const { return m_total_data_size.load(); }
-
-  /**
-   * Get compressed data size
-   */
-  size_t get_compressed_data_size() const { return m_compressed_data_size.load(); }
-
-  /**
-   * Get overflow row count
-   */
-  size_t get_overflow_count() const { return m_overflow_count.load(); }
-
-  /**
-   * Validate directory integrity
-   * @return: true indicates integrity is normal
-   */
-  bool validate() const;
-
-  /**
-   * Print directory summary
-   */
-  void dump_summary(std::ostream &out) const;
-
-  std::unique_ptr<RowDirectory> clone() const;
-
- private:
-  /**
-   * Calculate checksum (simple CRC32)
-   */
-  uint32 compute_checksum(uint32 offset, uint32 length) const {
-    // Simplified implementation, should use standard CRC32 in practice
-    return offset ^ length ^ 0xDEADBEEF;
-  }
-};
 }  // namespace Imcs
 }  // namespace ShannonBase
 #endif  //__SHANNONBASE_ROW0ROW_H__

@@ -198,6 +198,12 @@ struct Metrics {
   uint64_t query_parallel_spills_total{0};
   uint64_t query_parallel_fallbacks_total{0};
   uint64_t query_parallel_join_build_rows_total{0};
+
+  // Row-level visibility cost: how many rows a scan served straight from the
+  // IMCU base image and how many still needed the per-row version walk. The
+  // ratio is what the chunk-level gate is supposed to move.
+  uint64_t query_visibility_base_image_rows_total{0};
+  uint64_t query_visibility_per_row_rows_total{0};
   uint64_t query_parallel_join_build_workers_total{0};
   uint64_t query_parallel_join_finalize_partitions_total{0};
   uint64_t query_parallel_join_finalize_workers_total{0};
@@ -306,6 +312,8 @@ struct RapidCounters {
   std::atomic<uint64_t> query_late_predicate_rows_total{0};
   std::atomic<uint64_t> query_late_projection_cells_total{0};
   std::atomic<uint64_t> query_storage_index_skipped_imcus_total{0};
+  std::atomic<uint64_t> query_visibility_base_image_rows_total{0};
+  std::atomic<uint64_t> query_visibility_per_row_rows_total{0};
   std::atomic<uint64_t> query_scalar_expression_rows_total{0};
   std::atomic<uint64_t> query_vectorized_stream_batch_rows_total{0};
   std::atomic<uint64_t> query_vectorized_materialize_batch_rows_total{0};

@@ -432,8 +432,7 @@ size_t CU::ColumnVersionManager::purge(uint64_t min_active_scn, size_t limit, ui
     while (current != nullptr) {
       // ACTIVE versions must never be purged. Committed versions become
       // reclaimable only when every writer/snapshot retention fence is newer.
-      if (purged < limit && current->scn != 0 && current->scn < min_active_scn &&
-          (current->txn_id == 0 || current->txn_id < source_trx_limit)) {
+      if (purged < limit && current->reclaimable(min_active_scn, source_trx_limit)) {
         auto obsolete = std::move(*current_owner);
         *current_owner = std::move(obsolete->prev);
         current = current_owner->get();
@@ -878,10 +877,6 @@ int CU::write(const Rapid_context *context, row_id_t local_row_id, const uchar *
     std::memset(dest, 0, m_header.field_desc.normalized_length);
     if (len > 0) {
       std::memcpy(dest, &ref, std::min(sizeof(ref), m_header.field_desc.normalized_length));
-      if (!ref.is_inline() && m_header.owner_imcu) {
-        auto *rd = m_header.owner_imcu->get_row_directory();
-        if (rd) rd->mark_overflow(local_row_id);
-      }
     }
     // Pool-backed columns (BLOB/TEXT/JSON/VECTOR and long strings) were the
     // other path that never reported anything; feed the value, not the slot.
@@ -1314,7 +1309,7 @@ void CU::update_statistics(const uchar *data, size_t len) {
   // Unlike tier 1 below, tier 2 tracks every column type and counts NULLs:
   // null_fraction and row_count must cover the whole table, not just the
   // numeric columns whose zone map tier 1 maintains.
-  ColumnStatistics *col_stats = table_column_statistics();
+  ColumnStatistics *col_stats = m_bulk_copy.load(std::memory_order_relaxed) ? nullptr : table_column_statistics();
 
   if (data == nullptr) {
     if (col_stats) col_stats->update_null();
@@ -1968,11 +1963,6 @@ int CU::restore_snapshot(const DecodedSnapshot &snapshot) {
       if (!m_varlen_pool->allocate_in_pool(vr.val_data.data(), vr.val_data.size(), new_ref)) return HA_ERR_GENERIC;
 
       std::memcpy(slot, &new_ref, std::min(sizeof(new_ref), m_header.field_desc.normalized_length));
-
-      if (!new_ref.is_inline() && m_header.owner_imcu) {
-        auto *rd = m_header.owner_imcu->get_row_directory();
-        if (rd) rd->mark_overflow(static_cast<row_id_t>(vr.row_id));
-      }
     }
   }
   return ShannonBase::SHANNON_SUCCESS;
