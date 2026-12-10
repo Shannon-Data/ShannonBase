@@ -785,6 +785,7 @@ void TransactionCoordinator::observe_commit_scn(uint64_t commit_scn) {
 void TransactionJournal::add_entry(Entry &&entry) {
   row_id_t row_id = entry.row_id;
   Transaction::ID txn_id = entry.txn_id;
+  const uint64_t entry_scn = entry.scn;
   auto &shard = m_shards[shard_of(row_id)];
   std::unique_lock lock(shard.mutex);
 
@@ -809,6 +810,20 @@ void TransactionJournal::add_entry(Entry &&entry) {
   const Transaction::ID raised = (txn_id == 0) ? Transaction::MAX_ID : txn_id;
   Transaction::ID seen = shard.max_entry_txn_id.load(std::memory_order_relaxed);
   while (seen < raised && !shard.max_entry_txn_id.compare_exchange_weak(seen, raised, std::memory_order_release)) {
+  }
+
+  uint64_t newest_scn = shard.max_entry_scn.load(std::memory_order_relaxed);
+  while (newest_scn < entry_scn &&
+         !shard.max_entry_scn.compare_exchange_weak(newest_scn, entry_scn, std::memory_order_release)) {
+  }
+
+  // Only this chunk now has a delta the reader may have to resolve per row.
+  const size_t chunk = static_cast<size_t>(row_id) / SHANNON_BATCH_NUM;
+  if (chunk < m_chunk_max_writer.size()) {
+    uint64_t seen_writer = m_chunk_max_writer[chunk].load(std::memory_order_relaxed);
+    while (seen_writer < raised &&
+           !m_chunk_max_writer[chunk].compare_exchange_weak(seen_writer, raised, std::memory_order_release)) {
+    }
   }
 
   m_entry_count.fetch_add(1);
@@ -847,6 +862,22 @@ bool TransactionJournal::has_transaction(Transaction::ID txn_id) const {
   return false;
 }
 
+bool TransactionJournal::has_insert_entries(Transaction::ID txn_id) const {
+  // Same cheap pre-filter as has_transaction(): scan the shard counters before
+  // taking any lock.
+  for (size_t i = 0; i < NUM_JOURNAL_SHARDS; ++i) {
+    if (m_shards[i].txn_entry_count.load(std::memory_order_acquire) == 0) continue;
+
+    std::shared_lock lock(m_shards[i].mutex);
+    auto it = m_shards[i].txn_entries.find(txn_id);
+    if (it == m_shards[i].txn_entries.end()) continue;
+    for (const Entry *entry : it->second) {
+      if (entry && static_cast<OPER_TYPE>(entry->operation) == OPER_TYPE::OPER_INSERT) return true;
+    }
+  }
+  return false;
+}
+
 void TransactionJournal::commit_transaction(Transaction::ID txn_id, uint64_t commit_scn) {
   // A transaction may have entries in multiple shards.
   for (size_t i = 0; i < NUM_JOURNAL_SHARDS; ++i) {
@@ -867,11 +898,15 @@ void TransactionJournal::commit_transaction(Transaction::ID txn_id, uint64_t com
     if (m_shards[i].active_txns.erase(txn_id) > 0) m_active_txn_total.fetch_sub(1, std::memory_order_release);
     m_shards[i].txn_entries.erase(it);
     m_shards[i].txn_entry_count.store(m_shards[i].txn_entries.size(), std::memory_order_release);
+    // Entries created before their SCN was known (ACTIVE) only learn it here.
+    uint64_t newest_scn = m_shards[i].max_entry_scn.load(std::memory_order_relaxed);
+    while (newest_scn < commit_scn &&
+           !m_shards[i].max_entry_scn.compare_exchange_weak(newest_scn, commit_scn, std::memory_order_release)) {
+    }
   }
 }
 
-size_t TransactionJournal::abort_transaction(Transaction::ID txn_id, ShannonBase::bit_array_t *del_mask,
-                                             ShannonBase::Imcs::RowDirectory *row_dir) {
+size_t TransactionJournal::abort_transaction(Transaction::ID txn_id, ShannonBase::bit_array_t *del_mask) {
   size_t marked = 0;
   size_t tombstones_created = 0;
   for (size_t i = 0; i < NUM_JOURNAL_SHARDS; ++i) {
@@ -898,7 +933,6 @@ size_t TransactionJournal::abort_transaction(Transaction::ID txn_id, ShannonBase
           ShannonBase::Utils::Util::bit_array_set(del_mask, entry->row_id);
         } else if (static_cast<ShannonBase::OPER_TYPE>(entry->operation) == ShannonBase::OPER_TYPE::OPER_DELETE) {
           ShannonBase::Utils::Util::bit_array_reset(del_mask, entry->row_id);
-          if (row_dir) row_dir->clear_deleted(entry->row_id);
         }
       }
     }

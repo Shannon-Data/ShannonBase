@@ -103,11 +103,16 @@ class Imcu : public MemoryObject {
     std::chrono::system_clock::time_point last_modified;
 
     // Row-level Metadata (Shared). [TODO] In future we will use Hybrid Approach
-    // Delete bitmap (shared across all columns)
+    // Delete bitmap (shared across all columns). Allocated on the first
+    // tombstone: a table that never deletes carries no bitmap at all, and a
+    // null here means "no bit is set", which mirrors delete_count == 0.
     std::unique_ptr<bit_array_t> del_mask{nullptr};
 
-    // NULL bitmaps (per column)
-    // null_masks[col_idx] = NULL bitmap of the column
+    // NULL bitmaps (per column), allocated on the first NULL of that column.
+    // null_masks[col_idx] = NULL bitmap of the column. A null entry means
+    // "nothing in this column is NULL yet"; whether a column tracks NULLs at
+    // all is answered by its CU (see get_cu()), which exists for secondary
+    // fields only.
     std::vector<std::unique_ptr<bit_array_t>> null_masks;
 
     // Lightweight transaction journal (metadata only)
@@ -115,9 +120,6 @@ class Imcu : public MemoryObject {
 
     // Storage index (per-column statistics)
     std::unique_ptr<StorageIndex> storage_index{nullptr};
-
-    // Optional row directory (for quick lookup of variable-length rows)
-    std::unique_ptr<RowDirectory> row_directory{nullptr};
 
     // IMCU-level Statistics
     std::atomic<uint64> insert_count{0};
@@ -188,7 +190,6 @@ class Imcu : public MemoryObject {
       }
       if (other.capacity) txn_journal = std::make_unique<TransactionJournal>(other.capacity);
       if (other.storage_index) storage_index = std::make_unique<StorageIndex>(*other.storage_index);
-      if (other.row_directory) row_directory = other.row_directory->clone();
     }
 
     // assgin operator, move constructors disabled
@@ -239,6 +240,25 @@ class Imcu : public MemoryObject {
   bool set_tombstone_locked(row_id_t local_row_id);
 
   /**
+   * Allocate the tombstone bitmap if it does not exist yet.
+   *
+   * Caller holds m_header_mutex exclusively.
+   */
+  bit_array_t *ensure_del_mask_locked();
+
+  /**
+   * Allocate one column's NULL bitmap on demand. Returns nullptr for a column
+   * this IMCU does not track (no CU, i.e. not a secondary field).
+   *
+   * Caller holds m_header_mutex exclusively.
+   */
+  bit_array_t *ensure_null_mask_locked(uint32 col_idx);
+
+  /** Locking wrappers for callers outside the IMCU (snapshot restore). */
+  bit_array_t *ensure_del_mask();
+  bit_array_t *ensure_null_mask(uint32 col_idx);
+
+  /**
    * Account for @a count tombstones set elsewhere -- currently only by
    * TransactionJournal::abort_transaction(), which owns the del_mask bits of
    * the rows it undoes. Same invariant as set_tombstone_locked().
@@ -269,13 +289,16 @@ class Imcu : public MemoryObject {
    */
   inline bool set_cell_null(uint32 col_idx, row_id_t local_row_id, bool is_null) {
     std::unique_lock lock(m_header_mutex);
-    if (col_idx >= m_header.null_masks.size() || !m_header.null_masks[col_idx]) return false;
-    if (is_null) {
-      Utils::Util::bit_array_set(m_header.null_masks[col_idx].get(), local_row_id);
-      if (m_header.storage_index) m_header.storage_index->update_null(col_idx);
-    } else {
+    if (!is_null) {
+      if (col_idx >= m_header.null_masks.size() || !m_header.null_masks[col_idx]) return false;
       Utils::Util::bit_array_reset(m_header.null_masks[col_idx].get(), local_row_id);
+      return true;
     }
+
+    bit_array_t *null_mask = ensure_null_mask_locked(col_idx);
+    if (null_mask == nullptr) return false;
+    Utils::Util::bit_array_set(null_mask, local_row_id);
+    if (m_header.storage_index) m_header.storage_index->update_null(col_idx);
     return true;
   }
 
@@ -436,13 +459,6 @@ class Imcu : public MemoryObject {
     std::vector<VisibleCell> &visible_cells = context->visible_cells;
     std::vector<CU *> &proj_cus = context->proj_cus;
     std::vector<bit_array_t *> &proj_null_masks = context->proj_null_masks;
-    for (size_t j = 0; j < proj_size; ++j) {
-      const uint32 col_idx = projection[j];
-      proj_cus[j] = get_cu(col_idx);
-      proj_null_masks[j] = (col_idx < m_header.null_masks.size() && m_header.null_masks[col_idx])
-                               ? m_header.null_masks[col_idx].get()
-                               : nullptr;
-    }
     const char *const table_name = context->m_table_name.c_str();
 
     // A bit-packed column has no per-row address: decode into a scratch buffer
@@ -452,8 +468,6 @@ class Imcu : public MemoryObject {
     packed_scratch.resize(proj_size);
     packed_widths.assign(proj_size, 0);
 
-    uint32_t batch_offsets[SHANNON_BATCH_NUM];
-    uint32_t batch_lengths[SHANNON_BATCH_NUM];
     // Reusable buffer to avoid per-chunk heap allocation.
     std::vector<row_id_t> &ids = context->scan_ids;
     ids.reserve(SHANNON_BATCH_NUM);
@@ -472,13 +486,14 @@ class Imcu : public MemoryObject {
       // inside the same read critical section as the decode and callback.
       bool any_packed = false;
       for (size_t j = 0; j < proj_size; ++j) {
+        const uint32 col = projection[j];
+        proj_cus[j] = get_cu(col);
+        proj_null_masks[j] = col < m_header.null_masks.size() ? m_header.null_masks[col].get() : nullptr;
         packed_widths[j] = proj_cus[j] && proj_cus[j]->is_bitpacked() ? proj_cus[j]->get_normalized_length() : 0;
         any_packed = any_packed || packed_widths[j] != 0;
       }
       size_t batch_size = std::min<size_t>(SHANNON_BATCH_NUM, row_offsets.size() - chunk_start);
       ids.assign(row_offsets.begin() + chunk_start, row_offsets.begin() + chunk_start + batch_size);
-
-      m_header.row_directory->get_offsets_for_rows(ids, batch_offsets, batch_lengths);
 
       bit_array_t &visibility_mask = Rapid_scan_context::reuse_mask(context->visibility_mask, batch_size);
       check_visibility_for_rows(context, ids, visibility_mask);
@@ -586,6 +601,12 @@ class Imcu : public MemoryObject {
    */
   void update_storage_index();
 
+  bool repopulate_allowed_locked() const;
+
+  // Rebuild one cell of `dst` from the base value `src` holds, without feeding
+  // the table-level statistics a second time.
+  static bool copy_base_cell(CU *src, CU *dst, row_id_t local_row_id);
+
   // Maintenance
   /**
    * Garbage Collection
@@ -624,7 +645,6 @@ class Imcu : public MemoryObject {
     grows.
   */
   static constexpr bool compaction_supported() { return false; }
-
   bool needs_compaction() const {
     auto last_compact = m_header.last_compact_time;
     auto now = std::chrono::system_clock::now();
@@ -634,6 +654,27 @@ class Imcu : public MemoryObject {
              (m_header.delete_count.load() > SHANNON_LARGE_DELETE_COUNT &&
               m_header.delete_ratio >= SHANNON_MEDIUM_DELETE_RATIO)));  // Or over 10,000 rows deleted with ratio > 20%
   }
+
+  /**
+    True when the before-images this IMCU holds can be dropped right now: no
+    reader has it pinned, no delta is uncommitted, and every before-image is reclaimable under
+    both the Rapid SCN and primary ReadView retention fences.
+  */
+  bool repopulate_allowed() const;
+
+  /**
+    Rewrite this IMCU's base image in place, keeping every row id.
+
+    Each column's CU is rebuilt from the values it currently holds, which drops
+    the version chains (one before-image per UPDATE) and recomputes the CU zone
+    maps. Row ids, del_mask, the NULL masks and the transaction journal are left
+    alone, so nothing renumbers: no index, cursor or snapshot has to be repaid.
+
+    Returns false without changing anything when repopulate_allowed() is false or
+    a rebuilt CU could not be allocated. The caller must not hold
+    m_mutation_mutex.
+  */
+  bool repopulate();
 
   // Status Queries
   inline bool is_full() const {
@@ -652,7 +693,15 @@ class Imcu : public MemoryObject {
            (m_header.del_mask && Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id));
   }
 
-  inline bool is_null(uint32 col_idx, row_id_t local_row_id) {
+  // The bitmaps are installed lazily, so a probe has to see the pointer only
+  // after its installation is published: take the shared header lock.
+  inline bool is_null(uint32 col_idx, row_id_t local_row_id) const {
+    std::shared_lock lock(m_header_mutex);
+    return is_null_locked(col_idx, local_row_id);
+  }
+
+  // Caller holds m_header_mutex.
+  inline bool is_null_locked(uint32 col_idx, row_id_t local_row_id) const {
     if (col_idx >= m_header.null_masks.size()) return false;
     const auto &null_mask = m_header.null_masks[col_idx];
     if (!null_mask) return false;
@@ -666,14 +715,15 @@ class Imcu : public MemoryObject {
   }
 
   size_t estimate_size() const {
+    std::shared_lock lock(m_header_mutex);
     size_t total_size = 0;
     // Header size.
     total_size += sizeof(imcu_header_t);
     // delete bit mask.Storage_Index
-    if (m_header.del_mask) total_size += m_header.capacity / 8;
+    if (m_header.del_mask) total_size += m_header.del_mask->size;
     // NULL bit mask.
     for (const auto &null_mask : m_header.null_masks) {
-      if (null_mask) total_size += m_header.capacity / 8;
+      if (null_mask) total_size += null_mask->size;
     }
     // TrxnJ
     if (m_header.txn_journal) {
@@ -752,8 +802,6 @@ class Imcu : public MemoryObject {
 
   inline StorageIndex *get_storage_index() const { return m_header.storage_index.get(); }
 
-  inline RowDirectory *get_row_directory() const { return m_header.row_directory.get(); }
-
   inline std::vector<std::unique_ptr<bit_array_t>> &get_null_masks() { return m_header.null_masks; }
 
   inline const std::vector<std::unique_ptr<bit_array_t>> &get_null_masks() const { return m_header.null_masks; }
@@ -775,6 +823,7 @@ class Imcu : public MemoryObject {
    * Serialize to disk
    */
   bool serialize(std::ostream &out) const;
+  bool write_visibility_masks(std::ostream &out) const;
 
   /**
    * Deserialize from disk
@@ -796,7 +845,10 @@ class Imcu : public MemoryObject {
   */
   bool statistics_dirty() const { return m_header.storage_index && m_header.storage_index->is_dirty(); }
 
-  inline void acquire_reader() { m_active_readers.fetch_add(1, std::memory_order_acq_rel); }
+  inline void acquire_reader() {
+    std::shared_lock lock(m_header_mutex);
+    m_active_readers.fetch_add(1, std::memory_order_acq_rel);
+  }
   inline void release_reader() { m_active_readers.fetch_sub(1, std::memory_order_acq_rel); }
   inline bool has_active_readers() const { return m_active_readers.load(std::memory_order_acquire) > 0; }
 
@@ -815,6 +867,8 @@ class Imcu : public MemoryObject {
       return status == imcu_header_t::ACTIVE || status == imcu_header_t::READ_ONLY;
     };
 
+    // Serialize pin registration with the last pin check before CU replacement.
+    std::shared_lock lock(m_header_mutex);
     if (!readable(m_header.status.load(std::memory_order_acquire))) return false;
     m_active_readers.fetch_add(1, std::memory_order_acq_rel);
     if (!readable(m_header.status.load(std::memory_order_acquire))) {
@@ -847,6 +901,10 @@ class Imcu : public MemoryObject {
    */
   void set_base_visibility_locked(row_id_t start_row, size_t count, bit_array_t &visibility_mask) const;
 
+  // The reader's ReadView when the journal can be judged chunk by chunk: every
+  // entry committed and the reader owns a snapshot. Null means "per row".
+  ::ReadView *chunk_gate_view(Transaction *reader_trx) const;
+
  private:
   /**
   Imcu::scan_range_vectorized - Scan a contiguous range within the IMCU.
@@ -876,18 +934,8 @@ class Imcu : public MemoryObject {
     size_t emitted = 0;
     if (max_emitted == 0) return 0;
 
-    // Projection is fixed for the whole scan: resolve each column's CU and NULL
-    // bitmap once here rather than re-indexing m_cu_array / m_header.null_masks
-    // (with their bounds checks) on every row.
     std::vector<CU *> &proj_cus = context->proj_cus;
     std::vector<bit_array_t *> &proj_null_masks = context->proj_null_masks;
-    for (size_t j = 0; j < proj_size; ++j) {
-      const uint32 col_idx = projection[j];
-      proj_cus[j] = get_cu(col_idx);
-      proj_null_masks[j] = (col_idx < m_header.null_masks.size() && m_header.null_masks[col_idx])
-                               ? m_header.null_masks[col_idx].get()
-                               : nullptr;
-    }
     const char *const table_name = context->m_table_name.c_str();
 
     // A packed column is decoded one batch at a time into scratch, so a scan
@@ -903,6 +951,9 @@ class Imcu : public MemoryObject {
       // inside the same read critical section as the decode and callback.
       bool any_packed = false;
       for (size_t j = 0; j < proj_size; ++j) {
+        const uint32 col = projection[j];
+        proj_cus[j] = get_cu(col);
+        proj_null_masks[j] = col < m_header.null_masks.size() ? m_header.null_masks[col].get() : nullptr;
         packed_widths[j] = proj_cus[j] && proj_cus[j]->is_bitpacked() ? proj_cus[j]->get_normalized_length() : 0;
         any_packed = any_packed || packed_widths[j] != 0;
       }

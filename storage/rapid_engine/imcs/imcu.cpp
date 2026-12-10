@@ -28,6 +28,7 @@
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 
 #include <limits.h>
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <shared_mutex>
@@ -67,13 +68,14 @@ Imcu::Imcu(RpdTable *owner, TableMetadata &table_meta, row_id_t start_row, size_
   m_header.created_at = std::chrono::system_clock::now();
   m_header.last_modified = std::chrono::system_clock::now();
 
-  // to indicate which row is deleted or not. row-level shared.
-  m_header.del_mask = std::make_unique<bit_array_t>(m_header.capacity);
+  // The tombstone bitmap and the per-column NULL bitmaps are allocated on
+  // first use -- see ensure_del_mask_locked() / ensure_null_mask_locked().
+  // A table that never deletes, or a column that is never NULL, therefore
+  // carries no bitmap at all instead of one per IMCU.
+  m_header.null_masks.reserve(owner->meta().fields.size());
 
   m_column_units.reserve(owner->meta().fields.size());
   m_cu_array.reserve(owner->meta().fields.size());
-  m_header.null_masks.reserve(owner->meta().fields.size());
-
   for (auto &fld_meta : owner->meta().fields) {
     const bool is_secondary_field = fld_meta.is_secondary_field;
     auto cu_fld = is_secondary_field
@@ -82,7 +84,7 @@ Imcu::Imcu(RpdTable *owner, TableMetadata &table_meta, row_id_t start_row, size_
     CU *cu_ptr = cu_fld.get();
     m_column_units.emplace(fld_meta.field_id, std::move(cu_fld));
     m_cu_array.push_back(cu_ptr);
-    m_header.null_masks.emplace_back(is_secondary_field ? std::make_unique<bit_array_t>(m_header.capacity) : nullptr);
+    m_header.null_masks.emplace_back(nullptr);
   }
 
   // create transaction journal associated with this imuc.
@@ -90,9 +92,6 @@ Imcu::Imcu(RpdTable *owner, TableMetadata &table_meta, row_id_t start_row, size_
 
   // create storage index associated with this imcu.
   m_header.storage_index = std::make_unique<StorageIndex>(table_meta.num_columns, this);
-
-  m_header.row_directory = std::make_unique<RowDirectory>(m_header.capacity, table_meta.num_columns,
-                                                          /*enable_column_offsets=*/false);
 }
 
 row_id_t Imcu::insert_row(const Rapid_load_context *context, const RowBuffer &row_data) {
@@ -124,8 +123,7 @@ row_id_t Imcu::insert_row(const Rapid_load_context *context, const RowBuffer &ro
   uint64 scn = context->m_extra_info.m_scn;
   const bool is_load = (context->m_extra_info.m_oper == Rapid_context::extra_info_t::OperType::LOAD);
 
-  // 3. write to each column.
-  bool row_has_null{false};
+  // 2. write to each column.
   for (size_t col_idx = 0; col_idx < row_data.get_num_columns(); col_idx++) {
     CU *cu = get_cu(static_cast<uint32>(col_idx));
     if (!cu) continue;  // means is `NOT_SECONDARY` field.
@@ -134,14 +132,15 @@ row_id_t Imcu::insert_row(const Rapid_load_context *context, const RowBuffer &ro
     // dealing with NULL
     if (row_col_data->flags.is_null) {
       ut_a(row_col_data->data == nullptr);
-      const bool has_null_mask = col_idx < m_header.null_masks.size() && m_header.null_masks[col_idx];
-      ut_a(has_null_mask);
-      if (!has_null_mask) return INVALID_ROW_ID;
 
       std::unique_lock lock(m_header_mutex);
-      Utils::Util::bit_array_set(m_header.null_masks[col_idx].get(), local_row_id);
+      bit_array_t *null_mask = ensure_null_mask_locked(static_cast<uint32>(col_idx));
+      // The CU exists (checked above), so this column tracks NULLs.
+      ut_a(null_mask != nullptr);
+      if (null_mask == nullptr) return INVALID_ROW_ID;
+
+      Utils::Util::bit_array_set(null_mask, local_row_id);
       m_header.storage_index->update_null(col_idx);
-      row_has_null = true;
     }
 
     // write data（dont create version due to its insertion）
@@ -160,28 +159,7 @@ row_id_t Imcu::insert_row(const Rapid_load_context *context, const RowBuffer &ro
     }
   }
 
-  // 4. Build the Row Directory entry. The column offset table is not built: no
-  //    reader uses it, and it cost two heap vectors plus a map node per row.
-  {
-    const size_t num_cols = row_data.get_num_columns();
-    size_t total_row_width = 0;
-
-    for (size_t col_idx = 0; col_idx < num_cols; col_idx++) {
-      // A column with no CU occupies no width, so the next column starts here.
-      CU *width_cu = get_cu(static_cast<uint32>(col_idx));
-      if (!width_cu) continue;
-      total_row_width += width_cu->get_normalized_length();
-    }
-
-    m_header.row_directory->set_row_entry(local_row_id, static_cast<uint32>(local_row_id * total_row_width),
-                                          static_cast<uint32>(total_row_width));
-
-    // Record row-level NULL flag so that predicate evaluation can skip
-    // per-column null_mask checks when the entire row is non-NULL.
-    if (row_has_null) m_header.row_directory->mark_has_null(local_row_id);
-  }
-
-  // 6. Publish transaction journal + statistics only after the operation is
+  // 3. Publish transaction journal + statistics only after the operation is
   // committed (so a failed INSERT leaves no journal/counter residue).
   if (!is_load) {
     std::unique_lock lock(m_header_mutex);
@@ -212,13 +190,37 @@ row_id_t Imcu::insert_row(const Rapid_load_context *context, const RowBuffer &ro
 }
 
 bool Imcu::set_tombstone_locked(row_id_t local_row_id) {
-  if (!m_header.del_mask) return false;
-  if (Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id)) return false;
+  bit_array_t *tombstones = ensure_del_mask_locked();
+  if (Utils::Util::bit_array_get(tombstones, local_row_id)) return false;
 
-  Utils::Util::bit_array_set(m_header.del_mask.get(), local_row_id);
-  if (m_header.row_directory) m_header.row_directory->mark_deleted(local_row_id);
+  Utils::Util::bit_array_set(tombstones, local_row_id);
   add_tombstones_locked(1);
   return true;
+}
+
+bit_array_t *Imcu::ensure_del_mask_locked() {
+  if (!m_header.del_mask) m_header.del_mask = std::make_unique<bit_array_t>(m_header.capacity);
+  return m_header.del_mask.get();
+}
+
+bit_array_t *Imcu::ensure_null_mask_locked(uint32 col_idx) {
+  if (col_idx >= m_header.null_masks.size()) return nullptr;
+  // A column with no CU is not a secondary field, so it never carries NULLs.
+  if (get_cu(col_idx) == nullptr) return nullptr;
+
+  auto &null_mask = m_header.null_masks[col_idx];
+  if (!null_mask) null_mask = std::make_unique<bit_array_t>(m_header.capacity);
+  return null_mask.get();
+}
+
+bit_array_t *Imcu::ensure_del_mask() {
+  std::unique_lock lock(m_header_mutex);
+  return ensure_del_mask_locked();
+}
+
+bit_array_t *Imcu::ensure_null_mask(uint32 col_idx) {
+  std::unique_lock lock(m_header_mutex);
+  return ensure_null_mask_locked(col_idx);
 }
 
 void Imcu::add_tombstones_locked(size_t count) {
@@ -274,7 +276,7 @@ int Imcu::delete_row(const Rapid_load_context *context, row_id_t local_row_id, b
     // after a partial batch) turned into repeated retries of an operation
     // that had already happened.
     std::shared_lock lock(m_header_mutex);
-    if (Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id)) {
+    if (m_header.del_mask && Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id)) {
       if (already_tombstoned) *already_tombstoned = true;
       return ShannonBase::SHANNON_SUCCESS;
     }
@@ -317,7 +319,7 @@ size_t Imcu::delete_rows(const Rapid_load_context *context, const std::vector<ro
     candidates.reserve(local_row_ids.size());
     for (row_id_t local_row_id : local_row_ids) {
       if (local_row_id >= m_header.current_rows.load()) continue;
-      if (Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id)) continue;
+      if (m_header.del_mask && Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id)) continue;
       candidates.push_back(local_row_id);
     }
   }
@@ -325,7 +327,7 @@ size_t Imcu::delete_rows(const Rapid_load_context *context, const std::vector<ro
 
   auto committed_rows = std::move(candidates);
 
-  size_t deleted = 0;
+  size_t deleted{0};
   {
     std::unique_lock lock(m_header_mutex);
     for (row_id_t local_row_id : committed_rows) {
@@ -364,7 +366,8 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
 
   {
     std::shared_lock lock(m_header_mutex);
-    if (Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id)) return HA_ERR_RECORD_DELETED;
+    if (m_header.del_mask && Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id))
+      return HA_ERR_RECORD_DELETED;
   }
 
   Transaction::ID txn_id = context->m_extra_info.m_trxid;
@@ -380,11 +383,11 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
   applied.reserve(updates.size());
 
   auto rollback_applied = [&]() {
-    bool rollback_ok = true;
+    bool rollback_ok{true};
     for (auto it = applied.rbegin(); it != applied.rend(); ++it) {
       auto *cu = get_cu(it->col_idx);
       bool restored_is_null = it->was_null;
-      size_t restored_logical_length = 0;
+      size_t restored_logical_length{0};
       if (!cu || cu->rollback_update(local_row_id, txn_id, &restored_is_null, &restored_logical_length) !=
                      ShannonBase::SHANNON_SUCCESS) {
         rollback_ok = false;
@@ -392,12 +395,11 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
       }
 
       std::unique_lock header_lock(m_header_mutex);
-      if (it->col_idx < m_header.null_masks.size() && m_header.null_masks[it->col_idx]) {
-        restored_is_null ? Utils::Util::bit_array_set(m_header.null_masks[it->col_idx].get(), local_row_id)
-                         : Utils::Util::bit_array_reset(m_header.null_masks[it->col_idx].get(), local_row_id);
+      if (restored_is_null) {
+        if (auto *null_mask = ensure_null_mask_locked(it->col_idx)) Utils::Util::bit_array_set(null_mask, local_row_id);
+      } else if (it->col_idx < m_header.null_masks.size() && m_header.null_masks[it->col_idx]) {
+        Utils::Util::bit_array_reset(m_header.null_masks[it->col_idx].get(), local_row_id);
       }
-      if (m_header.row_directory)
-        m_header.row_directory->set_column_length(local_row_id, it->col_idx, restored_logical_length);
     }
     if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
     if (!rollback_ok) {
@@ -410,7 +412,7 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
     auto *cu = get_cu(col_idx);
     if (!cu) continue;
 
-    bool was_null = false;
+    bool was_null{false};
     {
       std::shared_lock header_lock(m_header_mutex);
       if (col_idx < m_header.null_masks.size() && m_header.null_masks[col_idx])
@@ -426,17 +428,10 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
     applied.push_back({col_idx, was_null});
 
     std::unique_lock header_lock(m_header_mutex);
-    if (col_idx < m_header.null_masks.size() && m_header.null_masks[col_idx]) {
-      new_value.flags.is_null ? Utils::Util::bit_array_set(m_header.null_masks[col_idx].get(), local_row_id)
-                              : Utils::Util::bit_array_reset(m_header.null_masks[col_idx].get(), local_row_id);
-    }
-  }
-
-  if (m_header.row_directory) {
-    for (const auto &[col_idx, new_value] : updates) {
-      if (!get_cu(col_idx)) continue;
-      const size_t logical_len = (new_value.flags.is_null || new_value.length == UNIV_SQL_NULL) ? 0 : new_value.length;
-      m_header.row_directory->set_column_length(local_row_id, col_idx, logical_len);
+    if (new_value.flags.is_null) {
+      if (auto *null_mask = ensure_null_mask_locked(col_idx)) Utils::Util::bit_array_set(null_mask, local_row_id);
+    } else if (col_idx < m_header.null_masks.size() && m_header.null_masks[col_idx]) {
+      Utils::Util::bit_array_reset(m_header.null_masks[col_idx].get(), local_row_id);
     }
   }
 
@@ -587,7 +582,7 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
 
     if (dict) {
       if (simple->has_mysql_like()) RAPID_COUNT(query_like_scalar_rows_total, 1);
-      uint32 str_id = 0;
+      uint32 str_id{0};
       std::memcpy(&str_id, cell.slot, sizeof(str_id));
       std::string_view str_val = dict->get_view(str_id);
       SHANNON_THREAD_LOCAL std::string str_storage;
@@ -745,7 +740,7 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
   if (dict && (cu->real_type() == MYSQL_TYPE_ENUM || cu->real_type() == MYSQL_TYPE_SET)) dict = nullptr;
   if (dict) {
     const auto mask = pred->dictionary_mask(cu->shared_dictionary());
-    size_t masked_rows = 0, scalar_rows = 0;
+    size_t masked_rows{0}, scalar_rows{0};
     for (size_t i = 0; i < num_rows; ++i) {
       const row_id_t local_row_id = start_row + i;
       const bool is_null = col_id < m_header.null_masks.size() && m_header.null_masks[col_id] &&
@@ -763,7 +758,7 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
         Utils::Util::bit_array_reset(&result, i);
         continue;
       }
-      uint32 str_id = 0;
+      uint32 str_id{0};
       std::memcpy(&str_id, data_guard.get(), sizeof(str_id));
       if (mask && str_id < mask->size()) {
         ++masked_rows;
@@ -838,6 +833,16 @@ bool Imcu::is_row_visible(Rapid_scan_context *context, row_id_t local_row_id, Tr
   return true;
 }
 
+::ReadView *Imcu::chunk_gate_view(Transaction *reader_trx) const {
+  // An uncommitted delta is decided per row, and a reader without a ReadView has
+  // no creator horizon at all: neither case can be judged per chunk.
+  if (m_header.txn_journal == nullptr || reader_trx == nullptr) return nullptr;
+  if (!m_header.txn_journal->is_all_committed()) return nullptr;
+  if (!reader_trx->has_snapshot()) return nullptr;
+
+  return reader_trx->get_snapshot();
+}
+
 void Imcu::set_base_visibility_locked(row_id_t start_row, size_t count, bit_array_t &visibility_mask) const {
   // delete_count == 0 is proof that no del_mask bit is set, which collapses the
   // range into a single memset. It is read under m_header_mutex because
@@ -848,6 +853,11 @@ void Imcu::set_base_visibility_locked(row_id_t start_row, size_t count, bit_arra
   }
 
   auto *tombstones = m_header.del_mask.get();
+  if (tombstones == nullptr) {
+    visibility_mask.set();
+    return;
+  }
+
   for (size_t i = 0; i < count; ++i) {
     Utils::Util::bit_array_get(tombstones, static_cast<row_id_t>(start_row + i))
         ? Utils::Util::bit_array_reset(&visibility_mask, i)
@@ -869,12 +879,58 @@ void Imcu::check_visibility_batch(Rapid_scan_context *context, row_id_t start_ro
   std::shared_lock lock(m_header_mutex);
   if (journal_ignorable_for(context->m_trx)) {
     set_base_visibility_locked(start_row, count, visibility_mask);
+    RAPID_COUNT(query_visibility_base_image_rows_total, count);
     return;
   }
 
+  // The journal holds a delta this reader may not be able to see, but it is
+  // only a delta somewhere: a chunk whose newest writer the ReadView already
+  // sees still comes straight out of the base image.
+  ::ReadView *view = chunk_gate_view(context->m_trx);
+  if (view != nullptr) {
+    bit_array_t *tombstones = m_header.del_mask.get();
+    const bool any_tombstones = tombstones != nullptr && m_header.delete_count.load(std::memory_order_acquire) != 0;
+    size_t base_rows{0}, probed_rows{0}, i{0};
+    while (i < count) {
+      const row_id_t row_id = static_cast<row_id_t>(start_row + i);
+      const size_t chunk_end = (static_cast<size_t>(row_id) / SHANNON_BATCH_NUM + 1) * SHANNON_BATCH_NUM;
+      const size_t span = std::min<size_t>(count - i, chunk_end - static_cast<size_t>(row_id));
+
+      const uint64_t newest_writer = m_header.txn_journal->chunk_max_writer(row_id);
+      if (newest_writer == 0 || view->sees(static_cast<trx_id_t>(newest_writer))) {
+        // Nothing in this chunk can be hidden by a delta; the tombstone bitmap
+        // still can. delete_count == 0 proves it holds no bit at all.
+        for (size_t bit = 0; bit < span; ++bit) {
+          const row_id_t current = static_cast<row_id_t>(row_id + bit);
+          const bool visible = !any_tombstones || !Utils::Util::bit_array_get(tombstones, current);
+          visible ? Utils::Util::bit_array_set(&visibility_mask, i + bit)
+                  : Utils::Util::bit_array_reset(&visibility_mask, i + bit);
+        }
+        base_rows += span;
+      } else {
+        for (size_t bit = 0; bit < span; ++bit) {
+          const row_id_t current = static_cast<row_id_t>(row_id + bit);
+          const bool physical_visible = tombstones == nullptr || !Utils::Util::bit_array_get(tombstones, current);
+          const bool visible =
+              m_header.txn_journal->is_row_visible(current, context->m_extra_info.m_trxid, context->m_extra_info.m_scn,
+                                                   physical_visible, context->m_trx, context->m_table_name.c_str());
+          visible ? Utils::Util::bit_array_set(&visibility_mask, i + bit)
+                  : Utils::Util::bit_array_reset(&visibility_mask, i + bit);
+        }
+        probed_rows += span;
+      }
+      i += span;
+    }
+    RAPID_COUNT(query_visibility_base_image_rows_total, base_rows);
+    RAPID_COUNT(query_visibility_per_row_rows_total, probed_rows);
+    return;
+  }
+
+  RAPID_COUNT(query_visibility_per_row_rows_total, count);
+  auto *tombstones = m_header.del_mask.get();
   for (size_t i = 0; i < count; ++i) {
     const row_id_t row_id = static_cast<row_id_t>(start_row + i);
-    const bool physical_visible = !Utils::Util::bit_array_get(m_header.del_mask.get(), row_id);
+    const bool physical_visible = tombstones == nullptr || !Utils::Util::bit_array_get(tombstones, row_id);
     const bool visible =
         m_header.txn_journal->is_row_visible(row_id, context->m_extra_info.m_trxid, context->m_extra_info.m_scn,
                                              physical_visible, context->m_trx, context->m_table_name.c_str());
@@ -891,21 +947,53 @@ void Imcu::check_visibility_for_rows(Rapid_scan_context *context, const std::vec
   // writer to sit below the reader's ReadView low-water mark.
   if (journal_ignorable_for(context->m_trx)) {
     auto *tombstones = m_header.del_mask.get();
+    if (tombstones == nullptr) {
+      visibility_mask.set();
+      RAPID_COUNT(query_visibility_base_image_rows_total, row_ids.size());
+      return;
+    }
     for (size_t i = 0; i < row_ids.size(); ++i) {
       Utils::Util::bit_array_get(tombstones, row_ids[i]) ? Utils::Util::bit_array_reset(&visibility_mask, i)
                                                          : Utils::Util::bit_array_set(&visibility_mask, i);
     }
+    RAPID_COUNT(query_visibility_base_image_rows_total, row_ids.size());
     return;
   }
 
-  for (size_t i = 0; i < row_ids.size(); ++i) {
-    const row_id_t row_id = row_ids[i];
-    const bool physical_visible = !Utils::Util::bit_array_get(m_header.del_mask.get(), row_id);
-    const bool visible =
-        m_header.txn_journal->is_row_visible(row_id, context->m_extra_info.m_trxid, context->m_extra_info.m_scn,
-                                             physical_visible, context->m_trx, context->m_table_name.c_str());
-    visible ? Utils::Util::bit_array_set(&visibility_mask, i) : Utils::Util::bit_array_reset(&visibility_mask, i);
+  // Same per-chunk rule as the contiguous form: a gathered row whose chunk
+  // holds nothing newer than this snapshot is served from the base image.
+  ::ReadView *view = chunk_gate_view(context->m_trx);
+  if (view != nullptr) {
+    auto *tombstones = m_header.del_mask.get();
+    for (size_t i = 0; i < row_ids.size(); ++i) {
+      const uint64_t newest_writer = m_header.txn_journal->chunk_max_writer(row_ids[i]);
+      if (newest_writer == 0 || view->sees(static_cast<trx_id_t>(newest_writer))) {
+        (tombstones != nullptr && Utils::Util::bit_array_get(tombstones, row_ids[i]))
+            ? Utils::Util::bit_array_reset(&visibility_mask, i)
+            : Utils::Util::bit_array_set(&visibility_mask, i);
+        continue;
+      }
+      const bool physical_visible = tombstones == nullptr || !Utils::Util::bit_array_get(tombstones, row_ids[i]);
+      const bool visible =
+          m_header.txn_journal->is_row_visible(row_ids[i], context->m_extra_info.m_trxid, context->m_extra_info.m_scn,
+                                               physical_visible, context->m_trx, context->m_table_name.c_str());
+      visible ? Utils::Util::bit_array_set(&visibility_mask, i) : Utils::Util::bit_array_reset(&visibility_mask, i);
+    }
+    return;
   }
+
+  {
+    auto *tombstones = m_header.del_mask.get();
+    for (size_t i = 0; i < row_ids.size(); ++i) {
+      const row_id_t row_id = row_ids[i];
+      const bool physical_visible = tombstones == nullptr || !Utils::Util::bit_array_get(tombstones, row_id);
+      const bool visible =
+          m_header.txn_journal->is_row_visible(row_id, context->m_extra_info.m_trxid, context->m_extra_info.m_scn,
+                                               physical_visible, context->m_trx, context->m_table_name.c_str());
+      visible ? Utils::Util::bit_array_set(&visibility_mask, i) : Utils::Util::bit_array_reset(&visibility_mask, i);
+    }
+  }
+  RAPID_COUNT(query_visibility_per_row_rows_total, row_ids.size());
 }
 
 void Imcu::evaluate_predicates_for_rows(Rapid_scan_context *context,
@@ -966,7 +1054,7 @@ bool Imcu::read_row(Rapid_scan_context *context, row_id_t local_row_id, const st
 
     auto *dict = cu->dictionary();
     if (dict && cu->real_type() != MYSQL_TYPE_ENUM && cu->real_type() != MYSQL_TYPE_SET) {
-      uint32 dict_id = 0;
+      uint32 dict_id{0};
       std::memcpy(&dict_id, cell.slot, sizeof(dict_id));
       std::string_view decoded = dict->get_view(dict_id);
       SHANNON_THREAD_LOCAL std::string decode_buf;
@@ -1114,7 +1202,7 @@ void Imcu::update_storage_index() {
         case MYSQL_TYPE_STRING: {
           auto *dict = cu->dictionary();
           if (dict && cu->real_type() != MYSQL_TYPE_ENUM && cu->real_type() != MYSQL_TYPE_SET) {
-            uint32 dict_id = 0;
+            uint32 dict_id{0};
             std::memcpy(&dict_id, data, sizeof(dict_id));
             m_header.storage_index->update_string_stats(col_idx, dict->get(dict_id));
           } else {
@@ -1146,7 +1234,7 @@ void Imcu::update_storage_index() {
   // can_skip_imcu() runs ahead of any visibility check -- so leave pruning
   // invalidated until garbage_collect() has purged the history and the next
   // rebuild runs. Skipping less is always safe.
-  bool has_history = false;
+  bool has_history{false};
   for (auto &[col_idx, cu] : m_column_units) {
     (void)col_idx;
     if (cu && cu->has_version_in_range(0, num_rows)) {
@@ -1178,8 +1266,7 @@ bool Imcu::rollback_transaction(Transaction::ID txn_id) {
   if (m_header.txn_journal && !m_header.txn_journal->has_transaction(txn_id)) return true;
 
   std::unique_lock<std::shared_mutex> dml_lock(m_mutation_mutex);
-  bool ok = true;
-  bool restored_any = false;
+  bool ok{true}, restored_any{false};
 
   for (auto &[col_idx, cu] : m_column_units) {
     if (!cu) continue;
@@ -1191,12 +1278,11 @@ bool Imcu::rollback_transaction(Transaction::ID txn_id) {
       restored_any = true;
       std::unique_lock header_lock(m_header_mutex);
       for (const auto &cell : restored) {
-        if (col_idx < m_header.null_masks.size() && m_header.null_masks[col_idx]) {
-          cell.is_null ? Utils::Util::bit_array_set(m_header.null_masks[col_idx].get(), cell.row_id)
-                       : Utils::Util::bit_array_reset(m_header.null_masks[col_idx].get(), cell.row_id);
+        if (cell.is_null) {
+          if (auto *null_mask = ensure_null_mask_locked(col_idx)) Utils::Util::bit_array_set(null_mask, cell.row_id);
+        } else if (col_idx < m_header.null_masks.size() && m_header.null_masks[col_idx]) {
+          Utils::Util::bit_array_reset(m_header.null_masks[col_idx].get(), cell.row_id);
         }
-        if (m_header.row_directory)
-          m_header.row_directory->set_column_length(cell.row_id, col_idx, cell.logical_length);
       }
     }
   }
@@ -1204,10 +1290,20 @@ bool Imcu::rollback_transaction(Transaction::ID txn_id) {
   // INSERT/DELETE physical state is reconciled only after UPDATE slots have
   // been restored, so every externally observable intermediate state is at
   // least as old as the aborting transaction.
-  size_t tombstones_created = 0;
+  size_t tombstones_created{0};
   if (m_header.txn_journal) {
-    tombstones_created =
-        m_header.txn_journal->abort_transaction(txn_id, m_header.del_mask.get(), m_header.row_directory.get());
+    // An aborted DELETE clears a bit, so an existing bitmap must always reach
+    // the journal; only an aborted INSERT needs one allocated for it.
+    bit_array_t *tombstones = nullptr;
+    {
+      std::shared_lock header_lock(m_header_mutex);
+      tombstones = m_header.del_mask.get();
+    }
+    if (tombstones == nullptr && m_header.txn_journal->has_insert_entries(txn_id)) {
+      std::unique_lock header_lock(m_header_mutex);
+      tombstones = ensure_del_mask_locked();
+    }
+    tombstones_created = m_header.txn_journal->abort_transaction(txn_id, tombstones);
     // Aborted INSERTs leave a tombstone behind, which is exactly what an
     // is_fully_visible() fast path would otherwise mistake for "no deletions".
     // Aborted DELETEs only clear bits, and the counter is intentionally
@@ -1251,7 +1347,7 @@ size_t Imcu::garbage_collect(uint64 min_active_scn, uint64_t source_trx_limit) {
   if (versions < min_versions || (rows && static_cast<double>(versions) / rows < ratio_threshold)) return 0;
 
   const size_t limit = static_cast<size_t>(std::min<ulonglong>(batch_size, SIZE_MAX));
-  size_t purged = 0;
+  size_t purged{0};
   if (m_header.txn_journal) purged = m_header.txn_journal->purge(min_active_scn, limit, source_trx_limit);
   for (auto &[column, cu] : m_column_units)
     if (cu && purged < limit) purged += cu->purge_versions(nullptr, min_active_scn, limit - purged, source_trx_limit);
@@ -1290,6 +1386,104 @@ std::shared_ptr<Imcu> Imcu::compact() {
   return nullptr;
 }
 
+bool Imcu::repopulate_allowed() const {
+  std::shared_lock lock(m_mutation_mutex);
+  return repopulate_allowed_locked();
+}
+
+bool Imcu::repopulate_allowed_locked() const {
+  if (m_active_readers.load(std::memory_order_acquire) != 0) return false;
+  if (has_uncommitted_changes()) return false;
+
+  const auto &coordinator = TransactionCoordinator::instance();
+  const auto scn_limit = coordinator.get_gc_safe_scn();
+  const auto source_limit = coordinator.get_gc_source_trx_limit();
+  for (const CU *cu : m_cu_array)
+    if (cu && !cu->versions_reclaimable(scn_limit, source_limit)) return false;
+  return true;
+}
+
+bool Imcu::copy_base_cell(CU *src, CU *dst, row_id_t local_row_id) {
+  if (src == nullptr || dst == nullptr) return false;
+
+  if (src->is_bitpacked()) {
+    uchar slot[sizeof(int64_t)];
+    if (!src->decode_packed_slot(local_row_id, slot)) return false;
+    return dst->write(nullptr, local_row_id, slot, src->get_normalized_length()) == ShannonBase::SHANNON_SUCCESS;
+  }
+
+  if (src->has_varlen_pool()) {
+    size_t logical_length{0};
+    auto value = src->resolve_data(local_row_id, logical_length);
+    if (logical_length != 0 && !value.get()) return false;
+    const uchar empty = 0;
+    return dst->write(nullptr, local_row_id, value.get() ? value.get() : &empty, logical_length) ==
+           ShannonBase::SHANNON_SUCCESS;
+  }
+
+  if (src->uses_dictionary_encoding()) {
+    uint32 code{0};
+    std::memcpy(&code, src->get_data_address(local_row_id), sizeof(code));
+    const std::string value = src->dictionary()->get(code);
+    return dst->write(nullptr, local_row_id, pointer_cast<const uchar *>(value.data()), value.length()) ==
+           ShannonBase::SHANNON_SUCCESS;
+  }
+
+  return dst->write(nullptr, local_row_id, src->get_data_address(local_row_id), src->get_normalized_length()) ==
+         ShannonBase::SHANNON_SUCCESS;
+}
+
+bool Imcu::repopulate() try {
+  std::unique_lock<std::shared_mutex> dml_lock(m_mutation_mutex);
+
+  const size_t rows = get_row_count();
+  if (rows == 0 || !repopulate_allowed_locked()) return false;
+
+  // A committed DELETE can still be invisible to a snapshot. Its row journal
+  // describes visibility, but only the base CU contains the deleted payload.
+  const bool may_skip_deleted = !m_header.txn_journal || m_header.txn_journal->get_entry_count() == 0;
+  std::vector<std::unique_ptr<CU>> candidates(m_cu_array.size());
+
+  for (size_t col = 0; col < m_cu_array.size(); ++col) {
+    CU *current = m_cu_array[col];
+    if (current == nullptr) continue;
+    const uint32 column_id = m_owner_table->meta().fields[col].field_id;
+
+    auto rebuilt =
+        std::make_unique<CU>(this, m_owner_table->meta().fields[col], column_id, m_header.capacity, m_memory_pool);
+    // Keep the CU zone map fed but not the table-level HLL/histogram: this pass
+    // is the same rows again, not new ones.
+    if (!rebuilt->get_data_address(0)) return false;
+    rebuilt->set_bulk_copy(true);
+
+    for (row_id_t row = 0; row < rows; ++row) {
+      if (may_skip_deleted && m_header.del_mask && Utils::Util::bit_array_get(m_header.del_mask.get(), row)) continue;
+      if (is_null(column_id, row)) continue;
+      if (!copy_base_cell(current, rebuilt.get(), row)) return false;
+    }
+    rebuilt->set_bulk_copy(false);
+
+    if (current->is_bitpacked()) rebuilt->pack(rows);
+    candidates[col] = std::move(rebuilt);
+  }
+
+  std::unique_lock header_lock(m_header_mutex);
+  if (has_active_readers()) return false;
+  for (size_t col = 0; col < candidates.size(); ++col) {
+    if (!candidates[col]) continue;
+    auto &live = m_column_units.at(m_owner_table->meta().fields[col].field_id);
+    live.swap(candidates[col]);
+    m_cu_array[col] = live.get();
+  }
+  increment_version();
+  if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
+  m_header.last_compact_time = std::chrono::system_clock::now();
+  return true;
+} catch (const std::bad_alloc &) {
+  // The candidate vector owns all unpublished CUs during construction.
+  return false;
+}
+
 namespace {
 constexpr uint32_t kImcuMagic = 0x494D4355u;  // "IMCU" (LE)
 constexpr uint16_t kImcuVersion = 1u;
@@ -1324,30 +1518,57 @@ struct ByteCursor {
   }
 };
 
-bool write_bit_array(std::ostream &out, const bit_array_t *ba) {
-  if (!ba) {
-    write_pod(out, static_cast<uint64_t>(0));
-    write_pod(out, static_cast<uint64_t>(0));
-    return out.good();
+void write_bit_array(std::ostream &out, const bit_array_t *mask, size_t rows) {
+  const uint64_t bytes = (rows + 7) / 8;
+  write_pod(out, static_cast<uint64_t>(rows));
+  write_pod(out, bytes);
+  if (mask) {
+    out.write(reinterpret_cast<const char *>(mask->data), bytes);
+  } else {
+    // Older snapshot readers require full-size bitmaps for tracked columns.
+    static constexpr char zeros[4096]{};
+    for (size_t left = bytes; left && out;) {
+      const size_t chunk = std::min(left, sizeof(zeros));
+      out.write(zeros, chunk);
+      left -= chunk;
+    }
   }
-  write_pod(out, static_cast<uint64_t>(ba->rows));
-  write_pod(out, static_cast<uint64_t>(ba->size));
-  if (ba->size > 0 && ba->data) {
-    out.write(reinterpret_cast<const char *>(ba->data), static_cast<std::streamsize>(ba->size));
+}
+
+// A null @a slot means the column does not track NULLs, so its image must be
+// empty. Otherwise a non-empty image allocates the bitmap on the spot: the
+// masks are created on first use, so a restart has to recreate them.
+bool read_bit_array(ByteCursor &cur, std::unique_ptr<bit_array_t> *slot, size_t capacity) {
+  uint64_t rows{0}, bytes{0};
+  if (!cur.read_pod(rows) || !cur.read_pod(bytes)) return false;
+  if (rows == 0 && bytes == 0) {
+    if (slot) slot->reset();
+    return true;
+  }
+  if (slot == nullptr) return false;
+  if (rows != capacity || bytes != (capacity + 7) / 8) return false;
+  if (static_cast<size_t>(cur.end - cur.p) < bytes) return false;
+  if (std::all_of(cur.p, cur.p + bytes, [](char byte) { return byte == 0; })) {
+    slot->reset();
+    cur.p += bytes;
+    return true;
+  }
+  if (!*slot) *slot = std::make_unique<bit_array_t>(capacity);
+  if (!(*slot)->data || (*slot)->size != bytes) return false;
+  return cur.read((*slot)->data, bytes);
+}
+}  // namespace
+
+bool Imcu::write_visibility_masks(std::ostream &out) const {
+  std::shared_lock lock(m_header_mutex);
+  write_bit_array(out, m_header.del_mask.get(), m_header.capacity);
+  write_pod(out, static_cast<uint64_t>(m_header.null_masks.size()));
+
+  for (size_t col = 0; col < m_header.null_masks.size(); ++col) {
+    write_bit_array(out, m_header.null_masks[col].get(), get_cu(static_cast<uint32>(col)) ? m_header.capacity : 0);
   }
   return out.good();
 }
-
-bool read_bit_array(ByteCursor &cur, bit_array_t *ba, size_t expected_rows, size_t expected_bytes) {
-  uint64_t rows = 0, bytes = 0;
-  if (!cur.read_pod(rows) || !cur.read_pod(bytes)) return false;
-  if (ba == nullptr) return rows == 0 && bytes == 0;
-  if (rows != expected_rows || bytes != expected_bytes) return false;
-  if (bytes == 0) return true;
-  if (!ba->data || ba->size != bytes) return false;
-  return cur.read(ba->data, bytes);
-}
-}  // namespace
 
 bool Imcu::serialize(std::ostream &out) const {
   std::ostringstream body(std::ios::binary);
@@ -1370,16 +1591,10 @@ bool Imcu::serialize(std::ostream &out) const {
   const uint8_t reserved[7] = {};
   body.write(reinterpret_cast<const char *>(reserved), sizeof(reserved));
 
-  write_bit_array(body, m_header.del_mask.get());
-
-  const uint64_t nm_count = static_cast<uint64_t>(m_header.null_masks.size());
-  write_pod(body, nm_count);
-  for (const auto &nm : m_header.null_masks) {
-    write_bit_array(body, nm.get());
-  }
+  if (!write_visibility_masks(body)) return false;
 
   // Length-delimited CU payloads (only non-null CUs; column_id disambiguates).
-  uint32_t cu_count = 0;
+  uint32_t cu_count{0};
   std::ostringstream cus(std::ios::binary);
   for (size_t col = 0; col < m_cu_array.size(); ++col) {
     CU *cu = m_cu_array[col];
@@ -1393,13 +1608,16 @@ bool Imcu::serialize(std::ostream &out) const {
     cus.write(payload.data(), static_cast<std::streamsize>(payload.size()));
     ++cu_count;
   }
+
   write_pod(body, cu_count);
+
   const std::string cu_payloads = cus.str();
   body.write(cu_payloads.data(), static_cast<std::streamsize>(cu_payloads.size()));
 
   const std::string bytes = body.str();
   const uint32_t crc = Utils::crc32c_compute(bytes.data(), bytes.size(), 0);
   out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+
   write_pod(out, crc);
   return out.good();
 }
@@ -1409,19 +1627,18 @@ bool Imcu::deserialize(std::istream &in) {
   if (data.size() < sizeof(uint32_t)) return false;
 
   const size_t body_size = data.size() - sizeof(uint32_t);
-  uint32_t stored_crc = 0;
+  uint32_t stored_crc{0};
   std::memcpy(&stored_crc, data.data() + body_size, sizeof(uint32_t));
   const uint32_t computed_crc = Utils::crc32c_compute(data.data(), body_size, 0);
   if (stored_crc != computed_crc) return false;
 
   ByteCursor cur{data.data(), data.data() + body_size};
 
-  uint32_t magic = 0;
-  uint16_t version = 0, flags = 0;
-  uint32_t imcu_id = 0;
-  uint64_t start_row = 0, end_row = 0, capacity = 0, current_rows = 0;
-  uint8_t status = 0;
-  uint8_t reserved[7] = {};
+  uint32_t magic{0}, imcu_id{0};
+  uint16_t version{0}, flags{0};
+  uint64_t start_row{0}, end_row{0}, capacity{0}, current_rows{0};
+  uint8_t status{0};
+  uint8_t reserved[7]{};
 
   if (!cur.read_pod(magic) || magic != kImcuMagic) return false;
   if (!cur.read_pod(version) || version != kImcuVersion) return false;
@@ -1435,22 +1652,22 @@ bool Imcu::deserialize(std::istream &in) {
   if (!cur.read(reserved, sizeof(reserved))) return false;
   if (end_row < start_row || (end_row - start_row) != capacity) return false;
 
-  const size_t expected_mask_bytes = (m_header.capacity + 7) / 8;
-  if (!read_bit_array(cur, m_header.del_mask.get(), m_header.capacity, expected_mask_bytes)) return false;
+  if (!read_bit_array(cur, &m_header.del_mask, m_header.capacity)) return false;
 
-  uint64_t nm_count = 0;
+  uint64_t nm_count{0};
   if (!cur.read_pod(nm_count) || nm_count > m_header.null_masks.size()) return false;
   for (uint64_t i = 0; i < nm_count; ++i) {
-    bit_array_t *nm = (i < m_header.null_masks.size()) ? m_header.null_masks[i].get() : nullptr;
-    if (!read_bit_array(cur, nm, m_header.capacity, expected_mask_bytes)) return false;
+    const bool tracked = get_cu(static_cast<uint32>(i)) != nullptr;
+    if (!read_bit_array(cur, tracked ? &m_header.null_masks[i] : nullptr, m_header.capacity)) return false;
   }
 
-  uint32_t cu_count = 0;
+  uint32_t cu_count{0};
   if (!cur.read_pod(cu_count) || cu_count > m_cu_array.size()) return false;
 
   for (uint32_t i = 0; i < cu_count; ++i) {
-    uint32_t column_id = 0;
-    uint64_t payload_size = 0;
+    uint32_t column_id{0};
+    uint64_t payload_size{0};
+
     if (!cur.read_pod(column_id) || !cur.read_pod(payload_size)) return false;
     if (payload_size > kMaxImcuCuPayloadSize) return false;
     if (static_cast<uint64_t>(cur.end - cur.p) < payload_size) return false;
@@ -1495,7 +1712,7 @@ double ImcuPruningAnalyzer::estimate_skip_ratio(Item *condition) {
 
   // For each range condition, estimate the number of skippable IMCUs
   // Take the maximum across multiple conditions (optimistic estimate)
-  size_t max_skippable = 0;
+  size_t max_skippable{0};
 
   for (const auto &rc : ranges) {
     // Get column statistics
@@ -1522,7 +1739,7 @@ double ImcuPruningAnalyzer::estimate_row_selectivity(Item *condition) {
   const auto &table_meta = m_rpd_table->meta();
 
   // Multiply selectivities of multiple conditions (assuming independence)
-  double selectivity = 1.0;
+  double selectivity{1.0};
 
   for (const auto &rc : ranges) {
     if (rc.col_idx >= table_meta.fields.size()) continue;
@@ -1601,7 +1818,7 @@ bool ImcuPruningAnalyzer::extract_simple_range(Item_func *func, RangeCondition &
   Item *right = func->arguments()[1];
 
   Item *col_item{nullptr}, *val_item{nullptr};
-  bool reversed = false;
+  bool reversed{false};
 
   if (left->type() == Item::FIELD_ITEM && right->const_item()) {
     col_item = left;
@@ -1625,7 +1842,7 @@ bool ImcuPruningAnalyzer::extract_simple_range(Item_func *func, RangeCondition &
   // that domain, so reporting no range is the only safe answer -- assigning
   // numeric bounds from an unparsed string left `value` uninitialized and
   // pruned on garbage.
-  double value = 0.0;
+  double value{0.0};
   if (!extract_numeric_value(val_item, &value)) {
     return false;
   }
@@ -1750,7 +1967,7 @@ bool ImcuPruningAnalyzer::extract_in_range(Item_func_in *in_func, RangeCondition
   // Extract all values, find min and max
   double min_val = std::numeric_limits<double>::max();
   double max_val = std::numeric_limits<double>::lowest();
-  bool found_any = false;
+  bool found_any{false};
 
   for (uint i = 1; i < in_func->argument_count(); ++i) {
     Item *val_item = in_func->arguments()[i];
@@ -1841,7 +2058,7 @@ size_t ImcuPruningAnalyzer::estimate_skippable_imcus_from_zone_maps(const RangeC
   // Walk every IMCU and count those whose column zone map [min, max] has no
   // overlap with the query range.  This gives an *exact* skippable count,
   // not an estimate, and correctly respects open/closed bound semantics.
-  size_t skippable_count = 0;
+  size_t skippable_count{0};
 
   m_rpd_table->foreach_imcu([&](Imcu *imcu) {
     const auto *cu = imcu->get_cu(rc.col_idx);

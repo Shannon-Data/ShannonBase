@@ -555,6 +555,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     std::pmr::vector<SpillOrderValue> order_values;
 
     void clear() {
+      first_ordinal = UINT64_MAX;
       key.clear();
       representative_row.clear();
       aggregates.clear();
@@ -686,13 +687,18 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   int BuildHashGroupsBatch();
   int BuildHashGroupsRow();
   // 0: consumed, kFatalError: fail, kHashNeedSpill: replay this row after spill.
-  int ConsumeHashRow(size_t packed_row_capacity);
-  int ConsumeHashBatchRow(size_t row_idx, size_t packed_row_capacity);
+  // input_ordinal is the row's scan position; the group keeps the earliest one
+  // as its representative, so a collation-equal group returns the same value no
+  // matter which order the rows reach the hash table in.
+  int ConsumeHashRow(size_t packed_row_capacity, uint64_t input_ordinal = UINT64_MAX);
+  int ConsumeHashBatchRow(size_t row_idx, size_t packed_row_capacity, uint64_t input_ordinal = UINT64_MAX);
+  // Gives an existing group the representative row of an earlier input row.
+  int AdoptEarlierRepresentative(HashGroupState *group, uint64_t input_ordinal);
   // Classifies a failed arena allocation: pool exhaustion is fatal, a budget
   // boundary is kHashNeedSpill.
   int HashMemoryLimitExceeded();
   // 0 or kFatalError only; already-spilled calls forward to SpillCurrentInputRow().
-  int BeginHashSpill(size_t packed_row_capacity, bool spill_current_row = true);
+  int BeginHashSpill(size_t packed_row_capacity, bool spill_current_row = true, uint64_t current_ordinal = UINT64_MAX);
   // Grow the grant (doubling) between input rows before reaching the arena
   // boundary, so growth never has to unwind a partially applied update.
   void GrowHashBudget();
@@ -701,9 +707,13 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   bool m_evict_requested{false};
   size_t m_evict_target{0};
   bool m_hash_growth_exhausted{false};
+  // Scan position of the next serial input row. A single consumer takes rows
+  // from the morsel queue in ascending order, so this counter is the row's
+  // ordinal and the smallest one owns the group's representative row.
+  uint64_t m_hash_next_ordinal{0};
   void ReclaimHashBudget();
   int HandleHashMemoryPressure(size_t packed_row_capacity);
-  int SpillCurrentInputRow(size_t packed_row_capacity);
+  int SpillCurrentInputRow(size_t packed_row_capacity, uint64_t input_ordinal = UINT64_MAX);
   int FinalizeHashSpill();
   int ProcessHashSpillPartition(std::unique_ptr<HashSpillFile> partition, size_t depth, HashSpillFile *unordered_output,
                                 std::unique_ptr<HashSpillFile> *ordered_output);
@@ -713,7 +723,8 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   int AccumulateOrderedSpillRun(std::unique_ptr<HashSpillFile> run, std::unique_ptr<HashSpillFile> *ordered_output);
   int MergeSortedSpillRuns(std::unique_ptr<HashSpillFile> left, std::unique_ptr<HashSpillFile> right,
                            std::unique_ptr<HashSpillFile> *merged);
-  bool WriteHashSpillRow(HashSpillFile *file, std::string_view key, const uchar *row, size_t row_length);
+  bool WriteHashSpillRow(HashSpillFile *file, std::string_view key, const uchar *row, size_t row_length,
+                         uint64_t ordinal);
   bool WriteHashSpillState(HashSpillFile *file, const HashGroupState &group);
   bool WriteHashSpillState(HashSpillFile *file, const SpillGroupState &group);
   bool ReadHashSpillRecord(HashSpillFile *file, HashSpillRecordType *type, SpillGroupState *state,

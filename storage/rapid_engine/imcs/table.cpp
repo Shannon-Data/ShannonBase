@@ -158,16 +158,21 @@ size_t MaterializeFieldKeyImage(Field *field, const uchar *source, uchar *dst, u
 void Index::RapidKeyCodec::PatchDetachedOffPagePointers(const Rapid_load_context *context, const TableMetadata &meta,
                                                         uchar *rowdata, bool use_offpage_data1) {
   if (context == nullptr || !context->m_detached_row_image || rowdata == nullptr) return;
+
   const auto *offpage = use_offpage_data1 ? context->m_offpage_data1 : context->m_offpage_data0;
   if (offpage == nullptr || offpage->empty()) return;
 
   for (const auto &[col_idx, payload] : *offpage) {
     if (col_idx >= meta.fields.size()) continue;
+
     Field *field = meta.fields[col_idx].source_fld;
     if (field == nullptr || !Utils::Util::is_off_page(field)) continue;
 
     // A NULL column carries no payload and its slot is not read.
-    if (field->is_nullable() && (rowdata[meta.null_byte_offsets[col_idx]] & meta.null_bitmasks[col_idx]) != 0) continue;
+    if (field->is_nullable()) {
+      const ulong null_byte = rowdata[meta.null_byte_offsets[col_idx]];
+      if ((null_byte & meta.null_bitmasks[col_idx]) != 0) continue;
+    }
 
     auto *blob = down_cast<Field_blob *>(field);
     const uint pack_len = blob->pack_length_no_ptr();
@@ -222,10 +227,9 @@ uint32 Index::RapidKeyCodec::PrefixCharacters(const Field *field, uint16_t part_
 bool Index::RapidKeyCodec::TransformCollation(const ArtKeyPartDescriptor &part, const uchar *src, size_t src_len,
                                               KeyBuffer *out) {
   if (part.source_field == nullptr || src == nullptr || out == nullptr) return false;
+
   const CHARSET_INFO *cs = part.source_field->charset();
-  if (cs == nullptr || cs->coll == nullptr || cs->coll->strnxfrm == nullptr || part.encoded_capacity == 0) {
-    return false;
-  }
+  if (cs == nullptr || cs->coll == nullptr || cs->coll->strnxfrm == nullptr || part.encoded_capacity == 0) return false;
 
   // strnxfrm() requires that the source contain at most num_codepoints.  MySQL
   // KEY_PART_INFO::length is a maximum byte length, so trim at a character
@@ -240,6 +244,7 @@ bool Index::RapidKeyCodec::TransformCollation(const ArtKeyPartDescriptor &part, 
   out->assign(capacity, 0);
   const size_t written = cs->coll->strnxfrm(cs, out->data(), capacity, max_chars, src, trimmed_len, 0);
   if (written > capacity) return false;
+
   out->resize(written);
   return true;
 }
@@ -249,6 +254,7 @@ bool Index::RapidKeyCodec::EncodeSortableValue(const ArtKeyPartDescriptor &part,
   Field *field = part.source_field;
   const uint16_t length = static_cast<uint16_t>(part.payload_length);
   if (field == nullptr || source == nullptr || out == nullptr || length == 0) return false;
+
   out->assign(length, 0);
 
   // part.field_type/part.is_unsigned were resolved by CompilePart(); this path
@@ -263,6 +269,7 @@ bool Index::RapidKeyCodec::EncodeSortableValue(const ArtKeyPartDescriptor &part,
   switch (part.field_type) {
     case MYSQL_TYPE_TINY:
       if (length != sizeof(uint8_t)) return false;
+
       if (is_unsigned) {
         Encoder<uint8_t>::Encode(numeric(uint8_t{}), out->data());
       } else {
@@ -272,6 +279,7 @@ bool Index::RapidKeyCodec::EncodeSortableValue(const ArtKeyPartDescriptor &part,
 
     case MYSQL_TYPE_SHORT:
       if (length != sizeof(uint16_t)) return false;
+
       if (is_unsigned) {
         Encoder<uint16_t>::Encode(numeric(uint16_t{}), out->data());
       } else {
@@ -281,6 +289,7 @@ bool Index::RapidKeyCodec::EncodeSortableValue(const ArtKeyPartDescriptor &part,
 
     case MYSQL_TYPE_LONG:
       if (length != sizeof(uint32_t)) return false;
+
       if (is_unsigned) {
         Encoder<uint32_t>::Encode(numeric(uint32_t{}), out->data());
       } else {
@@ -290,6 +299,7 @@ bool Index::RapidKeyCodec::EncodeSortableValue(const ArtKeyPartDescriptor &part,
 
     case MYSQL_TYPE_LONGLONG:
       if (length != sizeof(uint64_t)) return false;
+
       if (is_unsigned) {
         Encoder<uint64_t>::Encode(numeric(uint64_t{}), out->data());
       } else {
@@ -299,12 +309,14 @@ bool Index::RapidKeyCodec::EncodeSortableValue(const ArtKeyPartDescriptor &part,
 
     case MYSQL_TYPE_FLOAT: {
       if (length != sizeof(float)) return false;
+
       Encoder<float>::Encode(static_cast<float>(numeric(double{})), out->data());
       return true;
     }
 
     case MYSQL_TYPE_DOUBLE: {
       if (length != sizeof(double)) return false;
+
       Encoder<double>::Encode(numeric(double{}), out->data());
       return true;
     }
@@ -352,6 +364,7 @@ bool Index::RapidKeyCodec::CompilePart(ArtKeyPartDescriptor *part, ArtKeyMode *i
     part->prefix_characters = PrefixCharacters(field, static_cast<uint16_t>(part->payload_length));
     part->encoded_capacity = cs->coll->strnxfrmlen(cs, part->payload_length);
     if (part->encoded_capacity & 1U) ++part->encoded_capacity;
+
     return part->encoded_capacity != 0;
   }
 
@@ -405,6 +418,7 @@ void Index::RapidKeyCodec::AppendPart(const KeyBuffer &part_bytes, bool is_null,
 bool Index::RapidKeyCodec::EncodeRowPart(const ArtIndexDescriptor &index_desc, size_t part_no, const uchar *source,
                                          KeyBuffer *part_bytes) {
   if (part_no >= index_desc.parts.size() || source == nullptr || part_bytes == nullptr) return false;
+
   const auto &part = index_desc.parts[part_no];
   Field *field = part.source_field;
   if (field == nullptr) return false;
@@ -415,11 +429,16 @@ bool Index::RapidKeyCodec::EncodeRowPart(const ArtIndexDescriptor &index_desc, s
 
     case ArtKeyPartCodec::COLLATION_WEIGHT: {
       const uchar *data = source;
-      size_t data_len = 0;
+      size_t data_len{0};
 
       if (field->type() == MYSQL_TYPE_VARCHAR || field->type() == MYSQL_TYPE_VAR_STRING) {
         const uint len_bytes = field->get_length_bytes();
-        data_len = (len_bytes == 1) ? static_cast<size_t>(source[0]) : static_cast<size_t>(uint2korr(source));
+        if (len_bytes == 1) {
+          data_len = static_cast<size_t>(source[0]);
+        } else {
+          data_len = static_cast<size_t>(uint2korr(source));
+        }
+
         data = source + len_bytes;
       } else if (IsBlobField(field)) {
         // Blob row storage contains a pointer; ask Field only to produce its
@@ -428,8 +447,10 @@ bool Index::RapidKeyCodec::EncodeRowPart(const ArtIndexDescriptor &index_desc, s
         KeyBuffer image(part.payload_length + HA_KEY_BLOB_LENGTH, 0);
         const size_t written = MaterializeFieldKeyImage(field, source, image.data(), part.payload_length);
         if (image.size() < HA_KEY_BLOB_LENGTH) return false;
+
         data_len = std::min<size_t>(uint2korr(image.data()), part.payload_length);
         if (written > 0) data_len = std::min(data_len, written);
+
         data = image.data() + HA_KEY_BLOB_LENGTH;
         return TransformCollation(part, data, data_len, part_bytes);
       } else {
@@ -445,15 +466,18 @@ bool Index::RapidKeyCodec::EncodeRowPart(const ArtIndexDescriptor &index_desc, s
       // Keep the compiled MySQL key-image width, including any varlen framing
       // and padding, so the handler-side full key image normalizes identically.
       if (!part.variable_length && written != part.payload_length) return false;
+
       return true;
     }
   }
+
   return false;
 }
 
 bool Index::RapidKeyCodec::EncodeSearchPart(const ArtIndexDescriptor &index_desc, size_t part_no, const uchar *source,
                                             uint source_len, KeyBuffer *part_bytes) {
   if (part_no >= index_desc.parts.size() || source == nullptr || part_bytes == nullptr) return false;
+
   const auto &part = index_desc.parts[part_no];
   Field *field = part.source_field;
   if (field == nullptr) return false;
@@ -461,6 +485,7 @@ bool Index::RapidKeyCodec::EncodeSearchPart(const ArtIndexDescriptor &index_desc
   switch (part.codec) {
     case ArtKeyPartCodec::SORTABLE_VALUE:
       if (source_len < part.payload_length) return false;
+
       return EncodeSortableValue(part, source, index_desc.db_low_byte_first, false, part_bytes);
 
     case ArtKeyPartCodec::COLLATION_WEIGHT: {
@@ -468,12 +493,14 @@ bool Index::RapidKeyCodec::EncodeSearchPart(const ArtIndexDescriptor &index_desc
       size_t data_len = source_len;
       if (part.variable_length) {
         if (source_len < HA_KEY_BLOB_LENGTH) return false;
+
         data_len = std::min<size_t>(uint2korr(source), source_len - HA_KEY_BLOB_LENGTH);
         data_len = std::min<size_t>(data_len, part.payload_length);
         data = source + HA_KEY_BLOB_LENGTH;
       } else {
         data_len = std::min<size_t>(data_len, part.payload_length);
       }
+
       return TransformCollation(part, data, data_len, part_bytes);
     }
 
@@ -481,6 +508,7 @@ bool Index::RapidKeyCodec::EncodeSearchPart(const ArtIndexDescriptor &index_desc
       part_bytes->assign(source, source + source_len);
       return true;
   }
+
   return false;
 }
 
@@ -515,14 +543,19 @@ bool Index::RapidKeyCodec::EncodeRowKey(const ArtIndexDescriptor &index_desc, co
   for (size_t part_no = 0; part_no < index_desc.parts.size(); ++part_no) {
     const auto &part = index_desc.parts[part_no];
     const uint32 field_index = part.field_index;
-    const bool is_null = part.nullable && ((rowdata[null_byte_offsets[field_index]] & null_bitmasks[field_index]) != 0);
+
+    bool is_null{false};
+    if (part.nullable) {
+      const ulong null_byte = rowdata[null_byte_offsets[field_index]];
+      is_null = (null_byte & null_bitmasks[field_index]) != 0;
+    }
 
     part_bytes.clear();
-    if (!is_null && !EncodeRowPart(index_desc, part_no, rowdata + col_offsets[field_index], &part_bytes)) {
-      return false;
-    }
+    if (!is_null && !EncodeRowPart(index_desc, part_no, rowdata + col_offsets[field_index], &part_bytes)) return false;
+
     AppendPart(part_bytes, is_null, part.descending, out);
   }
+
   return !out->empty();
 }
 
@@ -532,13 +565,13 @@ bool Index::RapidKeyCodec::RequiredSearchImageLength(const ArtIndexDescriptor &i
     return false;
   }
 
-  uint required = 0;
-  uint expected_offset = 0;
-  size_t touched_parts = 0;
+  uint required{0}, expected_offset{0};
+  size_t touched_parts{0};
 
   for (size_t part_no = 0; part_no < index_desc.parts.size(); ++part_no) {
     const auto &part = index_desc.parts[part_no];
     if (part.mysql_key_offset != expected_offset || part.store_length == 0) return false;
+
     expected_offset += part.store_length;
     if (expected_offset > index_desc.key_length) return false;
 
@@ -546,15 +579,17 @@ bool Index::RapidKeyCodec::RequiredSearchImageLength(const ArtIndexDescriptor &i
     // beginning of a KEY_PART_INFO. Once this byte is in range, Field::key_cmp()
     // defines how many bytes of this part are actually inspected.
     if (part.mysql_key_offset >= mysql_key_len) break;
+
     ++touched_parts;
 
-    const bool next_part_touched =
-        part_no + 1 < index_desc.parts.size() && index_desc.parts[part_no + 1].mysql_key_offset < mysql_key_len;
+    bool next_part_touched{false};
+    if (part_no + 1 < index_desc.parts.size()) {
+      next_part_touched = index_desc.parts[part_no + 1].mysql_key_offset < mysql_key_len;
+    }
 
     const uchar *source = mysql_key + part.mysql_key_offset;
-    uint part_required = 0;
-    uint framing = 0;
-    bool is_null = false;
+    uint part_required{0}, framing{0};
+    bool is_null{false};
 
     if (part.nullable) {
       // key_cmp() always reads the NULL marker first. A NULL part needs no
@@ -575,9 +610,8 @@ bool Index::RapidKeyCodec::RequiredSearchImageLength(const ArtIndexDescriptor &i
         if (payload_capacity < HA_KEY_BLOB_LENGTH) return false;
 
         const uint data_len = static_cast<uint>(uint2korr(source));
-        if (data_len > part.payload_length || HA_KEY_BLOB_LENGTH + data_len > payload_capacity) {
-          return false;
-        }
+        if (data_len > part.payload_length || HA_KEY_BLOB_LENGTH + data_len > payload_capacity) return false;
+
         part_required = framing + HA_KEY_BLOB_LENGTH + data_len;
       } else {
         // Fixed-width Field::key_cmp() consumes the full key-part image.
@@ -594,6 +628,7 @@ bool Index::RapidKeyCodec::RequiredSearchImageLength(const ArtIndexDescriptor &i
   }
 
   if (touched_parts == 0 || required == 0 || required > index_desc.key_length) return false;
+
   *image_len = required;
   return true;
 }
@@ -608,7 +643,7 @@ bool Index::RapidKeyCodec::EncodeSearchKey(const ArtIndexDescriptor &index_desc,
   out->clear();
   out->reserve(index_desc.max_art_key_length);
   KeyBuffer &part_bytes = PartScratch();
-  size_t encoded_parts = 0;
+  size_t encoded_parts{0};
 
   for (size_t part_no = 0; part_no < index_desc.parts.size(); ++part_no) {
     const auto &part = index_desc.parts[part_no];
@@ -633,9 +668,10 @@ bool Index::RapidKeyCodec::EncodeSearchKey(const ArtIndexDescriptor &index_desc,
 
     const uchar *source = mysql_key + part.mysql_key_offset;
     uint source_len = std::min<uint>(part.store_length, backing_image_len - part.mysql_key_offset);
-    bool is_null = false;
+    bool is_null{false};
     if (part.nullable) {
       if (source_len == 0) return false;
+
       is_null = source[0] != 0;
       ++source;
       --source_len;
@@ -643,6 +679,7 @@ bool Index::RapidKeyCodec::EncodeSearchKey(const ArtIndexDescriptor &index_desc,
 
     part_bytes.clear();
     if (!is_null && !EncodeSearchPart(index_desc, part_no, source, source_len, &part_bytes)) return false;
+
     AppendPart(part_bytes, is_null, part.descending, out);
     ++encoded_parts;
   }
@@ -772,7 +809,7 @@ int Table::build_user_defined_index_memo(const Rapid_load_context *context) {
     // KEY_INFO/KEY_PART_INFO is interpreted exactly once here. Every execution
     // path below this point uses ArtIndexDescriptor instead of reopening the
     // handler TABLE metadata.
-    uint mysql_key_offset = 0;
+    uint mysql_key_offset{0};
 
     for (uint i = 0u; i < key_info->user_defined_key_parts /**actual_key_parts*/; i++) {
       const KEY_PART_INFO &mysql_part = key_info->key_part[i];
@@ -805,9 +842,7 @@ int Table::build_user_defined_index_memo(const Rapid_load_context *context) {
       part_descriptor.variable_length = variable_length;
       part_descriptor.descending = descending;
 
-      if (!Index::RapidKeyCodec::CompilePart(&part_descriptor, &descriptor.mode)) {
-        return HA_ERR_INTERNAL_ERROR;
-      }
+      if (!Index::RapidKeyCodec::CompilePart(&part_descriptor, &descriptor.mode)) return HA_ERR_INTERNAL_ERROR;
 
       // marker + escaped part bytes + terminator. NULL is shorter, so this is
       // the maximum contribution of this part to one physical ART key.
@@ -843,15 +878,19 @@ int Table::build_user_defined_index_memo(const Rapid_load_context *context) {
 int Table::build_index(const ArtIndexDescriptor &index_desc, row_id_t *rowids, uchar *rows, size_t count,
                        size_t stride) {
   DBUG_EXECUTE_IF("secondary_engine_rapid_index_build_error", { return HA_ERR_INTERNAL_ERROR; });
+
   auto &index = *m_indexes.at(index_desc.key_name);
   std::unique_lock lock(*m_index_mutexes.at(index_desc.key_name), std::defer_lock);
-  const bool skip_insert = DBUG_EVALUATE_IF("secondary_engine_rapid_index_skip_insert", true, false);
   Index::RapidKeyCodec::KeyBuffer key;
   for (size_t i = 0; i < count; ++i, rows += stride) {
     if (!Index::RapidKeyCodec::EncodeRowKey(index_desc, rows, m_metadata.col_offsets.data(),
                                             m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data(), &key))
       return HA_ERR_INTERNAL_ERROR;
-    if (skip_insert) continue;
+
+    // Debug-only hook: leave the physical index empty so callers that must
+    // repair a half-built index can be exercised. Compiled out in release.
+    if (DBUG_EVALUATE_IF("secondary_engine_rapid_index_skip_insert", true, false)) continue;
+
     if (!lock.owns_lock()) lock.lock();
     if (index.insert(key.data(), key.size(), &rowids[i], sizeof(rowids[i]))) return HA_ERR_INTERNAL_ERROR;
   }
@@ -889,8 +928,8 @@ int Table::rebuild_indexes(const Rapid_load_context *context, TABLE *source) {
 
   std::vector<uchar> blob_scratch;
   std::vector<std::unique_ptr<Predicate>> no_predicates;
-  size_t indexed_rows = 0;
-  int rc = ShannonBase::SHANNON_SUCCESS;
+  size_t indexed_rows{0};
+  int rc{ShannonBase::SHANNON_SUCCESS};
 
   for (const auto &imcu : get_imcus()) {
     if (!imcu) continue;
@@ -976,7 +1015,7 @@ std::pair<const uchar *, size_t> Table::resolve_varlen_cell(Imcu *imcu, uint32 c
   if (!pool) return {nullptr, 0};
 
   scratch.resize(ref.length);
-  size_t copied = 0;
+  size_t copied{0};
   if (!pool->copy_data(ref, scratch.data(), scratch.size(), copied) || copied != ref.length) return {nullptr, 0};
   return {scratch.data(), copied};
 }
@@ -1082,7 +1121,7 @@ int Table::insert_row(const Rapid_load_context *context, uchar *rowdata, row_id_
     std::vector<const ArtIndexDescriptor *> built_indexes;
     built_indexes.reserve(m_art_index_descriptors.size());
 
-    bool index_failed = false;
+    bool index_failed{false};
     for (const auto &index_desc : m_art_index_descriptors) {
       // Every MySQL key owns a physical Rapid ART. Missing index state is an
       // internal invariant violation, not an unsupported key-layout case.
@@ -1151,11 +1190,11 @@ int Table::delete_row(const Rapid_load_context *context, row_id_t global_row_id)
     }
 
     // 2. calc row_id
-    assert((imcu->get_start_row() % m_metadata.rows_per_imcu) == 0);
+    ut_a((imcu->get_start_row() % m_metadata.rows_per_imcu) == 0);
     row_id_t local_row_id = global_row_id - imcu->get_start_row();
 
     // 3. delete row from IMCU.
-    bool already_tombstoned = false;
+    bool already_tombstoned{false};
     const int error = imcu->delete_row(context, local_row_id, &already_tombstoned);
 
     imcu->release_reader();
@@ -1187,10 +1226,9 @@ size_t Table::delete_rows(const Rapid_load_context *context, const std::vector<r
   }
 
   // 2. delete rows in each IMCU with reader protection.
-  size_t total_deleted = 0;
-
+  size_t total_deleted{0};
   for (auto &[imcu_idx, global_ids] : imcu_groups) {
-    unsigned pin_attempt = 0;
+    unsigned pin_attempt{0};
     while (true) {
       auto imcu = locate_imcu(imcu_idx);
       if (!imcu) break;
@@ -1292,8 +1330,8 @@ row_id_t Table::locate_row(const Rapid_load_context *context, uchar *rowdata) {
   Index::Art_Iterator candidates(index_it->second->impl());
   candidates.init_scan(primary_key.data(), primary_key.size(), true, primary_key.data(), primary_key.size(), true);
   const uchar *candidate_key = nullptr;
-  uint32_t candidate_length = 0;
-  row_id_t rowid = INVALID_ROW_ID;
+  uint32_t candidate_length{0};
+  row_id_t rowid{INVALID_ROW_ID};
   while (candidates.next(&candidate_key, &candidate_length, &rowid)) {
     if (candidate_length != primary_key.size() ||
         std::memcmp(candidate_key, primary_key.data(), primary_key.size()) != 0)
@@ -1304,7 +1342,7 @@ row_id_t Table::locate_row(const Rapid_load_context *context, uchar *rowdata) {
     const row_id_t local = rowid - imcu->get_start_row();
     if (imcu->is_physically_deleted(local)) continue;
     if (!versioned_keys) return rowid;
-    bool matches = true;
+    bool matches{true};
     for (const auto &part : primary_desc->parts) {
       const uint32 col = part.field_index;
       const auto *value = expected.get_column(col);
@@ -1329,13 +1367,13 @@ row_id_t Table::locate_row(const Rapid_load_context *context, uchar *rowdata) {
       const uchar *slot = cu->get_data_address(local);
       auto dict = cu->dictionary();
       if (dict && cu->real_type() != MYSQL_TYPE_ENUM && cu->real_type() != MYSQL_TYPE_SET) {
-        uint32 id = 0;
+        uint32 id{0};
         std::memcpy(&id, slot, sizeof(id));
         const auto decoded = dict->get(id);
         matches = decoded.size() == value->length &&
                   (value->length == 0 || std::memcmp(decoded.data(), value->data, value->length) == 0);
       } else {
-        size_t length = 0;
+        size_t length{0};
         auto data = cu->resolve_data(local, length);
         matches = length == value->length &&
                   (length == 0 || (data.get() && std::memcmp(data.get(), value->data, length) == 0));
@@ -1355,7 +1393,7 @@ ColumnStatistics *Table::get_column_stats(uint32 col_idx) const {
 void Table::update_statistics(bool force) {
   std::unique_lock lock(m_table_mutex);
   for (auto &imcu : m_imcus) {
-    assert(imcu);
+    ut_a(imcu);
     /* force was accepted and ignored, so the periodic refresh rebuilt every
      * IMCU of every loaded table whether or not anything had changed. The
      * rebuild holds that IMCU's mutation lock exclusively for O(rows x
@@ -1373,7 +1411,7 @@ size_t Table::garbage_collect(uint64 min_active_scn) {
   const auto &coordinator = TransactionCoordinator::instance();
   min_active_scn = std::min(min_active_scn, coordinator.get_gc_safe_scn());
   const uint64_t source_trx_limit = coordinator.get_gc_source_trx_limit();
-  size_t total_freed = 0;
+  size_t total_freed{0};
 
   // 1. Snapshot the IMCU list under a shared lock to avoid data race with compact().
   std::vector<std::shared_ptr<Imcu>> snapshot;
@@ -1403,8 +1441,7 @@ size_t Table::garbage_collect(uint64 min_active_scn) {
 }
 
 size_t Table::compact(double delete_ratio_threshold) {
-  size_t total_freed = 0;
-  size_t total_physically_removed = 0;
+  size_t total_freed{0}, total_physically_removed{0};
 
   // 1. Snapshot the IMCU list under a shared lock — readers can still proceed.
   std::vector<std::shared_ptr<Imcu>> old_imcus;
@@ -1522,7 +1559,7 @@ int PartTable::guard_partition_load(const std::function<int()> &load) {
 
 int PartTable::build_partitions(const Rapid_load_context *context, uint64_t load_watermark) {
   auto ret{ShannonBase::SHANNON_SUCCESS};
-  assert(context->m_table);
+  ut_a(context->m_table);
   m_part_key = context->m_sch_tb_name;
 
   // start to add partitions.
@@ -1570,7 +1607,7 @@ row_id_t PartTable::rows(const Rapid_context *) { return static_cast<row_id_t>(c
 
 size_t PartTable::garbage_collect(uint64 min_active_scn) {
   std::shared_lock lock(m_partitions_mutex);
-  size_t total_freed = 0;
+  size_t total_freed{0};
   for (const auto &[_, table_ptr] : m_partitions) {
     if (table_ptr) total_freed += table_ptr->garbage_collect(min_active_scn);
   }
@@ -1579,7 +1616,7 @@ size_t PartTable::garbage_collect(uint64 min_active_scn) {
 
 size_t PartTable::compact(double delete_ratio_threshold) {
   std::shared_lock lock(m_partitions_mutex);
-  size_t total_freed = 0;
+  size_t total_freed{0};
   for (const auto &[_, table_ptr] : m_partitions) {
     if (table_ptr) total_freed += table_ptr->compact(delete_ratio_threshold);
   }

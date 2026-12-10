@@ -26,6 +26,8 @@
 #ifndef __SHANNONBASE_TRANSACTION_H__
 #define __SHANNONBASE_TRANSACTION_H__
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <limits>
@@ -49,7 +51,6 @@ class ReadView;
 namespace ShannonBase {
 namespace Imcs {
 class Imcu;
-class RowDirectory;
 }  // namespace Imcs
 }  // namespace ShannonBase
 namespace ShannonBase {
@@ -483,6 +484,20 @@ class TransactionJournal {
   void add_entry(Entry &&entry);
 
   /**
+    Newest writer that touched the SHANNON_BATCH_NUM-row chunk holding row_id.
+
+    The scan fast path serves a chunk from the IMCU base image when this writer
+    is one the reader's ReadView can already see; otherwise only the chunks that
+    hold a newer delta fall back to the per-row version walk. One scalar per
+    chunk (640 B per 81920-row IMCU), never a per-row structure.
+  */
+  inline uint64_t chunk_max_writer(row_id_t row_id) const {
+    const size_t chunk = static_cast<size_t>(row_id) / SHANNON_BATCH_NUM;
+    if (chunk >= m_chunk_max_writer.size()) return UINT64_MAX;
+    return m_chunk_max_writer[chunk].load(std::memory_order_acquire);
+  }
+
+  /**
    * True when this journal still holds ACTIVE entries for txn_id.
    *
    * Commit/rollback of a source transaction walks every IMCU of a table. A
@@ -492,6 +507,16 @@ class TransactionJournal {
    * transaction are skipped on a relaxed load, mirroring commit_transaction().
    */
   bool has_transaction(Transaction::ID txn_id) const;
+
+  /**
+   * True when aborting txn_id would need the IMCU's tombstone bitmap, i.e. when
+   * the journal still holds one of its INSERT entries.
+   *
+   * The bitmap is allocated on first delete, so a caller about to abort a
+   * transaction must know whether handing a null bitmap to abort_transaction()
+   * would silently drop the tombstones of its aborted INSERTs.
+   */
+  bool has_insert_entries(Transaction::ID txn_id) const;
 
   void commit_transaction(Transaction::ID txn_id, uint64_t commit_scn);
 
@@ -503,8 +528,7 @@ class TransactionJournal {
    * Visibility fast paths treat "tombstone counter == 0" as proof that del_mask
    * is all-clear, so this must not be dropped on the floor.
    */
-  size_t abort_transaction(Transaction::ID txn_id, ShannonBase::bit_array_t *del_mask = nullptr,
-                           ShannonBase::Imcs::RowDirectory *row_dir = nullptr);
+  size_t abort_transaction(Transaction::ID txn_id, ShannonBase::bit_array_t *del_mask = nullptr);
 
   // no_journal_visible is the physical base/tombstone fallback used only
   // when this row has no remaining journal history.
@@ -531,7 +555,6 @@ class TransactionJournal {
                                               std::bitset<SHANNON_MAX_COLUMNS> *modified_columns = nullptr) const;
 
   size_t purge(uint64_t min_active_scn, size_t limit = SIZE_MAX, uint64_t source_trx_limit = UINT64_MAX);
-
   size_t purge_aborted();
 
   inline void clear() {
@@ -546,9 +569,22 @@ class TransactionJournal {
     m_total_size.store(0);
     m_aborted_count.store(0);
     m_active_txn_total.store(0);
+    for (auto &chunk_writer : m_chunk_max_writer) chunk_writer.store(0, std::memory_order_release);
   }
 
   inline size_t get_entry_count() const { return m_entry_count.load(); }
+
+  /**
+    Newest SCN this journal has ever carried.
+
+    Repopulation drops the before-images in the CUs, which is only safe while no
+    snapshot can still ask for one: the value has to be at or below the GC floor.
+  */
+  inline uint64_t max_entry_scn() const {
+    uint64_t newest = 0;
+    for (size_t i = 0; i < NUM_JOURNAL_SHARDS; ++i) newest = std::max(newest, m_shards[i].max_entry_scn.load());
+    return newest;
+  }
 
   inline size_t get_total_size() const { return m_total_size.load(); }
 
@@ -599,9 +635,19 @@ class TransactionJournal {
       id can only over-estimate, which keeps the test conservative.
     */
     std::atomic<Transaction::ID> max_entry_txn_id{0};
+
+    // Newest SCN journaled here. Only ever raised: a purged delta leaving a
+    // high-water mark behind makes the repopulation check conservative.
+    std::atomic<uint64_t> max_entry_scn{0};
   };
 
   static size_t shard_of(row_id_t row_id) { return row_id % NUM_JOURNAL_SHARDS; }
+
+  // Newest writer per SHANNON_BATCH_NUM-row chunk. Only ever raised; a purged
+  // delta leaves its writer behind on purpose, which keeps the test
+  // conservative.
+  static constexpr size_t kChunksPerImcu = (SHANNON_ROWS_IN_CHUNK + SHANNON_BATCH_NUM - 1) / SHANNON_BATCH_NUM;
+  std::array<std::atomic<uint64_t>, kChunksPerImcu> m_chunk_max_writer{};
 
   size_t m_capacity;
   std::unique_ptr<JournalShard[]> m_shards;

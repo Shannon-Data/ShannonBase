@@ -35,17 +35,21 @@
 #include <vector>
 
 #include "typelib.h"
+#include "unittest/gunit/fake_table.h"
+#include "unittest/gunit/test_utils.h"
 
 #include "storage/rapid_engine/imcs/col0stats.h"
 #include "storage/rapid_engine/imcs/cu.h"
 #include "storage/rapid_engine/imcs/imcu.h"
 #include "storage/rapid_engine/imcs/predicate.h"
+#include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/imcs/table0meta.h"
 #include "storage/rapid_engine/imcs/table0persistence.h"
 #include "storage/rapid_engine/utils/crc.h"
 #include "storage/rapid_engine/utils/memory_pool.h"
 
 namespace ShannonBase {
+extern std::shared_ptr<Utils::MemoryPool> shannon_rpd_memory_pool;
 namespace Imcs {
 
 namespace {
@@ -172,6 +176,157 @@ std::string native_dictionary_record(const std::string &value = "alpha", bool di
   return bytes;
 }
 }  // namespace
+
+class ImcuRebuild : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    server.SetUp();
+    saved_pool = std::move(shannon_rpd_memory_pool);
+    Utils::MemoryPool::Config pool_config(128 << 20);
+    pool_config.auto_defragmentation = false;
+    shannon_rpd_memory_pool = std::make_shared<Utils::MemoryPool>(pool_config);
+
+    source = std::make_unique<Fake_TABLE>(3, true);
+    source->s->db = {const_cast<char *>("test"), 4};
+    source->s->table_name = {const_cast<char *>("rebuild"), 7};
+    static char encoding[] = "RAPID_COLUMN=ENCODING=BITPACK";
+    source->field[0]->comment = {encoding, sizeof(encoding) - 1};
+    source->field[2]->set_flag(NOT_SECONDARY_FLAG);
+    const TABLE *mysql_table = source.get();
+    TableConfig config;
+    config.rows_per_imcu = 16;
+    config.max_table_mem_size = 64 << 20;
+    table = std::make_unique<Table>(mysql_table, config);
+    ASSERT_TRUE(table->has_memory_pool());
+    imcu = table->get_imcus().at(0);
+    imcu->set_current_rows(4);
+    for (uint32 row = 0; row < 4; ++row) {
+      int32 value = 1000 + row;
+      ASSERT_EQ(imcu->get_cu(0)->write(nullptr, row, pointer_cast<const uchar *>(&value), sizeof(value)), 0);
+    }
+    ASSERT_GT(imcu->get_cu(0)->pack(4), 0);
+  }
+
+  void TearDown() override {
+    imcu.reset();
+    table.reset();
+    source.reset();
+    shannon_rpd_memory_pool = std::move(saved_pool);
+    server.TearDown();
+  }
+
+  my_testing::Server_initializer server;
+  std::shared_ptr<Utils::MemoryPool> saved_pool;
+  std::unique_ptr<Fake_TABLE> source;
+  std::unique_ptr<Table> table;
+  std::shared_ptr<Imcu> imcu;
+};
+
+TEST_F(ImcuRebuild, PackedValuesAndRowIdsSurvivePublication) {
+  auto version = imcu->mutation_version();
+  ASSERT_TRUE(imcu->repopulate());
+  EXPECT_EQ(imcu->mutation_version(), version + 1);
+  ASSERT_TRUE(imcu->get_cu(0)->is_bitpacked());
+  for (uint32 row = 0; row < 4; ++row) {
+    int32 value;
+    ASSERT_TRUE(imcu->get_cu(0)->decode_packed_slot(row, pointer_cast<uchar *>(&value)));
+    EXPECT_EQ(value, 1000 + static_cast<int32>(row));
+  }
+}
+
+TEST_F(ImcuRebuild, SecondColumnAllocationFailureKeepsBothOriginals) {
+  auto *first = imcu->get_cu(0);
+  auto *second = imcu->get_cu(1);
+  const auto version = imcu->mutation_version();
+  // Request a second candidate larger than the bounded table pool.
+  table->meta().fields[1].normalized_length = 8 << 20;
+  server.set_expected_error(ER_SECONDARY_ENGINE_PLUGIN);
+  EXPECT_FALSE(imcu->repopulate());
+  server.set_expected_error(0);
+  EXPECT_EQ(imcu->get_cu(0), first);
+  EXPECT_EQ(imcu->get_cu(1), second);
+  EXPECT_EQ(imcu->mutation_version(), version);
+}
+
+TEST_F(ImcuRebuild, SnapshotPredatingDeleteKeepsBaseValue) {
+  Rapid_load_context writer;
+  writer.m_extra_info.m_trxid = 42;
+  writer.m_extra_info.m_scn = 100;
+  ASSERT_EQ(imcu->delete_row(&writer, 2), 0);
+  ASSERT_TRUE(imcu->repopulate());
+  ASSERT_TRUE(imcu->get_transaction_journal()->is_row_visible(2, 0, 99, false));
+  int32 value;
+  ASSERT_TRUE(imcu->get_cu(0)->decode_packed_slot(2, pointer_cast<uchar *>(&value)));
+  EXPECT_EQ(value, 1002);
+  EXPECT_FALSE(imcu->get_transaction_journal()->is_row_visible(2, 0, 100, false));
+}
+
+TEST_F(ImcuRebuild, BeforeImageRequiresBothGarbageCollectionFences) {
+  CU *cu = imcu->get_cu(1);
+  Rapid_load_context context;
+  context.m_extra_info.m_trxid = 42;
+  context.m_extra_info.m_scn = 0;
+  int32 value = 73;
+  ASSERT_EQ(cu->update(&context, 0, pointer_cast<const uchar *>(&value), sizeof(value)), 0);
+  EXPECT_FALSE(cu->versions_reclaimable(101, 43));
+  EXPECT_FALSE(imcu->repopulate());
+  cu->commit_transaction(42, 100);
+  EXPECT_FALSE(cu->versions_reclaimable(100, 43));
+  EXPECT_FALSE(cu->versions_reclaimable(101, 42));
+  EXPECT_TRUE(cu->versions_reclaimable(101, 43));
+}
+
+TEST_F(ImcuRebuild, AbsentMasksKeepLegacyBitmapGeometry) {
+  const auto estimate = imcu->estimate_size();
+  std::ostringstream image;
+  ASSERT_TRUE(imcu->write_visibility_masks(image));
+  std::string expected;
+  auto pod = [&](uint64_t value) { expected.append(reinterpret_cast<const char *>(&value), sizeof(value)); };
+  auto tracked = [&] {
+    pod(16);
+    pod(2);
+    expected.append(2, '\0');
+  };
+  tracked();  // deletion mask
+  pod(3);
+  tracked();
+  tracked();
+  pod(0);  // NOT SECONDARY
+  pod(0);
+  EXPECT_EQ(image.str(), expected);
+  EXPECT_EQ(imcu->get_del_mask(), nullptr);
+  EXPECT_EQ(imcu->get_null_masks()[0], nullptr);
+  ASSERT_TRUE(imcu->set_cell_null(0, 3, true));
+  EXPECT_EQ(imcu->estimate_size(), estimate + 2);
+
+  std::ostringstream snapshot;
+  ASSERT_TRUE(imcu->serialize(snapshot));
+  ASSERT_TRUE(imcu->set_cell_null(1, 2, true));
+  std::istringstream input(snapshot.str());
+  ASSERT_TRUE(imcu->deserialize(input));
+  EXPECT_TRUE(imcu->is_null(0, 3));
+  EXPECT_EQ(imcu->get_null_masks()[1], nullptr);
+  EXPECT_EQ(imcu->get_del_mask(), nullptr);
+}
+
+TEST_F(ImcuRebuild, MonitorCanSampleDuringFirstBitmapAllocations) {
+  const auto initial = imcu->estimate_size();
+  std::promise<void> start;
+  auto go = start.get_future();
+  auto monitor = std::async(std::launch::async, [&] {
+    go.wait();
+    for (int i = 0; i < 1000; ++i) {
+      const size_t bytes = imcu->estimate_size();
+      EXPECT_GE(bytes, initial);
+      EXPECT_LE(bytes, initial + 4);
+    }
+  });
+  start.set_value();
+  ASSERT_NE(imcu->ensure_del_mask(), nullptr);
+  ASSERT_TRUE(imcu->set_cell_null(0, 2, true));
+  monitor.get();
+  EXPECT_EQ(imcu->estimate_size(), initial + 4);
+}
 
 TEST(NativeCuPersistence, SharedDictionaryRestoresOnceAndKeepsArenaViews) {
   auto pool = native_pool();
