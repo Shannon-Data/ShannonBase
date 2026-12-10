@@ -722,7 +722,7 @@ bool OllamaGenerator::HttpPostStream(const std::string &url, const std::string &
   curl_slist_free_all(headers);
 
   // Some providers omit the final newline; resolve the last line either way.
-  if (!st.pending.empty()) {
+  if (rc == CURLE_OK && !st.pending.empty()) {
     std::string line = st.pending;
     if (!line.empty() && line.back() == '\r') line.pop_back();
     HandleStreamLine(st, line);

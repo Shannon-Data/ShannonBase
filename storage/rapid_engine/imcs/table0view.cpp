@@ -265,8 +265,8 @@ void RapidCursor::switch_scan_imcus(RpdTable *new_table) {
   for (;;) {
     std::vector<std::shared_ptr<Imcu>> snapshot = m_rpd_table->get_imcus();
 
-    bool all_acquired = true;
-    size_t acquired = 0;
+    bool all_acquired{true};
+    size_t acquired{0};
     for (auto &imcu : snapshot) {
       if (!imcu) continue;
       if (!imcu->try_acquire_reader()) {
@@ -340,7 +340,7 @@ void RapidCursor::set_end_range(const key_range *end_range) {
   clear_end_range();
   if (!end_range || end_range->length == 0 || end_range->key == nullptr) return;
 
-  uint copy_length = 0;
+  uint copy_length{0};
   if (m_rpd_table != nullptr && m_active_index != MAX_KEY) {
     const auto *index_desc = m_rpd_table->get_art_index_descriptor(static_cast<uint>(m_active_index));
     if (index_desc != nullptr && index_desc->supports_ordered_access() &&
@@ -376,7 +376,6 @@ void RapidCursor::reset_index_runtime_state(bool clear_active_index) {
   m_batch_row_ids.clear();
   m_scan_state.batch_size = 0;
   m_scan_state.row_in_batch = 0;
-  m_scan_state.key_rowid = 0;
   m_index_exhausted = false;
   m_index_scan_started = false;
   if (clear_active_index) m_active_index = MAX_KEY;
@@ -505,7 +504,7 @@ std::pair<const uchar *, size_t> RapidCursor::resolve_blob_from_chunk(uint32_t c
     auto *pool = cu->get_varlen_pool();
     if (pool) {
       m_blob_scratch.resize(ref.length);
-      size_t copied = 0;
+      size_t copied{0};
       if (!pool->copy_data(ref, m_blob_scratch.data(), m_blob_scratch.size(), copied) || copied != ref.length) {
         return {nullptr, 0};
       }
@@ -551,7 +550,7 @@ int RapidCursor::next(uchar *buf) {
 
     for (auto &chunk : m_col_chunks) chunk.clear();
 
-    size_t read_cnt = 0;
+    size_t read_cnt{0};
     int result = next(SHANNON_BATCH_NUM, m_col_chunks, read_cnt);
     if (result != ShannonBase::SHANNON_SUCCESS) return result;
 
@@ -587,6 +586,7 @@ int RapidCursor::next(size_t batch_size, std::pmr::vector<ShannonBase::Executor:
   DBUG_EXECUTE_IF("rapid_late_read_unsupported", {
     if (any_deferred) return HA_ERR_WRONG_COMMAND;
   });
+
   if (any_deferred && (m_scan_limit != HA_POS_ERROR || m_scan_offset != 0 || !m_scan_context))
     return HA_ERR_WRONG_COMMAND;
 
@@ -702,10 +702,11 @@ bool RapidCursor::column_packed_from(uint32 col, size_t from_imcu) const {
 std::unique_ptr<Executor::Morsel::ParallelSource> RapidCursor::create_parallel_source(
     ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields, bool index_reverse) {
   if (!m_scan_context || m_scan_limit != HA_POS_ERROR || m_scan_offset != 0 || m_data_source->part_info) return {};
-  for (Field *field : fields)
+  for (Field *field : fields) {
     if (!field || field->table != m_data_source || Utils::Util::is_off_page(field) ||
         field->is_flag_set(NOT_SECONDARY_FLAG))
       return {};
+  }
 
   // Index-driven scan. The ART cursor cannot be shared, so the candidate walk
   // is folded into per-IMCU runs here, before any worker starts; only the
@@ -717,16 +718,18 @@ std::unique_ptr<Executor::Morsel::ParallelSource> RapidCursor::create_parallel_s
     if (index_reverse || m_index_scan_started || m_index_exhausted || m_rows_returned != 0 || m_rows_skipped != 0 ||
         m_scan_state.row_in_batch != 0 || m_scan_state.batch_size != 0 || m_active_index == MAX_KEY)
       return {};
+
     const auto *desc = m_rpd_table->get_art_index_descriptor(static_cast<uint>(m_active_index));
     auto *index = m_rpd_table->get_index(static_cast<uint>(m_active_index));
     if (desc == nullptr || index == nullptr || !index->initialized()) return {};
+
     const auto *key_index = m_rpd_table->get_index(desc->key_name);
     if (key_index == nullptr || key_index->has_versioned_keys()) return {};
 
     // Only a row bound is computed here. The candidate walk itself moved into
     // the source, so a caller that abandons the parallel phase never pays for a
     // full index traversal.
-    size_t row_bound = 0;
+    size_t row_bound{0};
     for (const auto &imcu : m_scan_imcus) {
       if (imcu) row_bound += imcu->get_row_count();
     }
@@ -748,11 +751,15 @@ int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &ch
                                      const std::pmr::vector<uint32_t> &selection) {
   if (!m_scan_context || selection.empty()) return HA_ERR_GENERIC;
   std::vector<uint32_t> projection;
-  for (size_t col = 0; col < chunks.size(); ++col)
+  for (size_t col = 0; col < chunks.size(); ++col) {
     if (chunks[col].deferred() && !chunks[col].has_reduction()) projection.push_back(col);
+  }
+
   if (projection.empty()) return 0;
+
   const size_t extent = size_t(selection.back()) + 1;
   if (extent > m_batch_row_ids.size()) return HA_ERR_GENERIC;
+
   for (uint32_t col : projection) {
     auto &chunk = chunks[col];
     if (extent > chunk.capacity() || chunk.width() != m_rpd_table->meta().fields[col].normalized_length)
@@ -764,13 +771,14 @@ int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &ch
   const size_t rows_per_imcu = m_rpd_table->meta().rows_per_imcu;
   const std::vector<std::unique_ptr<Predicate>> no_predicates;
   std::vector<uint32_t> offsets;
-  size_t start = 0;
+  size_t start{0};
   while (start < selection.size()) {
     if (selection[start] >= m_batch_row_ids.size()) return HA_ERR_GENERIC;
     const size_t imcu_index = m_batch_row_ids[selection[start]] / rows_per_imcu;
     if (imcu_index >= m_scan_imcus.size() || !m_scan_imcus[imcu_index]) return HA_ERR_GENERIC;
+
     offsets.clear();
-    size_t end = start;
+    size_t end{start};
     for (; end < selection.size(); ++end) {
       const uint32_t physical = selection[end];
       if (physical >= m_batch_row_ids.size() || (end && physical <= selection[end - 1])) return HA_ERR_GENERIC;
@@ -779,20 +787,23 @@ int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &ch
       offsets.push_back(id % rows_per_imcu);
     }
     size_t received = start;
-    bool failed = false;
+    bool failed{false};
     const auto collect = [&](row_id_t id, const std::vector<const uchar *> &values) {
       // Dropping the final callback reaches the missing-row check after the
       // gather; changing the first ID reaches the separate alignment check.
       DBUG_EXECUTE_IF("rapid_late_projection_missing_row", {
         if (received + 1 == end) return;
       });
+
       DBUG_EXECUTE_IF("rapid_late_projection_misaligned_row", {
         if (received == start) id = INVALID_ROW_ID;
       });
+
       if (failed || received >= end || id != m_batch_row_ids[selection[received]]) {
         failed = true;
         return;
       }
+
       const uint32_t physical = selection[received++];
       for (size_t j = 0; j < projection.size(); ++j) {
         auto &chunk = chunks[projection[j]];
@@ -804,12 +815,14 @@ int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &ch
         }
       }
     };
+
     const auto returned = m_scan_context->rows_returned;
     m_scan_imcus[imcu_index]->scan_rows_vectorized(m_scan_context.get(), offsets, no_predicates, projection, collect);
     m_scan_context->rows_returned = returned;
     if (failed || received != end) return HA_ERR_GENERIC;
     start = end;
   }
+
   RAPID_COUNT(query_late_projection_cells_total, selection.size() * projection.size());
   return 0;
 }
@@ -839,7 +852,7 @@ int RapidCursor::rnd_pos(uchar *buff, uchar *pos) {
   if (!imcu) return HA_ERR_KEY_NOT_FOUND;
 
   m_single_row_offset[0] = static_cast<uint32_t>(rowid % rows_per_imcu);
-  size_t start_cnt = 0;
+  size_t start_cnt{0};
   ColumnChunkRecv receiver{this, proj, m_col_chunks, m_batch_row_ids, start_cnt};
   auto collector = [&](row_id_t rid, const std::vector<const uchar *> &row_data) { receiver.on_row(rid, row_data); };
   imcu->scan_rows_vectorized(m_scan_context.get(), m_single_row_offset, m_scan_predicates, proj, collector);
@@ -932,48 +945,13 @@ bool RapidCursor::visible_index_key_matches(Imcu *imcu, const std::vector<uint32
          visible_key.size() == key_length && std::memcmp(visible_key.data(), key, key_length) == 0;
 }
 
-int RapidCursor::materialize_index_candidate(row_id_t rowid, bool emit_row, const uchar *key, size_t key_length) {
-  if (rowid == INVALID_ROW_ID || !m_rpd_table || !m_scan_context) return HA_ERR_KEY_NOT_FOUND;
-
-  const size_t rows_per_imcu = m_rpd_table->meta().rows_per_imcu;
-  const size_t imcu_idx = static_cast<size_t>(rowid / rows_per_imcu);
-  if (imcu_idx >= m_scan_imcus.size()) return HA_ERR_KEY_NOT_FOUND;
-  auto imcu = m_scan_imcus[imcu_idx];
-  if (!imcu) return HA_ERR_KEY_NOT_FOUND;
-
-  for (auto &chunk : m_col_chunks) chunk.clear();
-  m_batch_row_ids.clear();
-  const auto &proj = projection_columns();
-  const auto scan_proj = index_projection(proj);
-  m_single_row_offset[0] = static_cast<uint32_t>(rowid % rows_per_imcu);
-  size_t start_cnt = 0;
-  ColumnChunkRecv receiver{this, proj, m_col_chunks, m_batch_row_ids, start_cnt};
-  auto collector = [&](row_id_t rid, const std::vector<const uchar *> &row_data) {
-    if (visible_index_key_matches(imcu.get(), scan_proj, row_data, key, key_length)) receiver.on_row(rid, row_data);
-  };
-  imcu->scan_rows_vectorized(m_scan_context.get(), m_single_row_offset, m_scan_predicates, scan_proj, collector);
-
-  // ART entries intentionally outlive row versions/deletes. An invisible
-  // candidate is therefore not equivalent to "key not present"; the caller
-  // must advance to the next physical ART candidate.
-  if (m_batch_row_ids.empty()) return HA_ERR_KEY_NOT_FOUND;
-  if (!emit_row) return ShannonBase::SHANNON_SUCCESS;
-
-  m_scan_state.commit_batch(m_batch_row_ids.size());
-  int status = populate_row_from_chunks(0);
-  if (status) return HA_ERR_GENERIC;
-  m_last_returned_rowid = m_batch_row_ids[0];
-  m_scan_state.advance_row();
-  return ShannonBase::SHANNON_SUCCESS;
-}
-
 namespace {
 
 bool MysqlKeyPartMapLength(const ArtIndexDescriptor &index_desc, uint64_t keypart_map, uint *key_len) {
   if (key_len == nullptr || keypart_map == 0) return false;
 
-  uint length = 0;
-  size_t part_no = 0;
+  uint length{0};
+  size_t part_no{0};
   while (keypart_map != 0) {
     // MySQL only accepts prefix keypart maps for index_read_map().
     if ((keypart_map & 1ULL) == 0 || part_no >= index_desc.parts.size()) return false;
@@ -1012,7 +990,7 @@ int RapidCursor::position_index(const uchar *key, uint key_len, ha_rkey_function
   // key_range::length as the logical MySQL comparison boundary.
   uint logical_key_len = key_len;
   if (m_has_start_range) {
-    uint mapped_key_len = 0;
+    uint mapped_key_len{0};
     const bool valid_start = m_start_range_flag == find_flag && m_start_range_length <= index_desc->key_length &&
                              MysqlKeyPartMapLength(*index_desc, m_start_range_keypart_map, &mapped_key_len) &&
                              m_start_range_length <= mapped_key_len && mapped_key_len == key_len;
@@ -1030,14 +1008,14 @@ int RapidCursor::position_index(const uchar *key, uint key_len, ha_rkey_function
   const uint start_len = static_cast<uint>(m_key.size());
 
   const uchar *end_ptr = nullptr;
-  uint end_len = 0;
-  bool end_incl = false;
+  uint end_len{0};
+  bool end_incl{false};
   m_end_key.clear();
   // An exact read is bounded by the search key itself, so the end range adds
   // nothing -- and set_end_range() only compiles a key image for an ordered
   // index, so materializing it here would fail closed on an exact-only ART.
   if (find_flag != HA_READ_KEY_EXACT && m_has_end_range && m_end_range_length > 0) {
-    uint compare_image_len = 0;
+    uint compare_image_len{0};
     if (!m_end_range_key_complete ||
         !Index::RapidKeyCodec::RequiredSearchImageLength(*index_desc, m_end_range_key.data(), m_end_range_length,
                                                          &compare_image_len) ||
@@ -1104,57 +1082,59 @@ int RapidCursor::position_index(const uchar *key, uint key_len, ha_rkey_function
 }
 
 int RapidCursor::index_seek(const uchar *key, uint key_len, bool reverse) {
-  bool direction = false;
+  bool direction{false};
   return position_index(key, key_len, reverse ? HA_READ_PREFIX_LAST : HA_READ_KEY_EXACT, &direction);
 }
 
-int RapidCursor::index_read(uchar * /*buf*/, const uchar *key, uint key_len, ha_rkey_function find_flag,
-                            bool navigation) {
-  bool reverse = false;
+int RapidCursor::index_read(uchar * /*buf*/, const uchar *key, uint key_len, ha_rkey_function find_flag) {
+  bool reverse{false};
   const int error = position_index(key, key_len, find_flag, &reverse);
   if (error) return error;
-  const uchar *result_key = nullptr;
-  uint32_t result_key_len = 0;
-  row_id_t rowid = INVALID_ROW_ID;
 
-  for (;;) {
-    const bool found = reverse ? m_index_iter->prev(&result_key, &result_key_len, &rowid)
-                               : m_index_iter->next(&result_key, &result_key_len, &rowid);
-    if (!found) return HA_ERR_KEY_NOT_FOUND;
-
-    // ART entries intentionally outlive some row versions/deletes.  Keep the
-    // physical cursor on the candidate actually examined and skip candidates
-    // that are not visible in the bound InnoDB ReadView.
-    const int status = materialize_index_candidate(rowid, !navigation, result_key, result_key_len);
-    if (status == HA_ERR_KEY_NOT_FOUND) continue;
-    if (status != ShannonBase::SHANNON_SUCCESS) return status;
-    if (navigation) m_scan_state.key_rowid = rowid;
-    return ShannonBase::SHANNON_SUCCESS;
-  }
+  // Position, then read exactly one row -- the same step index_next() and
+  // index_prev() take. The candidate walk, the skip of ART entries whose row
+  // the bound ReadView cannot see, and the versioned-key re-check all live in
+  // index_row(), so there is one walk rather than one per entry point.
+  const int status = index_row(reverse);
+  // A positioned read answers "no such key"; only a navigation call reports EOF.
+  return status == HA_ERR_END_OF_FILE ? HA_ERR_KEY_NOT_FOUND : status;
 }
 
-int RapidCursor::serve_index_row(bool reverse) {
-  for (;;) {
-    if (m_scan_state.row_in_batch < m_scan_state.batch_size) {
-      const size_t idx = m_scan_state.row_in_batch;
-      if (populate_row_from_chunks(idx) != ShannonBase::SHANNON_SUCCESS) return HA_ERR_GENERIC;
-      m_last_returned_rowid = m_batch_row_ids[idx];
-      m_scan_state.advance_row();
-      m_total_rows_scanned.fetch_add(1, std::memory_order_relaxed);
-      return ShannonBase::SHANNON_SUCCESS;
-    }
-    if (m_index_exhausted) return HA_ERR_END_OF_FILE;
-    // Window drained but the iterator may still have candidates: a window whose
-    // every candidate was invisible yields an empty batch without exhausting.
-    const int rc = fill_index_batch(reverse);
-    if (rc != ShannonBase::SHANNON_SUCCESS && rc != HA_ERR_END_OF_FILE) return rc;
-    if (rc != ShannonBase::SHANNON_SUCCESS && m_index_exhausted) return HA_ERR_END_OF_FILE;
+int RapidCursor::index_row(bool reverse) {
+  // One row per call, like ha_innobase::index_next(): the caller drives the
+  // loop and stops on HA_ERR_END_OF_FILE. Only the window refill needs a
+  // retry, and that lives in index_row_impl().
+  if (m_scan_state.row_in_batch >= m_scan_state.batch_size) {
+    const int rc = index_row_impl(reverse);
+    if (rc != ShannonBase::SHANNON_SUCCESS) return rc;
   }
+
+  const size_t idx = m_scan_state.row_in_batch;
+  if (populate_row_from_chunks(idx) != ShannonBase::SHANNON_SUCCESS) return HA_ERR_GENERIC;
+
+  m_last_returned_rowid = m_batch_row_ids[idx];
+  m_scan_state.advance_row();
+  m_total_rows_scanned.fetch_add(1, std::memory_order_relaxed);
+  return ShannonBase::SHANNON_SUCCESS;
+}
+
+int RapidCursor::index_row_impl(bool reverse) {
+  // index_batch() reports HA_ERR_END_OF_FILE for a window whose every
+  // candidate is invisible to the bound ReadView, which is not the end of the
+  // index: keep pulling windows until one holds a row or the ART itself is
+  // exhausted.
+  while (!m_index_exhausted) {
+    const int rc = index_batch(reverse);
+    if (rc != ShannonBase::SHANNON_SUCCESS && rc != HA_ERR_END_OF_FILE) return rc;
+    if (m_scan_state.batch_size > 0) return ShannonBase::SHANNON_SUCCESS;
+  }
+
+  return HA_ERR_END_OF_FILE;
 }
 
 int RapidCursor::index_next(uchar * /*buf*/) {
   if (!m_index_iter) return HA_ERR_INTERNAL_ERROR;
-  return serve_index_row(/*reverse=*/false);
+  return index_row(/*reverse=*/false);
 }
 
 int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &col_chunks,
@@ -1163,7 +1143,7 @@ int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBas
   if (!m_index_iter) return HA_ERR_INTERNAL_ERROR;
 
   // This path hands over the whole batch, so it must not start part-way
-  // through one that serve_index_row() was still draining row by row.
+  // through one that index_row() was still draining row by row.
   ut_a(m_scan_state.row_in_batch == 0 || m_scan_state.row_in_batch >= m_scan_state.batch_size);
 
   // index_init() binds the iterator but leaves it unpositioned, and an ordered
@@ -1174,6 +1154,7 @@ int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBas
       m_index_iter->init_reverse_scan(nullptr, 0, false, nullptr, 0, false);
     else
       m_index_iter->init_scan(nullptr, 0, true, nullptr, 0, false);
+
     m_index_scan_started = true;
     m_index_exhausted = false;
   }
@@ -1187,8 +1168,10 @@ int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBas
     while (m_rows_skipped < m_scan_offset) {
       if (m_index_exhausted) return HA_ERR_END_OF_FILE;
       if (QueryKilled(m_scan_context.get())) return HA_ERR_QUERY_INTERRUPTED;
-      const int rc = fill_index_batch(reverse, static_cast<size_t>(m_scan_offset - m_rows_skipped), &kCountOnly);
+
+      const int rc = index_batch(reverse, static_cast<size_t>(m_scan_offset - m_rows_skipped), &kCountOnly);
       if (rc != ShannonBase::SHANNON_SUCCESS && rc != HA_ERR_END_OF_FILE) return rc;
+
       m_rows_skipped += m_scan_state.batch_size;
     }
     m_scan_state.commit_batch(0);
@@ -1208,14 +1191,18 @@ int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBas
   // and capacity must hold before any index position is consumed.
   const auto &batch_proj = projection_columns();
   if (col_chunks.size() != m_col_chunks.size()) return HA_ERR_INTERNAL_ERROR;
+
   size_t capacity_rows = batch_size;
   for (uint32_t col : batch_proj) {
     if (col >= col_chunks.size()) return HA_ERR_INTERNAL_ERROR;
+
     const auto &target = col_chunks[col];
     if (!target.valid() || target.width() != m_rpd_table->meta().fields[col].normalized_length)
       return HA_ERR_INTERNAL_ERROR;
+
     capacity_rows = std::min(capacity_rows, target.remaining());
   }
+
   if (capacity_rows == 0) return HA_ERR_GENERIC;
 
   if (m_scan_state.row_in_batch >= m_scan_state.batch_size) {
@@ -1225,7 +1212,8 @@ int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBas
     for (;;) {
       if (m_index_exhausted) return HA_ERR_END_OF_FILE;
       if (QueryKilled(m_scan_context.get())) return HA_ERR_QUERY_INTERRUPTED;
-      const int rc = fill_index_batch(reverse, capacity_rows, nullptr, &col_chunks);
+
+      const int rc = index_batch(reverse, capacity_rows, nullptr, &col_chunks);
       if (rc == ShannonBase::SHANNON_SUCCESS) break;
       if (rc != HA_ERR_END_OF_FILE) return rc;
       if (m_index_exhausted) return HA_ERR_END_OF_FILE;
@@ -1253,11 +1241,11 @@ int RapidCursor::index_prev(uchar * /*buf*/) {
       m_rpd_table == nullptr ? nullptr : m_rpd_table->get_art_index_descriptor(static_cast<uint>(m_active_index));
   if (index_desc == nullptr || !index_desc->supports_ordered_access()) return HA_ERR_WRONG_COMMAND;
 
-  return serve_index_row(/*reverse=*/true);
+  return index_row(/*reverse=*/true);
 }
 
-int RapidCursor::fill_index_batch(bool reverse, size_t max_rows, const std::vector<uint32_t> *proj_override,
-                                  std::pmr::vector<Executor::ColumnChunk> *target) {
+int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<uint32_t> *proj_override,
+                             std::pmr::vector<Executor::ColumnChunk> *target) {
   if (!m_index_iter || !m_scan_context) {
     m_index_exhausted = true;
     return HA_ERR_END_OF_FILE;
@@ -1273,7 +1261,7 @@ int RapidCursor::fill_index_batch(bool reverse, size_t max_rows, const std::vect
   m_scan_state.commit_batch(0);
 
   const auto scan_proj = index_projection(proj);
-  size_t received = 0;
+  size_t received{0};
   ColumnChunkRecv receiver{this, proj, sink, m_batch_row_ids, received};
 
   // Candidate window: the row-at-a-time callers keep the small default, the batch
@@ -1300,7 +1288,7 @@ int RapidCursor::fill_index_batch(bool reverse, size_t max_rows, const std::vect
 
   auto flush_run = [&]() {
     if (!run_offsets.empty() && run_imcu_ptr != nullptr) {
-      size_t candidate = 0;
+      size_t candidate{0};
       auto collector = [&](row_id_t rid, const std::vector<const uchar *> &row_data) {
         const auto offset = static_cast<uint32_t>(rid % rows_per_imcu);
         while (candidate < run_offsets.size() && run_offsets[candidate] != offset) ++candidate;
@@ -1317,7 +1305,7 @@ int RapidCursor::fill_index_batch(bool reverse, size_t max_rows, const std::vect
   };
 
   const uchar *key = nullptr;
-  uint32_t key_len = 0;
+  uint32_t key_len{0};
   row_id_t rowid = INVALID_ROW_ID;
   const size_t fill_rows = window;
   for (size_t seen = 0; seen < fill_rows; ++seen) {

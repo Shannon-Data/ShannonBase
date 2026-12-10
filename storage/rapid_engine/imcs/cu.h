@@ -328,6 +328,8 @@ class CU : public MemoryObject {
   inline Field *field() const { return m_header.field_desc.src_field; }
   inline enum_field_types type() const { return m_header.field_desc.type; }
   inline enum_field_types real_type() const { return m_header.field_desc.real_type(); }
+  // NOT NULL column: no NULL can ever be stored, so it never needs a NULL mask.
+  inline bool nullable() const { return m_header.field_desc.nullable; }
   inline Compress::Dictionary *dictionary() const { return m_header.field_desc.dictionary.get(); }
   inline std::shared_ptr<Compress::Dictionary> shared_dictionary() const { return m_header.field_desc.dictionary; }
   bool uses_dictionary_encoding() const {

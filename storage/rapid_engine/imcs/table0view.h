@@ -140,8 +140,6 @@ class RapidCursor : public MemoryObject {
     size_t batch_size{0};    ///< #rows in the current batch
     size_t row_in_batch{0};  ///< index of the next row to serve
 
-    row_id_t key_rowid{0};  /// For index scans: position within the current key
-
     inline bool is_exhausted() const noexcept { return row_in_batch >= batch_size; }
     inline void commit_batch(size_t n) noexcept {
       batch_size = n;
@@ -160,7 +158,6 @@ class RapidCursor : public MemoryObject {
       curr_imcu_offset = 0;
       curr_row_idx.store(0, std::memory_order_release);
       exhausted.store(false, std::memory_order_release);
-      key_rowid = 0;
       invalidate_batch();
     }
 
@@ -253,7 +250,7 @@ class RapidCursor : public MemoryObject {
   // Index scan
   int index_init(uint keynr, bool sorted);
   int index_end();
-  int index_read(uchar *buf, const uchar *key, uint key_len, ha_rkey_function find_flag, bool navigation = false);
+  int index_read(uchar *buf, const uchar *key, uint key_len, ha_rkey_function find_flag);
   int index_seek(const uchar *key, uint key_len, bool reverse);
   int position_index(const uchar *key, uint key_len, ha_rkey_function find_flag, bool *reverse);
   int index_next(uchar *buf);
@@ -340,23 +337,22 @@ class RapidCursor : public MemoryObject {
   void reset_index_runtime_state(bool clear_active_index);
   void clear_start_range();
   void clear_end_range();
-  // Materialize one ART rowid through the normal MVCC + pushed-predicate path.
-  // HA_ERR_KEY_NOT_FOUND means the physical index candidate is not visible or
-  // does not qualify; callers must continue scanning rather than report EOF.
-  int materialize_index_candidate(row_id_t rowid, bool emit_row, const uchar *key, size_t key_length);
   std::vector<uint32_t> index_projection(const std::vector<uint32_t> &projection) const;
   bool visible_index_key_matches(Imcu *imcu, const std::vector<uint32_t> &projection,
                                  const std::vector<const uchar *> &cells, const uchar *key, size_t key_length);
 
-  int fill_index_batch(bool reverse, size_t max_rows = std::numeric_limits<size_t>::max(),
-                       const std::vector<uint32_t> *proj_override = nullptr,
-                       std::pmr::vector<Executor::ColumnChunk> *target = nullptr);
+  int index_batch(bool reverse, size_t max_rows = std::numeric_limits<size_t>::max(),
+                  const std::vector<uint32_t> *proj_override = nullptr,
+                  std::pmr::vector<Executor::ColumnChunk> *target = nullptr);
+  // Pull candidate windows until one holds a surviving row or the ART is
+  // exhausted. A window whose candidates are all invisible is not EOF.
+  int index_row_impl(bool reverse);
   // Candidate window of the row-at-a-time index path, and the ceiling of the batch
   // path, which otherwise honours the caller's batch size.
   static constexpr size_t kIndexScanBatch = 512;
   static constexpr size_t kIndexScanMaxBatch = 4096;
 
-  int serve_index_row(bool reverse);
+  int index_row(bool reverse);
 
  private:
   std::atomic<bool> m_inited{false};

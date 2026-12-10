@@ -582,8 +582,13 @@ bool TablePersistenceManager::read_imcu_metadata(std::istream &in, Imcu *imcu) c
   uint64_t null_mask_count = 0;
   if (!read_pod(in, null_mask_count) || null_mask_count != imcu->get_null_masks().size()) return false;
   std::vector<std::vector<uint8_t>> images(null_mask_count);
-  for (size_t i = 0; i < images.size(); ++i)
-    if (!read_mask(imcu->get_cu(i) != nullptr, images[i])) return false;
+  for (size_t i = 0; i < images.size(); ++i) {
+    const CU *cu = imcu->get_cu(i);
+    if (!read_mask(cu != nullptr, images[i])) return false;
+    // A NOT NULL column can never hold a NULL bit, so an image that claims one
+    // means the file and the current schema disagree.
+    if (!images[i].empty() && !cu->nullable()) return false;
+  }
 
   // Apply only after the complete metadata image has been validated/read, so a
   // corrupt tail never leaves a partially mutated live IMCU.
@@ -596,10 +601,14 @@ bool TablePersistenceManager::read_imcu_metadata(std::istream &in, Imcu *imcu) c
   else if (auto *del = imcu->get_del_mask())
     del->reset();
   for (size_t i = 0; i < images.size(); ++i) {
-    if (!images[i].empty())
-      std::memcpy(imcu->ensure_null_mask(i)->data, images[i].data(), images[i].size());
-    else
+    if (images[i].empty()) {
       imcu->get_null_masks()[i].reset();
+      continue;
+    }
+
+    bit_array_t *null_mask = imcu->ensure_null_mask(i);
+    if (null_mask == nullptr) return false;
+    std::memcpy(null_mask->data, images[i].data(), images[i].size());
   }
 
   imcu->rebuild_tombstone_counter();

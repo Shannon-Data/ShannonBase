@@ -509,6 +509,7 @@ bool RecoveryJob::register_in_loaded_tables(THD *thd, TABLE *source, Imcs::RpdTa
     shannon_loaded_tables->erase(info.schema_name.c_str(), info.table_name.c_str());
     Imcs::Imcs::instance()->cleanup(m_share->m_tableid);
   });
+
   if (thd->killed) return false;
   // Source MDL excludes writes until propagation is attached and publication
   // completes. Readers must never see a share whose attach can still fail.
@@ -517,7 +518,9 @@ bool RecoveryJob::register_in_loaded_tables(THD *thd, TABLE *source, Imcs::RpdTa
     Populate::QuarantinePropagationTable(m_share->m_tableid);
     return false;
   }
+
   DBUG_EXECUTE_IF("rapid_recovery_publish_failure", { return false; });
+
   shannon_loaded_tables->add(source->s->db.str, source->s->table_name.str, m_share);
   if (!shannon_loaded_tables->get(source->s->db.str, source->s->table_name.str)) {
     // Runs on the recovery admin session: there is no client to raise this to.
@@ -533,8 +536,10 @@ bool RecoveryJob::register_in_loaded_tables(THD *thd, TABLE *source, Imcs::RpdTa
 bool RecoveryJob::discard_stale_recovery_state() {
   auto *sched = CheckpointScheduler::global();
   if (!sched) return true;
+
   auto *mgr = sched->recovery_manager();
   if (!mgr) return true;
+
   auto tbl_mgr = mgr->table_manager(m_table_info.schema_name, m_table_info.table_name);
   if (!tbl_mgr) return false;
 
@@ -606,19 +611,6 @@ bool RecoveryJob::reload_partitioned_table(THD *thd) {
   context.m_extra_info.m_scn = TransactionCoordinator::instance().allocate_scn();
   // Bulk source loads create committed baseline rows without DML journals.
   context.m_extra_info.m_oper = ShannonBase::Rapid_context::extra_info_t::OperType::LOAD;
-
-  // Enumerate every partition, the way ha_rapidpart::load_table() does for
-  // ALTER TABLE ... SECONDARY_LOAD. Both PartTable::build_partitions() and
-  // load_innodbpart() are driven entirely by this map: leaving it empty builds
-  // no partitions, copies no rows, and still reports success -- the table comes
-  // back from a restart empty while InnoDB still has every row.
-  if (source->part_info == nullptr) {
-    sql_print_error("RecoveryJob: %s has no partition info; cannot reload it", context.m_sch_tb_name.c_str());
-    return false;
-  }
-  for (uint index = 0; index < source->part_info->get_tot_partitions(); ++index) {
-    context.m_extra_info.m_partition_infos.emplace(source->part_info->partitions[index]->partition_name, index);
-  }
 
   // The load path stamps every row with the loading transaction's id and SCN.
   context.m_trx = Transaction::get_or_create_trx(thd);
