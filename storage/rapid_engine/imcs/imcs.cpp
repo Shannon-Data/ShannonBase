@@ -31,7 +31,6 @@
 #include "storage/rapid_engine/populate/log_commons.h"
 #include "storage/rapid_engine/recovery/recovery.h"
 
-#include <threads.h>
 #if defined(__GLIBC__)
 #include <malloc.h>  // malloc_trim
 #endif
@@ -48,16 +47,12 @@
 #include "include/decimal.h"
 #include "include/my_dbug.h"            //DBUG_EXECUTE_IF
 #include "include/row0pread-adapter.h"  //Parallel Reader
-#include "sql/dd_table_share.h"
-#include "sql/histograms/table_histograms.h"  // decrement_reference_counter
-#include "sql/log.h"                          // sql_print_error
+#include "sql/log.h"                    // sql_print_error
 #include "sql/mysqld.h"
 #include "sql/mysqld_cs.h"
-#include "sql/partitioning/partition_handler.h"  //partition handler
 #include "sql/sql_base.h"
-#include "sql/transaction.h"  // trans_rollback_stmt, trans_commit_stmt
 
-#include "storage/innobase/handler/ha_innopart.h"
+#include "storage/innobase/handler/ha_innodb.h"
 #include "storage/innobase/include/data0type.h"
 #include "storage/innobase/include/mach0data.h"
 #include "storage/innobase/include/univ.i"    //UNIV_SQL_NULL
@@ -82,121 +77,6 @@ Imcs *Imcs::m_instance{nullptr};
 std::unique_ptr<boost::asio::thread_pool> Imcs::m_imcs_pool{nullptr};
 std::once_flag Imcs::one;
 
-struct TrxIsolationGuard {
-  trx_t *trx{nullptr};
-  trx_t::isolation_level_t saved;
-
-  TrxIsolationGuard(trx_t *t, trx_t::isolation_level_t target)
-      : trx(t), saved(t ? t->isolation_level : trx_t::REPEATABLE_READ) {
-    if (trx) trx->isolation_level = target;
-  }
-  ~TrxIsolationGuard() {
-    if (trx) trx->isolation_level = saved;
-  }
-};
-
-bool PartitionLoadThreadContext::initialize(const Rapid_load_context *context) {
-  // Create THD
-  m_thd = new THD;
-  if (!m_thd) return true;
-
-  m_thd->set_new_thread_id();
-  m_thd->thread_stack = (char *)this;
-  m_thd->set_command(COM_DAEMON);
-  m_thd->security_context()->skip_grants();
-  m_thd->system_thread = NON_SYSTEM_THREAD;
-  m_thd->store_globals();
-  m_thd->lex->sql_command = SQLCOM_SELECT;
-
-  // Open table from source table share.
-  TABLE_SHARE *share = context->m_table->s;
-  m_table = (TABLE *)m_thd->mem_root->Alloc(sizeof(TABLE));
-  if (!m_table) return true;
-  // get a copy of source TABLE object with its table share. TABLE will be used for feteching data from part tables.
-  // we will clone a new handler for using multi-cursor. The invoker[mysql_secodary_load_unload] hold the refcnt
-  // of shhare, here, we dont need to warry about its be released.
-  if (open_table_from_share(m_thd, share, share->path.str, 0, SKIP_NEW_HANDLER, 0, m_table, false, nullptr)) {
-    return true;
-  }
-
-  m_table->in_use = nullptr;
-  m_table->file = nullptr;
-  m_table->alias_name_used = context->m_table->alias_name_used;
-
-  bitmap_copy(&m_table->def_read_set, context->m_table->read_set);
-  bitmap_copy(&m_table->def_write_set, context->m_table->write_set);
-
-  return false;
-}
-
-int PartitionLoadThreadContext::end_transactions() {
-  auto ret{ShannonBase::SHANNON_SUCCESS};
-  if (m_transactions_ended || !m_thd) return ret;
-
-  ret = (m_error.load()) ? (trans_rollback_stmt(m_thd) || trans_rollback(m_thd))
-                         : (trans_commit_stmt(m_thd) || trans_commit(m_thd));
-  if (m_thd) ShannonBase::Transaction::free_trx_from_thd(m_thd);
-  m_transactions_ended = true;
-  return ret;
-}
-
-void PartitionLoadThreadContext::cleanup() {
-  // Ensure transactions are ended first (idempotent)
-  end_transactions();
-
-  if (m_handler) {
-    m_handler->ha_close();
-    m_handler = nullptr;
-  }
-
-  if (m_table) {
-    closefrm(m_table, false);  // should be freed by mysql_secondary_load_or_unload. in `closefrm`, it dont decrease
-                               // refcnt of m_histograms.
-    /**
-     * in `open_table_from_share` `m_histograms` ref_cnt is increased, therefore, here, we should decrease its refcnt by
-     * onw.
-     */
-    if (m_table->histograms) {
-      mysql_mutex_lock(&LOCK_open);
-      m_table->s->m_histograms->release(m_table->histograms);
-      mysql_mutex_unlock(&LOCK_open);
-    }
-
-    m_table = nullptr;
-  }
-
-  if (m_thd) {
-    m_thd->restore_globals();
-    delete m_thd;
-    m_thd = nullptr;
-  }
-}
-
-bool PartitionLoadThreadContext::clone_handler(ha_innopart *file, const Rapid_load_context *context,
-                                               std::mutex &clone_mutex) {
-  const char *normalized_path = context->m_table->s->normalized_path.str;
-  ha_innopart *cloned_handler = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(clone_mutex);
-    THD *saved = context->m_table->in_use;
-    context->m_table->in_use = m_thd;
-    cloned_handler = static_cast<ha_innopart *>(file->clone(normalized_path, m_thd->mem_root));
-    context->m_table->in_use = saved;
-
-    if (!cloned_handler) return true;
-
-    m_handler = cloned_handler;
-    m_handler->change_table_ptr(m_table, m_table->s);
-    m_table->file = m_handler;
-  }
-  // Note: ha_open() is not needed because:
-  // 1. ha_innopart::clone() inherits the open state from the source handler
-  // 2. change_table_ptr() updates internal pointers while preserving the open state
-  // 3. Partition-level operations (rnd_init_in_part/rnd_next_in_part) work directly
-
-  return false;
-}
-
 int Imcs::initialize() {
   std::call_once(one, []() {
     Imcs::m_imcs_pool = std::make_unique<boost::asio::thread_pool>(std::max(1u, std::thread::hardware_concurrency()));
@@ -220,7 +100,6 @@ int Imcs::deinitialize() {
     if (Imcs::m_imcs_pool) Imcs::m_imcs_pool.reset();
 
     m_rpd_tables.clear();
-    m_rpd_parttables.clear();
     m_inited.store(0, std::memory_order_release);
   }
   return ShannonBase::SHANNON_SUCCESS;
@@ -228,7 +107,7 @@ int Imcs::deinitialize() {
 
 bool Imcs::is_global_state_empty() const {
   std::shared_lock lk(const_cast<std::shared_mutex &>(m_table_mutex));
-  return m_rpd_tables.empty() && m_rpd_parttables.empty();
+  return m_rpd_tables.empty();
 }
 
 /**
@@ -341,9 +220,6 @@ std::shared_ptr<RpdTable> Imcs::get_rpd_table_by_name(const char *db, const char
   for (const auto &[id, table] : m_rpd_tables) {
     if (matches(table)) return table;
   }
-  for (const auto &[id, table] : m_rpd_parttables) {
-    if (matches(table)) return table;
-  }
   return nullptr;
 }
 
@@ -386,45 +262,17 @@ int Imcs::create_table_memo(const Rapid_load_context *context, const TABLE *sour
   */
 }
 
-int Imcs::create_parttable_memo(const Rapid_load_context *context, const TABLE *source, uint64_t load_watermark) {
-  ut_a(source);
+int Imcs::register_table(std::unique_ptr<RpdTable> rpd_table) {
+  if (!rpd_table) return HA_ERR_GENERIC;
 
-  // If a PartTable for this table_id already exists (e.g. from a previous
-  // SECONDARY_LOAD PARTITION (...) call), add the new partitions to it
-  // instead of replacing it.
-  {
-    std::unique_lock lock(m_table_mutex);
-    auto it = m_rpd_parttables.find(context->m_table_id);
-    if (it != m_rpd_parttables.end()) {
-      // Pin the table before dropping the lock: a concurrent unload erases the map
-      // entry, and the raw pointer used to dangle across build_partitions().
-      std::shared_ptr<ShannonBase::Imcs::RpdTable> pinned = it->second;
-      lock.unlock();
-      auto *part_table = down_cast<PartTable *>(pinned.get());
-      if (part_table != nullptr) return part_table->build_partitions(context, load_watermark);
-    }
-  }
+  // Read the id before anything takes the owner: function arguments are
+  // evaluated in an unspecified order, so a key expression that touches
+  // rpd_table can run after the shared_ptr below emptied it.
+  const auto table_id = rpd_table->meta().table_id;
+  std::shared_ptr<RpdTable> shared_table(std::move(rpd_table));
 
-  TableConfig table_cfg;
-  table_cfg.max_table_mem_size = 0.1 * SHANNON_SMALL_TABLE_MEMORY_SIZE;  // Parent Table[placeholder]
-  auto rpd_part_table = std::make_unique<PartTable>(source, table_cfg);
-  if (!rpd_part_table->has_memory_pool()) {
-    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
-             "Out of Rapid memory while reserving the table sub-pool. Raise rapid_memory_size_max or unload tables.");
-    return HA_ERR_GENERIC;
-  }
-  if (rpd_part_table->build_partitions(context, load_watermark)) {
-    std::ostringstream oss;
-    oss << "try to build " << context->m_schema_name.c_str() << "." << context->m_table_name.c_str()
-        << " partitions failed";
-    my_error(ER_SECONDARY_ENGINE, MYF(0), oss.str().c_str());
-    return HA_ERR_GENERIC;
-  }
-
-  {
-    std::unique_lock lock(m_table_mutex);
-    m_rpd_parttables.emplace(rpd_part_table->meta().table_id, std::move(rpd_part_table));
-  }
+  std::unique_lock lock(m_table_mutex);
+  m_rpd_tables.insert_or_assign(table_id, std::move(shared_table));
   return ShannonBase::SHANNON_SUCCESS;
 }
 
@@ -450,11 +298,7 @@ void Imcs::finalize_load_statistics(const table_id_t &table_id) {
   std::shared_ptr<ShannonBase::Imcs::RpdTable> table;
   {
     std::shared_lock lock(m_table_mutex);
-    if (auto it = m_rpd_tables.find(table_id); it != m_rpd_tables.end()) {
-      table = it->second;
-    } else if (auto pit = m_rpd_parttables.find(table_id); pit != m_rpd_parttables.end()) {
-      table = pit->second;
-    }
+    if (auto it = m_rpd_tables.find(table_id); it != m_rpd_tables.end()) table = it->second;
   }
   if (table) table->update_statistics(true);
 }
@@ -462,7 +306,6 @@ void Imcs::finalize_load_statistics(const table_id_t &table_id) {
 void Imcs::cleanup(const table_id_t &table_id) {
   std::unique_lock lock(m_table_mutex);
   m_rpd_tables.erase(table_id);
-  m_rpd_parttables.erase(table_id);
 }
 
 int Imcs::load_table(const Rapid_load_context *context, const TABLE *source) {
@@ -471,26 +314,14 @@ int Imcs::load_table(const Rapid_load_context *context, const TABLE *source) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), error);
     return HA_ERR_GENERIC;
   }
-  return guard_load(context->m_table_id, source->s->db.str, source->s->table_name.str,
+  return guard_load(context->m_table_id, source->s->db.str, source->s->table_name.str, true,
                     [&] { return load_table_impl(context, source); });
 }
 
 int Imcs::guard_load(const table_id_t &table_id, const char *schema_name, const char *table_name,
-                     const std::function<int()> &loader) {
-  // Only a load that created this table's entry may drop it again on failure.
-  // SECONDARY_LOAD PARTITION(...) adds partitions to a PartTable an earlier
-  // load already built, and cleanup() erases the whole table -- discarding
-  // partitions that are loaded and correct.
-  bool entry_preexisted{false};
-  std::shared_ptr<PartTable> existing_partitions;
-  {
-    std::shared_lock lock(m_table_mutex);
-    if (auto it = m_rpd_parttables.find(table_id); it != m_rpd_parttables.end())
-      existing_partitions = std::static_pointer_cast<PartTable>(it->second);
-    entry_preexisted = existing_partitions || m_rpd_tables.count(table_id) > 0;
-  }
+                     bool cleanup_on_failure, const std::function<int()> &loader) {
   const auto cleanup_if = [&]() {
-    if (!entry_preexisted) cleanup(table_id);
+    if (cleanup_on_failure) cleanup(table_id);
   };
 
   const auto load_and_finalize = [&] {
@@ -506,8 +337,7 @@ int Imcs::guard_load(const table_id_t &table_id, const char *schema_name, const 
   };
 
   try {
-    const int rc =
-        existing_partitions ? existing_partitions->guard_partition_load(load_and_finalize) : load_and_finalize();
+    const int rc = load_and_finalize();
     if (rc != SHANNON_SUCCESS) cleanup_if();
     return rc;
   } catch (const std::bad_alloc &) {
@@ -846,375 +676,8 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
   return ShannonBase::SHANNON_SUCCESS;
 }
 
-int Imcs::load_parttable(const Rapid_load_context *context, const TABLE *source) {
-  ResMgmt::WorkScope resources;
-  if (const char *error = resources.enter(context->m_thd, ResMgmt::WorkClass::MAINT, false)) {
-    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), error);
-    return HA_ERR_GENERIC;
-  }
-  return guard_load(context->m_table_id, context->m_schema_name.c_str(), context->m_table_name.c_str(),
-                    [&] { return load_parttable_impl(context, source); });
-}
-
-int Imcs::load_parttable_impl(const Rapid_load_context *context, const TABLE *source) {
-  auto table_id = context->m_table_id;
-  // Every change enqueued at or below this watermark is committed and already
-  // visible to the scan that follows, so the partitions that scan fills skip
-  // those records instead of applying them a second time. Taken before the
-  // partitions exist; see RpdTable::load_watermark().
-  const uint64_t load_watermark = Populate::Populator::request_table_barrier(table_id).required_change_id;
-  if (const int rc = create_parttable_memo(context, source, load_watermark)) return rc;
-
-  auto *innopart = dynamic_cast<ha_innopart *>(source->file);
-  if (innopart == nullptr) {
-    my_error(ER_SECONDARY_ENGINE, MYF(0), "source handler is not a partitioned InnoDB handler");
-    return HA_ERR_GENERIC;
-  }
-
-  const bool parallel =
-      context->m_extra_info.m_partition_infos.size() > ShannonBase::shannon_rpd_engine_cfg.para_parttb_load_threshold &&
-      !ResMgmt::limits_execution(ResMgmt::work_governor().mode());
-  return parallel ? load_innodbpart_parallel(context, innopart) : load_innodbpart(context, innopart);
-}
-
-int Imcs::load_innodbpart(const Rapid_load_context *context, ha_innopart *file) {
-  auto table_id = context->m_table_id;
-  PartTable *part_tb_ptr = nullptr;
-  {
-    std::shared_lock lock(m_table_mutex);
-    auto part_table_it = m_rpd_parttables.find(table_id);
-    // create_parttable_memo() ran first, so the entry must be there. Returning
-    // SUCCESS here reported a table that loaded zero rows as fully loaded.
-    if (part_table_it == m_rpd_parttables.end()) {
-      sql_print_error("Imcs::load_innodbpart: table_id %llu not found in m_rpd_parttables for %s",
-                      (unsigned long long)table_id, context->m_sch_tb_name.c_str());
-      return HA_ERR_GENERIC;
-    }
-    part_tb_ptr = down_cast<PartTable *>(part_table_it->second.get());
-    // Raw pointer lifetime guarded by MDL — see load_innodb() for details.
-    assert(part_tb_ptr);
-    ASSERT_LOAD_HOLDS_MDL(context);
-  }
-
-  auto table_info = ShannonBase::RpdMirror::Registry::find(context->m_sch_tb_name);
-  if (!table_info) {
-    sql_print_error("Imcs::load_innodbpart: RPD Mirror entry not found for %s", context->m_sch_tb_name.c_str());
-    return HA_ERR_GENERIC;
-  }
-  // See load_innodb(): progress is published under the meta lock, in batches.
-  constexpr uint64_t kProgressInterval = 1024;
-  const uint64_t total_to_load = std::max<uint64_t>(1, table_info->meta_copy().nrows);
-  table_info->with_meta([](rpd_table_meta_info_t &meta) { meta.load_status = load_status_t::LOADING_RPDGSTABSTATE; });
-
-  uint64_t rows_seen = 0;
-  context->m_thd->set_sent_row_count(0);
-  TrxIsolationGuard iso_guard(thd_to_trx(context->m_thd), trx_t::READ_COMMITTED);
-
-  for (auto &[part_name, part_id] : context->m_extra_info.m_partition_infos) {
-    auto partkey{part_name};
-    partkey.append("#").append(std::to_string(part_id));
-    auto partition_ptr = part_tb_ptr->get_partition(partkey);
-    if (!partition_ptr) {
-      my_error(ER_SECONDARY_ENGINE, MYF(0), "partition load target is missing");
-      return HA_ERR_GENERIC;
-    }
-
-    Rapid_load_context::extra_info_t::m_active_part_key = partkey;
-    // should be RC isolation level. set_tx_isolation(m_thd, ISO_READ_COMMITTED, true);
-    if (file->inited == handler::NONE && file->rnd_init_in_part(part_id, true)) {
-      my_error(ER_NO_SUCH_TABLE, MYF(0), context->m_schema_name.c_str(), context->m_table_name.c_str());
-      return HA_ERR_GENERIC;
-    }
-
-    int tmp{HA_ERR_GENERIC};
-    while ((tmp = file->rnd_next_in_part(part_id, context->m_table->record[0])) != HA_ERR_END_OF_FILE) {
-      /*** ha_rnd_next can return RECORD_DELETED for MyISAM when one thread is reading and another deleting
-       without locks. Now, do full scan, but multi-thread scan will impl in future. */
-      if (tmp == HA_ERR_RECORD_DELETED) continue;
-      if (tmp == HA_ERR_KEY_NOT_FOUND) break;
-      if (tmp != ShannonBase::SHANNON_SUCCESS || context->m_thd->killed) {
-        file->rnd_end_in_part(part_id, true);
-        if (!context->m_thd->is_error()) {
-          if (tmp != ShannonBase::SHANNON_SUCCESS)
-            file->print_error(tmp, MYF(0));
-          else
-            my_error(ER_QUERY_INTERRUPTED, MYF(0));
-        }
-        return HA_ERR_GENERIC;
-      }
-
-      DBUG_EXECUTE_IF("secondary_engine_rapid_load_table_error", {
-        my_error(ER_SECONDARY_ENGINE, MYF(0), context->m_sch_tb_name.c_str());
-        file->rnd_end_in_part(part_id, true);
-        return HA_ERR_GENERIC;
-      });
-
-      // ref to `row_sel_store_row_id_to_prebuilt` in row0sel.cc
-      if (partition_ptr->insert_row(context, context->m_table->record[0]) != ShannonBase::SHANNON_SUCCESS) {
-        file->rnd_end_in_part(part_id, true);
-        std::ostringstream oss;
-        oss << "load data from " << context->m_schema_name << "." << context->m_table_name << "." << partkey
-            << " to rapid failed";
-        my_error(ER_SECONDARY_ENGINE, MYF(0), oss.str().c_str());
-        return HA_ERR_GENERIC;
-      }
-
-      context->m_thd->inc_sent_row_count(1);
-      if (++rows_seen % kProgressInterval == 0) {
-        const double progress = 0.1 + ((context->m_thd->get_sent_row_count() * 1.0) / total_to_load) * 0.7;
-        table_info->with_meta([progress](rpd_table_meta_info_t &meta) { meta.loading_progress = progress; });
-      }
-    }
-
-    // end of load the data from innodb to imcs.
-    // Same reason as load_innodb(): the interval above must not decide whether
-    // a small partition reports progress at all.
-    {
-      const double progress = 0.1 + ((context->m_thd->get_sent_row_count() * 1.0) / total_to_load) * 0.7;
-      table_info->with_meta([progress](rpd_table_meta_info_t &meta) { meta.loading_progress = progress; });
-    }
-
-    file->rnd_end_in_part(part_id, true);
-    part_tb_ptr->meta().update_stat_n_rows();
-  }
-
-  return ShannonBase::SHANNON_SUCCESS;
-}
-
-int Imcs::load_innodbpart_parallel(const Rapid_load_context *context, ha_innopart *file) {
-  auto table_id = context->m_table_id;
-  PartTable *part_tb_ptr = nullptr;
-  {
-    std::shared_lock lock(m_table_mutex);
-    auto part_table_it = m_rpd_parttables.find(table_id);
-    // See load_innodbpart(): a missing entry is a failed load, not an empty one.
-    if (part_table_it == m_rpd_parttables.end()) {
-      sql_print_error("Imcs::load_innodbpart_parallel: table_id %llu not found in m_rpd_parttables for %s",
-                      (unsigned long long)table_id, context->m_sch_tb_name.c_str());
-      return HA_ERR_GENERIC;
-    }
-    part_tb_ptr = down_cast<PartTable *>(part_table_it->second.get());
-    // Raw pointer lifetime guarded by MDL — see load_innodb() for details.
-    assert(part_tb_ptr);
-    ASSERT_LOAD_HOLDS_MDL(context);
-  }
-
-  context->m_thd->set_sent_row_count(0);
-
-  std::vector<partition_load_task_t> tasks;
-  tasks.reserve(context->m_extra_info.m_partition_infos.size());
-
-  TrxIsolationGuard iso_guard(thd_to_trx(context->m_thd), trx_t::READ_COMMITTED);
-  for (auto &[part_name, part_id] : context->m_extra_info.m_partition_infos) {
-    partition_load_task_t task;
-    task.part_id = part_id;
-    task.part_key = part_name + "#" + std::to_string(part_id);
-    task.result = ShannonBase::SHANNON_SUCCESS;
-    task.rows_loaded = 0;
-    tasks.push_back(std::move(task));
-  }
-  unsigned int num_threads = std::max(1u, static_cast<unsigned int>(std::thread::hardware_concurrency() * 0.8));
-  num_threads = std::min(num_threads, static_cast<unsigned int>(tasks.size()));
-  if (num_threads < 2 && tasks.size() > 1) num_threads = 2;
-
-  std::mutex error_mutex, clone_mutex;
-  std::atomic<uint64_t> total_rows{0};
-  std::atomic<bool> has_error{false};
-
-  std::vector<ulong> col_offsets(context->m_table->s->fields);
-  std::vector<ulong> null_byte_offsets(context->m_table->s->fields);
-  std::vector<ulong> null_bitmasks(context->m_table->s->fields);
-
-  for (uint idx = 0; idx < context->m_table->s->fields; idx++) {
-    auto fld = *(context->m_table->field + idx);
-    col_offsets[idx] = fld->offset(context->m_table->record[0]);
-    if (fld->is_nullable()) {
-      null_byte_offsets[idx] = fld->null_offset();
-      null_bitmasks[idx] = fld->null_bit;
-    }
-  }
-
-  auto load_one_partition = [&](PartitionLoadThreadContext *ctx, partition_load_task_t &task,
-                                ha_innopart *task_handler) -> int {  // Lambda: load a partition.
-    int result{ShannonBase::SHANNON_SUCCESS};
-    task.rows_loaded = 0;
-
-#ifdef SHANNON_POSIX_PLATFORM  // here we
-    pthread_setname_np(pthread_self(), "load_partition_wkr");
-#else
-    SetThreadDescription(GetCurrentThread(), L"load_partition_wkr");
-#endif
-
-    if (task_handler == nullptr) {
-      task.error_msg = "Handler clone is null for partition " + std::to_string(task.part_id);
-      task.result = HA_ERR_GENERIC;
-      std::lock_guard<std::mutex> lock(error_mutex);
-      has_error.store(true);
-      return HA_ERR_GENERIC;
-    }
-
-    Rapid_load_context::extra_info_t::m_active_part_key = task.part_key;
-
-    bool part_initialized = false;
-    struct PartitionGuard {  // Scope guard using local struct - will be called at scope exit
-      bool &initialized;
-      ha_innopart *handler;
-      uint part_id;
-
-      ~PartitionGuard() {
-        if (initialized && handler) {
-          handler->rnd_end_in_part(part_id, true);
-        }
-      }
-    } part_guard{part_initialized, task_handler, task.part_id};
-
-    if (task_handler->inited == handler::NONE && task_handler->rnd_init_in_part(task.part_id, true)) {
-      std::lock_guard<std::mutex> lock(error_mutex);
-      task.error_msg = "Failed to initialize partition " + std::to_string(task.part_id);
-      task.result = HA_ERR_GENERIC;
-      return HA_ERR_GENERIC;
-    }
-    part_initialized = true;
-
-    int tmp{HA_ERR_GENERIC};
-    auto rec_buff = ctx->allocated_buffer();
-    memset(rec_buff, 0, ctx->buffer_size());
-
-    auto partition_ptr = part_tb_ptr->get_partition(task.part_key);
-    if (!partition_ptr) {
-      std::lock_guard<std::mutex> lock(error_mutex);
-      task.error_msg = "partition not found: " + task.part_key;
-      task.result = HA_ERR_GENERIC;
-      return HA_ERR_GENERIC;
-    }
-    while ((tmp = task_handler->rnd_next_in_part(task.part_id, rec_buff)) != HA_ERR_END_OF_FILE) {
-      if (tmp == HA_ERR_RECORD_DELETED) continue;
-      if (tmp == HA_ERR_KEY_NOT_FOUND) break;
-      if (tmp != ShannonBase::SHANNON_SUCCESS || context->m_thd->killed || has_error.load()) {
-        std::lock_guard<std::mutex> lock(error_mutex);
-        if (!has_error.load()) {
-          task.error_msg = (tmp != ShannonBase::SHANNON_SUCCESS)
-                               ? "read error " + std::to_string(tmp) + " while loading " + task.part_key
-                               : "load of " + task.part_key + " interrupted";
-          task.result = HA_ERR_GENERIC;
-          has_error.store(true);
-        }
-        return HA_ERR_GENERIC;
-      }
-
-      DBUG_EXECUTE_IF("secondary_engine_rapid_part_table_load_error", {
-        std::lock_guard<std::mutex> lock(error_mutex);
-        task.error_msg = "Secondary engine part table loaded error";
-        task.result = HA_ERR_GENERIC;
-        return HA_ERR_GENERIC;
-      });
-
-      // parttable is shared_ptr/unique_ptr to PartTable
-      if (partition_ptr->insert_row(context, rec_buff) != ShannonBase::SHANNON_SUCCESS) {
-        std::lock_guard<std::mutex> lock(error_mutex);
-        if (!has_error.load()) {
-          task.error_msg = "load data from " + context->m_schema_name + "." + context->m_table_name + "." +
-                           task.part_key + " to rapid failed";
-          task.result = HA_ERR_GENERIC;
-          has_error.store(true);
-        }
-        return HA_ERR_GENERIC;
-      }
-
-      task.rows_loaded++;
-    }
-
-    part_tb_ptr->meta().update_stat_n_rows();
-    task.result = ShannonBase::SHANNON_SUCCESS;
-    return result;
-  };
-
-  if (context->m_thd->in_multi_stmt_transaction_mode()) trans_commit_stmt(context->m_thd);
-
-  DBUG_EXECUTE_IF("check_trx_state", {
-    if (UT_LIST_GET_LEN(trx_sys->mysql_trx_list) > 0) {
-      sql_print_warning("trx_sys->mysql_trx_list has %lu transactions before load",
-                        UT_LIST_GET_LEN(trx_sys->mysql_trx_list));
-    }
-  });
-
-  std::atomic_size_t task_idx{0};
-  std::vector<std::thread> workers_pool;  // thread pool.
-  auto worker_body = [&]() {
-    PartitionLoadThreadContext ctx;
-    ctx.allocate_buffer(context->m_table->s->rec_buff_length);
-
-    std::unique_ptr<PartitionLoadHandlerLock> handler_lock{nullptr};
-    if (ctx.initialize(context) || ctx.clone_handler(file, context, clone_mutex)) {
-      has_error.store(true);
-      ctx.set_error();
-      return;
-    }
-    handler_lock = std::make_unique<PartitionLoadHandlerLock>(ctx.handler(), ctx.thd(), F_RDLCK);
-
-    while (true) {
-      size_t current_task = task_idx.fetch_add(1);
-      if (current_task >= tasks.size() || has_error.load()) break;
-
-      auto &task = tasks[current_task];
-      int result;
-      try {
-        result = load_one_partition(&ctx, task, ctx.handler());
-      } catch (const std::exception &e) {
-        result = HA_ERR_GENERIC;
-        task.result = HA_ERR_GENERIC;
-        task.error_msg = "out of memory loading " + context->m_schema_name + "." + context->m_table_name + "." +
-                         task.part_key + ": " + e.what();
-      }
-      if (result != ShannonBase::SHANNON_SUCCESS) {
-        has_error.store(true);
-        ctx.set_error();
-        break;
-      }
-      total_rows.fetch_add(task.rows_loaded);
-    }
-
-    handler_lock.reset();    // Release handler lock first
-    ctx.end_transactions();  // Then end transactions
-  };
-
-  auto worker_func = [&]() {
-    try {
-      worker_body();
-    } catch (const std::exception &e) {
-      has_error.store(true);
-      sql_print_error("Rapid partition load worker failed: %s", e.what());
-    } catch (...) {
-      has_error.store(true);
-      LogErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, "Rapid partition load worker failed with an unknown exception");
-    }
-  };
-
-  for (unsigned int i = 0; i < num_threads; ++i) workers_pool.emplace_back(worker_func);
-
-  for (auto &worker : workers_pool) {
-    if (worker.joinable()) worker.join();
-  }
-
-  if (has_error.load()) {
-    for (const auto &task : tasks) {
-      if (task.result == ShannonBase::SHANNON_SUCCESS) continue;
-      task.error_msg.size()
-          ? my_error(ER_SECONDARY_ENGINE, MYF(0), task.error_msg.c_str())
-          : my_error(ER_NO_SUCH_TABLE, MYF(0), context->m_schema_name.c_str(), context->m_table_name.c_str());
-      return HA_ERR_GENERIC;
-    }
-    my_error(ER_SECONDARY_ENGINE, MYF(0),
-             ("load " + context->m_schema_name + "." + context->m_table_name + " failed; see the error log").c_str());
-    return HA_ERR_GENERIC;
-  }
-
-  context->m_thd->set_sent_row_count(total_rows.load());
-  return ShannonBase::SHANNON_SUCCESS;
-}
-
 int Imcs::unload_table(const Rapid_load_context *context, const char *db_name, const char *table_name,
-                       bool error_if_not_loaded, bool is_partition) {
+                       bool error_if_not_loaded) {
   /** the key format: "db_name:table_name:field_name", all the ghost columns also should be removed*/
   auto share = shannon_loaded_tables->get(db_name, table_name);
   if (error_if_not_loaded && !share) {
@@ -1232,28 +695,20 @@ int Imcs::unload_table(const Rapid_load_context *context, const char *db_name, c
     return HA_ERR_GENERIC;
   });
 
-  auto table_id = context->m_table_id;
-  int ret{ShannonBase::SHANNON_SUCCESS};
-  ret = (is_partition ? unload_innodbpart(context, table_id, error_if_not_loaded)
-                      : unload_innodb(context, table_id, error_if_not_loaded));
-  return ret;
+  return erase_rpd_table(context, context->m_table_id, error_if_not_loaded);
 }
 
-int Imcs::unload_table(const Rapid_load_context *context, const table_id_t &table_id, bool error_if_not_loaded,
-                       bool is_partition) {
-  /** the key format: "db_name:table_name:field_name", all the ghost columns also should be removed*/
+int Imcs::unload_table(const Rapid_load_context *context, const table_id_t &table_id, bool error_if_not_loaded) {
   // TEST-ONLY: fail the unload before it removes anything. This overload is the
   // one ALTER TABLE ... SECONDARY_UNLOAD reaches (ha_rapid::unload_table() and
   // ha_rapidpart::unload_table() both resolve the table id first); the
-  // (db_name, table_name) overload below is only the autopilot's entry.
+  // (db_name, table_name) overload above is only the autopilot's entry.
   DBUG_EXECUTE_IF("secondary_engine_rapid_unload_error", {
     my_error(ER_SECONDARY_ENGINE, MYF(0), "injected secondary unload failure");
     return HA_ERR_GENERIC;
   });
 
-  int ret{ShannonBase::SHANNON_SUCCESS};
-  ret = (is_partition ? unload_innodbpart(context, table_id, error_if_not_loaded)
-                      : unload_innodb(context, table_id, error_if_not_loaded));
+  const int ret = erase_rpd_table(context, table_id, error_if_not_loaded);
 
   // Return the freed arenas to the OS once the whole table is gone.
   if (ret == ShannonBase::SHANNON_SUCCESS) release_freed_heap();
@@ -1273,7 +728,7 @@ void Imcs::release_freed_heap() {
 #endif
 }
 
-int Imcs::unload_innodb(const Rapid_load_context *context, const table_id_t &table_id, bool error_if_not_loaded) {
+int Imcs::erase_rpd_table(const Rapid_load_context *context, const table_id_t &table_id, bool error_if_not_loaded) {
   // Move the table out of the map under lock, then destroy it outside the lock to avoid blocking concurrent load
   // lookup operations while large column-store memory is freed.
   std::shared_ptr<ShannonBase::Imcs::RpdTable> victim;
@@ -1291,27 +746,6 @@ int Imcs::unload_innodb(const Rapid_load_context *context, const table_id_t &tab
     m_rpd_tables.erase(it);
   }
   // victim destructor runs here — lock is already released.
-  return ShannonBase::SHANNON_SUCCESS;
-}
-
-int Imcs::unload_innodbpart(const Rapid_load_context *context, const table_id_t &table_id, bool error_if_not_loaded) {
-  // Move the partition table out of the map under lock, then destroy it outside the lock (same pattern as
-  // unload_innodb). m_rpd_parttables stores RpdTable* (the base), not a separate PartTable map.
-  std::shared_ptr<ShannonBase::Imcs::RpdTable> victim;
-  {
-    std::unique_lock lock(m_table_mutex);
-    auto it = m_rpd_parttables.find(table_id);
-    if (it == m_rpd_parttables.end()) {
-      if (error_if_not_loaded) {
-        my_error(ER_NO_SUCH_TABLE, MYF(0), context->m_schema_name.c_str(), context->m_table_name.c_str());
-        return HA_ERR_GENERIC;
-      }
-      return ShannonBase::SHANNON_SUCCESS;
-    }
-    victim = std::move(it->second);
-    m_rpd_parttables.erase(it);
-  }
-
   return ShannonBase::SHANNON_SUCCESS;
 }
 }  // namespace Imcs

@@ -65,6 +65,7 @@
 
 #include "sql/mdl.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
+#include "storage/rapid_engine/handler/ha_shannon_rapidpart.h"
 #include "storage/rapid_engine/imcs/imcs.h"
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/include/rapid_const.h"
@@ -1107,9 +1108,9 @@ int SelfLoadManager::perform_self_load(const std::string &schema, const std::str
   } else
 #endif
   {
-    result = (context.m_extra_info.m_partition_infos.size() > 0)
-                 ? Imcs::Imcs::instance()->load_parttable(&context, source_table)
-                 : Imcs::Imcs::instance()->load_table(&context, source_table);
+    // Both table kinds expose the same entry: <handler>::load_table(context, source).
+    result = (source_table->part_info != nullptr) ? ha_rapidpart::load_table(&context, source_table)
+                                                  : ha_rapid::load_table(&context, source_table);
   }
   if (result == SHANNON_SUCCESS) {
     auto share = std::make_shared<RapidShare>(*source_table);
@@ -1188,8 +1189,7 @@ int SelfLoadManager::perform_self_unload(const std::string &schema, const std::s
   // partition flag there sent every partitioned self-loaded table down the
   // non-partitioned map, where it was never found, so it never unloaded.
   int result = Imcs::Imcs::instance()->unload_table(&context, schema.c_str(), table.c_str(),
-                                                    /*error_if_not_loaded=*/false,
-                                                    /*is_partition=*/table_info->partitioned);
+                                                    /*error_if_not_loaded=*/false);
   if (result == SHANNON_SUCCESS &&
       Populate::configured_change_propagation_mode.load() == Populate::CopyInfoMode::COMMITTED_BINLOG)
     shannon_loaded_tables->erase(schema.c_str(), table.c_str());

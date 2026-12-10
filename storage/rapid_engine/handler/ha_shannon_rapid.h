@@ -69,6 +69,7 @@ class Table;
 
 namespace ShannonBase {
 class Transaction;
+class Rapid_load_context;
 namespace Imcs {
 class RpdTable;
 class RapidCursor;
@@ -126,6 +127,12 @@ class ha_rapid : public handler {
 
   /** Store extra description for EXPLAIN output (predicates, etc.). */
   void set_extra_description(const std::string &desc) { m_extra_description = desc; }
+
+  /**
+   * Fill `source` into the column store without a handler instance.
+   * The autopilot self-load and restart recovery share this entry.
+   */
+  static int load_table(Rapid_load_context *context, const TABLE *source);
 
  protected:
   ShannonBase::Imcs::RpdTable *m_rpd_table{nullptr};
@@ -209,6 +216,7 @@ class ha_rapid : public handler {
    * @return 0 if success
    */
   int load_table(const TABLE &table, bool *skip_metadata_update) override;
+
   /**
    * Unload the table from secondary engine
    *

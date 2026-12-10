@@ -799,12 +799,38 @@ void TransactionJournal::add_entry(Entry &&entry) {
 
   if (shard.entries[row_id]->status == ACTIVE) {
     shard.txn_entries[txn_id].push_back(shard.entries[row_id].get());
-    shard.active_txns.insert(txn_id);
+    if (shard.active_txns.insert(txn_id).second) m_active_txn_total.fetch_add(1, std::memory_order_release);
     shard.txn_entry_count.store(shard.txn_entries.size(), std::memory_order_release);
+  }
+
+  // txn_id 0 has no creator horizon in a ReadView, so it is recorded as the
+  // highest possible id: that keeps all_entries_visible_to() on the per-row
+  // path for journals that hold transaction-independent versions.
+  const Transaction::ID raised = (txn_id == 0) ? Transaction::MAX_ID : txn_id;
+  Transaction::ID seen = shard.max_entry_txn_id.load(std::memory_order_relaxed);
+  while (seen < raised && !shard.max_entry_txn_id.compare_exchange_weak(seen, raised, std::memory_order_release)) {
   }
 
   m_entry_count.fetch_add(1);
   m_total_size.fetch_add(sizeof(Entry));
+}
+
+bool TransactionJournal::all_entries_visible_to(Transaction *reader_trx) const {
+  if (m_entry_count.load(std::memory_order_acquire) == 0) return true;
+  if (!is_all_committed()) return false;
+
+  // A writer id below the ReadView low-water mark was already committed when
+  // the snapshot was taken, so every entry creator is visible. Without an
+  // active ReadView there is no creator horizon and the caller must stay on
+  // the per-row path.
+  ::ReadView *view = (reader_trx != nullptr && reader_trx->has_snapshot()) ? reader_trx->get_snapshot() : nullptr;
+  if (view == nullptr) return false;
+
+  for (size_t i = 0; i < NUM_JOURNAL_SHARDS; ++i) {
+    const Transaction::ID writer = m_shards[i].max_entry_txn_id.load(std::memory_order_acquire);
+    if (writer != 0 && !view->sees(static_cast<trx_id_t>(writer))) return false;
+  }
+  return true;
 }
 
 bool TransactionJournal::has_transaction(Transaction::ID txn_id) const {
@@ -838,7 +864,7 @@ void TransactionJournal::commit_transaction(Transaction::ID txn_id, uint64_t com
       entry->scn = commit_scn;
       entry->status = COMMITTED;
     }
-    m_shards[i].active_txns.erase(txn_id);
+    if (m_shards[i].active_txns.erase(txn_id) > 0) m_active_txn_total.fetch_sub(1, std::memory_order_release);
     m_shards[i].txn_entries.erase(it);
     m_shards[i].txn_entry_count.store(m_shards[i].txn_entries.size(), std::memory_order_release);
   }
@@ -876,7 +902,7 @@ size_t TransactionJournal::abort_transaction(Transaction::ID txn_id, ShannonBase
         }
       }
     }
-    m_shards[i].active_txns.erase(txn_id);
+    if (m_shards[i].active_txns.erase(txn_id) > 0) m_active_txn_total.fetch_sub(1, std::memory_order_release);
     m_shards[i].txn_entries.erase(it);
     m_shards[i].txn_entry_count.store(m_shards[i].txn_entries.size(), std::memory_order_release);
   }

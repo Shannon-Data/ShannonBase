@@ -249,3 +249,55 @@ TEST(TransactionJournalPurge, DeletedFloorCanBeReclaimedAfterReadersLeave) {
   EXPECT_EQ(journal.get_entry_count(), 0u);
   EXPECT_EQ(journal.get_total_size(), 0u);
 }
+
+// The base-image fast path (no per-row chain walk) is only allowed when the
+// journal cannot hide anything from the reader. An empty journal qualifies for
+// every reader, including one without a ReadView.
+TEST(TransactionJournalFastPath, EmptyJournalIsSnapshotIndependent) {
+  TransactionJournal journal(1024);
+  EXPECT_TRUE(journal.all_entries_visible_to(nullptr));
+}
+
+// "Everything is committed" is NOT enough: creator visibility is owned by the
+// reader's ReadView, so a reader without one must keep walking the chains.
+TEST(TransactionJournalFastPath, CommittedEntriesRequireAReadView) {
+  TransactionJournal journal(1024);
+  commit_update(journal, 1, 100, 10);
+  ASSERT_TRUE(journal.is_all_committed());
+  EXPECT_FALSE(journal.all_entries_visible_to(nullptr));
+}
+
+// An in-flight writer can both hide a row and resurrect one, so it disables the
+// fast path regardless of the reader.
+TEST(TransactionJournalFastPath, ActiveWriterBlocksTheBaseImage) {
+  TransactionJournal journal(1024);
+  journal.add_entry(make_entry(1, ShannonBase::OPER_TYPE::OPER_UPDATE, 100));
+  EXPECT_FALSE(journal.all_entries_visible_to(nullptr));
+}
+
+// Aborted entries leave del_mask and column versions in a reconciled but
+// non-base state; only the per-row rule knows how to read them.
+TEST(TransactionJournalFastPath, AbortedEntriesBlockTheBaseImage) {
+  TransactionJournal journal(1024);
+  journal.add_entry(make_entry(1, ShannonBase::OPER_TYPE::OPER_UPDATE, 100));
+  journal.abort_transaction(100);
+  EXPECT_FALSE(journal.all_entries_visible_to(nullptr));
+}
+
+// The active-transaction counter behind is_all_committed() must return to zero
+// after the writer finishes, whatever the outcome.
+TEST(TransactionJournalFastPath, CommitAndAbortBothDrainTheActiveCounter) {
+  TransactionJournal journal(1024);
+  journal.add_entry(make_entry(1, ShannonBase::OPER_TYPE::OPER_UPDATE, 100));
+  journal.commit_transaction(100, 10);
+  EXPECT_TRUE(journal.is_all_committed());
+
+  journal.add_entry(make_entry(2, ShannonBase::OPER_TYPE::OPER_UPDATE, 101));
+  EXPECT_FALSE(journal.is_all_committed());
+  journal.abort_transaction(101);
+  // Rolled-back entries keep the journal off the fast path until they are
+  // purged, but the active-transaction counter is already back to zero.
+  EXPECT_FALSE(journal.is_all_committed());
+  journal.purge_aborted();
+  EXPECT_TRUE(journal.is_all_committed());
+}

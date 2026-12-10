@@ -384,6 +384,19 @@ class Imcu : public MemoryObject {
   }
 
   /**
+   * True when the journal cannot hide anything this reader should see, so the
+   * stored slot values are already the reader's view and del_mask alone decides
+   * visibility. A stricter predicate than is_fully_visible(): it accepts an
+   * IMCU whose deltas all predate the reader's snapshot.
+   *
+   * The caller must hold m_header_mutex (shared is enough), the same lock the
+   * journal entry publication takes.
+   */
+  inline bool journal_ignorable_for(Transaction *reader_trx) const {
+    return !m_header.txn_journal || m_header.txn_journal->all_entries_visible_to(reader_trx);
+  }
+
+  /**
    * Batch visibility check (vectorized)
    * @param start_row: start row ID
    * @param count: number of rows
@@ -827,6 +840,12 @@ class Imcu : public MemoryObject {
    * variant instead of re-entering the shared lock.
    */
   void rollback_inserted_row_locked(row_id_t local_row_id);
+
+  /**
+   * Base-image visibility for a contiguous range: del_mask alone decides which
+   * rows the reader can see. Caller holds m_header_mutex.
+   */
+  void set_base_visibility_locked(row_id_t start_row, size_t count, bit_array_t &visibility_mask) const;
 
  private:
   /**

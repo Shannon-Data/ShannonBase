@@ -50,6 +50,7 @@
 #include "storage/rapid_engine/utils/binlog_position.h"
 
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"  // shannon_loaded_tables, RapidShare
+#include "storage/rapid_engine/handler/ha_shannon_rapidpart.h"
 #include "storage/rapid_engine/imcs/imcs.h"
 #include "storage/rapid_engine/imcs/imcu.h"
 #include "storage/rapid_engine/imcs/table.h"
@@ -573,7 +574,7 @@ bool RecoveryJob::reload_normal_table(THD *thd) {
   context.m_extra_info.m_oper = ShannonBase::Rapid_context::extra_info_t::OperType::LOAD;
 
   Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::BEGIN);
-  int result = ShannonBase::Imcs::Imcs::instance()->load_table(&context, source);
+  int result = ha_rapid::load_table(&context, source);
   Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::END);
   if (result == SHANNON_SUCCESS) {
     TransactionCoordinator::instance().observe_commit_scn(context.m_extra_info.m_scn);
@@ -630,7 +631,7 @@ bool RecoveryJob::reload_partitioned_table(THD *thd) {
   context.m_extra_info.m_scn = TransactionCoordinator::instance().allocate_scn();
 
   Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::BEGIN);
-  int result = ShannonBase::Imcs::Imcs::instance()->load_parttable(&context, source);
+  int result = ha_rapidpart::load_table(&context, source);
   Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::END);
 
   bool success = (result == SHANNON_SUCCESS);
@@ -638,7 +639,7 @@ bool RecoveryJob::reload_partitioned_table(THD *thd) {
     context.m_trx->commit();
   else
     context.m_trx->rollback_stmt();
-  DBUG_PRINT("recovery", ("reload_partitioned_table: load_parttable %s for %s.%s%s", success ? "succeeded" : "failed",
+  DBUG_PRINT("recovery", ("reload_partitioned_table: load_table %s for %s.%s%s", success ? "succeeded" : "failed",
                           info.schema_name.c_str(), info.table_name.c_str(),
                           success ? "" : (std::string(" (err=") + std::to_string(result) + ")").c_str()));
 
