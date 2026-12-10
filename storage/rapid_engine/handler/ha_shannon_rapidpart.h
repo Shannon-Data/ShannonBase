@@ -46,20 +46,15 @@ The ShannonBase Partition handler: the interface between MySQL and Rapid. */
 
 /* Forward declarations */
 class Altered_partitions;
+class ha_innopart;
 class partition_info;
 
-/* Error Text */
-static constexpr auto PARTITION_IN_SHARED_TABLESPACE =
-    "Rapid : A partitioned table"
-    " is not allowed in a shared tablespace.";
-
-/** HA_DUPLICATE_POS and HA_READ_BEFORE_WRITE_REMOVAL is not
-set from ha_innobase, but cannot yet be also supported in ha_rapidpart.
-Full text and geometry is not yet supported. */
-const handler::Table_flags HA_INNOPART_DISABLED_TABLE_FLAGS =
-    (HA_CAN_FULLTEXT | HA_CAN_FULLTEXT_EXT | HA_CAN_GEOMETRY | HA_DUPLICATE_POS | HA_READ_BEFORE_WRITE_REMOVAL);
-
 namespace ShannonBase {
+class Rapid_load_context;
+namespace Imcs {
+class PartTable;
+}  // namespace Imcs
+
 struct RapidPartShare : public RapidShare {
   // An explicit constructor so the share is built from the TABLE directly.
   // Without it this was an aggregate and make_shared<RapidPartShare>(table)
@@ -77,6 +72,12 @@ class ha_rapidpart : public ha_rapid, public Partition_helper, public Partition_
   THD *get_thd() const override { return ha_thd(); }
 
   int load_table(const TABLE &table, bool *skip_metadata_update) override;
+
+  /**
+   * Fill `source`'s partitions (the statement's, or all of them) into the column store
+   * without a handler instance. The autopilot self-load and restart recovery share it.
+   */
+  static int load_table(Rapid_load_context *context, const TABLE *source);
 
   int unload_table(const char *db_name, const char *table_name, bool error_if_not_loaded) override;
 
@@ -220,6 +221,13 @@ class ha_rapidpart : public ha_rapid, public Partition_helper, public Partition_
   int read_range_next() override { return (Partition_helper::ph_read_range_next()); }
 
  private:
+  // Fills `part_table`, whose registry entry already exists, from the source handler.
+  static int scan_partitions(const Rapid_load_context *context, ha_innopart *file, Imcs::PartTable *part_table);
+  static int scan_partitions_parallel(const Rapid_load_context *context, ha_innopart *file,
+                                      Imcs::PartTable *part_table);
+  // Creates the PartTable, or adds the requested partitions to the one an earlier load built.
+  static int create_or_reuse_parttable(const Rapid_load_context *context, const TABLE *source, uint64_t load_watermark);
+
   THD *m_thd{nullptr};
 
   std::shared_ptr<RapidShare> m_share;

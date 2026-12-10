@@ -838,22 +838,37 @@ bool Imcu::is_row_visible(Rapid_scan_context *context, row_id_t local_row_id, Tr
   return true;
 }
 
+void Imcu::set_base_visibility_locked(row_id_t start_row, size_t count, bit_array_t &visibility_mask) const {
+  // delete_count == 0 is proof that no del_mask bit is set, which collapses the
+  // range into a single memset. It is read under m_header_mutex because
+  // set_tombstone_locked() sets the bit *before* it bumps the counter.
+  if (m_header.delete_count.load(std::memory_order_acquire) == 0) {
+    visibility_mask.set();
+    return;
+  }
+
+  auto *tombstones = m_header.del_mask.get();
+  for (size_t i = 0; i < count; ++i) {
+    Utils::Util::bit_array_get(tombstones, static_cast<row_id_t>(start_row + i))
+        ? Utils::Util::bit_array_reset(&visibility_mask, i)
+        : Utils::Util::bit_array_set(&visibility_mask, i);
+  }
+}
+
 void Imcu::check_visibility_batch(Rapid_scan_context *context, row_id_t start_row, size_t count,
                                   bit_array_t &visibility_mask) const {
   // Contiguous-range form of check_visibility_for_rows.  Kept separate so a
   // full scan does not allocate and fill a row-id vector for every chunk it
   // walks; the visibility rule itself is still is_row_visible().
 
-  // The whole-chunk fast path has to take the header lock as well.  It reads
-  // delete_count as proof that no del_mask bit is set, but
-  // set_tombstone_locked() sets the bit *before* it bumps that counter, so an
-  // unlocked reader could observe delete_count == 0 with a tombstone already
-  // published and hand a deleted row back to the scan.  Under the lock the test
-  // still collapses the chunk into a single memset, which is the dominant cost
-  // saved on a loaded, read-only table.
+  // Base-image fast path: when no journal entry can hide a row from this
+  // reader's snapshot, the stored slot values are what it must see and
+  // del_mask decides the rest. Without it a single versioned row -- or a
+  // tombstone left by GC as the chain floor -- forces a journal walk for all
+  // rows of the IMCU, on every scan, for the life of the table.
   std::shared_lock lock(m_header_mutex);
-  if (is_fully_visible()) {
-    visibility_mask.set();
+  if (journal_ignorable_for(context->m_trx)) {
+    set_base_visibility_locked(start_row, count, visibility_mask);
     return;
   }
 
@@ -870,10 +885,19 @@ void Imcu::check_visibility_batch(Rapid_scan_context *context, row_id_t start_ro
 void Imcu::check_visibility_for_rows(Rapid_scan_context *context, const std::vector<row_id_t> &row_ids,
                                      bit_array_t &visibility_mask) const {
   std::shared_lock lock(m_header_mutex);
-  // "All journal entries are committed" is NOT a valid ReadView fast path:
-  // an older RR snapshot may still need to hide a transaction that committed
-  // after that ReadView was created. del_mask is only the physical/base fallback
-  // when no journal history remains for the row.
+  // Same base-image fast path as the contiguous form. "All entries committed"
+  // alone would be wrong here -- an older RR snapshot can still need a version
+  // committed after its ReadView -- so the gate also requires every entry
+  // writer to sit below the reader's ReadView low-water mark.
+  if (journal_ignorable_for(context->m_trx)) {
+    auto *tombstones = m_header.del_mask.get();
+    for (size_t i = 0; i < row_ids.size(); ++i) {
+      Utils::Util::bit_array_get(tombstones, row_ids[i]) ? Utils::Util::bit_array_reset(&visibility_mask, i)
+                                                         : Utils::Util::bit_array_set(&visibility_mask, i);
+    }
+    return;
+  }
+
   for (size_t i = 0; i < row_ids.size(); ++i) {
     const row_id_t row_id = row_ids[i];
     const bool physical_visible = !Utils::Util::bit_array_get(m_header.del_mask.get(), row_id);

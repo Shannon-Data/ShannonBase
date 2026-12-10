@@ -55,6 +55,21 @@ class RowDirectory;
 namespace ShannonBase {
 class TransactionCoordinator;
 
+// Scopes the source transaction's isolation level for the duration of a load.
+struct TrxIsolationGuard {
+  trx_t *trx{nullptr};
+  trx_t::isolation_level_t saved;
+
+  TrxIsolationGuard(trx_t *t, trx_t::isolation_level_t target)
+      : trx(t), saved(t ? t->isolation_level : trx_t::REPEATABLE_READ) {
+    if (trx) trx->isolation_level = target;
+  }
+
+  ~TrxIsolationGuard() {
+    if (trx) trx->isolation_level = saved;
+  }
+};
+
 /**
  * Subscriber contract for statement lifecycle events.
  *
@@ -501,6 +516,14 @@ class TransactionJournal {
                       bool no_journal_visible = true, Transaction *reader_trx = nullptr,
                       const char *table_name = nullptr) const;
 
+  /**
+   * True when no entry in this journal can change what reader_trx's snapshot
+   * sees: every entry is committed, and every writer is below the ReadView's
+   * low-water mark. The IMCU base image is then already the reader's view of
+   * the rows, so a scan can skip the per-row chains.
+   */
+  bool all_entries_visible_to(Transaction *reader_trx) const;
+
   void check_visibility_batch(row_id_t start_row, size_t count, Transaction::ID reader_txn_id, uint64_t reader_scn,
                               bit_array_t &visibility_mask) const;
 
@@ -522,6 +545,7 @@ class TransactionJournal {
     m_entry_count.store(0);
     m_total_size.store(0);
     m_aborted_count.store(0);
+    m_active_txn_total.store(0);
   }
 
   inline size_t get_entry_count() const { return m_entry_count.load(); }
@@ -543,11 +567,7 @@ class TransactionJournal {
     // incorrect del_mask state (ABORTED INSERT rows are still physically
     // present in CUs, ABORTED DELETE rows still have del_mask bits set).
     if (m_aborted_count.load(std::memory_order_acquire) > 0) return false;
-    for (size_t i = 0; i < NUM_JOURNAL_SHARDS; ++i) {
-      std::shared_lock lock(m_shards[i].mutex);
-      if (!m_shards[i].active_txns.empty()) return false;
-    }
-    return true;
+    return m_active_txn_total.load(std::memory_order_acquire) == 0;
   }
 
   void dump(std::ostream &out) const;
@@ -571,6 +591,14 @@ class TransactionJournal {
       mutates txn_entries.
     */
     std::atomic<size_t> txn_entry_count{0};
+
+    /*
+      Highest writer id ever journaled in this shard. A reader whose ReadView
+      low-water mark is above it needs no per-row chain walk (see
+      all_entries_visible_to()). Entries are never lowered by purge, so a stale
+      id can only over-estimate, which keeps the test conservative.
+    */
+    std::atomic<Transaction::ID> max_entry_txn_id{0};
   };
 
   static size_t shard_of(row_id_t row_id) { return row_id % NUM_JOURNAL_SHARDS; }
@@ -581,6 +609,10 @@ class TransactionJournal {
   std::atomic<size_t> m_entry_count{0};
   std::atomic<size_t> m_total_size{0};
   std::atomic<size_t> m_aborted_count{0};
+
+  // Sum of active_txns over all shards, maintained under each shard's lock, so
+  // is_all_committed() no longer takes 32 locks to answer.
+  std::atomic<size_t> m_active_txn_total{0};
 };
 
 static_assert(!std::is_move_constructible_v<TransactionJournal>, "TransactionJournal must not be movable");

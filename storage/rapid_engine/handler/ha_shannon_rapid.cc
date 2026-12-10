@@ -472,6 +472,10 @@ THR_LOCK_DATA **ha_rapid::store_lock(THD *, THR_LOCK_DATA **to, thr_lock_type lo
   return to;
 }
 
+int ha_rapid::load_table(Rapid_load_context *context, const TABLE *source) {
+  return Imcs::Imcs::instance()->load_table(context, source);
+}
+
 int ha_rapid::load_table(const TABLE &table_arg, bool *skip_metadata_update [[maybe_unused]]) {
   DBUG_TRACE;
   ut_ad(table_arg.file != nullptr && table_arg.s != nullptr);

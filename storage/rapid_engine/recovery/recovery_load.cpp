@@ -87,6 +87,16 @@ int LoadFlagManager::query_loaded_tables(THD *thd, std::vector<SecondaryLoadedTa
     return HA_ERR_GENERIC;
   }
 
+  // A DROP DATABASE that commits between the listing above and the per-schema
+  // read makes both the MDL lock and acquire() fail for a schema that is simply
+  // gone. That is not a recovery gap, and reporting it as one turns an ordinary
+  // boot-time race with a create/drop into an error in the log.
+  const auto schema_vanished = [&](const dd::String_type &raw_name) {
+    std::vector<dd::String_type> current;
+    if (client->fetch_global_component_names<dd::Schema>(&current)) return false;
+    return std::find(current.begin(), current.end(), raw_name) == current.end();
+  };
+
   for (const auto &schema_name_raw : schema_names) {
     std::string schema_name(schema_name_raw.c_str());
     if (is_system_schema(schema_name)) continue;
@@ -102,6 +112,7 @@ int LoadFlagManager::query_loaded_tables(THD *thd, std::vector<SecondaryLoadedTa
     // must not strand the rest -- but the omission is named.
     dd::Schema_MDL_locker mdl_locker(thd);
     if (mdl_locker.ensure_locked(schema_name.c_str())) {
+      if (schema_vanished(schema_name_raw)) continue;
       sql_print_error("LoadFlagManager: cannot lock schema '%s'; its loaded tables will not be recovered",
                       schema_name.c_str());
       if (incomplete) *incomplete = true;
@@ -109,6 +120,7 @@ int LoadFlagManager::query_loaded_tables(THD *thd, std::vector<SecondaryLoadedTa
     }
     const dd::Schema *schema_ptr = nullptr;
     if (client->acquire(schema_name.c_str(), &schema_ptr) || !schema_ptr) {
+      if (schema_vanished(schema_name_raw)) continue;
       sql_print_error("LoadFlagManager: cannot acquire schema '%s'; its loaded tables will not be recovered",
                       schema_name.c_str());
       if (incomplete) *incomplete = true;
