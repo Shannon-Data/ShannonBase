@@ -528,6 +528,7 @@ int ha_rapidpart::load_table(const TABLE &table, bool *skip_metadata_update) {
   // A partitioned table without partition info cannot be loaded at all, and
   // every partition-enumerating path below dereferences it.
   if (table.part_info == nullptr) return fail_secondary("partitioned table has no partition info");
+  if (table.part_info->is_sub_partitioned()) return fail_secondary("subpartitioned tables are not supported");
 
   // Loading specific partitions? (e.g. SECONDARY_LOAD PARTITION (p1)).
   Table_ref *table_list = statement_table_list(m_thd);
@@ -1145,6 +1146,8 @@ int ha_rapidpart::scan_partitions_parallel(const Rapid_load_context *context, ha
 
 int ha_rapidpart::load_table(Rapid_load_context *context, const TABLE *source) {
   ut_a(source);
+  if (source->part_info == nullptr) return fail_secondary("partitioned table has no partition info");
+  if (source->part_info->is_sub_partitioned()) return fail_secondary("subpartitioned tables are not supported");
 
   ResMgmt::WorkScope resources;
   if (const char *error = resources.enter(context->m_thd, ResMgmt::WorkClass::MAINT, false)) {
@@ -1156,7 +1159,7 @@ int ha_rapidpart::load_table(Rapid_load_context *context, const TABLE *source) {
   const auto table_id = context->m_table_id;
 
   // SECONDARY_LOAD PARTITION (...) fills this before calling; self-load and recovery leave it empty.
-  if (context->m_extra_info.m_partition_infos.empty() && source->part_info != nullptr) {
+  if (context->m_extra_info.m_partition_infos.empty()) {
     for (uint index = 0; index < source->part_info->get_tot_partitions(); ++index)
       context->m_extra_info.m_partition_infos.emplace(source->part_info->partitions[index]->partition_name, index);
   }

@@ -194,4 +194,10 @@ drop table LINEITEM4;
 set global rapid_parallel_part_load_threshold=32;
 --enable_query_log
 
+CREATE TABLE subpart (id INT PRIMARY KEY) ENGINE=InnoDB SECONDARY_ENGINE=rapid
+PARTITION BY RANGE (id) SUBPARTITION BY HASH (id) SUBPARTITIONS 2
+(PARTITION p0 VALUES LESS THAN MAXVALUE);
+--error ER_SECONDARY_ENGINE
+ALTER TABLE subpart SECONDARY_LOAD;
+DROP TABLE subpart;
 drop database test_partition;

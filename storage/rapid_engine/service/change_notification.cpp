@@ -338,22 +338,39 @@ bool BuildRowChange(TABLE *table, ShannonBase::table_id_t table_id,
   return true;
 }
 
-void EnqueueRowChange(THD *thd, TABLE *table, const std::shared_ptr<ShannonBase::Imcs::RpdTable> &loaded,
-                      ShannonBase::Populate::change_record_buff_t::OperType oper, const uchar *pre, const uchar *post,
-                      const char *partition_role) try {
-  if (!loaded) return;
+// Returns SHANNON_SUCCESS when the change was enqueued. A row image that cannot
+// be reserved, or an enqueue that fails, quarantines the table and is reported
+// to the caller: capture runs inside the SQL layer, so it never throws.
+int EnqueueRowChange(THD *thd, TABLE *table, const std::shared_ptr<ShannonBase::Imcs::RpdTable> &loaded,
+                     ShannonBase::Populate::change_record_buff_t::OperType oper, const uchar *pre, const uchar *post,
+                     const char *partition_role) try {
+  if (!loaded) return ShannonBase::SHANNON_SUCCESS;
+
   DBUG_EXECUTE_IF("rapid_notification_bad_alloc", throw std::bad_alloc(););
+
   ShannonBase::Populate::change_record_buff_t record(ShannonBase::Populate::Source::COPY_INFO,
                                                      table->s->rec_buff_length);
-  if (!BuildRowChange(table, loaded->meta().table_id, oper, pre, post, partition_role, record)) return;
+  if (!record.has_row_image()) {
+    QuarantineFailedNotification(table);
+    return HA_ERR_OUT_OF_MEM;
+  }
+
+  if (!BuildRowChange(table, loaded->meta().table_id, oper, pre, post, partition_role, record)) return HA_ERR_GENERIC;
+
   ShannonBase::Populate::RegisterCopyInfoParticipant(thd);
-  if (ShannonBase::Populate::EnqueueCopyInfo(thd, std::move(record)) == ShannonBase::SHANNON_SUCCESS) return;
+  if (ShannonBase::Populate::EnqueueCopyInfo(thd, std::move(record)) == ShannonBase::SHANNON_SUCCESS)
+    return ShannonBase::SHANNON_SUCCESS;
 
   ShannonBase::Populate::QuarantinePropagationTable(loaded->meta().table_id);
   sql_print_warning("Rapid COPY_INFO could not enqueue row change for table %llu; reload required",
                     static_cast<unsigned long long>(loaded->meta().table_id));
+  return HA_ERR_GENERIC;
+} catch (const std::bad_alloc &) {
+  QuarantineFailedNotification(table);
+  return HA_ERR_OUT_OF_MEM;
 } catch (const std::exception &) {
   QuarantineFailedNotification(table);
+  return HA_ERR_GENERIC;
 }
 }  // namespace
 
@@ -383,42 +400,56 @@ void notify_insert(THD *thd, TABLE *table, COPY_INFO *info) {
     if (loaded) ShannonBase::Populate::QuarantinePropagationTable(loaded->meta().table_id);
     return;
   }
-  EnqueueRowChange(thd, table, loaded, RowChangeOper::INSERT, table->record[0], nullptr,
-                   "target partition of an INSERT");
+  (void)EnqueueRowChange(thd, table, loaded, RowChangeOper::INSERT, table->record[0], nullptr,
+                         "target partition of an INSERT");
 }
 
 void notify_update(THD *thd, TABLE *table, const uchar *old_row, const uchar *new_row) {
   auto loaded = ShannonBase::Imcs::Imcs::instance()->get_rpd_table_by_name(table->s->db.str, table->s->table_name.str);
-  if (!loaded) ShannonBase::Recovery::revoke_unregistered_table_image(table->s->db.str, table->s->table_name.str);
-  if (ShannonBase::Populate::configured_change_propagation_mode.load() ==
-      ShannonBase::Populate::CopyInfoMode::COMMITTED_BINLOG) {
-    if (loaded) ShannonBase::Populate::CommittedBinlog::notify_dml(thd, table, loaded->meta().table_id);
+  if (!loaded) {
+    // Not secondary-loaded: nothing to propagate, apart from the restart-recovery
+    // fence described in notify_insert(). A parent that lives only in InnoDB can
+    // still cascade into a child that is loaded in Rapid, so an UPDATE that moves
+    // a referenced unique key has to fence the children as well.
+    ShannonBase::Recovery::revoke_unregistered_table_image(table->s->db.str, table->s->table_name.str);
+    if (table->s->foreign_key_parents != 0 && ParentKeyChanged(table, old_row, new_row))
+      QuarantineCascadeChildren(table, /*for_delete=*/false);
     return;
   }
 
-  // Runs whether or not this table is itself loaded: the parent may live only
-  // in InnoDB while the child it cascades into is loaded in Rapid.  Only an
-  // UPDATE that moves a referenced unique key can cascade.
+  if (ShannonBase::Populate::configured_change_propagation_mode.load() ==
+      ShannonBase::Populate::CopyInfoMode::COMMITTED_BINLOG) {
+    ShannonBase::Populate::CommittedBinlog::notify_dml(thd, table, loaded->meta().table_id);
+    return;
+  }
+
+  // Only an UPDATE that moves a referenced unique key can cascade.
   if (table->s->foreign_key_parents != 0 && ParentKeyChanged(table, old_row, new_row))
     QuarantineCascadeChildren(table, /*for_delete=*/false);
 
-  EnqueueRowChange(thd, table, loaded, RowChangeOper::UPDATE, old_row, new_row, "target partition of an UPDATE");
+  (void)EnqueueRowChange(thd, table, loaded, RowChangeOper::UPDATE, old_row, new_row, "target partition of an UPDATE");
 }
 
 void notify_delete(THD *thd, TABLE *table, const uchar *old_row) {
   auto loaded = ShannonBase::Imcs::Imcs::instance()->get_rpd_table_by_name(table->s->db.str, table->s->table_name.str);
-  if (!loaded) ShannonBase::Recovery::revoke_unregistered_table_image(table->s->db.str, table->s->table_name.str);
-  if (ShannonBase::Populate::configured_change_propagation_mode.load() ==
-      ShannonBase::Populate::CopyInfoMode::COMMITTED_BINLOG) {
-    if (loaded) ShannonBase::Populate::CommittedBinlog::notify_dml(thd, table, loaded->meta().table_id);
+  if (!loaded) {
+    // Not secondary-loaded: nothing to propagate, apart from the restart-recovery
+    // fence described in notify_insert(). The cascade still runs because the
+    // parent may live only in InnoDB while the child is loaded in Rapid.
+    ShannonBase::Recovery::revoke_unregistered_table_image(table->s->db.str, table->s->table_name.str);
+    QuarantineCascadeChildren(table, /*for_delete=*/true);
     return;
   }
 
-  // Runs whether or not this table is itself loaded: the parent may live only
-  // in InnoDB while the child it cascades into is loaded in Rapid.
+  if (ShannonBase::Populate::configured_change_propagation_mode.load() ==
+      ShannonBase::Populate::CopyInfoMode::COMMITTED_BINLOG) {
+    ShannonBase::Populate::CommittedBinlog::notify_dml(thd, table, loaded->meta().table_id);
+    return;
+  }
+
   QuarantineCascadeChildren(table, /*for_delete=*/true);
 
-  EnqueueRowChange(thd, table, loaded, RowChangeOper::DELETE, old_row, nullptr, "source partition of a DELETE");
+  (void)EnqueueRowChange(thd, table, loaded, RowChangeOper::DELETE, old_row, nullptr, "source partition of a DELETE");
 }
 }  // namespace Service
 }  // namespace ShannonBase

@@ -777,10 +777,10 @@ bool TextGenerator::InitializeKVCache(int max_seq) {
     remaining /= factor;
   }
 
-  // Growing keeps the cached prefix; re-initialising would discard it.
-  if (m_kvCacheInitialized && GrowKVCache(capacity)) return true;
-
   try {
+    // Growing keeps the cached prefix; re-initialising would discard it.
+    if (m_kvCacheInitialized && GrowKVCache(capacity)) return true;
+
     switch (m_cacheDataType) {
       case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
         m_floatCache.init(m_numLayers, m_numKVHeads, m_headDim, capacity);
@@ -1613,6 +1613,11 @@ TextGenerator::Result TextGenerator::GenerateImpl(const std::string &userPrompt,
     }
   }
 
+  // A recurrent model prefills the whole prompt from its initial state.
+  for (auto &state : m_opaqueStates) std::fill(state.data.begin(), state.data.end(), uint8_t{0});
+  // Once inference starts, an exception can leave the buffers holding a new prefix.
+  m_cacheTokens.clear();
+
   // 4. build up IoBinding
   if (!m_ioBinding) {
     m_ioBinding = std::make_unique<Ort::IoBinding>(*m_session);
@@ -1933,11 +1938,13 @@ TextGenerator::Result TextGenerator::GenerateImpl(const std::string &userPrompt,
   }
 
   // Flush the pending tail; Result::output stays authoritative.
-  if (on_token != nullptr && !stream_cancelled) (void)EmitStreamDelta(*on_token, newTokens, true);
+  if (on_token != nullptr && !stream_cancelled && !EmitStreamDelta(*on_token, newTokens, true))
+    result.finish_reason = "cancelled";
 
   // Remember what the cache holds so the next call can reuse the common prefix.
   const size_t cachedNow = static_cast<size_t>(std::max(GetCurrentCacheSeq(), 0));
-  m_cacheTokens.assign(generatedTokens.begin(), generatedTokens.begin() + std::min(cachedNow, generatedTokens.size()));
+  if (result.prefill_ms >= 0 && cachedNow <= generatedTokens.size())
+    m_cacheTokens.assign(generatedTokens.begin(), generatedTokens.begin() + cachedNow);
 
   /* The local path counts tokens exactly, so the caller never has to fall
      back to estimating them here. */

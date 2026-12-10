@@ -109,10 +109,9 @@ class Imcu : public MemoryObject {
     std::unique_ptr<bit_array_t> del_mask{nullptr};
 
     // NULL bitmaps (per column), allocated on the first NULL of that column.
-    // null_masks[col_idx] = NULL bitmap of the column. A null entry means
-    // "nothing in this column is NULL yet"; whether a column tracks NULLs at
-    // all is answered by its CU (see get_cu()), which exists for secondary
-    // fields only.
+    // null_masks[col_idx] = NULL bitmap of the column; a null entry means
+    // "nothing in this column is NULL yet". A column that has no CU, or whose
+    // CU is NOT NULL, never gets an entry at all.
     std::vector<std::unique_ptr<bit_array_t>> null_masks;
 
     // Lightweight transaction journal (metadata only)
@@ -896,10 +895,86 @@ class Imcu : public MemoryObject {
   void rollback_inserted_row_locked(row_id_t local_row_id);
 
   /**
-   * Base-image visibility for a contiguous range: del_mask alone decides which
-   * rows the reader can see. Caller holds m_header_mutex.
+   * The visibility rule both entry points share: bit i of @a visibility_mask
+   * answers "is row_at(i) visible to this reader?". Takes m_header_mutex shared.
+   *
+   * kContiguous lets the chunk gate judge a whole run from one
+   * chunk_max_writer() load and one chunk-boundary computation; a gathered row
+   * set is judged one row at a time.
    */
-  void set_base_visibility_locked(row_id_t start_row, size_t count, bit_array_t &visibility_mask) const;
+  template <bool kContiguous, typename RowAt>
+  void check_visibility_impl(Rapid_scan_context *context, size_t count, RowAt row_at,
+                             bit_array_t &visibility_mask) const {
+    // Read under m_header_mutex: set_tombstone_locked() sets the bit before it
+    // bumps the counter, so delete_count == 0 proves no del_mask bit is set.
+    std::shared_lock lock(m_header_mutex);
+    bit_array_t *tombstones = m_header.del_mask.get();
+    const bool any_tombstones = tombstones != nullptr && m_header.delete_count.load(std::memory_order_acquire) != 0;
+
+    // Base image: no journal entry can hide a row from this reader, so the
+    // stored slot values are its view and del_mask decides the rest.
+    if (journal_ignorable_for(context->m_trx)) {
+      if (!any_tombstones) {
+        visibility_mask.set();
+      } else {
+        for (size_t i = 0; i < count; ++i)
+          Utils::Util::bit_array_get(tombstones, row_at(i)) ? Utils::Util::bit_array_reset(&visibility_mask, i)
+                                                            : Utils::Util::bit_array_set(&visibility_mask, i);
+      }
+      RAPID_COUNT(query_visibility_base_image_rows_total, count);
+      return;
+    }
+
+    // The journal holds a delta this reader may not be able to see, but only
+    // somewhere: a chunk whose newest writer the ReadView already sees still
+    // comes straight out of the base image.
+    ::ReadView *view = chunk_gate_view(context->m_trx);
+    if (view != nullptr) {
+      size_t base_rows{0}, probed_rows{0}, i{0};
+      while (i < count) {
+        const row_id_t row_id = row_at(i);
+        size_t span{1};
+        if constexpr (kContiguous) {
+          const size_t chunk_end = (static_cast<size_t>(row_id) / SHANNON_BATCH_NUM + 1) * SHANNON_BATCH_NUM;
+          span = std::min<size_t>(count - i, chunk_end - static_cast<size_t>(row_id));
+        }
+
+        const uint64_t newest_writer = m_header.txn_journal->chunk_max_writer(row_id);
+        if (newest_writer == 0 || view->sees(static_cast<trx_id_t>(newest_writer))) {
+          for (size_t bit = 0; bit < span; ++bit)
+            !any_tombstones || !Utils::Util::bit_array_get(tombstones, row_at(i + bit))
+                ? Utils::Util::bit_array_set(&visibility_mask, i + bit)
+                : Utils::Util::bit_array_reset(&visibility_mask, i + bit);
+          base_rows += span;
+        } else {
+          for (size_t bit = 0; bit < span; ++bit) {
+            const row_id_t current = row_at(i + bit);
+            const bool physical_visible = !any_tombstones || !Utils::Util::bit_array_get(tombstones, current);
+            const bool visible = m_header.txn_journal->is_row_visible(current, context->m_extra_info.m_trxid,
+                                                                      context->m_extra_info.m_scn, physical_visible,
+                                                                      context->m_trx, context->m_table_name.c_str());
+            visible ? Utils::Util::bit_array_set(&visibility_mask, i + bit)
+                    : Utils::Util::bit_array_reset(&visibility_mask, i + bit);
+          }
+          probed_rows += span;
+        }
+        i += span;
+      }
+      RAPID_COUNT(query_visibility_base_image_rows_total, base_rows);
+      RAPID_COUNT(query_visibility_per_row_rows_total, probed_rows);
+      return;
+    }
+
+    RAPID_COUNT(query_visibility_per_row_rows_total, count);
+    for (size_t i = 0; i < count; ++i) {
+      const row_id_t row_id = row_at(i);
+      const bool physical_visible = !any_tombstones || !Utils::Util::bit_array_get(tombstones, row_id);
+      const bool visible =
+          m_header.txn_journal->is_row_visible(row_id, context->m_extra_info.m_trxid, context->m_extra_info.m_scn,
+                                               physical_visible, context->m_trx, context->m_table_name.c_str());
+      visible ? Utils::Util::bit_array_set(&visibility_mask, i) : Utils::Util::bit_array_reset(&visibility_mask, i);
+    }
+  }
 
   // The reader's ReadView when the journal can be judged chunk by chunk: every
   // entry committed and the reader owns a snapshot. Null means "per row".
@@ -1080,6 +1155,15 @@ class Imcu : public MemoryObject {
                                              row_id_t local_row_id) const;
 
  private:
+  /**
+   * Fold a predicate list into @a result as a conjunction (the top-level WHERE
+   * list, or an AND node) or a disjunction (an OR node). Null entries are
+   * skipped. Short-circuits once a conjunction can no longer pass a row or a
+   * disjunction already passes every row.
+   */
+  void evaluate_predicate_list(Rapid_scan_context *context, const std::vector<std::unique_ptr<Predicate>> &preds,
+                               row_id_t start_row, size_t num_rows, bool conjunction, bit_array_t &result);
+
   // Memory Management
   std::shared_ptr<Utils::MemoryPool> m_memory_pool;
 

@@ -82,12 +82,20 @@ typedef struct SHANNON_ALIGNAS change_record_buff_t {
 
   change_record_buff_t(Source sc, size_t s) : m_source(sc), m_size(s) {
     if (!s) return;
-    if (s > std::numeric_limits<size_t>::max() / 2) throw std::length_error("row image size overflow");
+    // An image wider than half the address space cannot be represented, and a
+    // failed allocation leaves m_buff0 null: both are reported through
+    // has_row_image() rather than thrown, because capture runs inside the SQL
+    // layer and must not unwind through it.
+    if (s > std::numeric_limits<size_t>::max() / 2) return;
     m_buff0 = RowImageBufferPool::acquire(2 * s);
+    if (!m_buff0) return;
     // Both images share one allocation and lifetime; copies remain detached
     // from TABLE even when the producer thread has already exited.
     m_buff1 = std::shared_ptr<uchar[]>(m_buff0, m_buff0.get() + s);
   }
+
+  /** False when the requested row image could not be reserved. */
+  bool has_row_image() const noexcept { return m_size == 0 || m_buff0 != nullptr; }
 
   change_record_buff_t() : m_source(Source::UN_KNOWN), m_size(0), m_oper(OperType::UNSET) {}
 

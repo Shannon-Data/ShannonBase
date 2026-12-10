@@ -593,7 +593,7 @@ void SelfLoadManager::update_table_stats(THD *thd, Table_ref *table_lists, Selec
     total_query_size += table_info->estimated_size;
 
     auto *part_info = table->table->part_info;
-    if (part_info == nullptr) continue;
+    if (part_info == nullptr || part_info->is_sub_partitioned()) continue;
 
     // Record which partitions this query actually touched (post partition-pruning), mirroring HeatWave's rpd_mirror
     // QUERIED_PARTITIONS column.

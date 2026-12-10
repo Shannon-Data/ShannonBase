@@ -77,8 +77,7 @@ Imcu::Imcu(RpdTable *owner, TableMetadata &table_meta, row_id_t start_row, size_
   m_column_units.reserve(owner->meta().fields.size());
   m_cu_array.reserve(owner->meta().fields.size());
   for (auto &fld_meta : owner->meta().fields) {
-    const bool is_secondary_field = fld_meta.is_secondary_field;
-    auto cu_fld = is_secondary_field
+    auto cu_fld = fld_meta.is_secondary_field
                       ? std::make_unique<CU>(this, fld_meta, fld_meta.field_id, m_header.capacity, m_memory_pool)
                       : nullptr;
     CU *cu_ptr = cu_fld.get();
@@ -205,8 +204,11 @@ bit_array_t *Imcu::ensure_del_mask_locked() {
 
 bit_array_t *Imcu::ensure_null_mask_locked(uint32 col_idx) {
   if (col_idx >= m_header.null_masks.size()) return nullptr;
-  // A column with no CU is not a secondary field, so it never carries NULLs.
-  if (get_cu(col_idx) == nullptr) return nullptr;
+
+  // No CU: not a secondary field. NOT NULL: no NULL can ever be stored, so a
+  // mask here would be a bug rather than a missing allocation.
+  const CU *cu = get_cu(col_idx);
+  if (cu == nullptr || !cu->nullable()) return nullptr;
 
   auto &null_mask = m_header.null_masks[col_idx];
   if (!null_mask) null_mask = std::make_unique<bit_array_t>(m_header.capacity);
@@ -331,8 +333,7 @@ size_t Imcu::delete_rows(const Rapid_load_context *context, const std::vector<ro
   {
     std::unique_lock lock(m_header_mutex);
     for (row_id_t local_row_id : committed_rows) {
-      // DML is serialized by m_mutation_mutex, so the candidate cannot have
-      // changed between validation and publication.
+      // DML is serialized by m_mutation_mutex, so the candidate cannot have changed between validation and publication.
       TransactionJournal::Entry entry;
       entry.row_id = local_row_id;
       entry.txn_id = txn_id;
@@ -459,22 +460,30 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
 void Imcu::evaluate_predicates_vectorized(Rapid_scan_context *context,
                                           const std::vector<std::unique_ptr<Predicate>> &predicates, row_id_t start_row,
                                           size_t num_rows, bit_array_t &result) {
-  result.set();
-  bit_array_t predicate_result = result.clone_empty();
-  for (const auto &predicate : predicates) {
+  // The top-level list is an implicit AND, the same fold an AND node performs.
+  evaluate_predicate_list(context, predicates, start_row, num_rows, /*conjunction=*/true, result);
+}
+
+void Imcu::evaluate_predicate_list(Rapid_scan_context *context, const std::vector<std::unique_ptr<Predicate>> &preds,
+                                   row_id_t start_row, size_t num_rows, bool conjunction, bit_array_t &result) {
+  conjunction ? result.set() : result.reset();
+  bit_array_t child_result = result.clone_empty();
+
+  for (const auto &predicate : preds) {
     const auto *pred = predicate.get();
     if (!pred) continue;
 
-    predicate_result.reset();
+    child_result.reset();
     if (pred->is_compound()) {
       evaluate_compound_predicate_vectorized(context, static_cast<const Compound_Predicate *>(pred), start_row,
-                                             num_rows, predicate_result);
+                                             num_rows, child_result);
     } else {
       evaluate_simple_predicate_vectorized(context, static_cast<const Simple_Predicate *>(pred), start_row, num_rows,
-                                           predicate_result);
+                                           child_result);
     }
-    result.and_with(predicate_result);
-    if (result.is_all_false()) break;
+
+    conjunction ? result.and_with(child_result) : result.or_with(child_result);
+    if (conjunction ? result.is_all_false() : result.is_all_true()) break;
   }
 }
 
@@ -486,36 +495,14 @@ void Imcu::evaluate_compound_predicate_vectorized(Rapid_scan_context *context, c
   }
 
   switch (pred->m_oper) {
-    case PredicateOperator::AND: {
-      result.set();
-      bit_array_t child_result = result.clone_empty();
-      for (const auto &child : pred->children) {
-        if (!child) continue;
-        child_result.reset();  // clear before each child evaluation
-        child->is_compound()
-            ? evaluate_compound_predicate_vectorized(context, static_cast<const Compound_Predicate *>(child.get()),
-                                                     start_row, num_rows, child_result)
-            : evaluate_simple_predicate_vectorized(context, static_cast<const Simple_Predicate *>(child.get()),
-                                                   start_row, num_rows, child_result);
-        result.and_with(child_result);
-      }
-    } break;
-    case PredicateOperator::OR: {
-      result.reset();
-      bit_array_t child_result = result.clone_empty();
-      for (const auto &child : pred->children) {
-        if (!child) continue;
-        child_result.reset();
-        child->is_compound()
-            ? evaluate_compound_predicate_vectorized(context, static_cast<const Compound_Predicate *>(child.get()),
-                                                     start_row, num_rows, child_result)
-            : evaluate_simple_predicate_vectorized(context, static_cast<const Simple_Predicate *>(child.get()),
-                                                   start_row, num_rows, child_result);
-        result.or_with(child_result);
-      }
-    } break;
+    case PredicateOperator::AND:
+      evaluate_predicate_list(context, pred->children, start_row, num_rows, /*conjunction=*/true, result);
+      break;
+    case PredicateOperator::OR:
+      evaluate_predicate_list(context, pred->children, start_row, num_rows, /*conjunction=*/false, result);
+      break;
     case PredicateOperator::NOT: {
-      // evaluate_predicates_vectorized; NOT has exactly one operand.
+      // NOT has exactly one operand.
       if (pred->children.size() != 1) {
         DBUG_PRINT("imcu_scan", ("NOT predicate has %zu children (expected 1)", pred->children.size()));
         result.reset();
@@ -550,8 +537,7 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
     const auto *simple = static_cast<const Simple_Predicate *>(pred);
     const uint32 col_id = simple->column_id;
     const CU *cu = get_cu(col_id);
-    // A column this scan cannot read (no CU) must not prune the row: FALSE here
-    // becomes TRUE under NOT(pred).
+    // A column this scan cannot read (no CU) must not prune the row: FALSE here becomes TRUE under NOT(pred).
     if (!cu) return TruthValue::UNKNOWN;
 
     simple->field_meta.store(cu->field(), std::memory_order_release);
@@ -843,157 +829,18 @@ bool Imcu::is_row_visible(Rapid_scan_context *context, row_id_t local_row_id, Tr
   return reader_trx->get_snapshot();
 }
 
-void Imcu::set_base_visibility_locked(row_id_t start_row, size_t count, bit_array_t &visibility_mask) const {
-  // delete_count == 0 is proof that no del_mask bit is set, which collapses the
-  // range into a single memset. It is read under m_header_mutex because
-  // set_tombstone_locked() sets the bit *before* it bumps the counter.
-  if (m_header.delete_count.load(std::memory_order_acquire) == 0) {
-    visibility_mask.set();
-    return;
-  }
-
-  auto *tombstones = m_header.del_mask.get();
-  if (tombstones == nullptr) {
-    visibility_mask.set();
-    return;
-  }
-
-  for (size_t i = 0; i < count; ++i) {
-    Utils::Util::bit_array_get(tombstones, static_cast<row_id_t>(start_row + i))
-        ? Utils::Util::bit_array_reset(&visibility_mask, i)
-        : Utils::Util::bit_array_set(&visibility_mask, i);
-  }
-}
-
 void Imcu::check_visibility_batch(Rapid_scan_context *context, row_id_t start_row, size_t count,
                                   bit_array_t &visibility_mask) const {
-  // Contiguous-range form of check_visibility_for_rows.  Kept separate so a
-  // full scan does not allocate and fill a row-id vector for every chunk it
-  // walks; the visibility rule itself is still is_row_visible().
-
-  // Base-image fast path: when no journal entry can hide a row from this
-  // reader's snapshot, the stored slot values are what it must see and
-  // del_mask decides the rest. Without it a single versioned row -- or a
-  // tombstone left by GC as the chain floor -- forces a journal walk for all
-  // rows of the IMCU, on every scan, for the life of the table.
-  std::shared_lock lock(m_header_mutex);
-  if (journal_ignorable_for(context->m_trx)) {
-    set_base_visibility_locked(start_row, count, visibility_mask);
-    RAPID_COUNT(query_visibility_base_image_rows_total, count);
-    return;
-  }
-
-  // The journal holds a delta this reader may not be able to see, but it is
-  // only a delta somewhere: a chunk whose newest writer the ReadView already
-  // sees still comes straight out of the base image.
-  ::ReadView *view = chunk_gate_view(context->m_trx);
-  if (view != nullptr) {
-    bit_array_t *tombstones = m_header.del_mask.get();
-    const bool any_tombstones = tombstones != nullptr && m_header.delete_count.load(std::memory_order_acquire) != 0;
-    size_t base_rows{0}, probed_rows{0}, i{0};
-    while (i < count) {
-      const row_id_t row_id = static_cast<row_id_t>(start_row + i);
-      const size_t chunk_end = (static_cast<size_t>(row_id) / SHANNON_BATCH_NUM + 1) * SHANNON_BATCH_NUM;
-      const size_t span = std::min<size_t>(count - i, chunk_end - static_cast<size_t>(row_id));
-
-      const uint64_t newest_writer = m_header.txn_journal->chunk_max_writer(row_id);
-      if (newest_writer == 0 || view->sees(static_cast<trx_id_t>(newest_writer))) {
-        // Nothing in this chunk can be hidden by a delta; the tombstone bitmap
-        // still can. delete_count == 0 proves it holds no bit at all.
-        for (size_t bit = 0; bit < span; ++bit) {
-          const row_id_t current = static_cast<row_id_t>(row_id + bit);
-          const bool visible = !any_tombstones || !Utils::Util::bit_array_get(tombstones, current);
-          visible ? Utils::Util::bit_array_set(&visibility_mask, i + bit)
-                  : Utils::Util::bit_array_reset(&visibility_mask, i + bit);
-        }
-        base_rows += span;
-      } else {
-        for (size_t bit = 0; bit < span; ++bit) {
-          const row_id_t current = static_cast<row_id_t>(row_id + bit);
-          const bool physical_visible = tombstones == nullptr || !Utils::Util::bit_array_get(tombstones, current);
-          const bool visible =
-              m_header.txn_journal->is_row_visible(current, context->m_extra_info.m_trxid, context->m_extra_info.m_scn,
-                                                   physical_visible, context->m_trx, context->m_table_name.c_str());
-          visible ? Utils::Util::bit_array_set(&visibility_mask, i + bit)
-                  : Utils::Util::bit_array_reset(&visibility_mask, i + bit);
-        }
-        probed_rows += span;
-      }
-      i += span;
-    }
-    RAPID_COUNT(query_visibility_base_image_rows_total, base_rows);
-    RAPID_COUNT(query_visibility_per_row_rows_total, probed_rows);
-    return;
-  }
-
-  RAPID_COUNT(query_visibility_per_row_rows_total, count);
-  auto *tombstones = m_header.del_mask.get();
-  for (size_t i = 0; i < count; ++i) {
-    const row_id_t row_id = static_cast<row_id_t>(start_row + i);
-    const bool physical_visible = tombstones == nullptr || !Utils::Util::bit_array_get(tombstones, row_id);
-    const bool visible =
-        m_header.txn_journal->is_row_visible(row_id, context->m_extra_info.m_trxid, context->m_extra_info.m_scn,
-                                             physical_visible, context->m_trx, context->m_table_name.c_str());
-    visible ? Utils::Util::bit_array_set(&visibility_mask, i) : Utils::Util::bit_array_reset(&visibility_mask, i);
-  }
+  // Contiguous range: the chunk gate judges a whole run per journal probe.
+  check_visibility_impl<true>(
+      context, count, [start_row](size_t i) { return static_cast<row_id_t>(start_row + i); }, visibility_mask);
 }
 
 void Imcu::check_visibility_for_rows(Rapid_scan_context *context, const std::vector<row_id_t> &row_ids,
                                      bit_array_t &visibility_mask) const {
-  std::shared_lock lock(m_header_mutex);
-  // Same base-image fast path as the contiguous form. "All entries committed"
-  // alone would be wrong here -- an older RR snapshot can still need a version
-  // committed after its ReadView -- so the gate also requires every entry
-  // writer to sit below the reader's ReadView low-water mark.
-  if (journal_ignorable_for(context->m_trx)) {
-    auto *tombstones = m_header.del_mask.get();
-    if (tombstones == nullptr) {
-      visibility_mask.set();
-      RAPID_COUNT(query_visibility_base_image_rows_total, row_ids.size());
-      return;
-    }
-    for (size_t i = 0; i < row_ids.size(); ++i) {
-      Utils::Util::bit_array_get(tombstones, row_ids[i]) ? Utils::Util::bit_array_reset(&visibility_mask, i)
-                                                         : Utils::Util::bit_array_set(&visibility_mask, i);
-    }
-    RAPID_COUNT(query_visibility_base_image_rows_total, row_ids.size());
-    return;
-  }
-
-  // Same per-chunk rule as the contiguous form: a gathered row whose chunk
-  // holds nothing newer than this snapshot is served from the base image.
-  ::ReadView *view = chunk_gate_view(context->m_trx);
-  if (view != nullptr) {
-    auto *tombstones = m_header.del_mask.get();
-    for (size_t i = 0; i < row_ids.size(); ++i) {
-      const uint64_t newest_writer = m_header.txn_journal->chunk_max_writer(row_ids[i]);
-      if (newest_writer == 0 || view->sees(static_cast<trx_id_t>(newest_writer))) {
-        (tombstones != nullptr && Utils::Util::bit_array_get(tombstones, row_ids[i]))
-            ? Utils::Util::bit_array_reset(&visibility_mask, i)
-            : Utils::Util::bit_array_set(&visibility_mask, i);
-        continue;
-      }
-      const bool physical_visible = tombstones == nullptr || !Utils::Util::bit_array_get(tombstones, row_ids[i]);
-      const bool visible =
-          m_header.txn_journal->is_row_visible(row_ids[i], context->m_extra_info.m_trxid, context->m_extra_info.m_scn,
-                                               physical_visible, context->m_trx, context->m_table_name.c_str());
-      visible ? Utils::Util::bit_array_set(&visibility_mask, i) : Utils::Util::bit_array_reset(&visibility_mask, i);
-    }
-    return;
-  }
-
-  {
-    auto *tombstones = m_header.del_mask.get();
-    for (size_t i = 0; i < row_ids.size(); ++i) {
-      const row_id_t row_id = row_ids[i];
-      const bool physical_visible = tombstones == nullptr || !Utils::Util::bit_array_get(tombstones, row_id);
-      const bool visible =
-          m_header.txn_journal->is_row_visible(row_id, context->m_extra_info.m_trxid, context->m_extra_info.m_scn,
-                                               physical_visible, context->m_trx, context->m_table_name.c_str());
-      visible ? Utils::Util::bit_array_set(&visibility_mask, i) : Utils::Util::bit_array_reset(&visibility_mask, i);
-    }
-  }
-  RAPID_COUNT(query_visibility_per_row_rows_total, row_ids.size());
+  // Gathered rows: no run to judge, so the rule is applied one row at a time.
+  const row_id_t *ids = row_ids.data();
+  check_visibility_impl<false>(context, row_ids.size(), [ids](size_t i) { return ids[i]; }, visibility_mask);
 }
 
 void Imcu::evaluate_predicates_for_rows(Rapid_scan_context *context,
@@ -1009,8 +856,10 @@ void Imcu::evaluate_predicates_for_rows(Rapid_scan_context *context,
     return;
   }
 
+  // One 1-row mask serves every row: evaluate_predicates_vectorized() writes
+  // the whole mask, so there is nothing to clear between rows.
+  bit_array_t row_result(1);
   for (size_t i = 0; i < row_ids.size(); ++i) {
-    bit_array_t row_result(1);
     evaluate_predicates_vectorized(context, predicates, row_ids[i], 1, row_result);
     if (Utils::Util::bit_array_get(&row_result, 0))
       Utils::Util::bit_array_set(&result, i);

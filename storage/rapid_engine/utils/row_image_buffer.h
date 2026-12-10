@@ -26,6 +26,7 @@
 #include <array>
 #include <memory>
 #include <mutex>
+#include <new>
 
 namespace ShannonBase {
 // Producer-local cache; ownership follows the record across asynchronous apply
@@ -34,15 +35,19 @@ class RowImageBufferPool {
  public:
   using Buffer = unsigned char[];
 
+  // Never throws: a failed allocation returns an empty buffer, so the caller can
+  // report OOM instead of unwinding through the SQL layer.
   static std::shared_ptr<Buffer> acquire(size_t bytes) {
     if (!bytes) return {};
-    if (bytes > kMaxBuffer) return std::shared_ptr<Buffer>(new unsigned char[bytes]);
-    thread_local auto pool = std::make_shared<RowImageBufferPool>();
+    if (bytes > kMaxBuffer) return std::shared_ptr<Buffer>(new (std::nothrow) unsigned char[bytes]);
+    thread_local std::shared_ptr<RowImageBufferPool> pool(new (std::nothrow) RowImageBufferPool());
+    if (!pool) return std::shared_ptr<Buffer>(new (std::nothrow) unsigned char[bytes]);
     size_t capacity = 256;
     while (capacity < bytes) capacity *= 2;
     // Reused bytes are not zeroed: callers must initialize and track the valid length.
     auto buffer = pool->take(capacity);
-    if (!buffer) buffer = std::make_unique<Buffer>(capacity);
+    if (!buffer) buffer = std::unique_ptr<Buffer>(new (std::nothrow) unsigned char[capacity]);
+    if (!buffer) return {};
     return std::shared_ptr<Buffer>(buffer.release(), [owner = pool, capacity](unsigned char *data) {
       owner->put(std::unique_ptr<Buffer>(data), capacity);
     });
