@@ -29,9 +29,11 @@
 #include <fstream>
 #include <sstream>
 #include <thread>
+#include "sql/mysqld.h"
 #include "storage/rapid_engine/imcs/table0persistence.h"
 #include "storage/rapid_engine/include/rapid_notification_tracker.h"
 #include "storage/rapid_engine/recovery/checkpoint_store.h"
+#include "storage/rapid_engine/recovery/recovery.h"
 #include "storage/rapid_engine/recovery/recovery_load.h"
 #include "storage/rapid_engine/recovery/source_validation.h"
 #include "storage/rapid_engine/trx/transaction.h"
@@ -210,6 +212,20 @@ class FailingStore : public CheckpointStore {
   bool erase(const std::string &, const std::string &) override { return false; }
 };
 }  // namespace
+TEST(RapidRecoveryProtocol, PendingScanKeepsCaseDistinctTables) {
+  RevocationDirectory directory;
+  const auto schema = std::filesystem::path(directory.snapshots()) / "db";
+  std::filesystem::create_directories(schema / "orders" / "checkpoints");
+  if (lower_case_table_names != 0 || std::filesystem::exists(schema / "Orders")) GTEST_SKIP();
+  std::filesystem::create_directories(schema / "Orders" / "checkpoints");
+
+  RecoveryManager manager(directory.snapshots());
+  EXPECT_EQ(2u, manager.scan_pending_recovery());
+  manager.clear_recovery_pending("db", "orders");
+  manager.note_unregistered_change("db", "Orders");
+  EXPECT_TRUE(manager.table_manager("db", "Orders")->recovery_tainted());
+  EXPECT_FALSE(manager.table_manager("db", "orders")->recovery_tainted());
+}
 TEST(RapidRecoveryProtocol, AlternateMarkerFencesWhenTableDirectoryIsBlocked) {
   RevocationDirectory directory;
   const auto table_path = std::filesystem::path(directory.snapshots()) / "db" / "table";

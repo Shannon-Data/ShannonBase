@@ -257,7 +257,11 @@ void QuarantineCascadeChildren(const TABLE *table, bool for_delete) {
 
   auto quarantine = [&](const char *db, const char *name) {
     auto child = ShannonBase::Imcs::Imcs::instance()->get_rpd_table_by_name(db, name);
-    if (!child || child->propagation_broken()) return;
+    if (!child) {
+      ShannonBase::Recovery::revoke_unregistered_table_image(db, name);
+      return;
+    }
+    if (child->propagation_broken()) return;
     ShannonBase::Populate::QuarantinePropagationTable(child->meta().table_id);
     sql_print_warning("Rapid: %s on %s.%s cascades into loaded table %s.%s; reload required",
                       for_delete ? "DELETE" : "UPDATE", table->s->db.str, table->s->table_name.str, db, name);
@@ -382,6 +386,9 @@ void notify_insert(THD *thd, TABLE *table, COPY_INFO *info) {
   auto loaded = ShannonBase::Imcs::Imcs::instance()->get_rpd_table_by_name(table->s->db.str, table->s->table_name.str);
   if (!loaded) ShannonBase::Recovery::revoke_unregistered_table_image(table->s->db.str, table->s->table_name.str);
 
+  if (info->get_duplicate_handling() == DUP_REPLACE) QuarantineCascadeChildren(table, true);
+  if (info->get_duplicate_handling() == DUP_UPDATE) QuarantineCascadeChildren(table, false);
+
   if (ShannonBase::Populate::configured_change_propagation_mode.load() ==
       ShannonBase::Populate::CopyInfoMode::COMMITTED_BINLOG) {
     if (loaded) ShannonBase::Populate::CommittedBinlog::notify_dml(thd, table, loaded->meta().table_id);
@@ -395,8 +402,6 @@ void notify_insert(THD *thd, TABLE *table, COPY_INFO *info) {
     // Its cumulative counters and final record buffer do not describe every
     // affected pre-image. Never certify the attempted INSERT in the WAL.
     // Keep this guard engine-local until a complete row outcome is available.
-    if (info->get_duplicate_handling() == DUP_REPLACE) QuarantineCascadeChildren(table, true);
-    if (info->get_duplicate_handling() == DUP_UPDATE) QuarantineCascadeChildren(table, false);
     if (loaded) ShannonBase::Populate::QuarantinePropagationTable(loaded->meta().table_id);
     return;
   }
@@ -406,14 +411,10 @@ void notify_insert(THD *thd, TABLE *table, COPY_INFO *info) {
 
 void notify_update(THD *thd, TABLE *table, const uchar *old_row, const uchar *new_row) {
   auto loaded = ShannonBase::Imcs::Imcs::instance()->get_rpd_table_by_name(table->s->db.str, table->s->table_name.str);
+  if (table->s->foreign_key_parents != 0 && ParentKeyChanged(table, old_row, new_row))
+    QuarantineCascadeChildren(table, /*for_delete=*/false);
   if (!loaded) {
-    // Not secondary-loaded: nothing to propagate, apart from the restart-recovery
-    // fence described in notify_insert(). A parent that lives only in InnoDB can
-    // still cascade into a child that is loaded in Rapid, so an UPDATE that moves
-    // a referenced unique key has to fence the children as well.
     ShannonBase::Recovery::revoke_unregistered_table_image(table->s->db.str, table->s->table_name.str);
-    if (table->s->foreign_key_parents != 0 && ParentKeyChanged(table, old_row, new_row))
-      QuarantineCascadeChildren(table, /*for_delete=*/false);
     return;
   }
 
@@ -422,22 +423,15 @@ void notify_update(THD *thd, TABLE *table, const uchar *old_row, const uchar *ne
     ShannonBase::Populate::CommittedBinlog::notify_dml(thd, table, loaded->meta().table_id);
     return;
   }
-
-  // Only an UPDATE that moves a referenced unique key can cascade.
-  if (table->s->foreign_key_parents != 0 && ParentKeyChanged(table, old_row, new_row))
-    QuarantineCascadeChildren(table, /*for_delete=*/false);
 
   (void)EnqueueRowChange(thd, table, loaded, RowChangeOper::UPDATE, old_row, new_row, "target partition of an UPDATE");
 }
 
 void notify_delete(THD *thd, TABLE *table, const uchar *old_row) {
   auto loaded = ShannonBase::Imcs::Imcs::instance()->get_rpd_table_by_name(table->s->db.str, table->s->table_name.str);
+  QuarantineCascadeChildren(table, /*for_delete=*/true);
   if (!loaded) {
-    // Not secondary-loaded: nothing to propagate, apart from the restart-recovery
-    // fence described in notify_insert(). The cascade still runs because the
-    // parent may live only in InnoDB while the child is loaded in Rapid.
     ShannonBase::Recovery::revoke_unregistered_table_image(table->s->db.str, table->s->table_name.str);
-    QuarantineCascadeChildren(table, /*for_delete=*/true);
     return;
   }
 
@@ -446,8 +440,6 @@ void notify_delete(THD *thd, TABLE *table, const uchar *old_row) {
     ShannonBase::Populate::CommittedBinlog::notify_dml(thd, table, loaded->meta().table_id);
     return;
   }
-
-  QuarantineCascadeChildren(table, /*for_delete=*/true);
 
   (void)EnqueueRowChange(thd, table, loaded, RowChangeOper::DELETE, old_row, nullptr, "source partition of a DELETE");
 }

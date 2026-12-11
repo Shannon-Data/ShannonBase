@@ -138,7 +138,7 @@ class RecoveryManager {
   // key = db + '\x01' + tbl
   std::unordered_map<std::string, std::shared_ptr<Slot>> m_per_table;
 
-  // Pending-recovery fence. key = lower-cased db + '\x01' + tbl; value = names as on disk.
+  // Pending-recovery fence. key follows server case rules for db + '\x01' + tbl; value = names as on disk.
   std::mutex m_pending_mutex;
   std::unordered_map<std::string, std::pair<std::string, std::string>> m_pending;
   std::atomic<size_t> m_pending_count{0};

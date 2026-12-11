@@ -27,4 +27,20 @@ if ($actual != 1:10,2:20,3:30,4:40) {
 }
 --let $assert_digest = SELECT GROUP_CONCAT(CONCAT(id,':',v) ORDER BY id) FROM t
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Force publication to fail after the partition scan has populated IMCS.
+--disable_query_log
+CALL mtr.add_suppression("FAILED to reload sh_partition_recovery[.]t after");
+--enable_query_log
+--let $restart_parameters = restart: --rapid_reload_on_restart=ON --debug=d,rapid_recovery_publish_failure
+--source include/kill_and_restart_mysqld.inc
+USE sh_partition_recovery;
+--let $grep_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $grep_pattern = FAILED to reload sh_partition_recovery.t
+--source include/wait_for_pattern_in_file.inc
+SET use_secondary_engine=OFF;
+SELECT COUNT(*) AS published_columns FROM performance_schema.rpd_columns;
+ALTER TABLE t SECONDARY_LOAD;
+SELECT COUNT(*) AS published_columns FROM performance_schema.rpd_columns;
+--let $assert_digest = SELECT GROUP_CONCAT(CONCAT(id,':',v) ORDER BY id) FROM t
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 DROP DATABASE sh_partition_recovery;

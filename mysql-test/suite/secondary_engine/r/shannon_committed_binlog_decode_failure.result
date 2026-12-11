@@ -47,5 +47,27 @@ ALTER TABLE cb_alloc SECONDARY_LOAD;
 INSERT INTO cb_alloc VALUES (3,30);
 ALTER TABLE cb_alloc SECONDARY_UNLOAD;
 DROP TABLE cb_alloc;
+CREATE TABLE cb_alloc (id INT PRIMARY KEY,v INT) SECONDARY_ENGINE=rapid;
+INSERT INTO cb_alloc VALUES (1,10);
+SET GLOBAL debug='+d,rapid_committed_row_image_unavailable';
+ALTER TABLE cb_alloc SECONDARY_LOAD;
+INSERT INTO cb_alloc VALUES (2,20);
+SET use_secondary_engine=FORCED;
+SELECT SUM(v) FROM cb_alloc;
+ERROR HY000: Secondary engine operation failed. binlog reader allocation or decoding failed; unload and reload the table.
+SHOW WARNINGS;
+Level	Code	Message
+Error	3889	Secondary engine operation failed. binlog reader allocation or decoding failed; unload and reload the table.
+SET use_secondary_engine=ON;
+SELECT COUNT(*),SUM(v) FROM cb_alloc;
+COUNT(*)	SUM(v)
+2	30
+SET use_secondary_engine=OFF;
+ALTER TABLE cb_alloc SECONDARY_UNLOAD;
+SET GLOBAL debug='-d,rapid_committed_row_image_unavailable';
+ALTER TABLE cb_alloc SECONDARY_LOAD;
+INSERT INTO cb_alloc VALUES (3,30);
+ALTER TABLE cb_alloc SECONDARY_UNLOAD;
+DROP TABLE cb_alloc;
 SET GLOBAL rapid_change_propagation_mode=CAPTURE;
 SET GLOBAL debug=@saved_debug;

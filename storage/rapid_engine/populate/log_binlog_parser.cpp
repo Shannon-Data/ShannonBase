@@ -360,7 +360,10 @@ bool BinlogParser::read_batch(THD *thd, const std::vector<BinlogTableBinding> &b
               if (thd->killed || (cancel && cancel->load())) return false;
 
               DBUG_EXECUTE_IF("rapid_committed_row_bad_alloc", { throw std::bad_alloc(); });
-              change_record_buff_t record(Source::COPY_INFO, table->s->rec_buff_length);
+              const size_t image_size =
+                  DBUG_EVALUATE_IF("rapid_committed_row_image_unavailable", SIZE_MAX, table->s->rec_buff_length);
+              change_record_buff_t record(Source::COPY_INFO, image_size);
+              if (!record.has_row_image()) return allocation_failed();
               record.m_copy_info_mode = CopyInfoMode::COMMITTED_BINLOG;
               record.m_table_id = binding.id;
               const auto type = event->get_type_code();
