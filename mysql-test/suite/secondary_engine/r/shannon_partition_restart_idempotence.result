@@ -19,4 +19,15 @@ id	v
 2	20
 3	30
 4	40
+# Kill and restart: --rapid_reload_on_restart=ON --debug=d,rapid_recovery_publish_failure
+USE sh_partition_recovery;
+include/wait_for_pattern_in_file.inc [FAILED to reload sh_partition_recovery.t]
+SET use_secondary_engine=OFF;
+SELECT COUNT(*) AS published_columns FROM performance_schema.rpd_columns;
+published_columns
+0
+ALTER TABLE t SECONDARY_LOAD;
+SELECT COUNT(*) AS published_columns FROM performance_schema.rpd_columns;
+published_columns
+2
 DROP DATABASE sh_partition_recovery;

@@ -33,5 +33,8 @@ DROP TABLE cb_thread;
 # Also exercise the separate allocation scope for a decoded row image.
 --let $allocation_hook = rapid_committed_row_bad_alloc
 --source suite/secondary_engine/include/shannon_committed_allocation_failure.inc
+# The row-image pool can also return an empty buffer without throwing.
+--let $allocation_hook = rapid_committed_row_image_unavailable
+--source suite/secondary_engine/include/shannon_committed_allocation_failure.inc
 SET GLOBAL rapid_change_propagation_mode=CAPTURE;
 SET GLOBAL debug=@saved_debug;

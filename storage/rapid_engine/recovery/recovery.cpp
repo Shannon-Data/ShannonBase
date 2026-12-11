@@ -25,9 +25,9 @@
 */
 #include "storage/rapid_engine/recovery/recovery.h"
 #include <algorithm>
-#include <cctype>
 #include "include/my_dbug.h"
 #include "sql/log.h"
+#include "sql/mysqld.h"
 #include "storage/rapid_engine/imcs/imcs.h"
 #include "storage/rapid_engine/imcs/imcu.h"
 #include "storage/rapid_engine/imcs/table.h"
@@ -54,8 +54,9 @@ std::shared_ptr<Imcs::TablePersistenceManager> RecoveryManager::get_table_mgr(co
     std::lock_guard lk(m_mutex);
     auto &entry = m_per_table[key];
     if (!entry) {
-      entry = std::make_shared<Slot>();
-      entry->mgr = std::make_shared<Imcs::TablePersistenceManager>(m_base_dir, db, tbl);
+      auto created = std::make_shared<Slot>();
+      created->mgr = std::make_shared<Imcs::TablePersistenceManager>(m_base_dir, db, tbl);
+      entry = std::move(created);
     }
     slot = entry;
   }
@@ -179,8 +180,7 @@ namespace {
 // DML can use a different case than the directory, so match case-insensitively.
 std::string pending_key(const std::string &db, const std::string &tbl) {
   std::string key = db + '\x01' + tbl;
-  std::transform(key.begin(), key.end(), key.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (lower_case_table_names == 2) key.resize(my_casedn_str(files_charset_info, key.data()));
   return key;
 }
 }  // namespace
@@ -250,11 +250,10 @@ void RecoveryManager::note_unregistered_change(const char *db, const char *tbl) 
     auto it = m_pending.find(key);
     if (it == m_pending.end()) return;
     names = it->second;
-    m_pending.erase(it);
-    m_pending_count.store(m_pending.size(), std::memory_order_release);
   }
   auto mgr = get_table_mgr(names.first, names.second);
   if (mgr->revoke_fast_recovery()) {
+    clear_recovery_pending(names.first, names.second);
     std::string msg = "RecoveryManager: a source change reached " + names.first + "." + names.second +
                       " before its restart recovery finished; its on-disk image is revoked; "
                       "run ALTER TABLE SECONDARY_LOAD to reload from the primary";
@@ -265,9 +264,6 @@ void RecoveryManager::note_unregistered_change(const char *db, const char *tbl) 
   std::string msg = "RecoveryManager: could not revoke the on-disk image of " + names.first + "." + names.second +
                     " after a source change; it may be stale";
   LogErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, msg.c_str());
-  std::lock_guard lk(m_pending_mutex);
-  m_pending.emplace(key, names);
-  m_pending_count.store(m_pending.size(), std::memory_order_release);
 }
 
 void revoke_unregistered_table_image(const char *db, const char *tbl) noexcept {

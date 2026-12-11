@@ -580,13 +580,14 @@ bool RecoveryJob::reload_normal_table(THD *thd) {
 
   Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::BEGIN);
   int result = ha_rapid::load_table(&context, source);
-  Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::END);
   if (result == SHANNON_SUCCESS) {
     TransactionCoordinator::instance().observe_commit_scn(context.m_extra_info.m_scn);
     auto table =
         Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(context.m_table_id);
     if (!table || !register_in_loaded_tables(thd, source, table.get())) {
       result = HA_ERR_GENERIC;
+    } else {
+      Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::END);
     }
   }
   return (result == SHANNON_SUCCESS);
@@ -608,7 +609,6 @@ bool RecoveryJob::reload_partitioned_table(THD *thd) {
   context.m_thd = thd;
   context.m_table = source;
   context.m_table_id = source->file->get_table_id();
-  context.m_extra_info.m_scn = TransactionCoordinator::instance().allocate_scn();
   // Bulk source loads create committed baseline rows without DML journals.
   context.m_extra_info.m_oper = ShannonBase::Rapid_context::extra_info_t::OperType::LOAD;
 
@@ -624,13 +624,14 @@ bool RecoveryJob::reload_partitioned_table(THD *thd) {
 
   Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::BEGIN);
   int result = ha_rapidpart::load_table(&context, source);
-  Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::END);
 
   bool success = (result == SHANNON_SUCCESS);
-  if (success)
-    context.m_trx->commit();
-  else
+  if (success) {
+    success = context.m_trx->commit() == SHANNON_SUCCESS;
+    if (!success) Imcs::Imcs::instance()->cleanup(context.m_table_id);
+  } else {
     context.m_trx->rollback_stmt();
+  }
   DBUG_PRINT("recovery", ("reload_partitioned_table: load_table %s for %s.%s%s", success ? "succeeded" : "failed",
                           info.schema_name.c_str(), info.table_name.c_str(),
                           success ? "" : (std::string(" (err=") + std::to_string(result) + ")").c_str()));
@@ -639,6 +640,7 @@ bool RecoveryJob::reload_partitioned_table(THD *thd) {
     auto table =
         Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(context.m_table_id);
     success = table && register_in_loaded_tables(thd, source, table.get());
+    if (success) Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::END);
   }
 
   return success;

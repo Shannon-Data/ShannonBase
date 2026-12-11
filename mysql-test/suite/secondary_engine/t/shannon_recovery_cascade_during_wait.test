@@ -1,0 +1,42 @@
+--source include/have_debug_sync.inc
+--source include/no_ps_protocol.inc
+CREATE DATABASE sh_recovery_cascade;
+USE sh_recovery_cascade;
+CREATE TABLE parent (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL,
+FOREIGN KEY (id) REFERENCES parent(id) ON DELETE CASCADE) SECONDARY_ENGINE=rapid;
+INSERT INTO parent VALUES (1),(2),(3);
+INSERT INTO t VALUES (1,10),(2,20),(3,30);
+ALTER TABLE t SECONDARY_LOAD;
+--let $restart_parameters = restart: --rapid_reload_on_restart=ON
+--source include/restart_mysqld.inc
+USE sh_recovery_cascade;
+--let $datadir = `SELECT @@datadir`
+--let $checkpoint_dir = $datadir/rapid_snapshots/sh_recovery_cascade/t/checkpoints
+--source suite/secondary_engine/include/wait_native_checkpoint.inc
+CALL mtr.add_suppression("RecoveryManager: a source change reached sh_recovery_cascade.t");
+CALL mtr.add_suppression("recovery eligibility is revoked or cannot be verified; automatic recovery stopped");
+--let $restart_parameters = restart: --rapid_reload_on_restart=ON --debug=d,rapid_pause_restart_recovery
+--source include/kill_and_restart_mysqld.inc
+USE sh_recovery_cascade;
+SET DEBUG_SYNC='now WAIT_FOR rapid_restart_recovery_paused';
+SET use_secondary_engine=OFF;
+SET sql_log_bin=OFF;
+DELETE FROM parent WHERE id=1;
+SET sql_log_bin=ON;
+SET DEBUG_SYNC='now SIGNAL rapid_restart_recovery_continue';
+--let $grep_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $grep_pattern = sh_recovery_cascade.t recovery eligibility is revoked or cannot be verified; automatic recovery stopped
+--let $wait_timeout = 60
+--source include/wait_for_pattern_in_file.inc
+SET use_secondary_engine=FORCED;
+--error ER_SECONDARY_ENGINE_PLUGIN
+SELECT id,v FROM t ORDER BY id;
+SET use_secondary_engine=OFF;
+ALTER TABLE t SECONDARY_LOAD;
+--let $assert_digest = SELECT GROUP_CONCAT(CONCAT(id,':',v) ORDER BY id) FROM t
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET use_secondary_engine=FORCED;
+SELECT id,v FROM t ORDER BY id;
+SET DEBUG_SYNC='RESET';
+DROP DATABASE sh_recovery_cascade;
