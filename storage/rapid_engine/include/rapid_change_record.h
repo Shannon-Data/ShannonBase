@@ -38,8 +38,10 @@ struct BinlogPosition {
   std::string file;
   uint64_t offset{0};
   std::string prefix_digest;
+
   bool valid() const { return !file.empty() && offset >= 4; }
 };
+
 // it's an iterterface struct to store all the info of changed data. such as where it comes from
 // data and its length, etc.
 typedef struct SHANNON_ALIGNAS change_record_buff_t {
@@ -121,11 +123,15 @@ typedef struct SHANNON_ALIGNAS change_record_buff_t {
   }
 
   inline uchar *get_buff0() const { return m_buff0.get(); }
+
   inline uchar *get_buff1() const { return m_buff1.get(); }
 
   inline bool has_buff0() const { return m_buff0 != nullptr; }
+
   inline bool has_buff1() const { return m_buff1 != nullptr; }
+
   inline long use_count_buff0() const { return m_buff0.use_count(); }
+
   inline long use_count_buff1() const { return m_buff1.use_count(); }
 } change_record_buff;
 

@@ -47,6 +47,7 @@
 #include "storage/rapid_engine/trx/transaction.h"
 #include "storage/rapid_engine/utils/crc.h"
 #include "storage/rapid_engine/utils/utils.h"
+
 /*
    1. Compression (compress / decompress)
       m_data is pool-allocated for `capacity × normalized_length` bytes (the
@@ -1589,6 +1590,7 @@ struct CU::DecodedSnapshot {
     uint64_t row_id, txn_id, scn, val_len;
     std::vector<uchar> val_data;
   };
+
   struct VarlenRecord {
     uint64_t row_id = 0;
     std::vector<uchar> val_data;

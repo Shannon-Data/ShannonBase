@@ -85,7 +85,9 @@ class DeviceBackend {
 
   /** End-to-end elapsed-time estimate. An uncalibrated backend stays on CPU. */
   virtual DispatchCost EstimateCost(const KernelRequest &) const { return {}; }
+
   virtual void ObserveExecution(const KernelRequest &, double) {}
+
   size_t ActiveCalls() const { return m_active_calls.load(std::memory_order_relaxed); }
 
   /** Return a DECLINED_* reason when execution cannot start and the result is untouched. */

@@ -36,6 +36,7 @@
 
 #include <zlib.h>
 #include <zstd.h>
+
 namespace ShannonBase {
 namespace Compress {
 // Appended, never inserted: the value is persisted as a uint8 in the CU header
@@ -49,6 +50,7 @@ class CompressAlgorithm {
   virtual ~CompressAlgorithm() = default;
   virtual std::string compress(std::string_view data) const = 0;
   virtual std::string decompress(std::string_view data) const = 0;
+
   virtual size_t decompress(std::string_view data, char *buf, size_t buf_len) const {
     auto s = decompress(data);
     if (s.empty()) return 0;
@@ -72,10 +74,12 @@ class ZstdCompressor final : public CompressAlgorithm {
     m_cctx = ZSTD_createCCtx();
     assert(m_dctx && m_cctx);
   }
+
   ~ZstdCompressor() {
     ZSTD_freeDCtx(m_dctx);
     ZSTD_freeCCtx(m_cctx);
   }
+
   std::string compress(std::string_view data) const override;
   std::string decompress(std::string_view data) const override;
   size_t decompress(std::string_view data, char *buf, size_t buf_len) const override;

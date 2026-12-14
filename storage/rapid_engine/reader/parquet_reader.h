@@ -40,12 +40,15 @@
 #include "storage/rapid_engine/reader/reader.h"
 
 class key_range;
+
 namespace ShannonBase {
 namespace Reader {
 class ParquetReader : public Reader {
  public:
   ParquetReader(std::string &path) : m_path(path), m_current_row(0), m_total_rows(0) {}
+
   ParquetReader() = delete;
+
   virtual ~ParquetReader() {}
 
   int open() override;

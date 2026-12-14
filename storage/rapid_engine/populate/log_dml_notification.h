@@ -115,6 +115,7 @@ class SourceTxnTracker final : public TransactionSubscriber {
   // statement-rollback callback. Keep this explicit while COPY_INFO lacks
   // per-operation undo.
   void quarantine_partial_rollback(THD *thd, const char *reason);
+
   void on_savepoint_rollback(THD *thd, const char *reason = nullptr) override {
     quarantine_partial_rollback(thd,
                                 reason != nullptr ? reason : "ROLLBACK TO SAVEPOINT after DML was already propagated");
@@ -135,7 +136,9 @@ class SourceTxnTracker final : public TransactionSubscriber {
   void on_transaction_detach(THD *thd) override;
 
   void start();
+
   bool subscribed() const { return m_subscribed.load(std::memory_order_acquire); }
+
   void shutdown();
 
  private:

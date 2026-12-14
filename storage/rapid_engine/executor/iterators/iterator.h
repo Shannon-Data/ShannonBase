@@ -60,10 +60,12 @@
 
 class Field;
 class Item;
+
 namespace ShannonBase {
 namespace Compress {
 class Dictionary;
 }
+
 namespace Executor {
 // Batch sizing hints never affect query semantics or the memory ceiling. Every
 // figure comes from rapid_arch_inf.h, so nothing is probed at runtime.
@@ -150,14 +152,18 @@ struct VectorizedOperatorStats {
 class CardinalityObservation {
  public:
   explicit CardinalityObservation(double estimate = -1.0) : m_estimate(estimate) {}
+
   void Reset() {
     m_finished = false;
     m_invalid = false;
     m_deferred_recorded = false;
   }
+
   void Invalidate() { m_invalid = true; }
+
   // The optimizer's estimate for this operator's output, -1 when unknown.
   double estimate() const { return m_estimate; }
+
   // Records the two-phase read outcome; deferred_bytes_per_row counts a dictionary
   // column's code width, not its value width.
   void RecordDeferredRead(size_t deferred_bytes_per_row, size_t input_rows, size_t kept_rows, bool decided,
@@ -224,14 +230,19 @@ class ColumnChunk {
   ColumnChunk &operator=(ColumnChunk &&other) noexcept;
 
   inline bool valid() const { return m_source_fld && (m_cols_buffer.get() != nullptr); }
+
   // An empty chunk is valid input; a failed one must stop the operator.
   inline bool failed() const { return m_source_fld != nullptr && m_cols_buffer.get() == nullptr; }
 
   // A deferred chunk keeps its column identity but carries no values for this batch.
   static ColumnChunk Deferred(Field *mysql_fld);
+
   inline bool deferred() const noexcept { return m_deferred; }
+
   void defer() noexcept;
+
   inline void undefer() noexcept { m_deferred = false; }
+
   // set the row-indexth is null.
   inline void set_null(size_t index) {
     assert(m_null_mask.get());
@@ -283,6 +294,7 @@ class ColumnChunk {
   }
 
   inline uchar *mutable_data_base() noexcept { return m_cols_buffer_data; }
+
   inline uint8_t *mutable_null_mask_data() noexcept { return m_null_mask_data; }
 
   // Remove the last row and clear its null bit, or a reused slot would read NULL.
@@ -321,6 +333,7 @@ class ColumnChunk {
   inline Field *source_field() const { return m_source_fld; }
 
   inline uint field_index() const { return m_field_index; }
+
   inline TABLE *table() const { return m_table; }
 
   // Logical reset only: every append rewrites the bytes and null bit it touches.
@@ -333,9 +346,13 @@ class ColumnChunk {
   // Ask the producer to reduce a bit-packed column in storage; a chunk that was
   // not reduced still carries values, which the consumer accepts.
   inline void set_reduce_mask(uint8_t mask) noexcept { m_reduce_mask = mask; }
+
   inline uint8_t reduce_mask() const noexcept { return m_reduce_mask; }
+
   inline bool has_reduction() const noexcept { return m_reduction.rows != 0; }
+
   inline PackedReduction &mutable_reduction() noexcept { return m_reduction; }
+
   inline const PackedReduction &reduction() const noexcept { return m_reduction; }
 
   void resize(size_t new_size) {
@@ -411,6 +428,7 @@ class ColumnChunk {
     ResMgmt::BoundedMemoryResource *memory{nullptr};
     ResMgmt::PoolMemoryResource pool;
     size_t bytes{0};
+
     void operator()(uchar *pointer) const {
       if (!pointer) return;
       auto *base = pointer - sizeof(bit_array_t);
@@ -420,6 +438,7 @@ class ColumnChunk {
         const_cast<ResMgmt::PoolMemoryResource &>(pool).deallocate(base, bytes, alignof(bit_array_t));
     }
   };
+
   using Buffer = std::unique_ptr<uchar[], BufferDeleter>;
   Buffer allocate_buffer(size_t capacity);
   Buffer m_cols_buffer{nullptr, BufferDeleter{}};
@@ -433,6 +452,7 @@ class ColumnChunk {
       if (pointer) pointer->~BitArray();
     }
   };
+
   std::unique_ptr<bit_array_t, NullMaskDeleter> m_null_mask{nullptr};
 
   // Cached raw pointer to m_null_mask->data — avoids unique_ptr::get() + ->data
@@ -738,6 +758,7 @@ class BatchReadable {
 
   // Table-level NULL complements cannot be inferred from nullable column values.
   virtual bool BatchNullRow(TABLE *, size_t) const { return false; }
+
   virtual bool PreservesBatchNullRows() const { return false; }
 
   // Buffers rows [from_row, total_rows) so the next ReadBatch() re-delivers them
@@ -784,18 +805,24 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &chunks, size_t from_row, size_t total_rows) override;
 
   bool BatchNullRow(TABLE *table, size_t row) const override;
+
   bool PreservesBatchNullRows() const override {
     auto *source = dynamic_cast<BatchReadable *>(m_source->real_iterator());
     return source && source->PreservesBatchNullRows();
   }
+
   std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
                                                                const std::pmr::vector<Field *> &fields) override;
+
   const VectorizedOperatorStats &stats() const { return m_stats; }
+
   size_t row_materializations() const { return m_stats.row_materializations; }
+
   size_t vectorized_predicate_rows() const { return m_stats.simd_rows + m_stats.scalar_fallback_rows; }
 
  private:
   enum class SimplePredicateOp : uint8_t { NONE = 0, EQ, NE, LT, LE, GT, GE };
+
   struct SimplePredicate {
     SimplePredicateOp op{SimplePredicateOp::NONE};
     Field *field{nullptr};
@@ -834,7 +861,9 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
     // Morsel::ParallelSource interface
     size_t tasks() const override;
     void CommitStats() override;
+
     uint64_t max_ordinal() const override { return child->max_ordinal(); }
+
     size_t extra_scratch_bytes() const override;
     bool needs_serial_retry() const override;
     bool ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,

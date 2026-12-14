@@ -25,6 +25,7 @@
 */
 
 #include <stdio.h>
+
 int main() {
   unsigned int eax, ebx, ecx, edx;
   eax = 0x80000005;  // CPUID instruction for L1 data cache parameters

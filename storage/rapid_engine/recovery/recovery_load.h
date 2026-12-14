@@ -36,6 +36,7 @@
 #include "my_inttypes.h"
 
 class THD;
+
 namespace ShannonBase {
 namespace Recovery {
 /** Read one length-delimited native column directly from the source stream.
@@ -45,6 +46,7 @@ namespace Recovery {
 class NativeColumnStream final : public std::streambuf {
  public:
   NativeColumnStream(std::streambuf *source, uint64_t length) : m_source(source), m_remaining(length) {}
+
   uint64_t remaining() const { return m_remaining; }
 
  protected:
@@ -55,7 +57,9 @@ class NativeColumnStream final : public std::streambuf {
     m_remaining -= static_cast<uint64_t>(read);
     return read;
   }
+
   int_type underflow() override { return m_remaining && m_source ? m_source->sgetc() : traits_type::eof(); }
+
   int_type uflow() override {
     const auto value = underflow();
     if (!traits_type::eq_int_type(value, traits_type::eof())) {

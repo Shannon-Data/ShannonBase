@@ -60,6 +60,7 @@
 // Callers drive this like any other RowIterator: Init(), then Read() until
 // HA_ERR_END_OF_FILE. BatchRead is used when the source is a BatchReadable.
 class TABLE;
+
 namespace ShannonBase {
 enum class AggregateStrategy : uint8_t;
 
@@ -306,9 +307,11 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   struct VectorizedGroupProcessor {
     explicit VectorizedGroupProcessor(std::pmr::memory_resource *memory)
         : current_batch(memory), aggregate_infos(memory) {}
+
     // Batch storage for current group
     struct RowBatch {
       explicit RowBatch(std::pmr::memory_resource *memory) : column_chunks(memory) {}
+
       std::pmr::vector<ColumnChunk> column_chunks;
       size_t row_count{0};
       size_t capacity{0};
@@ -329,6 +332,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     // Aggregate function analysis
     struct AggregateInfo {
       explicit AggregateInfo(std::pmr::memory_resource *memory) : expression(memory), expression_fields(memory) {}
+
       VectorizedExpression expression;
       std::pmr::vector<Field *> expression_fields;
       Item_sum *item;
@@ -369,6 +373,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
       current_batch.clear();
       can_vectorize_curr_grp = false;
     }
+
     template <typename T>
     inline bool Sum(Item_sum_sum *sum_item, Field *source_field, T value) {
       source_field->set_notnull();
@@ -400,9 +405,13 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     void set_limit_bytes(size_t limit_bytes) { m_limit_bytes = std::max(limit_bytes, m_used_bytes); }
 
     size_t limit_bytes() const { return m_limit_bytes; }
+
     size_t used_bytes() const { return m_used_bytes; }
+
     size_t peak_bytes() const { return m_peak_bytes; }
+
     ResMgmt::AllocationFailure last_failure() const { return m_last_failure; }
+
     size_t failed_allocation_bytes() const { return m_failed_allocation_bytes; }
 
    private:
@@ -498,6 +507,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
 
   struct HashStatsReportGuard {
     HashStatsReportGuard(VectorizationStats *stats, std::unique_ptr<HashArena> *arena) : stats(stats), arena(arena) {}
+
     ~HashStatsReportGuard();
 
     VectorizationStats *stats;
@@ -509,6 +519,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   struct SpillAggregateState {
     explicit SpillAggregateState(std::pmr::memory_resource *memory = std::pmr::get_default_resource())
         : extremum(memory) {}
+
     uint64_t count{0};
     bool has_value{false};
     bool decimal_value{false};
@@ -519,6 +530,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
 
   struct SpillOrderValue {
     explicit SpillOrderValue(std::pmr::memory_resource *memory = std::pmr::get_default_resource()) : data(memory) {}
+
     bool is_null{true};
     std::pmr::vector<uchar> data;
   };
@@ -526,6 +538,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   struct SpillGroupState {
     explicit SpillGroupState(std::pmr::memory_resource *resource)
         : memory(resource), key(resource), representative_row(resource), aggregates(resource), order_values(resource) {}
+
     std::pmr::memory_resource *memory;
     uint64_t first_ordinal{UINT64_MAX};
     std::pmr::string key;
@@ -551,6 +564,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     HashSpillFile &operator=(const HashSpillFile &) = delete;
 
     bool valid() const { return file != nullptr; }
+
     bool RewindForRead();
 
     ResMgmt::TempFile file;
@@ -608,6 +622,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     enum_field_types type{MYSQL_TYPE_NULL};
     Encoding encoding{Encoding::kGeneric};
   };
+
   std::pmr::vector<GroupKeyField> m_group_key_fields{&m_aux_memory};
   // False when a grouping field could not be resolved to a batch chunk, which is what the old per-row lookup reported
   // by failing on every row.
@@ -753,6 +768,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   size_t HashSpillPartitionForKey(std::string_view key, size_t depth) const;
   bool SpillGroupLess(const SpillGroupState &left, const SpillGroupState &right) const;
   int MaterializeSpillGroup(const SpillGroupState &group);
+
   // One aggregate's accumulated state, in the form both materializers emit it.
   struct AccumulatedAggregate {
     uint64_t count{0};
@@ -763,6 +779,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     const uchar *extremum{nullptr};
     size_t extremum_size{0};
   };
+
   // Writes one accumulated aggregate state back into its Item_sum.
   int EmitAggregateState(const VectorizedGroupProcessor::AggregateInfo &info, const AccumulatedAggregate &state);
   int ReportHashSpillError(const char *reason);
@@ -877,8 +894,11 @@ class VectorizedTemptableAggregateIterator final : public TableRowIterator {
 
   bool Init() override;
   int Read() override;
+
   void SetNullRowFlag(bool is_null_row) override { m_table_iterator->SetNullRowFlag(is_null_row); }
+
   void EndPSIBatchModeIfStarted() override { m_table_iterator->EndPSIBatchModeIfStarted(); }
+
   void UnlockRow() override {}
 
  private:

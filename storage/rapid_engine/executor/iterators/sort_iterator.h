@@ -54,6 +54,7 @@ namespace ShannonBase {
 namespace ResMgmt {
 class TempFile;
 }
+
 namespace Executor {
 // Only used for DISTINCT: equal keys may choose any input representative.
 // Four-bit MSD partitions need 32 size_t counters per digit, independent of
@@ -180,13 +181,18 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
 
   bool Init() override;
   int Read() override;
+
   bool SupportsBatchRead() const override { return m_batch_source != nullptr; }
+
   std::shared_ptr<Compress::Dictionary> Dictionary(const Field *field) const override;
   int ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) override;
   bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &chunks, size_t from, size_t total) override;
   void SetNullRowFlag(bool is_null_row) override;
+
   void UnlockRow() override {}
+
   void StartPSIBatchMode() override { m_source->StartPSIBatchMode(); }
+
   void EndPSIBatchModeIfStarted() override { m_source->EndPSIBatchModeIfStarted(); }
 
  private:
@@ -199,8 +205,10 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
 
   // One sorted run on disk: records of [key][u32 payload length][payload].
   using SpillStream = std::shared_ptr<ResMgmt::TempFile>;
+
   struct Run {
     explicit Run(std::pmr::memory_resource *memory = std::pmr::get_default_resource()) : key(memory), payload(memory) {}
+
     SpillStream file;
     uint64_t offset{0};
     uint64_t bytes{0};
@@ -246,7 +254,9 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
   bool ReadDescriptor(FILE *manifest, const SpillStream &file, Run *run);
   bool WriteRunRecord(Run *run, const uchar *key, const uchar *payload, size_t length);
   static constexpr size_t kMaxOpenRuns = 8;
+
   size_t MergeFanIn() const { return std::clamp(m_memory_budget / (32 * 1024), size_t{2}, kMaxOpenRuns); }
+
   bool StartMerge();
   int ReadMerged(const uchar **row);
   bool ResetState();

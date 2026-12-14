@@ -72,6 +72,7 @@ namespace ShannonBase {
 extern ulonglong shannon_rpd_para_load_threshold;
 extern ulonglong shannon_rpd_para_parttb_load_threshold;
 SHANNON_THREAD_LOCAL std::string Rapid_load_context::extra_info_t::m_active_part_key;
+
 namespace Imcs {
 Imcs *Imcs::m_instance{nullptr};
 std::unique_ptr<boost::asio::thread_pool> Imcs::m_imcs_pool{nullptr};
@@ -130,6 +131,7 @@ static void assert_load_holds_mdl(const Rapid_load_context *context) {
   assert(context->m_thd->mdl_context.owns_equal_or_stronger_lock(MDL_key::TABLE, context->m_schema_name.c_str(),
                                                                  context->m_table_name.c_str(), MDL_SHARED_READ));
 }
+
 #define ASSERT_LOAD_HOLDS_MDL(ctx) assert_load_holds_mdl(ctx)
 #else
 #define ASSERT_LOAD_HOLDS_MDL(ctx) ((void)0)
@@ -517,7 +519,9 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
     void *ctx{nullptr};
     std::vector<parall_scan_cookie_t *> thread_ctxs;
     std::vector<std::unique_ptr<parall_scan_cookie_t>> cookie_storage;
+
     ParallelScanCtxGuard(handler *f) : file(f) {}
+
     ~ParallelScanCtxGuard() {
       if (ctx) file->parallel_scan_end(ctx);
       cookie_storage.clear();
@@ -585,6 +589,7 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
     std::shared_ptr<Imcu> imcu;
     size_t available{0};
   };
+
   const size_t capacity = rpd_table->meta().rows_per_imcu;
   const size_t estimated_imcus = std::max<size_t>(1, file->stats.records / capacity);
   std::vector<LoadLane> lanes(std::min(num_threads, estimated_imcus));

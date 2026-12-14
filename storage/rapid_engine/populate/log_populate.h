@@ -58,6 +58,7 @@
 
 class IB_thread;
 class dict_index_t;
+
 namespace ShannonBase {
 namespace LogSerivce {
 
@@ -164,6 +165,7 @@ struct ResourceSnapshot {
   size_t buffers{0}, ring_storage_bytes{0}, queued_bytes{0}, inflight_bytes{0};
   size_t logical_workers{0}, physical_workers{0}, ready_tables{0}, running_tables{0};
 };
+
 ResourceSnapshot resource_snapshot();
 
 size_t get_populator_worker_thread_count() noexcept;

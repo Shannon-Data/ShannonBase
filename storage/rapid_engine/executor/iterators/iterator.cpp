@@ -1547,8 +1547,11 @@ int VectorizedFilterIterator::Read() {
 }
 
 void VectorizedFilterIterator::SetNullRowFlag(bool is_null_row) { m_source->SetNullRowFlag(is_null_row); }
+
 void VectorizedFilterIterator::StartPSIBatchMode() { m_source->StartPSIBatchMode(); }
+
 void VectorizedFilterIterator::EndPSIBatchModeIfStarted() { m_source->EndPSIBatchModeIfStarted(); }
+
 void VectorizedFilterIterator::UnlockRow() {
   if (!m_replayed_row) m_source->UnlockRow();
 }

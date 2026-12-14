@@ -48,6 +48,7 @@ std::atomic<int> g_monitor_thread_counter{0};
 
 constexpr size_t MIN_SUBPOOL_RESERVE_SIZE = 16 * SHANNON_MB;
 }  // namespace
+
 MemoryPool::PoolStats::Snapshot MemoryPool::PoolStats::snapshot() const noexcept {
   size_t cap = total_capacity.load(std::memory_order_relaxed);
   size_t used = used_bytes.load(std::memory_order_relaxed);

@@ -59,10 +59,12 @@
 #include "storage/rapid_engine/utils/utils.h"
 
 class Field;
+
 namespace ShannonBase {
 class ShannonBaseContext;
 class Rapid_load_context;
 class Transaction;
+
 namespace Imcs {
 class Dictionary;
 class RpdTable;
@@ -178,7 +180,9 @@ class CU : public MemoryObject {
   bool versions_reclaimable(uint64_t scn_limit, uint64_t source_limit) const {
     return m_version_manager->all_reclaimable(scn_limit, source_limit);
   }
+
   inline size_t get_version_count(const Rapid_context *) const { return m_version_manager->get_version_count(); }
+
   size_t purge_versions(const Rapid_context *context, uint64_t min_active_scn, size_t limit = SIZE_MAX,
                         uint64_t source_trx_limit = UINT64_MAX);
 
@@ -306,6 +310,7 @@ class CU : public MemoryObject {
     std::unordered_map<const Compress::Dictionary *, std::shared_ptr<State>> states;
     std::atomic<size_t> dictionaries_restored{0}, entries_restored{0};
   };
+
   int deserialize(DictionaryRestoreContext *dictionaries, std::istream &in, size_t expected_rows = SIZE_MAX);
 
   inline void reconstruct_field_metadata(Field *f, const CHARSET_INFO *cs) {
@@ -326,16 +331,23 @@ class CU : public MemoryObject {
   ColumnStatistics *table_column_statistics() const;
 
   inline Field *field() const { return m_header.field_desc.src_field; }
+
   inline enum_field_types type() const { return m_header.field_desc.type; }
+
   inline enum_field_types real_type() const { return m_header.field_desc.real_type(); }
+
   // NOT NULL column: no NULL can ever be stored, so it never needs a NULL mask.
   inline bool nullable() const { return m_header.field_desc.nullable; }
+
   inline Compress::Dictionary *dictionary() const { return m_header.field_desc.dictionary.get(); }
+
   inline std::shared_ptr<Compress::Dictionary> shared_dictionary() const { return m_header.field_desc.dictionary; }
+
   bool uses_dictionary_encoding() const {
     return m_header.field_desc.dictionary && m_header.field_desc.real_type() != MYSQL_TYPE_ENUM &&
            m_header.field_desc.real_type() != MYSQL_TYPE_SET && !is_blob_like();
   }
+
   inline size_t get_normalized_length() const { return m_header.field_desc.normalized_length; }
 
   /**
@@ -343,9 +355,11 @@ class CU : public MemoryObject {
     keep tracking the data; the table-level HLL/histogram is skipped.
   */
   inline void set_bulk_copy(bool on) { m_bulk_copy.store(on, std::memory_order_relaxed); }
+
   inline Field *get_source_field() const { return m_header.field_desc.src_field; }
 
   inline double get_min_value() const { return m_header.min_value.load(); }
+
   inline double get_max_value() const { return m_header.max_value.load(); }
 
   const uchar *get_data_address(row_id_t local_row_id) const;
@@ -549,7 +563,9 @@ class CU : public MemoryObject {
     size_t size;
 
     PoolDeleter(std::shared_ptr<ShannonBase::Utils::MemoryPool> p, size_t s) : pool(p), size(s) {}
+
     PoolDeleter() : pool(), size(0) {}
+
     PoolDeleter(const PoolDeleter &) = default;
     PoolDeleter &operator=(const PoolDeleter &) = default;
 
@@ -584,6 +600,7 @@ class CU : public MemoryObject {
     CU_CompressAlgo algo{CU_CompressAlgo::NONE};
     bool active{false};  // true when this stripe holds valid compressed data
   };
+
   std::vector<Stripe> m_stripes;
   size_t m_num_stripes{0};
   // When true, stripe data is valid and can be used for on-demand decompression.
@@ -688,6 +705,7 @@ class CU : public MemoryObject {
 
      public:
       explicit VersionedRowsLock(ColumnVersionManager *mgr) : mgr_(mgr), lock_(mgr->m_mutex) {}
+
       ~VersionedRowsLock() { mgr_->publish_versioned_rows(); }
     };
 
@@ -755,6 +773,7 @@ class CU : public MemoryObject {
       size_t value_length;            // UNIV_SQL_NULL ⟹ NULL cell
       std::vector<uchar> value_data;  // empty when NULL
     };
+
     std::vector<VersionEntry> snapshot() const;
   };
 

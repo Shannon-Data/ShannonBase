@@ -30,6 +30,7 @@
 #include "storage/rapid_engine/executor/iterators/record_iterator.h"
 
 class AccessPath;
+
 namespace ShannonBase {
 namespace Executor {
 bool SelectVectorizedNestedLoop(THD *thd, AccessPath *path, bool batch_consumer);
@@ -70,8 +71,10 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   bool BindOuter();
   bool Emit(std::pmr::vector<ColumnChunk> &output, bool complement);
   void FinishProbe();
+
   // Physical row of the current outer/inner position in the fetched batch.
   size_t CurrentOuterRow() const { return m_outer_selection.empty() ? m_outer_pos : m_outer_selection[m_outer_pos]; }
+
   size_t CurrentInnerRow() const { return m_inner_selection.empty() ? m_inner_pos : m_inner_selection[m_inner_pos]; }
 
   unique_ptr_destroy_only<RowIterator> m_outer, m_inner;
@@ -86,10 +89,12 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   std::pmr::vector<ColumnChunk> m_inner_block;
   size_t m_inner_block_rows{0};
   size_t m_inner_block_bytes{0};
+
   struct OutputColumn {
     size_t target, source;
     bool inner;
   };
+
   std::pmr::vector<OutputColumn> m_output_columns;
   std::pmr::vector<uint32_t> m_outer_selection, m_inner_selection;
   std::pmr::vector<uint64_t> m_outer_nulls, m_inner_nulls, m_output_nulls;

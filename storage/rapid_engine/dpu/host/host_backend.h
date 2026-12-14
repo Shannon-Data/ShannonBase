@@ -50,12 +50,17 @@ class HostBackend final : public DeviceBackend {
   const Capabilities &capabilities() const override;
 
   bool Supports(const KernelRequest &) const override { return false; }
+
   Status Execute(const KernelRequest &, const KernelResult &) override { return Status::UNCLAIMED; }
 
   void *Allocate(size_t) override { return nullptr; }
+
   void Deallocate(void *) override {}
+
   bool CopyIn(void *, const void *, size_t) override { return false; }
+
   bool CopyOut(void *, const void *, size_t) override { return false; }
+
   bool Synchronize() override { return true; }
 };
 

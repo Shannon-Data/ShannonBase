@@ -35,6 +35,7 @@ class RecoveryJob {
   explicit RecoveryJob(const Recovery::SecondaryLoadedTable &table_info,
                        Recovery::SourceValidationPolicy validation = Recovery::SourceRecoveryValidation::current())
       : m_table_info(table_info), m_source_validation(std::move(validation)) {}
+
   ~RecoveryJob() = default;
 
   /**
@@ -77,6 +78,7 @@ class RecoveryJob {
 class DDWorker {
  public:
   DDWorker() = default;
+
   ~DDWorker() { stop(); }
 
   DDWorker(const DDWorker &) = delete;
@@ -86,6 +88,7 @@ class DDWorker {
   void stop();
 
   bool is_done() const { return m_done.load(std::memory_order_acquire); }
+
   const std::vector<Recovery::SecondaryLoadedTable> &found_tables() const { return m_found_tables; }
 
  private:
@@ -116,7 +119,9 @@ class RecoveryFramework {
   void unregister_session(THD *thd);
 
   bool global_state_was_empty() const { return m_global_state_empty.load(); }
+
   size_t reloaded_count() const { return m_reloaded_count.load(); }
+
   bool restart_in_progress() const { return m_restart_in_progress.load(std::memory_order_acquire); }
 
  private:
@@ -156,6 +161,7 @@ class RecoveryFramework {
 
 // Plugin entry points
 inline void rapid_recovery_startup() { RecoveryFramework::instance().startup(); }
+
 inline void rapid_recovery_shutdown() { RecoveryFramework::instance().shutdown(); }
 
 }  // namespace Service

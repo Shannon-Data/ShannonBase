@@ -39,10 +39,12 @@ class Query_block;
 class Item;
 class Item_func;
 struct TABLE;
+
 namespace ShannonBase {
 namespace Imcs {
 class RpdTable;
 }
+
 namespace Optimizer {
 
 /**
@@ -69,6 +71,7 @@ class StorageIndexPrune : public Rule {
   virtual ~StorageIndexPrune() = default;
 
   std::string name() override { return std::string("StorageIndexPrune"); }
+
   void apply(Plan &root) override;
 
  private:
@@ -175,6 +178,7 @@ class ProjectionPruning : public Rule {
   virtual ~ProjectionPruning() = default;
 
   std::string name() override { return std::string("ProjectionPruning"); }
+
   void apply(Plan &root) override;
 
  private:

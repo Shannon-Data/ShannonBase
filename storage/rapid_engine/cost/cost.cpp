@@ -66,8 +66,10 @@ void SetPathCost(AccessPath *path, const OperatorCost &cost) {
   path->set_init_once_cost(cost.reusable);
 }
 }  // namespace
+
 std::unordered_map<CostEstimator::Type, CostEstimator *> CostModelServer::instances_;
 std::mutex CostModelServer::instance_mutex_;
+
 /**
  *   MySQL Cost Model Reference:
  * - Row evaluation cost: 0.1 (CPU cost per row)
@@ -171,6 +173,7 @@ double SelectivityEstimator::estimate_selectivity(const JoinHypergraph &graph, A
 
   return 1.0;
 }
+
 double SelectivityEstimator::estimate_join_selectivity(const Item_field *left_field, const Item_field *right_field) {
   if (!left_field || !left_field->field || !left_field->field->table || !right_field || !right_field->field ||
       !right_field->field->table)
@@ -506,6 +509,7 @@ double SelectivityEstimator::estimate_selectivity_fallback(const Item *condition
       return RapidCostConstants::kUnknownPredicateSelectivity;  // Unknown: 50%
   }
 }
+
 /**
  * for fast estimation under without tree structure (only metadata) situations.
  */
@@ -649,6 +653,7 @@ double RpdCostEstimator::estimate_scan_cost(const THD *thd, const Imcs::RpdTable
 
   return total_cost;
 }
+
 /**
  * Calculate the cost of executing a JOIN using the Rapid engine
  *

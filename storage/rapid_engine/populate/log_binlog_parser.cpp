@@ -86,6 +86,7 @@ constexpr size_t kBinlogReaderBufferSize = 64 * SHANNON_MB;
 constexpr const char *kAllocationFailure = "binlog reader allocation or decoding failed; unload and reload the table";
 
 std::string basename(const char *file) { return std::filesystem::path(file).filename().string(); }
+
 bool covered(const Position &floor, const std::string &file, uint64_t offset) {
   if (file == floor.file) return offset <= floor.offset;
 
@@ -279,6 +280,7 @@ bool BinlogParser::read_batch(THD *thd, const std::vector<BinlogTableBinding> &b
     std::shared_ptr<Table_map_log_event> event;
     const BinlogTableBinding *binding;
   };
+
   std::unordered_map<uint64_t, Map> maps;
   BinlogTransaction transaction;
   size_t transaction_bytes = 0, batch_bytes = 0;
@@ -493,6 +495,7 @@ using Clock = std::chrono::steady_clock;
 // Keep the full byte offset: a transaction can take a binlog beyond 4 GiB
 // before rotation. The source hook uses only this allocation-free watermark.
 using CommitPosition = std::pair<uint64_t, uint64_t>;
+
 CommitPosition commit_position(const char *file, uint64_t offset) noexcept {
   if (!file || offset < 4) return {};
 
@@ -510,17 +513,21 @@ CommitPosition commit_position(const char *file, uint64_t offset) noexcept {
   }
   return {sequence, offset};
 }
+
 CommitPosition commit_position(const Position &pos) { return commit_position(pos.file.c_str(), pos.offset); }
+
 class CommitWatermark {
  public:
   CommitPosition load() {
     std::lock_guard lock(mutex);
     return value;
   }
+
   void store(CommitPosition next) {
     std::lock_guard lock(mutex);
     value = next;
   }
+
   void advance(CommitPosition next) {
     std::lock_guard lock(mutex);
     value = std::max(value, next);
@@ -530,6 +537,7 @@ class CommitWatermark {
   std::mutex mutex;
   CommitPosition value{};
 };
+
 std::string schema_signature(const TABLE *table) {
   std::string result = std::to_string(table->s->rec_buff_length);
   for (uint i = 0; i < table->s->fields; ++i) {

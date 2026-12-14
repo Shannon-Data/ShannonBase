@@ -132,6 +132,7 @@ class Encoder<float> {
   static inline void Encode(float value, unsigned char *key) {
     encoder_detail::EncodeFloat<float, uint32_t>(value, key);
   }
+
   static inline float Decode(const unsigned char *key) { return encoder_detail::DecodeFloat<float, uint32_t>(key); }
 };
 
@@ -141,6 +142,7 @@ class Encoder<double> {
   static inline void Encode(double value, unsigned char *key) {
     encoder_detail::EncodeFloat<double, uint64_t>(value, key);
   }
+
   static inline double Decode(const unsigned char *key) { return encoder_detail::DecodeFloat<double, uint64_t>(key); }
 };
 }  // namespace Index

@@ -50,6 +50,7 @@ inline std::atomic<CopyInfoMode> configured_change_propagation_mode{CopyInfoMode
 constexpr bool propagation_query_supported(CopyInfoMode mode, bool autocommit, bool explicit_transaction) {
   return mode == CopyInfoMode::NOTIFICATION || (autocommit && !explicit_transaction);
 }
+
 constexpr bool propagation_backend_available(CopyInfoMode mode) {
   return mode == CopyInfoMode::NOTIFICATION || mode == CopyInfoMode::COMMITTED_BINLOG;
 }

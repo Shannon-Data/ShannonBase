@@ -48,6 +48,7 @@
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
 
 class THD;
+
 namespace ShannonBase {
 namespace Utils {
 class MemoryPool;
@@ -75,10 +76,14 @@ class WorkGovernor {
   class Lease {
    public:
     Lease() = default;
+
     ~Lease() { reset(); }
+
     Lease(const Lease &) = delete;
     Lease &operator=(const Lease &) = delete;
+
     Lease(Lease &&other) noexcept { swap(other); }
+
     Lease &operator=(Lease &&other) noexcept {
       if (this != &other) {
         reset();
@@ -86,7 +91,9 @@ class WorkGovernor {
       }
       return *this;
     }
+
     explicit operator bool() const { return m_valid; }
+
     void reset() noexcept {
       if (m_owner) m_owner->release(m_kind);
       m_owner = nullptr;
@@ -95,12 +102,15 @@ class WorkGovernor {
 
    private:
     friend class WorkGovernor;
+
     Lease(WorkGovernor *owner, WorkClass kind) : m_owner(owner), m_kind(kind), m_valid(true) {}
+
     void swap(Lease &other) noexcept {
       std::swap(m_owner, other.m_owner);
       std::swap(m_kind, other.m_kind);
       std::swap(m_valid, other.m_valid);
     }
+
     WorkGovernor *m_owner{nullptr};
     WorkClass m_kind{WorkClass::AP};
     bool m_valid{false};
@@ -112,14 +122,19 @@ class WorkGovernor {
   class ParallelLease {
    public:
     ParallelLease() = default;
+
     ~ParallelLease() { reset(); }
+
     ParallelLease(const ParallelLease &) = delete;
     ParallelLease &operator=(const ParallelLease &) = delete;
+
     ParallelLease(ParallelLease &&other) noexcept
         : m_owner(std::exchange(other.m_owner, nullptr)), m_count(other.m_count) {}
 
     explicit operator bool() const { return m_owner != nullptr; }
+
     size_t size() const { return m_owner ? m_count : 0; }
+
     void reset() noexcept {
       if (!m_owner) return;
       std::lock_guard lock(m_owner->m_mutex);
@@ -130,7 +145,9 @@ class WorkGovernor {
 
    private:
     friend class WorkGovernor;
+
     ParallelLease(WorkGovernor *owner, size_t count) : m_owner(owner), m_count(count) {}
+
     WorkGovernor *m_owner{nullptr};
     size_t m_count{0};
   };
@@ -253,6 +270,7 @@ class WorkGovernor {
 
  private:
   static size_t index(WorkClass kind) { return static_cast<size_t>(kind); }
+
   bool enforced() const {
     return mode() == IsolationMode::SOFT || mode() == IsolationMode::STRICT_CPU || mode() == IsolationMode::AUTO;
   }
@@ -298,6 +316,7 @@ inline size_t make_apply_pool_size(size_t sync_limit, size_t pool_capacity) {
 }
 
 enum class CpuRole : size_t { TP, AP, SYNC, MAINT, COUNT };
+
 struct CpuTopologyEntry {
   unsigned cpu;
   int package, core;
@@ -362,6 +381,7 @@ class WorkScope {
 // Native names are startup-only. DBA creates USER AP and SYSTEM SYNC/MAINT groups.
 extern char *tp_resource_group, *ap_resource_group, *sync_resource_group, *maint_resource_group,
     *maint_user_resource_group;
+
 class WorkerRegistration {
  public:
   WorkerRegistration();
@@ -385,9 +405,12 @@ class PlanningMemoryScope {
       : m_query(query), m_share(query_limit / std::max<size_t>(operators, 1)), m_previous(s_current) {
     s_current = this;
   }
+
   ~PlanningMemoryScope() { s_current = m_previous; }
+
   PlanningMemoryScope(const PlanningMemoryScope &) = delete;
   PlanningMemoryScope &operator=(const PlanningMemoryScope &) = delete;
+
   static size_t limit_request(const void *query, size_t requested) {
     for (auto *scope = s_current; scope; scope = scope->m_previous)
       if (scope->m_query == query) requested = std::min(requested, scope->m_share);
@@ -450,10 +473,14 @@ class MemoryBudget {
   class Reservation {
    public:
     Reservation() = default;
+
     ~Reservation() { reset(); }
+
     Reservation(const Reservation &) = delete;
     Reservation &operator=(const Reservation &) = delete;
+
     Reservation(Reservation &&other) noexcept { swap(other); }
+
     Reservation &operator=(Reservation &&other) noexcept {
       if (this != &other) {
         reset();
@@ -463,8 +490,11 @@ class MemoryBudget {
     }
 
     size_t bytes() const { return m_bytes; }
+
     const void *query() const { return m_query; }
+
     explicit operator bool() const { return m_bytes != 0; }
+
     // Ask for more room. Returns the bytes actually added, which may be less
     // than requested (or zero) when the global or per-query pool is busy.
     size_t try_grow(size_t extra);
@@ -475,18 +505,22 @@ class MemoryBudget {
     size_t grow(size_t want_total, size_t available_capacity = SIZE_MAX);
     // Hand back room without dropping the whole grant.
     void release_bytes(size_t bytes);
+
     void reset() noexcept {
       if (m_owner) m_owner->release(m_query, m_bytes, /*drop_grant=*/true);
       m_owner = nullptr;
       m_bytes = 0;
       m_lifetime.reset();
     }
+
     void retain(std::shared_ptr<void> lifetime) { m_lifetime = std::move(lifetime); }
 
    private:
     friend class MemoryBudget;
+
     Reservation(MemoryBudget *owner, const void *query, size_t bytes)
         : m_owner(owner), m_query(query), m_bytes(bytes) {}
+
     void swap(Reservation &other) noexcept {
       std::swap(m_owner, other.m_owner);
       std::swap(m_query, other.m_query);
@@ -501,6 +535,7 @@ class MemoryBudget {
   };
 
   MemoryBudget(size_t global_limit, size_t query_limit) : m_global_limit(global_limit), m_query_limit(query_limit) {}
+
   // Publish both limits atomically. A shrink cannot invalidate live grants;
   // callers must release them first. Rejection leaves both limits unchanged.
   bool set_limits(size_t global_limit, size_t query_limit) {
@@ -648,6 +683,7 @@ size_t initial_spill_fanout(double resident_bytes, size_t hash_budget);
 bool initialize_system_pool(const std::shared_ptr<Utils::MemoryPool> &root);
 void shutdown_system_pool();
 SystemMemoryLimits system_memory_limits();
+
 struct SystemPoolStats {
   size_t capacity{0}, used{0}, peak{0}, reserved{0}, failed_allocations{0};
   size_t operator_cap{0};
@@ -655,11 +691,13 @@ struct SystemPoolStats {
 
 SystemPoolStats system_pool_stats();
 class SystemPoolState;
+
 struct SystemPoolDeleter {
   std::shared_ptr<SystemPoolState> state;
   size_t bytes{0};
   void operator()(uint8_t *pointer) const noexcept;
 };
+
 using SystemPoolBuffer = std::unique_ptr<uint8_t[], SystemPoolDeleter>;
 SystemPoolBuffer allocate_system_buffer(size_t bytes);
 
@@ -668,17 +706,22 @@ SystemPoolBuffer allocate_system_buffer(size_t bytes);
 class PoolMemoryResource final : public std::pmr::memory_resource {
  public:
   PoolMemoryResource();
+
   PoolMemoryResource(const PoolMemoryResource &other) : m_state(other.m_state) {}
+
   PoolMemoryResource &operator=(const PoolMemoryResource &other) {
     m_state = other.m_state;
     return *this;
   }
+
   void *try_allocate(size_t bytes, size_t alignment = alignof(std::max_align_t));
 
  private:
   void *do_allocate(size_t bytes, size_t alignment) override;
   void do_deallocate(void *pointer, size_t bytes, size_t alignment) override;
+
   bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override { return this == &other; }
+
   std::shared_ptr<SystemPoolState> m_state;
 };
 
@@ -689,11 +732,13 @@ class BoundedMemoryResource final : public std::pmr::memory_resource {
  public:
   explicit BoundedMemoryResource(size_t limit, std::pmr::memory_resource *upstream = nullptr)
       : m_limit(limit), m_upstream(upstream ? upstream : &m_pool_memory) {}
+
   // External buffers (ColumnChunk and SQL row images) reserve before calling
   // their allocator and retain this reservation until the allocation is destroyed.
   class Reservation {
    public:
     Reservation() = default;
+
     Reservation(BoundedMemoryResource *resource, size_t bytes) : m_resource(resource), m_bytes(bytes) {
       if (m_resource) m_resource->acquire(bytes);
     }
@@ -715,8 +760,10 @@ class BoundedMemoryResource final : public std::pmr::memory_resource {
 
     Reservation(const Reservation &) = delete;
     Reservation &operator=(const Reservation &) = delete;
+
     Reservation(Reservation &&other) noexcept
         : m_resource(std::exchange(other.m_resource, nullptr)), m_bytes(other.m_bytes) {}
+
     Reservation &operator=(Reservation &&other) noexcept {
       if (this != &other) {
         reset();
@@ -727,12 +774,14 @@ class BoundedMemoryResource final : public std::pmr::memory_resource {
     }
 
     ~Reservation() { reset(); }
+
     void reset() noexcept {
       if (m_resource) {
         m_resource->release(m_bytes);
         m_resource = nullptr;
       }
     }
+
     BoundedMemoryResource *resource() const { return m_resource; }
 
    private:
@@ -741,22 +790,28 @@ class BoundedMemoryResource final : public std::pmr::memory_resource {
   };
 
   size_t limit() const { return m_limit; }
+
   size_t used() const { return m_used; }
+
   size_t peak() const { return m_peak; }
+
   // Raises the hard boundary after the operator's reservation grew. Never
   // lowers it below what is already charged, so an in-flight buffer survives.
   void set_limit(size_t limit) { m_limit = std::max(limit, m_used); }
+
   // Non-throwing allocation for explicitly sized buffers; nullptr means the
   // budget or the pool is exhausted; last_failure() distinguishes them.
   // do_allocate() keeps the throwing pmr
   // contract for containers.
   AllocationFailure last_failure() const noexcept { return m_last_failure; }
+
   // Sticky: set by any refusal for exceeding the budget and never cleared, unlike
   // last_failure(), which the next successful allocation resets. A caller that
   // sees an error after several allocations can still tell that the budget was
   // the cause and fall back to the serial path. Like the rest of this class it
   // is not thread-safe: a resource belongs to one worker.
   bool budget_refused() const noexcept { return m_budget_refused; }
+
   void *try_allocate(size_t bytes, size_t alignment = alignof(std::max_align_t)) noexcept {
     m_last_failure = AllocationFailure::kNone;
     if (bytes > m_limit - m_used) {
@@ -813,6 +868,7 @@ class BoundedMemoryResource final : public std::pmr::memory_resource {
   }
 
   bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override { return this == &other; }
+
   size_t m_limit{0}, m_used{0}, m_peak{0};
   PoolMemoryResource m_pool_memory;
   std::pmr::memory_resource *m_upstream;

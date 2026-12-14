@@ -43,6 +43,7 @@
 #include "storage/rapid_engine/include/rapid_types.h"
 
 class Field;
+
 namespace ShannonBase {
 class ShannonBaseContext;
 class Rapid_load_context;
@@ -51,6 +52,7 @@ namespace Imcs {
 class Dictionary;
 class RpdTable;
 class Imcu;
+
 class ColumnStatistics : public MemoryObject {
  public:
   struct SHANNON_ALIGNAS BasicStats {
@@ -75,6 +77,7 @@ class ColumnStatistics : public MemoryObject {
     std::atomic<double> cardinality{0.0};
 
     BasicStats() = default;
+
     BasicStats(const BasicStats &other)
         : min_value(other.min_value.load()),
           max_value(other.max_value.load()),
@@ -131,6 +134,7 @@ class ColumnStatistics : public MemoryObject {
     uint64 get_total_rows() const;
 
     size_t get_bucket_count() const { return m_buckets.size(); }
+
     const std::vector<Bucket> &get_buckets() const { return m_buckets; }
 
    private:
@@ -151,6 +155,7 @@ class ColumnStatistics : public MemoryObject {
     void compute(const std::vector<double> &sorted_values);
 
     double get_percentile(double p) const;
+
     double get_median() const { return values[50]; }
   };
 
@@ -166,6 +171,7 @@ class ColumnStatistics : public MemoryObject {
     HyperLogLog() : m_registers(NUM_REGISTERS) {
       for (auto &r : m_registers) r.store(0, std::memory_order_relaxed);
     }
+
     void add(uint64 hash);
     uint64 estimate() const;
     void merge(const HyperLogLog &other);
@@ -199,12 +205,15 @@ class ColumnStatistics : public MemoryObject {
     }
 
     void add(double value);
+
     const std::vector<double> &get_samples() const { return m_samples; }
+
     /** Copy the current sample set under the sampler lock. */
     std::vector<double> snapshot_samples() const {
       std::lock_guard<std::mutex> lk(m_mutex);
       return m_samples;
     }
+
     double get_sample_rate() const {
       std::lock_guard<std::mutex> lk(m_mutex);
       if (m_seen_count == 0) return 0.0;
@@ -243,6 +252,7 @@ class ColumnStatistics : public MemoryObject {
     uint64_t null_count{0};
     double sum{0.0};
   };
+
   BasicStatsSnapshot snapshot_basic() const;
 
   // Frozen planning inputs. Numeric histograms are copied under their reader
@@ -253,6 +263,7 @@ class ColumnStatistics : public MemoryObject {
     double minimum{0}, maximum{0};
     std::shared_ptr<const EquiHeightHistogram> histogram;
   };
+
   PlanningSnapshot snapshot_for_costing() const;
 
   void finalize();
@@ -270,6 +281,7 @@ class ColumnStatistics : public MemoryObject {
   double avg_or(double fallback) const;
 
   const BasicStats &get_basic_stats() const { return m_basic_stats; }
+
   const StringStats *get_string_stats() const { return m_string_stats.get(); }
 
   const EquiHeightHistogram *get_histogram() const { return m_histogram.get(); }

@@ -60,6 +60,7 @@
 class THD;
 struct TABLE;
 struct LEX;
+
 namespace ShannonBase {
 namespace Populate {
 struct BinlogTableBinding {
@@ -98,6 +99,7 @@ class BinlogReplay {
 bool FinalizeBinlogRow(TABLE *, change_record_buff_t &);
 // Binlog producer entry: ownership stays with the reader on BUFFER_FULL.
 int EnqueueRowChange(change_record_buff_t &) noexcept;
+
 class CommittedBinlog {
  public:
   static const char *check_configuration(THD *);

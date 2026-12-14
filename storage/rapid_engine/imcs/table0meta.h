@@ -41,6 +41,7 @@
 #include "storage/rapid_engine/include/rapid_table_info.h"
 
 class Field;
+
 namespace ShannonBase {
 namespace Imcs {
 class ColumnStatistics;

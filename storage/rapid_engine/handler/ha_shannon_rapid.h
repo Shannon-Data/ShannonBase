@@ -70,6 +70,7 @@ class Table;
 namespace ShannonBase {
 class Transaction;
 class Rapid_load_context;
+
 namespace Imcs {
 class RpdTable;
 class RapidCursor;
@@ -81,6 +82,7 @@ class ha_rapidpart;
 namespace Executor {
 class VectorizedTableScanIterator;
 class VectorizedRecordIterator;
+
 namespace detail {
 class VectorizedLookup;
 }  // namespace detail
@@ -88,7 +90,9 @@ class VectorizedLookup;
 
 struct RapidShare {
   THR_LOCK lock;
+
   RapidShare() { thr_lock_init(&lock); }
+
   ~RapidShare() { thr_lock_delete(&lock); }
 
   // Not copyable. The THR_LOCK object must stay where it is in memory
@@ -98,6 +102,7 @@ struct RapidShare {
         m_table_name(table.s->table_name.str, table.s->table_name.length) {
     thr_lock_init(&lock);
   }
+
   RapidShare(const RapidShare &) = delete;
   RapidShare &operator=(const RapidShare &) = delete;
 

@@ -86,10 +86,12 @@
  */
 
 class Field;
+
 namespace ShannonBase {
 namespace Imcs {
 class CU;
 class MemoryPool;
+
 class VarlenDataPool : public MemoryObject {
  public:
   // Only the tightly-coupled CU read path may obtain a zero-copy pointer into
@@ -169,7 +171,9 @@ class VarlenDataPool : public MemoryObject {
     VarlenReference() = default;
 
     bool is_inline() const { return storage_type == INLINE; }
+
     bool is_pool() const { return storage_type == POOL; }
+
     bool is_overflow() const { return storage_type == OVERFLOW; }
   };
 
@@ -271,7 +275,9 @@ class VarlenDataPool : public MemoryObject {
   class VarlenReadGuard {
    public:
     VarlenReadGuard() = default;
+
     explicit VarlenReadGuard(const uchar *ptr) : m_ptr(ptr) {}
+
     VarlenReadGuard(std::shared_lock<std::shared_mutex> lock, const uchar *ptr) : m_lock(std::move(lock)), m_ptr(ptr) {}
 
     VarlenReadGuard(VarlenReadGuard &&) = default;

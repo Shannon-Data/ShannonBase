@@ -37,6 +37,7 @@
 class THD;
 class JOIN;
 class Query_block;
+
 namespace ShannonBase {
 namespace ML {
 class Query_arbitrator {
@@ -91,6 +92,7 @@ class Query_arbitrator {
   };
 
   Query_arbitrator() = default;
+
   ~Query_arbitrator() {
     m_session.reset();
     m_session_options.reset();
@@ -133,6 +135,7 @@ class Query_arbitrator {
 
   // Get model info (for debugging)
   bool is_model_loaded() const { return m_model_loaded; }
+
   const std::string &model_path() const { return m_model_path; }
 
  private:

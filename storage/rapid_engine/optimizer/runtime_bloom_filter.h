@@ -70,6 +70,7 @@ struct RuntimeBloomPolicy {
 class RuntimeBloomFilter {
  public:
   explicit RuntimeBloomFilter(std::pmr::memory_resource *resource) : m_blocks(resource) {}
+
   RuntimeBloomFilter(const RuntimeBloomFilter &) = delete;
   RuntimeBloomFilter &operator=(const RuntimeBloomFilter &) = delete;
 
@@ -114,6 +115,7 @@ class RuntimeBloomFilter {
 
  private:
   using Block = std::array<uint32_t, 8>;
+
   size_t block_index(uint64_t hash) const noexcept {
     return ((hash >> 32) * static_cast<uint64_t>(m_blocks.size())) >> 32;
   }
@@ -123,6 +125,7 @@ class RuntimeBloomFilter {
                                   0x705495c7U, 0x2df1424bU, 0x9efc4947U, 0x5c6bfb31U};
     return uint32_t{1} << ((key * salts[lane]) >> 27);
   }
+
   std::pmr::vector<Block> m_blocks;
 };
 }  // namespace Utils

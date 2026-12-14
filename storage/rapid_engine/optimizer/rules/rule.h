@@ -35,6 +35,7 @@ class Query_block;
 namespace ShannonBase {
 namespace Optimizer {
 class CostEstimator;
+
 /**
  * Base class for optimization rules
  */

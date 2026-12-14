@@ -343,12 +343,14 @@ struct SumOp {
     return T{0};
   }
 };
+
 struct MinOp {
   template <typename T>
   static constexpr T identity() {
     return (std::numeric_limits<T>::max)();
   }
 };
+
 struct MaxOp {
   template <typename T>
   static constexpr T identity() {
@@ -387,23 +389,29 @@ template <>
 struct Vec<Sse2Tag, float> {
   using Reg = __m128;
   static constexpr unsigned lanes = 4;
+
   static Reg load(const float *p) { return _mm_loadu_ps(p); }
+
   static Reg splat(float v) { return _mm_set1_ps(v); }
+
   static Reg valid_mask(unsigned bits) {
     const __m128i sel = _mm_set_epi32(8, 4, 2, 1);
     return _mm_castsi128_ps(_mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(static_cast<int>(bits)), sel), sel));
   }
+
   template <class Op>
   static Reg combine(Reg a, Reg b) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm_add_ps(a, b);
     if constexpr (std::is_same_v<Op, MinOp>) return _mm_min_ps(a, b);
     return _mm_max_ps(a, b);
   }
+
   template <class Op>
   static Reg keep(Reg v, Reg neutral, Reg mask) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm_and_ps(v, mask);
     return _mm_or_ps(_mm_and_ps(mask, v), _mm_andnot_ps(mask, neutral));
   }
+
   template <class Op>
   static float reduce(Reg v) {
     if constexpr (std::is_same_v<Op, SumOp>) return horizontal_sum_ps(v);
@@ -416,22 +424,28 @@ template <>
 struct Vec<Sse2Tag, double> {
   using Reg = __m128d;
   static constexpr unsigned lanes = 2;
+
   static Reg load(const double *p) { return _mm_loadu_pd(p); }
+
   static Reg splat(double v) { return _mm_set1_pd(v); }
+
   static Reg valid_mask(unsigned bits) {
     return _mm_castsi128_pd(_mm_set_epi64x((bits & 2) ? -1LL : 0, (bits & 1) ? -1LL : 0));
   }
+
   template <class Op>
   static Reg combine(Reg a, Reg b) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm_add_pd(a, b);
     if constexpr (std::is_same_v<Op, MinOp>) return _mm_min_pd(a, b);
     return _mm_max_pd(a, b);
   }
+
   template <class Op>
   static Reg keep(Reg v, Reg neutral, Reg mask) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm_and_pd(v, mask);
     return _mm_or_pd(_mm_and_pd(mask, v), _mm_andnot_pd(mask, neutral));
   }
+
   template <class Op>
   static double reduce(Reg v) {
     if constexpr (std::is_same_v<Op, SumOp>) return horizontal_sum_pd(v);
@@ -444,12 +458,16 @@ template <>
 struct Vec<Sse2Tag, int32_t> {
   using Reg = __m128i;
   static constexpr unsigned lanes = 4;
+
   static Reg load(const int32_t *p) { return _mm_loadu_si128(reinterpret_cast<const __m128i *>(p)); }
+
   static Reg splat(int32_t v) { return _mm_set1_epi32(v); }
+
   static Reg valid_mask(unsigned bits) {
     const __m128i sel = _mm_set_epi32(8, 4, 2, 1);
     return _mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(static_cast<int>(bits)), sel), sel);
   }
+
   template <class Op>
   static Reg combine(Reg a, Reg b) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm_add_epi32(a, b);
@@ -459,11 +477,13 @@ struct Vec<Sse2Tag, int32_t> {
       return _mm_or_si128(_mm_and_si128(greater, b), _mm_andnot_si128(greater, a));
     return _mm_or_si128(_mm_and_si128(greater, a), _mm_andnot_si128(greater, b));
   }
+
   template <class Op>
   static Reg keep(Reg v, Reg neutral, Reg mask) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm_and_si128(v, mask);
     return _mm_or_si128(_mm_and_si128(mask, v), _mm_andnot_si128(mask, neutral));
   }
+
   template <class Op>
   static int32_t reduce(Reg v) {
     if constexpr (std::is_same_v<Op, SumOp>) return horizontal_sum_epi32(v);
@@ -476,20 +496,26 @@ template <>
 struct Vec<Sse2Tag, int64_t> {
   using Reg = __m128i;
   static constexpr unsigned lanes = 2;
+
   static Reg load(const int64_t *p) { return _mm_loadu_si128(reinterpret_cast<const __m128i *>(p)); }
+
   static Reg splat(int64_t v) { return _mm_set1_epi64x(v); }
+
   static Reg valid_mask(unsigned bits) { return _mm_set_epi64x((bits & 2) ? -1LL : 0, (bits & 1) ? -1LL : 0); }
+
   template <class Op>
   static Reg combine(Reg a, Reg b) {
     // SSE2 also lacks an epi64 compare, so int64 min/max keep the scalar path.
     static_assert(std::is_same_v<Op, SumOp>, "SSE2 cannot fold 64-bit min/max");
     return _mm_add_epi64(a, b);
   }
+
   template <class Op>
   static Reg keep(Reg v, Reg neutral, Reg mask) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm_and_si128(v, mask);
     return _mm_or_si128(_mm_and_si128(mask, v), _mm_andnot_si128(mask, neutral));
   }
+
   template <class Op>
   static int64_t reduce(Reg v) {
     alignas(16) int64_t tmp[2];
@@ -544,24 +570,30 @@ template <>
 struct Vec<Avx2Tag, float> {
   using Reg = __m256;
   static constexpr unsigned lanes = 8;
+
   SHANNON_TARGET_AVX2 static Reg load(const float *p) { return _mm256_loadu_ps(p); }
+
   SHANNON_TARGET_AVX2 static Reg splat(float v) { return _mm256_set1_ps(v); }
+
   SHANNON_TARGET_AVX2 static Reg valid_mask(unsigned bits) {
     const __m256i sel = _mm256_set_epi32(128, 64, 32, 16, 8, 4, 2, 1);
     return _mm256_castsi256_ps(
         _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(static_cast<int>(bits)), sel), sel));
   }
+
   template <class Op>
   SHANNON_TARGET_AVX2 static Reg combine(Reg a, Reg b) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm256_add_ps(a, b);
     if constexpr (std::is_same_v<Op, MinOp>) return _mm256_min_ps(a, b);
     return _mm256_max_ps(a, b);
   }
+
   template <class Op>
   SHANNON_TARGET_AVX2 static Reg keep(Reg v, Reg neutral, Reg mask) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm256_and_ps(v, mask);
     return _mm256_blendv_ps(neutral, v, mask);
   }
+
   template <class Op>
   SHANNON_TARGET_AVX2 static float reduce(Reg v) {
     const __m128 lo = _mm256_extractf128_ps(v, 0), hi = _mm256_extractf128_ps(v, 1);
@@ -575,24 +607,30 @@ template <>
 struct Vec<Avx2Tag, double> {
   using Reg = __m256d;
   static constexpr unsigned lanes = 4;
+
   SHANNON_TARGET_AVX2 static Reg load(const double *p) { return _mm256_loadu_pd(p); }
+
   SHANNON_TARGET_AVX2 static Reg splat(double v) { return _mm256_set1_pd(v); }
+
   SHANNON_TARGET_AVX2 static Reg valid_mask(unsigned bits) {
     const __m256i sel = _mm256_set_epi64x(8, 4, 2, 1);
     return _mm256_castsi256_pd(
         _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_set1_epi64x(static_cast<long long>(bits)), sel), sel));
   }
+
   template <class Op>
   SHANNON_TARGET_AVX2 static Reg combine(Reg a, Reg b) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm256_add_pd(a, b);
     if constexpr (std::is_same_v<Op, MinOp>) return _mm256_min_pd(a, b);
     return _mm256_max_pd(a, b);
   }
+
   template <class Op>
   SHANNON_TARGET_AVX2 static Reg keep(Reg v, Reg neutral, Reg mask) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm256_and_pd(v, mask);
     return _mm256_blendv_pd(neutral, v, mask);
   }
+
   template <class Op>
   SHANNON_TARGET_AVX2 static double reduce(Reg v) {
     const __m128d lo = _mm256_extractf128_pd(v, 0), hi = _mm256_extractf128_pd(v, 1);
@@ -606,25 +644,31 @@ template <>
 struct Vec<Avx2Tag, int32_t> {
   using Reg = __m256i;
   static constexpr unsigned lanes = 8;
+
   SHANNON_TARGET_AVX2 static Reg load(const int32_t *p) {
     return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
   }
+
   SHANNON_TARGET_AVX2 static Reg splat(int32_t v) { return _mm256_set1_epi32(v); }
+
   SHANNON_TARGET_AVX2 static Reg valid_mask(unsigned bits) {
     const __m256i sel = _mm256_set_epi32(128, 64, 32, 16, 8, 4, 2, 1);
     return _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(static_cast<int>(bits)), sel), sel);
   }
+
   template <class Op>
   SHANNON_TARGET_AVX2 static Reg combine(Reg a, Reg b) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm256_add_epi32(a, b);
     if constexpr (std::is_same_v<Op, MinOp>) return _mm256_min_epi32(a, b);
     return _mm256_max_epi32(a, b);
   }
+
   template <class Op>
   SHANNON_TARGET_AVX2 static Reg keep(Reg v, Reg neutral, Reg mask) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm256_and_si256(v, mask);
     return _mm256_blendv_epi8(neutral, v, mask);
   }
+
   template <class Op>
   SHANNON_TARGET_AVX2 static int32_t reduce(Reg v) {
     const __m128i lo = _mm256_extracti128_si256(v, 0), hi = _mm256_extracti128_si256(v, 1);
@@ -638,14 +682,18 @@ template <>
 struct Vec<Avx2Tag, int64_t> {
   using Reg = __m256i;
   static constexpr unsigned lanes = 4;
+
   SHANNON_TARGET_AVX2 static Reg load(const int64_t *p) {
     return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
   }
+
   SHANNON_TARGET_AVX2 static Reg splat(int64_t v) { return _mm256_set1_epi64x(v); }
+
   SHANNON_TARGET_AVX2 static Reg valid_mask(unsigned bits) {
     const __m256i sel = _mm256_set_epi64x(8, 4, 2, 1);
     return _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_set1_epi64x(static_cast<long long>(bits)), sel), sel);
   }
+
   template <class Op>
   SHANNON_TARGET_AVX2 static Reg combine(Reg a, Reg b) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm256_add_epi64(a, b);
@@ -654,11 +702,13 @@ struct Vec<Avx2Tag, int64_t> {
     if constexpr (std::is_same_v<Op, MinOp>) return _mm256_blendv_epi8(a, b, gt);
     return _mm256_blendv_epi8(b, a, gt);
   }
+
   template <class Op>
   SHANNON_TARGET_AVX2 static Reg keep(Reg v, Reg neutral, Reg mask) {
     if constexpr (std::is_same_v<Op, SumOp>) return _mm256_and_si256(v, mask);
     return _mm256_blendv_epi8(neutral, v, mask);
   }
+
   template <class Op>
   SHANNON_TARGET_AVX2 static int64_t reduce(Reg v) {
     alignas(32) int64_t tmp[4];
@@ -933,24 +983,30 @@ template <>
 struct Vec<NeonTag, float> {
   using Reg = float32x4_t;
   static constexpr unsigned lanes = 4;
+
   static Reg load(const float *p) { return vld1q_f32(p); }
+
   static Reg splat(float v) { return vdupq_n_f32(v); }
+
   static Reg valid_mask(unsigned bits) {
     const uint32x4_t sel = {1u, 2u, 4u, 8u};
     return vreinterpretq_f32_u32(vceqq_u32(vandq_u32(vdupq_n_u32(bits), sel), sel));
   }
+
   template <class Op>
   static Reg combine(Reg a, Reg b) {
     if constexpr (std::is_same_v<Op, SumOp>) return vaddq_f32(a, b);
     if constexpr (std::is_same_v<Op, MinOp>) return vminq_f32(a, b);
     return vmaxq_f32(a, b);
   }
+
   template <class Op>
   static Reg keep(Reg v, Reg neutral, Reg mask) {
     if constexpr (std::is_same_v<Op, SumOp>)
       return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(v), vreinterpretq_u32_f32(mask)));
     return vbslq_f32(vreinterpretq_u32_f32(mask), v, neutral);
   }
+
   template <class Op>
   static float reduce(Reg v) {
     alignas(16) float tmp[4];
@@ -965,24 +1021,30 @@ template <>
 struct Vec<NeonTag, int32_t> {
   using Reg = int32x4_t;
   static constexpr unsigned lanes = 4;
+
   static Reg load(const int32_t *p) { return vld1q_s32(p); }
+
   static Reg splat(int32_t v) { return vdupq_n_s32(v); }
+
   static Reg valid_mask(unsigned bits) {
     const uint32x4_t sel = {1u, 2u, 4u, 8u};
     return vreinterpretq_s32_u32(vceqq_u32(vandq_u32(vdupq_n_u32(bits), sel), sel));
   }
+
   template <class Op>
   static Reg combine(Reg a, Reg b) {
     if constexpr (std::is_same_v<Op, SumOp>) return vaddq_s32(a, b);
     if constexpr (std::is_same_v<Op, MinOp>) return vminq_s32(a, b);
     return vmaxq_s32(a, b);
   }
+
   template <class Op>
   static Reg keep(Reg v, Reg neutral, Reg mask) {
     if constexpr (std::is_same_v<Op, SumOp>)
       return vreinterpretq_s32_u32(vandq_u32(vreinterpretq_u32_s32(v), vreinterpretq_u32_s32(mask)));
     return vbslq_s32(vreinterpretq_u32_s32(mask), v, neutral);
   }
+
   template <class Op>
   static int32_t reduce(Reg v) {
     alignas(16) int32_t tmp[4];
@@ -1004,24 +1066,30 @@ template <>
 struct Vec<NeonTag, double> {
   using Reg = float64x2_t;
   static constexpr unsigned lanes = 2;
+
   static Reg load(const double *p) { return vld1q_f64(p); }
+
   static Reg splat(double v) { return vdupq_n_f64(v); }
+
   static Reg valid_mask(unsigned bits) {
     const uint64x2_t sel = {1ull, 2ull};
     return vreinterpretq_f64_u64(vceqq_u64(vandq_u64(vdupq_n_u64(bits), sel), sel));
   }
+
   template <class Op>
   static Reg combine(Reg a, Reg b) {
     if constexpr (std::is_same_v<Op, SumOp>) return vaddq_f64(a, b);
     if constexpr (std::is_same_v<Op, MinOp>) return vminq_f64(a, b);
     return vmaxq_f64(a, b);
   }
+
   template <class Op>
   static Reg keep(Reg v, Reg neutral, Reg mask) {
     if constexpr (std::is_same_v<Op, SumOp>)
       return vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(v), vreinterpretq_u64_f64(mask)));
     return vbslq_f64(vreinterpretq_u64_f64(mask), v, neutral);
   }
+
   template <class Op>
   static double reduce(Reg v) {
     alignas(16) double tmp[2];
@@ -1036,12 +1104,16 @@ template <>
 struct Vec<NeonTag, int64_t> {
   using Reg = int64x2_t;
   static constexpr unsigned lanes = 2;
+
   static Reg load(const int64_t *p) { return vld1q_s64(p); }
+
   static Reg splat(int64_t v) { return vdupq_n_s64(v); }
+
   static Reg valid_mask(unsigned bits) {
     const uint64x2_t sel = {1ull, 2ull};
     return vreinterpretq_s64_u64(vceqq_u64(vandq_u64(vdupq_n_u64(bits), sel), sel));
   }
+
   template <class Op>
   static Reg combine(Reg a, Reg b) {
     if constexpr (std::is_same_v<Op, SumOp>) return vaddq_s64(a, b);
@@ -1049,12 +1121,14 @@ struct Vec<NeonTag, int64_t> {
     if constexpr (std::is_same_v<Op, MinOp>) return vbslq_s64(vcltq_s64(a, b), a, b);
     return vbslq_s64(vcgtq_s64(a, b), a, b);
   }
+
   template <class Op>
   static Reg keep(Reg v, Reg neutral, Reg mask) {
     if constexpr (std::is_same_v<Op, SumOp>)
       return vreinterpretq_s64_u64(vandq_u64(vreinterpretq_u64_s64(v), vreinterpretq_u64_s64(mask)));
     return vbslq_s64(vreinterpretq_u64_s64(mask), v, neutral);
   }
+
   template <class Op>
   static int64_t reduce(Reg v) {
     alignas(16) int64_t tmp[2];

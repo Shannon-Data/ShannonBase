@@ -573,12 +573,14 @@ class ParallelNestedLoop final : public Morsel::ParallelSource {
         m_inner_rows(inner_rows) {}
 
   size_t tasks() const override { return m_outer->tasks(); }
+
   uint64_t max_ordinal() const override {
     const uint64_t outer_count = m_outer->max_ordinal() + 1;
     // Zero when the inner source produced no rows; the product is the ordinal count otherwise.
     const uint64_t ordinals = outer_count * m_inner_rows;
     return ordinals == 0 ? 0 : ordinals - 1;
   }
+
   size_t extra_scratch_bytes() const override { return m_outer->extra_scratch_bytes(); }
 
   bool ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
@@ -735,6 +737,7 @@ VectorizedNestedLoopIterator::VectorizedNestedLoopIterator(THD *thd, unique_ptr_
           thd,
           NewIterator<NestedLoopIterator>(thd, thd->mem_root, std::move(outer), std::move(inner), type, pfs_batch_mode),
           tables, budget, estimate, "nested_loop_join", ResMgmt::QueryMemoryOperator::kNestedLoop) {}
+
 VectorizedNestedLoopIterator::VectorizedNestedLoopIterator(THD *thd, unique_ptr_destroy_only<RowIterator> outer,
                                                            unique_ptr_destroy_only<RowIterator> inner, JoinType type,
                                                            bool pfs, const Prealloced_array<TABLE *, 4> &tables,

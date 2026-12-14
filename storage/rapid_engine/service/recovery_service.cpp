@@ -78,6 +78,7 @@ using Recovery::SourceValidationContext;
 using Recovery::SourceValidationMode;
 using Recovery::SourceValidationPolicy;
 using Recovery::SourceValidationResult;
+
 namespace {
 SourceValidationResult verify_recovered_rows(THD *thd, TABLE *source, Imcs::Table &recovered,
                                              std::chrono::steady_clock::time_point deadline) {

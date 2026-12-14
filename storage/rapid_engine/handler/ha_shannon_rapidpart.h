@@ -51,6 +51,7 @@ class partition_info;
 
 namespace ShannonBase {
 class Rapid_load_context;
+
 namespace Imcs {
 class PartTable;
 }  // namespace Imcs
@@ -69,6 +70,7 @@ class ha_rapidpart : public ha_rapid, public Partition_helper, public Partition_
   ha_rapidpart(handlerton *hton, TABLE_SHARE *table_arg);
 
   ~ha_rapidpart() override = default;
+
   THD *get_thd() const override { return ha_thd(); }
 
   int load_table(const TABLE &table, bool *skip_metadata_update) override;
@@ -246,6 +248,7 @@ class ha_rapidpart : public ha_rapid, public Partition_helper, public Partition_
     // inside a run of equal keys: a key-only re-seek (AFTER/BEFORE_KEY) would skip the whole run.
     row_id_t rowid{INVALID_ROW_ID};
   };
+
   std::vector<PartIndexScanState> m_part_scan_state;
   uint m_cursor_part_id{NO_CURRENT_PART_ID};
 

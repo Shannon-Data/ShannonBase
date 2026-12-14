@@ -152,6 +152,7 @@ struct SHANNON_ALIGNAS change_candidate_t {
   change_record_buff_t record;
 
   change_candidate_t() = default;
+
   change_candidate_t(uint64_t id, uint64_t l, change_record_buff_t &&change_rec)
       : change_id(id), lsn(l), record(std::move(change_rec)) {}
 

@@ -47,6 +47,7 @@
 
 namespace ShannonBase {
 extern ulonglong shannon_rpd_purge_efficiency_threshold;
+
 namespace Imcs {
 Utils::MaintenanceWait BkgWorkerPool::m_maintenance_wait{
     std::chrono::seconds(ShannonBase::SHANNON_DEFAULT_MAX_PURGER_TIMEOUT)};

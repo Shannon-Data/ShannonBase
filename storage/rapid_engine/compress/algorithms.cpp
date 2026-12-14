@@ -117,6 +117,7 @@ size_t inflate_into(std::string_view payload, char *buf, size_t buf_len) {
 }
 
 }  // namespace
+
 std::string ZstdCompressor::compress(std::string_view data) const {
   if (data.empty()) return {};
   const size_t max = ZSTD_compressBound(data.size());

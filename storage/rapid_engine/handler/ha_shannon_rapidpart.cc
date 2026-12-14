@@ -771,14 +771,18 @@ class PartitionLoadThreadContext {
   }
 
   THD *thd() { return m_thd; }
+
   ha_innopart *handler() { return m_handler; }
+
   void set_error() { m_error.store(true); }
 
   void allocate_buffer(size_t size) {
     m_buff_size = size;
     m_rec_buff = std::make_unique<uchar[]>(m_buff_size);
   }
+
   size_t buffer_size() const { return m_buff_size; }
+
   uchar *allocated_buffer() const { return m_rec_buff.get(); }
 
  private:

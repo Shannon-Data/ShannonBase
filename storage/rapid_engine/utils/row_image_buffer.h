@@ -56,10 +56,12 @@ class RowImageBufferPool {
  private:
   static constexpr size_t kMaxBuffer = 64 * 1024;
   static constexpr size_t kMaxCachedBytes = 1024 * 1024;
+
   struct Slot {
     std::unique_ptr<Buffer> buffer;
     size_t capacity{0};
   };
+
   std::unique_ptr<Buffer> take(size_t capacity) {
     std::lock_guard guard(m_mutex);
     for (size_t i = m_count; i > 0; --i) {
@@ -74,6 +76,7 @@ class RowImageBufferPool {
     }
     return {};
   }
+
   void put(std::unique_ptr<Buffer> buffer, size_t capacity) {
     std::lock_guard guard(m_mutex);
     if (m_cached_bytes + capacity > kMaxCachedBytes || m_count == m_slots.size()) return;
@@ -82,6 +85,7 @@ class RowImageBufferPool {
     slot.buffer = std::move(buffer);
     m_cached_bytes += capacity;
   }
+
   std::mutex m_mutex;
   std::array<Slot, 256> m_slots;
   size_t m_count{0};

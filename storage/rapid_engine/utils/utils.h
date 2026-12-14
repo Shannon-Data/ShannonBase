@@ -56,11 +56,14 @@ class TABLE;
 class Field;
 class key_range;
 class CHARSET_INFO;
+
 namespace ShannonBase {
 class Rapid_load_context;
+
 namespace Compress {
 class Dictionary;
 }
+
 namespace Utils {
 // Overflow-checked arithmetic (SHANNON_ADD/SUB/MUL_OVERFLOW); true means
 // overflow, and the wrapped result is written through the out parameter. The
@@ -72,6 +75,7 @@ namespace Utils {
 class MaintenanceWait {
  public:
   using Duration = std::chrono::steady_clock::duration;
+
   explicit MaintenanceWait(Duration interval) : m_interval(interval) {}
 
   void set_interval(Duration interval) {
@@ -373,6 +377,7 @@ class Util {
     oss << std::put_time(&tm, "%Y-%m-%d %H:%M:%S") << "." << std::setfill('0') << std::setw(3) << now_ms.count();
     return oss.str();
   }
+
   static bool wait_for_server_bootup(int timeout_seconds = 300);
   static bool wait_for_server_bootup(int timeout_seconds, std::function<bool()> should_stop);
 };
@@ -389,6 +394,7 @@ class TableGuard final {
 
   // Adopt a table opened by open_table_by_name(), not an arbitrary borrowed TABLE.
   TableGuard(THD *thd, TABLE *table) noexcept : m_thd(thd), m_table(table) {}
+
   ~TableGuard() noexcept { close(); }
 
   TableGuard(const TableGuard &) = delete;
@@ -397,8 +403,10 @@ class TableGuard final {
   TableGuard &operator=(TableGuard &&) = delete;
 
   TABLE *get() const noexcept { return m_table; }
+
   // Transfer the close obligation to another guard.
   TABLE *release() noexcept { return std::exchange(m_table, nullptr); }
+
   void close() noexcept {
     if (auto *table = release()) Util::close_table(m_thd, table);
   }
@@ -411,6 +419,7 @@ class TableGuard final {
 class Table_closer {
  public:
   explicit Table_closer(THD *thd) : m_thd(thd) {}
+
   ~Table_closer() {
     if (!m_thd) return;
     if (m_thd && m_thd->is_system_thread()) close_thread_tables(m_thd);

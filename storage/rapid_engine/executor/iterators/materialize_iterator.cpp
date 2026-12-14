@@ -398,6 +398,7 @@ std::unique_ptr<Morsel::ParallelSource> VectorizedMaterializeIterator::CreatePar
   if (m_rows != m_total) return {};
   return std::make_unique<Morsel::MaterializedSource>(memory, m_columns, m_total, fields);
 }
+
 namespace Morsel {
 bool MaterializedSource::ExecuteImpl(THD *, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
                                      const Consumer &consume) {

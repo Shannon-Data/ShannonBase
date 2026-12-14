@@ -36,11 +36,14 @@
 
 #include "storage/rapid_engine/imcs/predicate.h"
 class Field;
+
 namespace ShannonBase {
 class Rapid_execution_context;
+
 namespace Imcs {
 class RpdTable;
 class Imcu;
+
 /**
  * Storage Index, Every IMCU header automatically creates and manages In-Memory Storage Indexes (IM storage indexes) for
  * its CUs. An IM storage index stores the minimum and maximum for all columns within the IMCU.
@@ -83,6 +86,7 @@ class StorageIndex {
           null_count(0),
           has_null(false),
           distinct_count(0) {}
+
     ColumnStats(const ColumnStats &other)
         : min_value(other.min_value.load(std::memory_order_acquire)),
           max_value(other.max_value.load(std::memory_order_acquire)),

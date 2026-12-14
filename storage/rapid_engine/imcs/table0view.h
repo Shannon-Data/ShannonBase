@@ -42,10 +42,12 @@
 #include "storage/rapid_engine/utils/cpu.h"         //SimpleRatioAdjuster
 class TABLE;
 class key_range;
+
 namespace ShannonBase {
 class Rapid_context;
 class Rapid_load_context;
 class Rapid_scan_context;
+
 namespace Imcs {
 class Imcs;
 class Cu;
@@ -58,9 +60,12 @@ struct Row_Result;
 class Predicate;
 
 class RapidCursor;
+
 struct RecieverBase {
   inline void on_batch_begin() {}
+
   inline void on_batch_end() {}
+
   inline bool accept_more() const { return true; }
 };
 
@@ -123,6 +128,7 @@ struct ColumnChunkRecv : RecieverBase {
     row_ids.clear();
     cache_valid = false;
   }
+
   void on_row(row_id_t rowid, const std::vector<const uchar *> &row_data);
 };
 
@@ -141,10 +147,12 @@ class RapidCursor : public MemoryObject {
     size_t row_in_batch{0};  ///< index of the next row to serve
 
     inline bool is_exhausted() const noexcept { return row_in_batch >= batch_size; }
+
     inline void commit_batch(size_t n) noexcept {
       batch_size = n;
       row_in_batch = 0;
     }
+
     inline void advance_row() noexcept { ++row_in_batch; }
 
     // Link to the cursor's columnar buffers.  Called once by init_col_chunks().
@@ -185,6 +193,7 @@ class RapidCursor : public MemoryObject {
   };
 
   RapidCursor(TABLE *source_table, RpdTable *rpd);
+
   virtual ~RapidCursor() {
     // RAII safety net for cursor-local scan state and IMCU reader pins. SQL
     // snapshot lifetime is not owned by a cursor.
@@ -322,6 +331,7 @@ class RapidCursor : public MemoryObject {
 
  public:
   const std::vector<row_id_t> &last_batch_row_ids() const { return m_batch_row_ids; }
+
   inline void set_last_returned_rowid(row_id_t rid) { m_last_returned_rowid = rid; }
 
  private:

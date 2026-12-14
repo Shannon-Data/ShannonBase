@@ -43,13 +43,16 @@ class Item_func;
 class JOIN;
 class AccessPath;
 struct JoinHypergraph;
+
 namespace ShannonBase {
 class Rapid_execution_context;
+
 namespace Imcs {
 class RpdTable;
 class Predicate;
 class ColumnStatistics;
 }  // namespace Imcs
+
 namespace Optimizer {
 /**
  * MySQL Cost Model Constants (for reference)
@@ -252,6 +255,7 @@ struct RapidCostConstants {
 };
 
 class RpdCostEstimator;
+
 class SelectivityEstimator : public MemoryObject {
  public:
   /**
@@ -372,7 +376,9 @@ class CostEstimator : public MemoryObject {
   virtual double estimate_scan_cost(const THD *, const Imcs::RpdTable *, const AccessPath *) = 0;
 
   virtual inline double cpu_factor() const { return m_cpu_factor; }
+
   virtual inline double memory_factor() const { return m_memory_factor; }
+
   virtual inline double io_factor() const { return m_io_factor; }
 
  protected:
@@ -418,7 +424,9 @@ class RpdCostEstimator : public CostEstimator {
   struct NestedLoopBatchEstimator {
     double scalar{0}, batches{0}, retained_bytes{0};
     bool valid{false};
+
     bool choose_batches() const { return valid && batches < scalar; }
+
     static NestedLoopBatchEstimator estimate(double rows, double columns, double string_columns,
                                              double normalized_width, double record_width, double budget,
                                              double consumer_per_row, double cell_copy, double dictionary_lookup,
@@ -477,6 +485,7 @@ class RpdCostEstimator : public CostEstimator {
     bool assumes_uniform_matches{true};
 
     static constexpr double kRequiredCostRatio = 0.8;
+
     bool push_aggregation() const { return valid && aggregate_first < join_first * kRequiredCostRatio; }
 
     static AggregatePlacementCost estimate(double input_rows, double joined_rows, double output_groups, bool build_side,
@@ -655,6 +664,7 @@ class RpdCostEstimator : public CostEstimator {
 class PredicateAnalyzer {
  public:
   PredicateAnalyzer(const TABLE *table, Imcs::RpdTable *rpd_table) : m_table(table), m_rpd_table(rpd_table) {}
+
   virtual ~PredicateAnalyzer() = default;
   /**
    * Analyze the predicate condition to estimate selectivity and whether

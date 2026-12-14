@@ -42,6 +42,7 @@
 
 namespace ShannonBase {
 struct RapidShare;
+
 namespace Autopilot {
 class SelfLoadManager;
 }
@@ -174,6 +175,7 @@ struct SHANNON_ALIGNAS table_access_stats_t {
   enum State { NOT_LOADED = 0, LOADED, INSUFFICIENT_MEMORY } state{NOT_LOADED};
 
   std::shared_mutex stats_mutex;
+
   table_access_stats_t()
       : last_queried_time(std::chrono::system_clock::now()),
         last_queried_time_in_rpd(std::chrono::system_clock::now()) {}
@@ -269,6 +271,7 @@ struct TableKey {
   std::string table;
 
   bool operator==(const TableKey &rhs) const { return schema == rhs.schema && table == rhs.table; }
+
   bool operator<(const TableKey &rhs) const { return std::tie(schema, table) < std::tie(rhs.schema, rhs.table); }
 };
 

@@ -52,11 +52,17 @@ class BitPackedColumn {
   bool Attach(uint8_t *buffer, size_t bytes, uint8_t width, int64_t bias, size_t rows);
 
   bool valid() const { return m_buffer != nullptr && m_width != 0; }
+
   uint8_t width() const { return m_width; }
+
   int64_t bias() const { return m_bias; }
+
   size_t rows() const { return m_rows; }
+
   size_t byte_size() const { return m_bytes; }
+
   uint8_t *data() { return m_buffer; }
+
   const uint8_t *data() const { return m_buffer; }
 
   /// Packed code (value - bias) and the value itself.

@@ -45,6 +45,7 @@
 
 extern char mysql_home[FN_REFLEN];
 extern char mysql_llm_home[FN_REFLEN];
+
 namespace ShannonBase {
 namespace ML {
 std::atomic<std::shared_ptr<Query_arbitrator>> Query_arbitrator::s_instance;
@@ -79,6 +80,7 @@ bool Query_arbitrator::initialize(const std::string &model_path) {
   sql_print_information("Query_arbitrator: singleton initialized from %s", model_path.c_str());
   return true;
 }
+
 std::shared_ptr<Query_arbitrator> Query_arbitrator::instance() { return s_instance.load(std::memory_order_acquire); }
 
 void Query_arbitrator::shutdown() {

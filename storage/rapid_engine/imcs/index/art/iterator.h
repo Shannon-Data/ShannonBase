@@ -91,7 +91,9 @@ class ARTIterator {
     int label{-1};
 
     ART::Art_node *node() const { return slot ? slot->get() : nullptr; }
+
     const ART::ArtNodePtr &ref() const { return *slot; }
+
     explicit operator bool() const { return slot != nullptr && *slot != nullptr; }
   };
 

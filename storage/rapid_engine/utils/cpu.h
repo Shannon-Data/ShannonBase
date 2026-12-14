@@ -72,9 +72,12 @@ class SimpleRatioAdjuster {
 #else
   struct CpuTimes {
     uint64_t user, nice, system, idle, iowait, irq, softirq, steal;
+
     uint64_t getTotal() const { return user + nice + system + idle + iowait + irq + softirq + steal; }
+
     uint64_t getIdle() const { return idle; }
   };
+
   mutable CpuTimes m_prev_cpu_times;
   mutable bool cpu_times_initialized_;
 #endif

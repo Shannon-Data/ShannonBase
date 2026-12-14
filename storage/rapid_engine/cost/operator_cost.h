@@ -41,11 +41,14 @@ struct OperatorCost {
   double reusable{0};
 
   double total() const { return startup + streaming; }
+
   double rescan() const { return total() - reusable; }
+
   bool valid() const {
     return std::isfinite(total()) && std::isfinite(reusable) && startup >= 0 && streaming >= 0 && reusable >= 0 &&
            reusable <= startup;
   }
+
   static std::optional<OperatorCost> from(double total, double startup, double reusable) {
     OperatorCost cost{startup, total - startup, reusable};
     return cost.valid() ? std::optional<OperatorCost>(cost) : std::nullopt;

@@ -71,9 +71,11 @@ struct VisibleCell {
     owned_slot.clear();
   }
 };
+
 namespace Compress {
 class Dictionary;
 }
+
 namespace Imcs {
 class Imcs;
 class Cu;
@@ -81,6 +83,7 @@ class CU;
 }  // namespace Imcs
 
 extern std::unordered_map<std::string, SYS_FIELD_TYPE_ID> current_sys_field_map;
+
 /**
   Statement context class for the Shannon Rapid engine.
 */
@@ -90,6 +93,7 @@ class Rapid_statement_context : public Secondary_engine_statement_context {
   virtual ~Rapid_statement_context() = default;
 
   void set_best_rapid_plan(ShannonBase::Optimizer::Plan plan) { m_best_rapid_plan = std::move(plan); }
+
   ShannonBase::Optimizer::PlanNode *get_best_rapid_plan() { return m_best_rapid_plan.get(); }
 
   bool is_primary_engine_optimal() const override {
@@ -111,7 +115,9 @@ class Rapid_context : public Secondary_engine_execution_context {
   class extra_info_t {
    public:
     extra_info_t() {}
+
     ~extra_info_t() {}
+
     // trxid of this innodb rows.
     Transaction::ID m_trxid{0};
 
@@ -179,6 +185,7 @@ class Rapid_execution_context : public Rapid_context {
   };
 
   Rapid_execution_context() {}
+
   std::shared_ptr<Optimizer::PlanningStatistics> m_planning_statistics;
   ResMgmt::WorkScope m_resource_scope;
   std::shared_ptr<void> m_committed_binlog_pin;
@@ -209,9 +216,11 @@ class Rapid_execution_context : public Rapid_context {
   }
 
   inline bool IsHypergraphMode() const { return m_hypergraph_mode; }
+
   inline void SetHypergraphMode(bool v) { m_hypergraph_mode = v; }
 
   inline void IncrementRejectedCount() { ++m_rejected_path_count; }
+
   inline int RejectedPathCount() const { return m_rejected_path_count; }
 
  private:
@@ -241,6 +250,7 @@ class Rapid_pop_context : public Rapid_context {
 };
 
 class ha_rapid;
+
 // used in imcs.
 class Rapid_ha_data {
  public:
@@ -259,11 +269,13 @@ class Rapid_ha_data {
 class Rapid_load_context : public Rapid_context {
  public:
   Rapid_load_context() : m_trx(nullptr), m_table(nullptr), m_local_dict(nullptr), m_thd{nullptr} {}
+
   Rapid_load_context(const std::string &schema, const std::string &table) : Rapid_load_context() {
     m_schema_name = schema;
     m_table_name = table;
     m_sch_tb_name = schema + "." + table;
   }
+
   virtual ~Rapid_load_context() = default;
 
   // current transaction.

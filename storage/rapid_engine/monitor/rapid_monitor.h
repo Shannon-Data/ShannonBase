@@ -83,6 +83,7 @@ namespace ShannonBase {
 namespace Populate {
 class PopulatorImpl;
 }
+
 namespace RapidMonitor {
 /**
  * @struct Metrics
@@ -395,9 +396,11 @@ inline void rapid_counter_vectorized_window_kernel(uint64_t simd_rows, uint64_t 
 inline void rapid_counter_vectorized_hash_join_spill_row() {
   RAPID_COUNT(query_vectorized_hash_join_spill_rows_total, 1);
 }
+
 inline void rapid_counter_vectorized_aggregate_spill_row() {
   RAPID_COUNT(query_vectorized_aggregate_spill_rows_total, 1);
 }
+
 inline void rapid_counter_vectorized_aggregate_hash_stats(uint64_t batch_rows, uint64_t row_materializations,
                                                           uint64_t cache_hits, uint64_t cache_misses,
                                                           uint64_t peak_bytes) {
@@ -414,6 +417,7 @@ inline void rapid_counter_vectorized_aggregate_hash_stats(uint64_t batch_rows, u
 
 // Rows sorted by the vectorized sort, and rows it wrote to sorted runs on disk.
 inline void rapid_counter_vectorized_sort_rows(uint64_t n) { RAPID_COUNT(query_vectorized_sort_rows_total, n); }
+
 inline void rapid_counter_vectorized_sort_spill_rows(uint64_t n) {
   RAPID_COUNT(query_vectorized_sort_spill_rows_total, n);
 }

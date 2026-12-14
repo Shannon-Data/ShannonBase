@@ -37,6 +37,7 @@
 
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
 #include "storage/rapid_engine/include/rapid_const.h"
+
 namespace ShannonBase {
 namespace Utils {
 /**
@@ -477,6 +478,7 @@ class MemoryPool : public std::enable_shared_from_this<MemoryPool> {
 
   // Static Utility Methods
   static size_t align_up(size_t size, size_t alignment) noexcept { return (size + alignment - 1) & ~(alignment - 1); }
+
   static size_t align_down(size_t size, size_t alignment) noexcept { return (size / alignment) * alignment; }
 
   static void *aligned_alloc_portable(size_t alignment, size_t size) noexcept;

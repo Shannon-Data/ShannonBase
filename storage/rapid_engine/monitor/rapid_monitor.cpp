@@ -45,7 +45,9 @@ RapidCounters rapid_counters;
 
 namespace {
 size_t get_populator_worker_thread_count() noexcept { return Populate::get_populator_worker_thread_count(); }
+
 uint64_t get_populator_worker_pending_bytes() noexcept { return Populate::get_populator_worker_pending_bytes(); }
+
 uint64_t get_populator_loop_counter() noexcept { return Populate::get_populator_loop_counter(); }
 }  // namespace
 

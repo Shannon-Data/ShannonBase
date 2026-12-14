@@ -423,6 +423,7 @@ int CopyInfoParser::parse_and_apply_update(Rapid_load_context *context, table_id
     ShannonBase::Imcs::Index::RapidKeyCodec::KeyBuffer old_key;
     ShannonBase::Imcs::Index::RapidKeyCodec::KeyBuffer new_key;
   };
+
   std::vector<PendingIndexSwap> pending_index_swaps;
 
   for (const auto &key : rpd_table->meta().keys) {
@@ -1237,6 +1238,7 @@ void SourceTxnTracker::finalize_committed() {
     table_id_t table;
     uint64_t scn;
   };
+
   std::vector<Work> work;
   {
     std::lock_guard<std::mutex> lock(m_mutex);

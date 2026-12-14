@@ -60,6 +60,7 @@ class VectorizedStreamIterator final : public RowIterator, public BatchReadable 
     size_t index;
     std::shared_ptr<Compress::Dictionary> dictionary;
   };
+
   int Error();
   ResMgmt::MemoryBudget::Reservation m_reservation;
   ResMgmt::BoundedMemoryResource m_memory;

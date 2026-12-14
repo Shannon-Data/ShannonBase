@@ -110,10 +110,12 @@ class Mock_field_trxid : public Field_longlong {
   {}
 
   void make_writable() { bitmap_set_bit(table->write_set, field_index()); }
+
   void make_readable() { bitmap_set_bit(table->read_set, field_index()); }
 };
 
 extern MEM_ROOT rapid_mem_root;
+
 // the memory object for all rapid engine.
 class MemoryObject {};
 
@@ -150,6 +152,7 @@ typedef struct BitArray {
         data(std::exchange(other.data, nullptr)),
         owns_data(std::exchange(other.owns_data, true)),
         memory(std::exchange(other.memory, nullptr)) {}
+
   ~BitArray() { release_data(); }
 
   BitArray &operator=(const BitArray &other) {

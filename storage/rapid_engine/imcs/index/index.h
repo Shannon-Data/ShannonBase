@@ -61,7 +61,9 @@ class Index {
   Index &operator=(Index &&) = delete;
 
   inline bool initialized() const { return m_inited; }
+
   bool has_versioned_keys() const { return m_versioned_keys.load(std::memory_order_acquire); }
+
   void retain_versioned_keys() { m_versioned_keys.store(true, std::memory_order_release); }
 
   inline void set_name(const std::string &name) { m_name = name; }
