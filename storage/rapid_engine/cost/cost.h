@@ -212,6 +212,9 @@ struct RapidCostConstants {
   static constexpr size_t kMinHashJoinMemoryGrant = 4 * 1024 * 1024;
   // The grant is split between the build side and the probe/partition side.
   static constexpr size_t kHashJoinGrantParts = 2;
+  // The executor gives the build three quarters of its grant; the spill
+  // estimate has to price the build against the same share.
+  static constexpr size_t kHashJoinBuildGrantDivisor = 4;
 
   // Plan-tree node costs, used by cost(const Plan &) when a query is priced
   // from Rapid's own PlanNode tree rather than from a JOIN or an AccessPath.
@@ -313,6 +316,9 @@ class SelectivityEstimator : public MemoryObject {
   static constexpr double kMaxJoinSelectivity = 1.0;
   friend class RpdCostEstimator;
 };
+
+// Refine cardinality before costing a candidate in Rapid's secondary engine hook.
+void RefinePathRows(THD *thd, const JoinHypergraph &graph, AccessPath *path);
 
 /**
  * Per-AccessPath-type cost model, one function per AccessPath::Type. Each replaces MySQL's

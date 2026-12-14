@@ -31,12 +31,15 @@
 #include <vector>
 
 #include "storage/rapid_engine/include/rapid_const.h"
+#include "storage/rapid_engine/utils/decimal64.h"
 
 class Field;
 class Item;
+
 namespace ShannonBase {
 namespace Executor {
 class ColumnChunk;
+
 // Exact numeric expressions compiled once and executed one instruction over a whole
 // column. Evaluation is speculative: unsupported values or overflow return false
 // without touching Fields, Items or SQL diagnostics, so the caller can fall back to
@@ -46,6 +49,7 @@ class VectorizedExpression {
  public:
   explicit VectorizedExpression(std::pmr::memory_resource *memory)
       : m_nodes(memory), m_numbers(memory), m_nulls(memory) {}
+
   bool Compile(Item *expression);
   [[nodiscard]] bool Evaluate(const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
                               const std::pmr::vector<uint32_t> *selection = nullptr);
@@ -55,12 +59,16 @@ class VectorizedExpression {
   // are allocated from the destination worker's own resource.
   [[nodiscard]] bool CopyProgram(const VectorizedExpression &source);
   bool Result(size_t row, int128_t *value, bool *is_null, unsigned *scale) const;
+  bool GetResultView(const int128_t **values, const uint8_t **nulls, unsigned *scale) const;
+
   bool compiled() const { return !m_nodes.empty(); }
+
   // Evaluation bytes per row: one value and one null flag per instruction.
   size_t row_bytes() const { return m_nodes.size() * (sizeof(int128_t) + sizeof(uint8_t)); }
 
  private:
-  enum class Op { FIELD, CONSTANT, ADD, SUBTRACT, MULTIPLY, NEGATE, EQ, NE, LT, LE, GT, GE };
+  enum class Op { FIELD, CONSTANT, ADD, SUBTRACT, MULTIPLY, NEGATE, EQ, NE, LT, LE, GT, GE, AND, OR };
+
   struct Value {
     int128_t number{0};
     bool is_null{true};
@@ -73,6 +81,7 @@ class VectorizedExpression {
     size_t left{0}, right{0};
     unsigned scale{0};
     bool integer{false};
+    Utils::Decimal64Layout decimal_layout;
   };
 
   bool CompileNode(Item *expression, size_t *index, unsigned depth);

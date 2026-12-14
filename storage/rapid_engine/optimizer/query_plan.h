@@ -81,7 +81,8 @@ class PlanNode : public MemoryObject {
     WINDOW,
     MYSQL_NATIVE,
     STREAM,
-    REF_LOOKUP
+    REF_LOOKUP,
+    REMOVE_DUPLICATES
   };
 
   virtual ~PlanNode() = default;
@@ -321,6 +322,16 @@ class WindowFunc : public PlanNode {
   Type type() const override { return Type::WINDOW; }
 
   std::string ToString(int indent) const override;
+};
+
+// Remove adjacent duplicate keys from an explicitly ordered input.
+class RemoveDuplicates final : public PlanNode {
+ public:
+  AccessPath *ToAccessPath(THD *thd) override;
+
+  Type type() const override { return Type::REMOVE_DUPLICATES; }
+
+  std::string ToString(int indent) const override { return std::string(indent, ' ') + "→ Remove duplicates"; }
 };
 
 // Sort represents an ORDER BY operation.

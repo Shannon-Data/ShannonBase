@@ -1263,7 +1263,6 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
   m_batch_row_ids.clear();
   m_scan_state.commit_batch(0);
 
-  const auto scan_proj = index_projection(proj);
   size_t received{0};
   ColumnChunkRecv receiver{this, proj, sink, m_batch_row_ids, received};
 
@@ -1278,6 +1277,10 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
   const auto *key_desc = m_rpd_table->get_art_index_descriptor(static_cast<uint>(m_active_index));
   const auto *key_index = key_desc != nullptr ? m_rpd_table->get_index(key_desc->key_name) : nullptr;
   const bool need_keys = key_desc != nullptr && (key_index == nullptr || key_index->has_versioned_keys());
+  // Only versioned ART entries need their key rebuilt from the visible row.
+  // Ordinary probes can gather exactly the requested columns (none for OFFSET).
+  const auto key_projection = need_keys ? index_projection(proj) : std::vector<uint32_t>{};
+  const auto &scan_proj = need_keys ? key_projection : proj;
   // The ART walk re-orders rows and re-checks keys per candidate, so this path
   // keeps every column as values.
   receiver.disable_reductions();
@@ -1301,7 +1304,20 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
             visible_index_key_matches(run_imcu_ptr, scan_proj, row_data, run_keys[cand].data(), run_keys[cand].size()))
           receiver.on_row(rid, row_data);
       };
-      run_imcu_ptr->scan_rows_vectorized(m_scan_context.get(), run_offsets, m_scan_predicates, scan_proj, collector);
+      // A clustered run already follows physical row order. The range scan
+      // checks visibility and decodes packed columns a batch at a time.
+      // Verify every adjacent offset: an ART run may repeat or skip rowids.
+      const bool contiguous =
+          run_offsets.size() > 1 &&
+          std::adjacent_find(run_offsets.begin(), run_offsets.end(), [](uint32_t previous, uint32_t next) {
+            return static_cast<uint64_t>(previous) + 1 != next;
+          }) == run_offsets.end();
+      if (contiguous) {
+        run_imcu_ptr->scan(m_scan_context.get(), run_offsets.front(), run_offsets.size(), m_scan_predicates, scan_proj,
+                           collector);
+      } else {
+        run_imcu_ptr->scan_rows_vectorized(m_scan_context.get(), run_offsets, m_scan_predicates, scan_proj, collector);
+      }
     }
     run_offsets.clear();
     run_keys.clear();

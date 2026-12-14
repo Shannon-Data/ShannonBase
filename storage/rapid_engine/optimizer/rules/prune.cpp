@@ -940,6 +940,9 @@ std::map<std::string, std::set<uint32_t>> ProjectionPruning::collect_referenced_
         auto *filter = static_cast<Filter *>(node);
         collect_from_filter(filter, columns);
       } break;
+      case PlanNode::Type::REMOVE_DUPLICATES:
+        collect_from_item(node->original_path->remove_duplicates().group_items[0], columns);
+        break;
       case PlanNode::Type::SORT: {  // Collect columns from `ORDER BY`
         auto *topn = static_cast<Sort *>(node);
         for (ORDER *ord = topn->order; ord; ord = ord->next) {

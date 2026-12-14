@@ -661,6 +661,24 @@ JoinType ToJoinType(RelationalExpression::Type type) {
   }
 }
 
+// MySQL leaves HAVING-on-aggregate filters at selectivity 1. Detect such a
+// filter so callers do not base a lookup-widening decision on that estimate.
+bool PathHasAggregateFilter(const AccessPath *path) {
+  if (path == nullptr) return false;
+  bool found = false;
+  WalkAccessPaths(path, static_cast<const JOIN *>(nullptr), WalkAccessPathPolicy::ENTIRE_TREE,
+                  [&found](const AccessPath *candidate, const JOIN *) {
+                    if (found || candidate == nullptr) return found;
+                    if (candidate->type != AccessPath::FILTER || candidate->filter().condition == nullptr) return false;
+                    WalkItem(candidate->filter().condition, enum_walk::PREFIX, [&found](Item *item) {
+                      if (item != nullptr && item->type() == Item::SUM_FUNC_ITEM) found = true;
+                      return found;
+                    });
+                    return found;
+                  });
+  return found;
+}
+
 }  // namespace
 
 Timer::Timer() { m_begin = std::chrono::steady_clock::now(); }
@@ -726,6 +744,8 @@ const char *BlockingReason(const PlanNode *node) {
       return "nested_loop_join";
     case PlanNode::Type::MATERIALIZE_DERIVED:
       return "materialized_derived";
+    case PlanNode::Type::REMOVE_DUPLICATES:
+      return "ordered_deduplication";
     case PlanNode::Type::MYSQL_NATIVE:
       return "mysql_native_island";
     case PlanNode::Type::REF_LOOKUP:
@@ -1177,9 +1197,12 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       if (nlj.inner->type == AccessPath::REF) lookup = nlj.inner->ref().ref;
       if (nlj.inner->type == AccessPath::EQ_REF) lookup = nlj.inner->eq_ref().ref;
       // Transport pricing cannot preempt an already cheaper hash-join candidate.
+      const double raw_outer_rows = (nlj.outer != nullptr) ? nlj.outer->num_output_rows() : -1.0;
+      const double nlj_outer_rows = PathHasAggregateFilter(nlj.outer) && raw_outer_rows > 0
+                                        ? std::max(1.0, raw_outer_rows * 0.01)
+                                        : raw_outer_rows;
       bool prefer_hash = thd->lex->using_hypergraph_optimizer() && lookup != nullptr &&
-                         ref_keys_supplied_by_outer(lookup) &&
-                         WideningLookupPays(thd, nlj.inner, nlj.outer->num_output_rows());
+                         ref_keys_supplied_by_outer(lookup) && WideningLookupPays(thd, nlj.inner, nlj_outer_rows);
       DBUG_EXECUTE_IF("rapid_force_vectorized_nlj", { prefer_hash = false; });
       if (!prefer_hash && Executor::SelectVectorizedNestedLoop(thd, path, state->batch_requested)) {
         TranslateState outer, inner;
@@ -1265,7 +1288,6 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       // a hash build, priced by the cost model from the row estimates. The plan
       // was charged the lookup loop, so widening can only make it cheaper.
       bool keep_point_lookup = false;
-      const double nlj_outer_rows = (nlj.outer != nullptr) ? nlj.outer->num_output_rows() : -1.0;
 
       switch (inner_child->type) {
         case AccessPath::REF: {
@@ -1496,13 +1518,17 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       const table_map grouping_tables = GroupingTableMap(join);
       const bool can_swap_join_inputs = hj.join_predicate != nullptr && hj.join_predicate->expr != nullptr &&
                                         hj.join_predicate->expr->type == RelationalExpression::INNER_JOIN;
+      // Only a grouping sort on the build side can restore a useful probe
+      // order by swapping. A grouping column alone is not ordered, and
+      // swapping it can put the entire fact table on the build side.
       const bool group_side_is_inner = can_swap_join_inputs && grouping_tables != 0 &&
                                        (grouping_tables & inner_state.state_map) != 0 &&
-                                       (grouping_tables & outer_state.state_map) == 0;
-      node->preserves_probe_order = IsGroupingSort(group_side_is_inner ? hj.inner : hj.outer, join);
+                                       (grouping_tables & outer_state.state_map) == 0 && IsGroupingSort(hj.inner, join);
+      node->preserves_probe_order = group_side_is_inner || IsGroupingSort(hj.outer, join);
       // Same protocol choice as the NLJ->HASH_JOIN path above.
       node->allow_spill = false;
-      if (!node->allow_spill && NoSpillBuildWouldNotFit(thd, hj.inner, hj.outer)) {
+      if (!node->allow_spill && NoSpillBuildWouldNotFit(thd, group_side_is_inner ? hj.outer : hj.inner,
+                                                        group_side_is_inner ? hj.inner : hj.outer)) {
         make_native_plan(state, path);
         return false;
       }
@@ -1767,6 +1793,20 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       AccessPath *ordered_input = has_grouping && CanUseHashAggregate(join)
                                       ? ChooseOrderedAggregateInput(thd, join, aggregate_child, has_grouping_sort)
                                       : nullptr;
+      // A filter retains the order of its input. In particular, do not
+      // replace an ordered composite scan by a rowid scan and then hand
+      // those unordered rows to a native streaming aggregate at low memory.
+      const bool filtered_order =
+          aggregate_child->type == AccessPath::FILTER && IsGroupOrderedIndexScan(aggregate_child->filter().child, join);
+      if (filtered_order) {
+        const auto &scan = aggregate_child->filter().child->index_scan();
+        const unsigned long need = HA_READ_ORDER | (scan.reverse ? HA_READ_PREV : HA_READ_NEXT);
+        if (scan.table->part_info || (scan.table->file->index_flags(scan.idx, 0, true) & need) != need) {
+          make_native_plan(state, path);
+          return false;
+        }
+        ordered_input = aggregate_child;
+      }
       const bool prefer_ordered_scan = ordered_input != nullptr;
       const bool prefer_sorted_dictionary =
           !prefer_ordered_scan && has_grouping_sort && PreferSortedAggregateForDictionary(join, aggregate_child);
@@ -1779,6 +1819,15 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       TranslateState child_state;
       child_state.batch_requested = true;
       if (translate_access_path(&child_state, thd, aggregate_child, join)) return true;
+      if (filtered_order) {
+        auto *filter = child_state.plan_node.get();
+        if (!filter || filter->type() != PlanNode::Type::FILTER || filter->children.size() != 1 ||
+            !filter->children[0] || filter->children[0]->type() != PlanNode::Type::SCAN) {
+          make_native_plan(state, path);
+          return false;
+        }
+        static_cast<ScanTable *>(filter->children[0].get())->has_required_order = true;
+      }
       if (prefer_ordered_scan && child_state.plan_node && child_state.plan_node->type() == PlanNode::Type::SCAN)
         static_cast<ScanTable *>(child_state.plan_node.get())->has_required_order = true;
 
@@ -1811,9 +1860,14 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       // 160k x 200 row comparisons natively over InnoDB and timed out at 150 s, even though each
       // half on its own finished in 0.4 s. HasUnorderedHashOutput() still rejects the shape if
       // anything below the loop reorders rows.
+      // A semijoin only removes outer rows. A grouping sort immediately on
+      // its outer input restores order even after an unordered hash join.
+      const bool sorted_semi = aggregate_child->type == AccessPath::NESTED_LOOP_JOIN &&
+                               aggregate_child->nested_loop_join().join_type == JoinType::SEMI &&
+                               IsGroupingSort(aggregate_child->nested_loop_join().outer, join);
       const bool use_ordered_nested_loop = child_state.plan_node != nullptr &&
                                            child_state.plan_node->type() == PlanNode::Type::NESTED_LOOP_JOIN &&
-                                           !HasUnorderedHashOutput(child_state.plan_node.get());
+                                           (sorted_semi || !HasUnorderedHashOutput(child_state.plan_node.get()));
       if (has_grouping && !use_hash_aggregate && !use_sorted_hash_join && !use_grouping_sort &&
           !use_ordered_nested_loop && !prefer_ordered_scan) {
         make_native_plan(state, path);
@@ -1900,16 +1954,33 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         }
       }
 
+      // A selective filter on a secondary index otherwise gathers every
+      // row in key order. Sort only survivors, retaining an explicit order
+      // even if the aggregate or its input falls back to row transport.
+      bool sort_filtered_input = false;
+      if (filtered_order && group_order && thd->lex->using_hypergraph_optimizer() && CanUseHashAggregate(join) &&
+          join->query_expression()->derived_table && !join->query_block->order_list.elements &&
+          !join->query_block->select_limit && !join->query_block->has_windows() &&
+          !aggregate_child->filter().condition->is_non_deterministic()) {
+        const auto *scan = aggregate_child->filter().child;
+        const double selected = aggregate_child->num_output_rows();
+        sort_filtered_input = static_cast<uint>(scan->index_scan().idx) != scan->index_scan().table->s->primary_key &&
+                              selected > 0 && selected * 2 < scan->num_output_rows();
+        if (sort_filtered_input)
+          static_cast<ScanTable *>(child_state.plan_node->children[0].get())->has_required_order = false;
+      }
+
       // is_global == true: return 1 rows , is_global == false: by MySQL optimizer
       node->estimated_rows = node->is_global ? 1 : SafeRowEstimate(path->num_output_rows());
 
       // Unsupported aggregate shapes keep the ordered streaming fallback.
-      if (has_grouping && !use_hash_aggregate && HasUnorderedHashOutput(child_state.plan_node.get()) &&
-          group_order != nullptr && !DeliversGroupOrder(child_state.plan_node.get(), group_order)) {
+      if (sort_filtered_input || (has_grouping && !use_hash_aggregate && group_order != nullptr &&
+                                  HasUnorderedHashOutput(child_state.plan_node.get()) &&
+                                  !DeliversGroupOrder(child_state.plan_node.get(), group_order))) {
         auto sort_node = std::make_unique<Sort>();
         sort_node->order = group_order;
         sort_node->children.push_back(std::move(child_state.plan_node));
-        sort_node->estimated_rows = node->estimated_rows;
+        sort_node->estimated_rows = sort_filtered_input ? aggregate_child->num_output_rows() : node->estimated_rows;
         node->children.push_back(std::move(sort_node));
       } else {
         node->children.push_back(std::move(child_state.plan_node));
@@ -1931,6 +2002,28 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       state->state_map = child_state.state_map;
       return false;
     } break;
+    case AccessPath::REMOVE_DUPLICATES: {
+      const auto &dedup = path->remove_duplicates();
+      // Adjacency must be established by an explicit sort. An index order
+      // alone may be lost when translating the underlying join.
+      if (!thd->lex->using_hypergraph_optimizer() || dedup.child->type != AccessPath::SORT ||
+          dedup.child->sort().limit != HA_POS_ERROR || dedup.group_items_size != 1 ||
+          dedup.group_items[0]->real_item()->type() != Item::FIELD_ITEM) {
+        make_native_plan(state, path);
+        return false;
+      }
+      TranslateState input;
+      input.batch_requested = true;
+      if (translate_access_path(&input, thd, dedup.child, join)) return true;
+      auto node = std::make_unique<RemoveDuplicates>();
+      node->original_path = path;
+      node->estimated_rows = SafeRowEstimate(path->num_output_rows());
+      node->cost = path->cost();
+      node->children.push_back(std::move(input.plan_node));
+      state->plan_node = std::move(node);
+      state->state_map = input.state_map;
+      return false;
+    }
     case AccessPath::SORT: {
       auto &sort_ap = path->sort();
       // Hypergraph finalization only fills this bitmap for rowid sorts.

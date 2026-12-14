@@ -44,6 +44,13 @@ namespace ShannonBase {
 namespace Executor {
 
 namespace {
+// Non-null integer markers are introduced by NOT EXISTS decorrelation.
+bool IsIntegerLiteral(Item *item, Field *target) {
+  return item->type() == Item::INT_ITEM && !item->is_nullable() &&
+         (target->type() == MYSQL_TYPE_LONG || target->type() == MYSQL_TYPE_LONGLONG) &&
+         Utils::Util::normalized_length(target) == target->pack_length();
+}
+
 bool SameRepresentation(Field *source, Field *target) {
   return source != nullptr && target != nullptr && source != target && source->real_type() == target->real_type() &&
          source->pack_length() == target->pack_length() && source->decimals() == target->decimals() &&
@@ -51,6 +58,55 @@ bool SameRepresentation(Field *source, Field *target) {
          source->is_flag_set(UNSIGNED_FLAG) == target->is_flag_set(UNSIGNED_FLAG) &&
          source->charset() == target->charset() && !Utils::Util::is_off_page(source);
 }
+
+class ProjectionParallelSource final : public Morsel::ParallelSource {
+ public:
+  explicit ProjectionParallelSource(ResMgmt::BoundedMemoryResource *memory) : targets(memory), inputs(memory) {}
+
+  std::pmr::vector<Field *> targets, inputs;
+  std::unique_ptr<Morsel::ParallelSource> child;
+
+  size_t tasks() const override { return child->tasks(); }
+
+  uint64_t max_ordinal() const override { return child->max_ordinal(); }
+
+  bool needs_serial_retry() const override {
+    return ParallelSource::needs_serial_retry() || child->needs_serial_retry();
+  }
+
+  void CommitStats() override { child->CommitStats(); }
+
+  size_t extra_scratch_bytes() const override {
+    size_t bytes = child->extra_scratch_bytes();
+    for (Field *field : targets)
+      bytes += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(field) + 1);
+    for (size_t i = targets.size(); i < inputs.size(); ++i)
+      bytes += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(inputs[i]) + 1);
+    return bytes;
+  }
+
+ private:
+  bool ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
+                   const Consumer &consume) override {
+    std::pmr::vector<ColumnChunk> output(memory);
+    output.reserve(targets.size());
+    for (Field *field : targets) {
+      output.emplace_back(field, kBatchRows, memory);
+      if (output.back().failed()) return true;
+    }
+    // Preserve physical positions so both selection indices and scan ordinals
+    // reach the consumer unchanged. Workers never touch the JOIN's ref slice.
+    return child->Execute(worker, memory, cancelled,
+                          [&](const auto &columns, size_t rows, const auto &selection, const auto &ordinals) {
+                            if (columns.size() != inputs.size()) return true;
+                            for (size_t i = 0; i < output.size(); ++i) {
+                              output[i].clear();
+                              if (!output[i].append_rows_from(columns[i], nullptr, columns[i].size())) return true;
+                            }
+                            return consume(output, rows, selection, ordinals);
+                          });
+  }
+};
 }  // namespace
 
 namespace detail {
@@ -62,6 +118,7 @@ bool VectorizedStreamIterator::CanVectorize(const Temp_table_param *param, TABLE
   for (const Func_ptr &copy : *param->items_to_copy) {
     if (copy.func() == nullptr || copy.result_field() == nullptr) return false;
     Item *item = copy.func()->real_item();
+    if (IsIntegerLiteral(item, copy.result_field())) continue;
     if (item->type() != Item::FIELD_ITEM) return false;
     Field *source = down_cast<Item_field *>(item)->field;
     if (!SameRepresentation(source, copy.result_field()) || source->is_flag_set(NOT_SECONDARY_FLAG)) return false;
@@ -76,10 +133,6 @@ bool VectorizedStreamIterator::CanVectorize(const Temp_table_param *param, TABLE
     bool mapped = false;
     for (const Func_ptr &copy : *param->items_to_copy) {
       if (copy.result_field() != table->field[i]) continue;
-      Item *item = copy.func()->real_item();
-      if (item->type() != Item::FIELD_ITEM ||
-          !SameRepresentation(down_cast<Item_field *>(item)->field, copy.result_field()))
-        return false;
       mapped = true;
     }
     if (!mapped) return false;
@@ -158,7 +211,12 @@ bool VectorizedStreamIterator::Init() {
   for (const Func_ptr &copy : *m_param->items_to_copy) {
     Field *target = copy.result_field();
     if (target == nullptr || !bitmap_is_set(m_table->read_set, target->field_index())) continue;
-    Field *source = down_cast<Item_field *>(copy.func()->real_item())->field;
+    Item *item = copy.func()->real_item();
+    if (IsIntegerLiteral(item, target)) {
+      m_bindings.push_back({nullptr, target, SIZE_MAX, nullptr, item});
+      continue;
+    }
+    Field *source = down_cast<Item_field *>(item)->field;
     const auto found = std::find(m_input_fields.begin(), m_input_fields.end(), source);
     if (found == m_input_fields.end()) return fall_back();
     auto dictionary = batch->Dictionary(source);
@@ -173,6 +231,30 @@ bool VectorizedStreamIterator::Init() {
   if (m_batch_capacity == 0) return Error();
   m_batch = batch;
   return false;
+}
+
+std::unique_ptr<Morsel::ParallelSource> VectorizedStreamIterator::CreateParallelSource(
+    ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields) {
+  if (!m_batch) return {};
+  auto source = std::make_unique<ProjectionParallelSource>(memory);
+  for (Field *field : fields) {
+    const auto binding = std::find_if(m_bindings.begin(), m_bindings.end(),
+                                      [field](const Binding &entry) { return entry.target == field; });
+    if (binding == m_bindings.end() || binding->literal) return {};
+    source->targets.push_back(field);
+    source->inputs.push_back(binding->source);
+  }
+  // A filter may need columns absent from the derived projection. Append
+  // them after the requested fields and discard them at the stream boundary.
+  if (dynamic_cast<VectorizedFilterIterator *>(m_batch)) {
+    for (Field *field : m_input_fields) {
+      if (field && std::find(source->inputs.begin(), source->inputs.end(), field) == source->inputs.end())
+        source->inputs.push_back(field);
+    }
+  }
+  source->child = m_batch->CreateParallelSource(memory, source->inputs);
+  if (!source->child) return {};
+  return source;
 }
 
 std::shared_ptr<Compress::Dictionary> VectorizedStreamIterator::Dictionary(const Field *field) const {
@@ -223,6 +305,16 @@ int VectorizedStreamIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, s
       }
     }
     if (binding == nullptr) return Error();
+    if (binding->literal) {
+      // Convert once per batch using the destination field's storage format.
+      Field *field = binding->target;
+      if (!rows) continue;
+      if (chunk.width() != field->pack_length() || binding->literal->save_in_field(field, false) != TYPE_OK)
+        return Error();
+      for (size_t i = 0; i < rows; ++i)
+        if (!chunk.add(field->field_ptr(), chunk.width(), false)) return Error();
+      continue;
+    }
     const auto &input = m_input[binding->index];
     if (chunk.width() != input.width()) return Error();
 

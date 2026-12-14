@@ -62,20 +62,6 @@ namespace ShannonBase {
 extern std::shared_ptr<Utils::MemoryPool> shannon_rpd_memory_pool;
 
 namespace Utils {
-// open table by name. return table ptr, otherwise return nullptr.
-FILE *Util::create_spill_file(const char *prefix) {
-  const File fd = mysql_tmpfile(prefix);
-  if (fd < 0) return nullptr;
-
-  FILE *stream = my_fdopen(fd, "rapid_spill", O_RDWR, MYF(0));
-  if (stream == nullptr) my_close(fd, MYF(0));
-  return stream;
-}
-
-void Util::close_spill_file(FILE *stream) {
-  if (stream != nullptr) my_fclose(stream, MYF(0));
-}
-
 // This is a requested grant, not a claim on the same unreserved global
 // headroom by every operator. Constructors acquire an owning lease below.
 static size_t rapid_operator_memory_budget(uint64 floor_bytes [[maybe_unused]]) {

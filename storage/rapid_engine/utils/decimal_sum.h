@@ -106,8 +106,10 @@ inline bool DecodePackedDecimal128(const uint8_t *data, size_t bytes, unsigned p
 class DecimalSum {
  public:
   DecimalSum() = default;
-  DecimalSum(const DecimalSum &other) noexcept { Copy(other); }
-  DecimalSum &operator=(const DecimalSum &other) noexcept {
+
+  DecimalSum(const DecimalSum &other) { Copy(other); }
+
+  DecimalSum &operator=(const DecimalSum &other) {
     if (this != &other) {
       Destroy();
       Copy(other);
@@ -115,16 +117,26 @@ class DecimalSum {
     return *this;
   }
 
+  DecimalSum(DecimalSum &&other) noexcept { MoveFrom(other); }
+
+  DecimalSum &operator=(DecimalSum &&other) noexcept {
+    if (this != &other) {
+      Destroy();
+      MoveFrom(other);
+    }
+    return *this;
+  }
+
   ~DecimalSum() { Destroy(); }
 
-  bool scaled() const { return !m_decimal; }
+  bool scaled() const { return m_decimal == nullptr; }
 
   bool AddScaled(int128_t value, unsigned scale) {
     if (scale > DECIMAL_MAX_SCALE) return true;
     if (m_scale == kUnsetScale) m_scale = scale;
     int128_t result;
-    if (!m_decimal && m_scale == scale && !SHANNON_ADD_OVERFLOW(m_value.scaled, value, &result)) {
-      m_value.scaled = result;
+    if (m_decimal == nullptr && m_scale == scale && !SHANNON_ADD_OVERFLOW(m_value, value, &result)) {
+      m_value = result;
       return false;
     }
     my_decimal decimal;
@@ -133,41 +145,40 @@ class DecimalSum {
   }
 
   bool Add(const my_decimal &value) {
-    if (!m_decimal && m_scale == kUnsetScale) {
+    if (m_decimal == nullptr && m_scale == kUnsetScale) {
       Set(value);
       return false;
     }
-    if (!m_decimal) {
+    if (m_decimal == nullptr) {
       my_decimal initial;
       if (Get(&initial)) return true;
-      new (&m_value.decimal) my_decimal(initial);
-      m_decimal = true;
+      Set(initial);
     }
     my_decimal result;
-    if (my_decimal_add(E_DEC_FATAL_ERROR, &result, &m_value.decimal, &value) > 1) return true;
-    m_value.decimal = result;
+    if (my_decimal_add(E_DEC_FATAL_ERROR, &result, m_decimal, &value) > 1) return true;
+    *m_decimal = result;
     return false;
   }
 
   void Set(const my_decimal &value) {
-    Destroy();
-    new (&m_value.decimal) my_decimal(value);
-    m_decimal = true;
+    if (m_decimal == nullptr)
+      m_decimal = new my_decimal(value);
+    else
+      *m_decimal = value;
   }
 
   bool Get(my_decimal *result) const {
-    if (m_decimal) {
-      *result = m_value.decimal;
+    if (m_decimal != nullptr) {
+      *result = *m_decimal;
       return false;
     }
-    return Convert(m_value.scaled, m_scale == kUnsetScale ? 0 : m_scale, result);
+    return Convert(m_value, m_scale == kUnsetScale ? 0 : m_scale, result);
   }
 
  private:
   static constexpr unsigned kUnsetScale = DECIMAL_MAX_SCALE + 1;
 
   static bool Convert(int128_t value, unsigned scale, my_decimal *result) {
-    // int128 has at most 39 digits; padding to DECIMAL_MAX_SCALE is smaller.
     char text[DECIMAL_MAX_PRECISION + 3];
     char *end = text + sizeof(text), *cursor = end;
     const bool negative = value < 0;
@@ -185,26 +196,28 @@ class DecimalSum {
   }
 
   void Destroy() {
-    if (m_decimal) m_value.decimal.~my_decimal();
+    delete m_decimal;
+    m_decimal = nullptr;
   }
 
   void Copy(const DecimalSum &other) {
-    m_decimal = other.m_decimal;
+    m_value = other.m_value;
     m_scale = other.m_scale;
-    if (m_decimal)
-      new (&m_value.decimal) my_decimal(other.m_value.decimal);
-    else
-      m_value.scaled = other.m_value.scaled;
+    m_decimal = other.m_decimal != nullptr ? new my_decimal(*other.m_decimal) : nullptr;
   }
 
-  union Value {
-    Value() : scaled(0) {}
-    ~Value() {}
-    int128_t scaled;
-    my_decimal decimal;
-  } m_value;
+  void MoveFrom(DecimalSum &other) noexcept {
+    m_value = other.m_value;
+    m_scale = other.m_scale;
+    m_decimal = other.m_decimal;
+    other.m_decimal = nullptr;
+    other.m_scale = kUnsetScale;
+    other.m_value = 0;
+  }
+
+  int128_t m_value{0};
   unsigned m_scale{kUnsetScale};
-  bool m_decimal{false};
+  my_decimal *m_decimal{nullptr};
 };
 }  // namespace Utils
 }  // namespace ShannonBase

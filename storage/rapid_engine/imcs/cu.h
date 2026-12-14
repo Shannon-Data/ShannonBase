@@ -175,6 +175,9 @@ class CU : public MemoryObject {
   bool get_visible_cell(row_id_t local_row_id, bool current_is_null, Transaction::ID reader_txn_id, uint64_t reader_scn,
                         Transaction *reader_trx, const char *table_name, VisibleCell &out) const;
 
+  // Batch scans consume normalized slots while holding the IMCU mutation lock.
+  const uchar *visible_scan_slot(row_id_t row, bool is_null, Rapid_scan_context *context, VisibleCell &scratch) const;
+
   bool has_version_in_range(row_id_t start_row, size_t count) const;
 
   bool versions_reclaimable(uint64_t scn_limit, uint64_t source_limit) const {

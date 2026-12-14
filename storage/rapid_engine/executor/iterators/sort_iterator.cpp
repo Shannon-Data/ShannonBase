@@ -126,6 +126,7 @@ bool VectorizedSortIterator::ResetState() {
   m_spool.reset();
   m_manifest.reset();
   m_spool_run_count = 0;
+  m_max_record_bytes = 0;
   decltype(m_merge_heap)(&m_aux_memory).swap(m_merge_heap);
   m_last_run = SIZE_MAX;
   std::pmr::vector<uchar>(&m_sort_memory).swap(m_keys);
@@ -694,22 +695,24 @@ bool VectorizedSortIterator::SinkTopN() {
 }
 
 VectorizedSortIterator::SpillStream VectorizedSortIterator::OpenSpill(const char *prefix) {
+  const size_t buffer_bytes = ResMgmt::TempFile::BufferBytesFor(m_aux_memory.limit(), m_aux_memory.used());
+  if (buffer_bytes == 0) {
+    AllocationError("Rapid sort spill workspace is exhausted");
+    return {};
+  }
+
   struct Owner {
     ResMgmt::BoundedMemoryResource::Reservation file_memory;
-    std::array<char, 1024> buffer{};
     ResMgmt::TempFile file;
-    Owner(ResMgmt::BoundedMemoryResource *memory, const char *name, THD *query)
-        : file_memory(memory, sizeof(FILE) + 1024), file(name, query) {
-      if (file && setvbuf(file, buffer.data(), _IOFBF, buffer.size())) {
-        file.close();
-      }
-    }
+
+    Owner(ResMgmt::BoundedMemoryResource *memory, const char *name, THD *query, size_t buffer)
+        : file_memory(memory, buffer), file(name, query, buffer) {}
   };
 
   std::shared_ptr<Owner> owner;
-  if (!ShannonBase::Utils::TryAllocation([&] {
+  if (!ShannonBase::Utils::Allocation([&] {
         owner = std::allocate_shared<Owner>(std::pmr::polymorphic_allocator<Owner>(&m_aux_memory), &m_aux_memory,
-                                            prefix, thd());
+                                            prefix, thd(), buffer_bytes);
       })) {
     AllocationError("Rapid sort spill descriptor allocation failed");
     return {};
@@ -741,19 +744,43 @@ bool VectorizedSortIterator::WriteRunRecord(Run *run, const uchar *key, const uc
 
   const uint64_t bytes = m_key_width + sizeof(uint32_t) + length;
   const uint32_t packed_length = static_cast<uint32_t>(length);
-  ResMgmt::SpillIoScope io(thd(), *run->file);
-  if (!io) return true;
-
-  if (!run->file->append({{key, m_key_width}, {&packed_length, sizeof(packed_length)}, {payload, length}})) {
-    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not write its spill file");
-    return true;
+  m_max_record_bytes = std::max(m_max_record_bytes, static_cast<size_t>(bytes));
+  // A run is written and read in separate phases. Reuse its read-ahead
+  // buffer to amortize spill admission and space accounting over many rows.
+  if (bytes > run->read_buffer.size() - run->read_size && FlushRun(*run)) return true;
+  if (bytes <= run->read_buffer.size()) {
+    uchar *to = run->read_buffer.data() + run->read_size;
+    std::memcpy(to, key, m_key_width);
+    std::memcpy(to + m_key_width, &packed_length, sizeof(packed_length));
+    if (length) std::memcpy(to + m_key_width + sizeof(packed_length), payload, length);
+    run->read_size += bytes;
+  } else {
+    ResMgmt::SpillIoScope io(thd(), run->file->fd());
+    if (!io) return true;
+    if (!run->file->append({{key, m_key_width}, {&packed_length, sizeof(packed_length)}, {payload, length}})) {
+      my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not write its spill file");
+      return true;
+    }
   }
   run->bytes += bytes;
   ++run->remaining;
   return false;
 }
 
-bool VectorizedSortIterator::WriteDescriptor(ResMgmt::TempFile &manifest, const Run &run) {
+bool VectorizedSortIterator::FlushRun(Run &run) {
+  if (!run.read_size) return false;
+  ResMgmt::SpillIoScope io(thd(), run.file->fd());
+  if (!io) return true;
+  if (!run.file->append(run.read_buffer.data(), run.read_size)) {
+    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not write its spill file");
+    return true;
+  }
+  run.read_size = 0;
+  return false;
+}
+
+bool VectorizedSortIterator::WriteDescriptor(ResMgmt::TempFile &manifest, Run &run) {
+  if (FlushRun(run)) return true;
   const uint64_t descriptor[] = {run.offset, run.bytes, run.remaining};
   if (!manifest.append(descriptor, sizeof(descriptor))) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not write its run manifest within the spill limit");
@@ -762,9 +789,9 @@ bool VectorizedSortIterator::WriteDescriptor(ResMgmt::TempFile &manifest, const 
   return false;
 }
 
-bool VectorizedSortIterator::ReadDescriptor(FILE *manifest, const SpillStream &file, Run *run) {
+bool VectorizedSortIterator::ReadDescriptor(ResMgmt::TempFile &manifest, const SpillStream &file, Run *run) {
   uint64_t descriptor[3];
-  if (fread(descriptor, sizeof(descriptor), 1, manifest) != 1 || descriptor[1] > UINT64_MAX - descriptor[0] ||
+  if (!manifest.read(descriptor, sizeof(descriptor)) || descriptor[1] > UINT64_MAX - descriptor[0] ||
       descriptor[2] > SIZE_MAX)
     return true;
   run->file = file;
@@ -783,13 +810,7 @@ bool VectorizedSortIterator::SpillRun() {
 
   Run run(&m_aux_memory);
   run.file = m_spool;
-  const auto offset = ftello(*m_spool);
-  if (offset < 0) {
-    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not locate its spill write position");
-    return true;
-  }
-
-  run.offset = static_cast<uint64_t>(offset);
+  run.offset = m_spool->tell();
   for (const uint32_t idx : m_order) {
     if (WriteRunRecord(&run, m_keys.data() + size_t{idx} * m_key_width, m_payload.data() + m_payload_offsets[idx],
                        m_payload_offsets[idx + 1] - m_payload_offsets[idx]))
@@ -825,10 +846,10 @@ bool VectorizedSortIterator::ReadRunBytes(Run *run, void *data, size_t length) {
           static_cast<size_t>(std::min<uint64_t>(run->read_buffer.size(), run->end_offset - run->read_offset));
       // Each head has its own read-ahead buffer and offset. pread avoids
       // thrashing a shared stdio buffer as the merge switches between runs.
-      ResMgmt::SpillIoScope io(thd(), *run->file);
+      ResMgmt::SpillIoScope io(thd(), run->file->fd());
       if (!io) return true;
 
-      if (my_pread(fileno(*run->file), run->read_buffer.data(), bytes, run->read_offset, MYF(0)) != bytes) return true;
+      if (my_pread(run->file->fd(), run->read_buffer.data(), bytes, run->read_offset, MYF(0)) != bytes) return true;
 
       run->read_offset += bytes;
       run->read_pos = 0;
@@ -872,7 +893,7 @@ bool VectorizedSortIterator::AdvanceRun(Run *run) {
 bool VectorizedSortIterator::MergePass() {
   auto output = OpenSpill("rapid_sort_merge");
   auto manifest = OpenSpill("rapid_sort_manifest");
-  if (!output || !manifest || fflush(*m_spool) || fflush(*m_manifest) || fseek(*m_manifest, 0, SEEK_SET)) return true;
+  if (!output || !manifest || m_spool->flush() || m_manifest->rewind()) return true;
 
   uint64_t next_runs{0};
   for (uint64_t first = 0; first < m_spool_run_count; first += MergeFanIn()) {
@@ -888,9 +909,7 @@ bool VectorizedSortIterator::MergePass() {
 
     Run merged(&m_aux_memory);
     merged.file = output;
-    const auto offset = ftello(*output);
-    if (offset < 0) return true;
-    merged.offset = static_cast<uint64_t>(offset);
+    merged.offset = output->tell();
     for (;;) {
       size_t winner = count;
       for (size_t i = 0; i < count; ++i) {
@@ -922,14 +941,20 @@ bool VectorizedSortIterator::StartMerge() {
   decltype(m_row_image)(&m_aux_memory).swap(m_row_image);
   m_row_buffer.set(static_cast<char *>(nullptr), 0, &my_charset_bin);
   decltype(m_row_storage)(&m_aux_memory).swap(m_row_storage);
-  while (m_spool_run_count > MergeFanIn()) {
+  // The final heap merge shares one spool across all runs. If every
+  // cursor fits, avoid a full intermediate read/write pass. Keep half
+  // the remaining grant for allocator growth and output transport.
+  const size_t cursor = sizeof(Run) + sizeof(size_t) + m_max_record_bytes;
+  const size_t free = m_aux_memory.limit() - m_aux_memory.used();
+  const size_t final_fan_in = std::max(MergeFanIn(), free / 2 / cursor);
+  while (m_spool_run_count > final_fan_in) {
     if (MergePass()) {
       if (!thd()->is_error()) my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort merge pass failed");
       return true;
     }
   }
 
-  if (fflush(*m_spool) || fflush(*m_manifest) || fseek(*m_manifest, 0, SEEK_SET)) {
+  if (m_spool->flush() || m_manifest->rewind()) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not prepare its spill files for reading");
     return true;
   }
@@ -1069,6 +1094,7 @@ bool VectorizedSortIterator::InitImpl() {
         .add("top_n", top_n)
         .add("radix_runs", static_cast<ulonglong>(m_radix_runs))
         .add("comparison_runs", static_cast<ulonglong>(m_comparison_runs))
+        .add("merge_runs", static_cast<ulonglong>(m_spool_run_count))
         .add("spilled", m_spool_run_count != 0);
   }
 

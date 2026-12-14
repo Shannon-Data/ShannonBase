@@ -1,0 +1,28 @@
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF;
+CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL) SECONDARY_ENGINE=rapid;
+INSERT INTO t WITH RECURSIVE seq(n) AS
+  (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<1000)
+  SELECT n,MOD(n,20) FROM seq;
+ALTER TABLE t SECONDARY_LOAD;
+SET optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED;
+SET secondary_engine_cost_threshold=0,optimizer_trace='enabled=on',optimizer_trace_max_mem_size=1048576;
+SELECT COUNT(*) AS matching FROM t WHERE g=7;
+SELECT REGEXP_LIKE(TRACE,'"ndv_selectivity":[[:space:]]*0[.]05') AS used_column_ndv
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off',use_secondary_engine=OFF;
+CREATE TABLE mixed_keys (id INT PRIMARY KEY, g INT) SECONDARY_ENGINE=rapid;
+INSERT INTO mixed_keys SELECT id, CASE MOD(id, 7)
+  WHEN 0 THEN NULL WHEN 1 THEN -1 WHEN 2 THEN 2147483647 WHEN 3 THEN -2147483648 ELSE g END FROM t;
+ALTER TABLE mixed_keys SECONDARY_LOAD;
+SET use_secondary_engine=FORCED;
+--let $assert_query = SELECT g, COUNT(*), SUM(id), AVG(id) FROM mixed_keys GROUP BY g
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET use_secondary_engine=OFF;
+DROP TABLE t, mixed_keys;
+--enable_warnings
+--enable_query_log

@@ -45,6 +45,8 @@ class VectorizedStreamIterator final : public RowIterator, public BatchReadable 
   int Read() override;
   int ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) override;
   bool SupportsBatchRead() const override;
+  std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
+                                                               const std::pmr::vector<Field *> &fields) override;
   bool PreservesBatchNullRows() const override;
   bool BatchNullRow(TABLE *table, size_t row) const override;
   std::shared_ptr<Compress::Dictionary> Dictionary(const Field *field) const override;
@@ -59,6 +61,7 @@ class VectorizedStreamIterator final : public RowIterator, public BatchReadable 
     Field *target;
     size_t index;
     std::shared_ptr<Compress::Dictionary> dictionary;
+    Item *literal{nullptr};
   };
 
   int Error();

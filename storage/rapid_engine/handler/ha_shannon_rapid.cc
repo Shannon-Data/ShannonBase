@@ -75,6 +75,7 @@
 #include "storage/rapid_engine/dpu/cuda/cuda_backend.h"
 #endif
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
+#include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 #include "log0log.h" /* log_get_lsn */
 
@@ -1572,6 +1573,9 @@ static bool ModifyAccessPathCost(THD *thd, const JoinHypergraph &hypergraph, Acc
 
   auto *rapid_ctx = down_cast<ShannonBase::Rapid_execution_context *>(thd->lex->secondary_engine_execution_context());
   if (!rapid_ctx) return false;
+
+  ShannonBase::Optimizer::RefinePathRows(thd, hypergraph, path);
+  if (thd->is_error()) return true;
 
   bool rejected = false;
   switch (path->type) {

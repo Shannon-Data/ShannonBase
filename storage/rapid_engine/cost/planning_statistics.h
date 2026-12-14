@@ -41,6 +41,10 @@ namespace Optimizer {
 struct ColumnEstimate {
   double row_count{0}, non_null_distinct_values{0}, null_fraction{0};
   uint64_t version{0};
+
+  double distinct_groups(bool nullable_table) const {
+    return non_null_distinct_values + (nullable_table || null_fraction > 0.0 ? 1.0 : 0.0);
+  }
 };
 
 class PlanningStatistics {

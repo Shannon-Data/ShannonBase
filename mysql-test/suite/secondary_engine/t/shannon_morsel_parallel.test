@@ -29,6 +29,8 @@ while ($workers <= 8) {
  --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
  --let $assert_query = SELECT s,c,SUM(d),AVG(n*2),COUNT(*) FROM t GROUP BY s,c
  --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+ --let $assert_query = SELECT s,c,SUM(d*(1-d)*(1+d)),COUNT(*) FROM t GROUP BY s,c
+ --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
  --let $workers = `SELECT $workers*2`
 }
 --echo # Preserve first-appearance group order without sorting the comparison.
@@ -49,6 +51,17 @@ SET debug='-d,rapid_parallel_tiny_budget';
 --let $assert_query = SELECT g,SUM(d),AVG(n) FROM t GROUP BY g ORDER BY g DESC
 --let $assert_ordered = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Nullable signed keys exercise ordering of resident partition results.
+--let $assert_query = SELECT n,AVG(d),SUM(d),COUNT(d),COUNT(*) FROM t GROUP BY n ORDER BY n DESC
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Force long composite keys and multiple aggregate blocks through spill and
+# replay; g is repeated across morsels and the string key includes NULLs.
+SET debug='+d,rapid_hash_aggregate_tiny_budget';
+--let $assert_query = SELECT g,s,c,MIN(n),MAX(n),SUM(d),COUNT(*) FROM t GROUP BY g,s,c ORDER BY g,s,c
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET debug='-d,rapid_hash_aggregate_tiny_budget';
 --echo # A genuine scan buffer budget refusal falls back without consuming input.
 SET debug='+d,rapid_parallel_scan_budget';
 --let $assert_query = SELECT SUM(d),COUNT(*) FROM t
@@ -81,6 +94,8 @@ SET SESSION debug='-d,rapid_parallel_serial_retry';
 SET SESSION debug='+d,rapid_parallel_worker_failure';
 --error ER_SECONDARY_ENGINE_PLUGIN
 SELECT SUM(d),COUNT(*) FROM t;
+--error ER_SECONDARY_ENGINE_PLUGIN
+SELECT s,c,SUM(d*(1-d)*(1+d)),COUNT(*) FROM t GROUP BY s,c;
 SET SESSION debug='-d,rapid_parallel_worker_failure';
 --let $assert_query = SELECT SUM(d),COUNT(*) FROM t
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc

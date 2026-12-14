@@ -36,4 +36,23 @@ EXECUTE stream_stmt;
 EXECUTE stream_stmt;
 DEALLOCATE PREPARE stream_stmt;
 SET use_secondary_engine=OFF;
+# Non-clustered composite grouping with a selective residual. LIMIT in
+# the derived block must continue to consume the requested descending order.
+--disable_query_log
+CREATE TABLE stream_detail (
+ id INT PRIMARY KEY, part INT, supp INT, v DECIMAL(15,2), KEY by_part(part,supp)
+) SECONDARY_ENGINE=rapid;
+INSERT INTO stream_detail SELECT a.i*256+b.i,IF(a.i=0,NULL,MOD(a.i,17)),MOD(b.i,13),a.i-b.i
+ FROM stream_seq a JOIN stream_seq b;
+ALTER TABLE stream_detail SECONDARY_LOAD;
+SET use_secondary_engine=FORCED;
+--let $assert_query = SELECT * FROM (SELECT part,supp,SUM(v) FROM stream_detail FORCE INDEX(by_part) WHERE id<10000 GROUP BY part,supp) AS agg
+--let $assert_queries_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT * FROM (SELECT part,supp,SUM(v) FROM stream_detail FORCE INDEX(by_part) WHERE id<10000 GROUP BY part,supp ORDER BY part DESC,supp DESC LIMIT 13) AS agg
+--let $assert_queries_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET use_secondary_engine=OFF;
+DROP TABLE stream_detail;
+--enable_query_log
 DROP TABLE stream_groups,stream_seq;

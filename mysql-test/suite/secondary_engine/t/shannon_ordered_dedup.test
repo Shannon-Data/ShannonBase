@@ -1,0 +1,56 @@
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF;
+CREATE TABLE outer_keys(id INT PRIMARY KEY, label VARCHAR(12)) SECONDARY_ENGINE=rapid;
+CREATE TABLE inner_keys(id INT PRIMARY KEY, k INT, wide BIGINT, flag INT NOT NULL) SECONDARY_ENGINE=rapid;
+INSERT INTO outer_keys WITH RECURSIVE seq(i) AS
+  (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<1000)
+  SELECT a.i*100+b.i,CONCAT('g',MOD(a.i,7)) FROM seq a JOIN seq b ON b.i<=100;
+INSERT INTO inner_keys WITH RECURSIVE seq(i) AS
+  (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<1000)
+  SELECT a.i*10+b.i,IF(a.i<400,NULL,IF(a.i<800,102,100+b.i)),IF(a.i<400,NULL,IF(a.i<800,102,100+b.i)),
+         IF(a.i<950,0,a.i) FROM seq a JOIN seq b ON b.i<=10;
+ALTER TABLE outer_keys SECONDARY_LOAD;
+ALTER TABLE inner_keys SECONDARY_LOAD;
+SET optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED;
+SET secondary_engine_cost_threshold=0,optimizer_trace='enabled=on',optimizer_trace_max_mem_size=1048576;
+--disable_result_log
+SELECT id FROM outer_keys WHERE id IN (SELECT k FROM inner_keys WHERE id<101);
+--enable_result_log
+SELECT TRACE LIKE '%rapid_ordered_dedup%' AS batch_dedup FROM information_schema.OPTIMIZER_TRACE;
+--let $assert_query = SELECT id FROM outer_keys WHERE id IN (SELECT k FROM inner_keys WHERE id<101)
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_result_log
+SELECT id FROM outer_keys WHERE id IN (SELECT k FROM inner_keys WHERE flag=0);
+--enable_result_log
+SELECT TRACE LIKE '%rapid_ordered_dedup%' AS batch_dedup FROM information_schema.OPTIMIZER_TRACE;
+--let $assert_query = SELECT id FROM outer_keys WHERE id IN (SELECT k FROM inner_keys WHERE flag=0)
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_result_log
+SELECT id FROM outer_keys WHERE id IN (SELECT wide FROM inner_keys WHERE id>9700);
+--enable_result_log
+SELECT TRACE LIKE '%rapid_ordered_dedup%' AS batch_dedup FROM information_schema.OPTIMIZER_TRACE;
+--let $assert_query = SELECT id FROM outer_keys WHERE id IN (SELECT wide FROM inner_keys WHERE id>9700)
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET optimizer_trace='enabled=off';
+# Reinitialize on the same plan after reading the final key in a previous execution.
+PREPARE ordered_stmt FROM 'SELECT id FROM outer_keys WHERE id IN (SELECT k FROM inner_keys WHERE flag=0) ORDER BY id';
+EXECUTE ordered_stmt;
+EXECUTE ordered_stmt;
+DEALLOCATE PREPARE ordered_stmt;
+
+--let $assert_query = SELECT label, COUNT(*) FROM outer_keys o WHERE EXISTS (SELECT 1 FROM inner_keys i WHERE i.k=o.id AND i.id<>o.id) GROUP BY label
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET use_secondary_engine=OFF;
+DROP TABLE outer_keys,inner_keys;
+--enable_warnings
+--enable_query_log

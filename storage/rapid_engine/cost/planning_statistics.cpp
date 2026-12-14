@@ -108,8 +108,7 @@ bool PlanningStatistics::Groups(THD *thd, const std::vector<Item *> &keys, doubl
     if (!Column(thd, field, &column)) return false;
     // Product is an independence estimate, capped by input cardinality. Do
     // not add a sqrt(input) floor that invents groups absent from the keys.
-    const bool has_null = column.null_fraction > 0 || field->table->is_nullable();
-    const double ndv = column.non_null_distinct_values + (has_null ? 1.0 : 0.0);
+    const double ndv = column.distinct_groups(field->table->is_nullable());
     estimate = std::min(input_rows, estimate * ndv);
   }
   *groups = estimate;

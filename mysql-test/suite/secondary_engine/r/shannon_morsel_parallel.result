@@ -25,6 +25,8 @@ SET rapid_parallel_workers=1;
 SET rapid_parallel_workers=4;
 SET debug='+d,rapid_parallel_tiny_budget';
 SET debug='-d,rapid_parallel_tiny_budget';
+SET debug='+d,rapid_hash_aggregate_tiny_budget';
+SET debug='-d,rapid_hash_aggregate_tiny_budget';
 # A genuine scan buffer budget refusal falls back without consuming input.
 SET debug='+d,rapid_parallel_scan_budget';
 SET debug='-d,rapid_parallel_scan_budget';
@@ -48,6 +50,8 @@ SET SESSION debug='-d,rapid_parallel_serial_retry';
 # Worker error is joined and reported; the following query can execute.
 SET SESSION debug='+d,rapid_parallel_worker_failure';
 SELECT SUM(d),COUNT(*) FROM t;
+ERROR HY000: Rapid injected parallel worker failure
+SELECT s,c,SUM(d*(1-d)*(1+d)),COUNT(*) FROM t GROUP BY s,c;
 ERROR HY000: Rapid injected parallel worker failure
 SET SESSION debug='-d,rapid_parallel_worker_failure';
 # Killing a statement joins all workers before releasing its snapshot.

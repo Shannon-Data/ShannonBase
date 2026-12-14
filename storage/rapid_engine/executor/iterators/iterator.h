@@ -893,6 +893,9 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   std::pmr::vector<size_t> m_simd_selection;
 
   SimplePredicate m_simple_predicate;
+  bool m_condition_compiled{false};
+  Item *m_compiled_condition{nullptr};
+  BatchReadable *m_compiled_source{nullptr};
 
   std::unique_ptr<Imcs::Predicate> m_dictionary_predicate{nullptr};
   Field *m_dictionary_field{nullptr};

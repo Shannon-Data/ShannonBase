@@ -779,6 +779,19 @@ bool CU::get_visible_cell(row_id_t local_row_id, bool current_is_null, Transacti
   return true;
 }
 
+const uchar *CU::visible_scan_slot(row_id_t row, bool is_null, Rapid_scan_context *context,
+                                   VisibleCell &scratch) const {
+  // The batch needs only the slot. In particular a dictionary ID has a
+  // fixed width, so copying it requires no lookup of the decoded length.
+  if (!m_version_manager->has_any_version() && !is_bitpacked()) return is_null ? nullptr : get_data_address(row);
+
+  if (!get_visible_cell(row, is_null, context->m_extra_info.m_trxid, context->m_extra_info.m_scn, context->m_trx,
+                        context->m_table_name.c_str(), scratch) ||
+      scratch.is_null)
+    return nullptr;
+  return scratch.slot;
+}
+
 bool CU::has_version_in_range(row_id_t start_row, size_t count) const {
   return m_version_manager->has_version_in_range(start_row, count);
 }

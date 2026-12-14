@@ -461,7 +461,6 @@ class Imcu : public MemoryObject {
     std::vector<VisibleCell> &visible_cells = context->visible_cells;
     std::vector<CU *> &proj_cus = context->proj_cus;
     std::vector<bit_array_t *> &proj_null_masks = context->proj_null_masks;
-    const char *const table_name = context->m_table_name.c_str();
 
     // A bit-packed column has no per-row address: decode into a scratch buffer
     // and hand out pointers into it, instead of building a cell per row.
@@ -545,12 +544,8 @@ class Imcu : public MemoryObject {
             // select the visible cell instead.
           }
 
-          if (!cu || !cu->get_visible_cell(local_row_id, current_is_null, context->m_extra_info.m_trxid,
-                                           context->m_extra_info.m_scn, context->m_trx, table_name, visible_cells[j])) {
-            row_buffer[j] = nullptr;
-          } else {
-            row_buffer[j] = visible_cells[j].is_null ? nullptr : visible_cells[j].slot;
-          }
+          row_buffer[j] =
+              cu ? cu->visible_scan_slot(local_row_id, current_is_null, context, visible_cells[j]) : nullptr;
         }
 
         const row_id_t global_row_id = m_header.start_row + local_row_id;
@@ -1017,7 +1012,6 @@ class Imcu : public MemoryObject {
 
     std::vector<CU *> &proj_cus = context->proj_cus;
     std::vector<bit_array_t *> &proj_null_masks = context->proj_null_masks;
-    const char *const table_name = context->m_table_name.c_str();
 
     // A packed column is decoded one batch at a time into scratch, so a scan
     // pays one tight loop per batch instead of a cell per row.
@@ -1085,12 +1079,8 @@ class Imcu : public MemoryObject {
             continue;
           }
 
-          if (!cu || !cu->get_visible_cell(local_row_id, current_is_null, context->m_extra_info.m_trxid,
-                                           context->m_extra_info.m_scn, context->m_trx, table_name, visible_cells[j])) {
-            row_buffer[j] = nullptr;
-          } else {
-            row_buffer[j] = visible_cells[j].is_null ? nullptr : visible_cells[j].slot;
-          }
+          row_buffer[j] =
+              cu ? cu->visible_scan_slot(local_row_id, current_is_null, context, visible_cells[j]) : nullptr;
         }
 
         const row_id_t global_row_id = m_header.start_row + local_row_id;

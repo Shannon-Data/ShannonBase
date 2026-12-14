@@ -13,6 +13,10 @@ SELECT COUNT(*) FROM distinct_spill c LEFT JOIN (SELECT DISTINCT k FROM distinct
 COUNT(*)
 99963
 # Count materialized rows: duplicate build keys cannot hide behind an anti join.
+COUNT(*)	SUM(g)	SUM(k)	SUM(k IS NULL)
+114	114	1998	3
+wider_merge
+1
 SET debug='+d,rapid_sort_compare_distinct';
 SET debug='-d,rapid_sort_compare_distinct,rapid_sort_tiny_budget';
 # Failed spill releases its files and reservations; a later DISTINCT succeeds.

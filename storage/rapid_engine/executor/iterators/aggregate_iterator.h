@@ -33,10 +33,13 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
+#include <list>
 #include <memory>
 #include <memory_resource>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -182,8 +185,6 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
 
   static constexpr size_t kHashSpillFanout = 16;
   static constexpr size_t kHashMaxSpillDepth = 8;
-  // Link plus bucket share retained per unordered-index node.
-  static constexpr size_t kHashIndexNodePointers = 3;
 
   static constexpr size_t kDefaultHashMemoryLimit = 64ULL * SHANNON_MB;
 
@@ -352,6 +353,11 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
       // vectorized route feeds Item_sum::add_value() directly.
       Item *value_expr{nullptr};
       std::shared_ptr<const Compress::Dictionary::OrderRanks> dictionary_order;
+      Utils::Decimal64Layout decimal_layout;
+      const int128_t *expression_values{nullptr};
+      const uint8_t *expression_nulls{nullptr};
+      unsigned expression_scale{0};
+      bool expression_batch_ready{false};
       bool vectorizable;
       uint16_t source_field_table_index;                // Retained: for row-by-row path reference only,
                                                         // no longer used in batch path addressing.
@@ -420,7 +426,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
       if (bytes > m_limit_bytes || m_used_bytes > m_limit_bytes - bytes) {
         m_failed_allocation_bytes = bytes;
         m_last_failure = ResMgmt::AllocationFailure::kBudgetExhausted;
-        throw std::bad_alloc();  // std::pmr adapter; converted at TryAllocation.
+        throw std::bad_alloc();  // std::pmr adapter; converted at Allocation.
       }
       void *ptr = m_pool_memory.try_allocate(bytes, alignment);
       if (!ptr) {
@@ -455,6 +461,8 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
 
   struct HashAggregateState {
     explicit HashAggregateState(std::pmr::memory_resource *resource) : extremum(resource) {}
+    HashAggregateState(HashAggregateState &&) noexcept = default;
+    HashAggregateState &operator=(HashAggregateState &&) noexcept = default;
 
     uint64_t count{0};
     bool has_value{false};
@@ -467,41 +475,81 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     uint32_t extremum_code{UINT32_MAX};
   };
 
-  struct HashGroupOrderValue {
-    explicit HashGroupOrderValue(std::pmr::memory_resource *resource) : data(resource) {}
+  // Canonical fixed-width keys (including NULL tags) live in the group slot.
+  // Larger collation keys refer to stable storage owned by the arena.
+  struct HashGroupKey {
+    union {
+      char bytes[16]{};
+      const char *external;
+    };
 
-    bool is_null{true};
-    std::pmr::vector<uchar> data;
+    size_t length{0};
+
+    const char *data() const { return length <= sizeof(bytes) ? bytes : external; }
+
+    size_t size() const { return length; }
+  };
+
+  // The packed projection commonly consists of a group key and one numeric
+  // argument. Keep it in the slot. Wider records retain their actual length.
+  struct GroupRecord {
+    static constexpr uint8_t kExternal = 255;
+
+    union {
+      uchar bytes[16]{};
+      std::pmr::vector<uchar> *external;
+    };
+
+    uint8_t length{0};
+
+    size_t size() const { return length == kExternal ? external->size() : length; }
+
+    const uchar *data() const { return length == kExternal ? external->data() : bytes; }
+
+    bool empty() const { return size() == 0; }
   };
 
   struct HashGroupState {
-    explicit HashGroupState(std::pmr::memory_resource *resource)
-        : key(resource), representative_row(resource), aggregates(resource), order_values(resource) {}
+    explicit HashGroupState(std::pmr::memory_resource * = nullptr) {}
 
     uint64_t first_ordinal{UINT64_MAX};
-    std::pmr::string key;
-    std::pmr::vector<uchar> representative_row;
-    std::pmr::vector<HashAggregateState> aggregates;
-    std::pmr::vector<HashGroupOrderValue> order_values;
+    HashGroupKey key;
+    GroupRecord representative_row;
+    std::span<HashAggregateState> aggregates;
+    size_t order_offset{SIZE_MAX};
+    uint32_t order_count{0};
   };
 
   struct HashArena {
     explicit HashArena(size_t limit_bytes, ResMgmt::BoundedMemoryResource::Reservation storage)
-        : storage(std::move(storage)), memory(limit_bytes), index(&memory), code_index(&memory), groups(&memory) {
-      index.max_load_factor(0.80F);
-    }
+        : storage(std::move(storage)),
+          memory(limit_bytes),
+          index(&memory),
+          aggregate_data(&memory),
+          order_data(&memory),
+          code_index(&memory),
+          groups(&memory) {}
 
     ResMgmt::BoundedMemoryResource::Reservation storage;
     HashMemoryResource memory;
 
-    /*
-     * Store only the 64-bit hash in the index and keep the canonical key once
-     * in HashGroupState. Collisions are resolved by comparing the full key.
-     * This avoids retaining two copies of every GROUP BY key.
-     */
-    std::pmr::unordered_multimap<uint64_t, size_t> index;
+    // Linear probing with a 32-bit hash fingerprint and a one-based group
+    // index. Zero is an empty slot. The canonical key resolves collisions.
+    std::pmr::vector<uint64_t> index;
+    bool Publish(uint64_t hash, size_t group);
+    bool Append(std::string_view key, size_t aggregate_count);
+    void PopLast();
+    void RebuildAggregateSpans();
+    bool StoreRecord(GroupRecord &record, std::span<const uchar> projection);
+    std::pmr::list<std::pmr::vector<uchar>> wide_records{&memory};
+    // One flat vector avoids per-group block allocations; group.aggregates
+    // spans are rebuilt if the vector grows.
+    std::pmr::vector<HashAggregateState> aggregate_data;
+    // Order-by values are stored per group as inline bytes in one flat buffer.
+    std::pmr::vector<uchar> order_data;
+    std::pmr::list<std::pmr::string> long_keys{&memory};
     // Valid only while this arena's group indices remain valid.
-    std::pmr::unordered_map<uint32_t, size_t> code_index;
+    std::pmr::unordered_map<uint64_t, size_t> code_index;
     std::pmr::vector<HashGroupState> groups;
   };
 
@@ -556,14 +604,13 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   };
 
   struct HashSpillFile {
-    HashSpillFile(const void *query, ResMgmt::BoundedMemoryResource::Reservation storage);
+    HashSpillFile(const void *query, ResMgmt::BoundedMemoryResource::Reservation storage, size_t buffer_bytes);
     ResMgmt::BoundedMemoryResource::Reservation storage;
-    std::array<char, 1024> buffer{};
 
     HashSpillFile(const HashSpillFile &) = delete;
     HashSpillFile &operator=(const HashSpillFile &) = delete;
 
-    bool valid() const { return file != nullptr; }
+    bool valid() const { return file.valid(); }
 
     bool RewindForRead();
 
@@ -585,6 +632,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
 
   bool m_hash_spilled{false};
   bool m_scaled_aggregate{true};
+  bool m_has_extremum{false};
   double m_expected_hash_groups{0};
   size_t m_initial_spill_fanout{kHashSpillFanout};
   uint64_t m_hash_spill_output_read{0};
@@ -627,7 +675,15 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // False when a grouping field could not be resolved to a batch chunk, which is what the old per-row lookup reported
   // by failing on every row.
   bool m_group_key_fields_resolved{false};
+  bool m_cache_dictionary_group_codes{false};
 
+  struct HashOutputOrderField {
+    Field *field{nullptr};
+    size_t bytes{0};
+    bool desc{false};
+  };
+
+  std::pmr::vector<HashOutputOrderField> m_hash_output_fields{&m_aux_memory};
   std::pmr::string m_hash_key_scratch{&m_aux_memory};
   std::pmr::string m_dictionary_decode_scratch{&m_aux_memory};
   std::pmr::vector<char> m_hash_representative_storage{&m_aux_memory};
@@ -694,6 +750,9 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // A parallel group build is attempted at most once per execution; failure
   // leaves m_parallel_output false and the build restarts serially, so the
   // attempt never has to be unrolled.
+  struct ParallelOutput;
+  std::unique_ptr<ParallelOutput> m_resident_partitions;
+  int ReadPartitionGroup();
   bool m_parallel_output{false};
   bool m_parallel_attempted{false};
   int BuildHashGroupsBatch();
@@ -783,12 +842,11 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // Writes one accumulated aggregate state back into its Item_sum.
   int EmitAggregateState(const VectorizedGroupProcessor::AggregateInfo &info, const AccumulatedAggregate &state);
   int ReportHashSpillError(const char *reason);
-  std::unique_ptr<HashSpillFile> CreateHashSpillFile();
+  std::unique_ptr<HashSpillFile> CreateHashSpillFile(size_t shares = 4);
   // Returns the spill partition at `partition_idx`, creating the file on first use.
   HashSpillFile *EnsureSpillPartition(std::array<std::unique_ptr<HashSpillFile>, kHashSpillFanout> *partitions,
                                       size_t partition_idx);
 
-  bool HashKeysEqual(const std::pmr::string &left, std::string_view right) const;
   bool RestoreHashBatchRow(size_t row_idx, Field *already_restored = nullptr);
   bool RestoreBatchField(Field *field, size_t row_idx);
   // Same, for a caller that already holds the chunk.
@@ -799,13 +857,16 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   bool ReserveHashGroupKey(std::pmr::string *key) const;
   bool BuildHashGroupKey(std::pmr::string *key) const;
   bool BuildHashGroupKeyFromBatch(size_t row_idx, std::pmr::string *key);
-  bool CaptureHashGroupOrderValues(HashGroupState *group) const;
+  void ResolveHashOutputOrderFields();
+  bool CaptureHashGroupOrderValues(HashGroupState *group);
+  bool AppendGroupOrderValues(HashGroupState *group, const std::pmr::vector<SpillOrderValue> &values);
   void SortHashGroupsForOutput();
   // 0: updated, 1: fatal error, kHashNeedSpill: allocation failed before changing the group, so the input row can
   // safely be replayed from spill.
   int UpdateHashGroup(HashGroupState *group);
-  int UpdateHashGroupFromBatch(HashGroupState *group, size_t row_idx, size_t group_index = SIZE_MAX,
-                               const uint32_t *code = nullptr);
+  bool ValidateBatchAggregateAccess(size_t rows, size_t max_row) const;
+  int UpdateHashGroupFromBatch(HashAggregateState *aggregates, size_t row_idx, size_t group_index = SIZE_MAX,
+                               const uint64_t *code = nullptr);
   int MaterializeHashGroup(const HashGroupState &group);
 
   // Helper: copy one row from m_batch_col_chunks[boundary] into table->field.
@@ -825,7 +886,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // Fields the batch layout must expose: projection, GROUP BY keys, arguments.
   bool CollectBatchFields(std::pmr::vector<Field *> *required_fields);
   // One ColumnChunk per batch column, aligned with the source schema.
-  bool BuildBatchChunks(const std::pmr::vector<Field *> &required_fields);
+  bool BuildBatchChunks(const std::pmr::vector<Field *> &required_fields, const char **error);
   void ResolveGroupKeyFields();
 
   // Ask the batch source to reduce a bit-packed column instead of materialising

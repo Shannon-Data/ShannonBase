@@ -34,11 +34,9 @@
 
 #include "my_sys.h"
 #include "mysqld_error.h"
+#include "sql/mysqld.h"  // mysql_tmpdir
 #include "sql/sql_class.h"
-#include "storage/rapid_engine/include/rapid_arch_inf.h"
-#include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
-#include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
 namespace ResMgmt {
@@ -64,14 +62,115 @@ TempSpaceUsage temp_space_usage() {
   return temp_usage;
 }
 
-TempFile::TempFile(const char *prefix, const void *query)
-    : m_stream(Utils::Util::create_spill_file(prefix)), m_query(query) {}
+TempFile::TempFile(const char *prefix, const void *query, size_t buffer_bytes)
+    : m_query(query), m_buffer_bytes(buffer_bytes) {
+  if (open(prefix, query, buffer_bytes)) close();
+}
+
+// A spill file's IO_CACHE buffer is a cache, not a requirement: a tight
+// workspace gets a smaller one instead of failing to open the file.
+size_t TempFile::BufferBytesFor(size_t limit, size_t used) {
+  constexpr size_t kBufferShareDivisor = 4;
+  const size_t available = used < limit ? limit - used : 0;
+
+  size_t bytes = available / kBufferShareDivisor;
+  if (bytes > kDefaultBufferBytes) return kDefaultBufferBytes;
+  if (bytes < IO_SIZE) return available < IO_SIZE ? available : IO_SIZE;
+  return bytes;
+}
+
+bool TempFile::open(const char *prefix, const void *query, size_t buffer_bytes) {
+  close();
+
+  m_query = query;
+  m_buffer_bytes = buffer_bytes;
+
+  // Same call filesort makes: the file is created in mysql_tmpdir on the first
+  // flush and unlinked immediately, so close() is all the cleanup needed.
+  if (open_cached_file(&m_cache, mysql_tmpdir, prefix != nullptr ? prefix : "rpdspill", buffer_bytes, MYF(MY_WME))) {
+    m_buffer_bytes = 0;
+    return true;
+  }
+
+  m_position = 0;
+  m_end = 0;
+  return false;
+}
 
 void TempFile::close() {
-  if (!m_stream) return;
-  Utils::Util::close_spill_file(std::exchange(m_stream, nullptr));
+  if (!valid()) return;
+
+  close_cached_file(&m_cache);
+  m_cache = IO_CACHE{};
+  m_buffer_bytes = 0;
+  m_position = 0;
+  m_end = 0;
+
   std::lock_guard lock(temp_mutex);
   release_locked(m_reserved);
+}
+
+bool TempFile::flush() {
+  if (!valid() || m_cache.type != WRITE_CACHE) return false;
+  return my_b_flush_io_cache(&m_cache, 0) != 0;
+}
+
+bool TempFile::rewind() {
+  if (!valid()) return true;
+
+  if (m_cache.type == WRITE_CACHE) {
+    if (my_b_flush_io_cache(&m_cache, 0)) return true;
+    if (reinit_io_cache(&m_cache, READ_CACHE, 0, false, false)) return true;
+  } else if (m_cache.type == READ_CACHE) {
+    // A reader that already consumed the file restarts from its first record.
+    my_b_seek(&m_cache, 0);
+  } else {
+    return true;
+  }
+
+  m_position = 0;
+  return false;
+}
+
+bool TempFile::begin_append(uint64_t offset) {
+  if (!valid()) return true;
+
+  if (m_cache.type == WRITE_CACHE) {
+    // Appends already go to the end; only the bookkeeping needs adjusting.
+    m_position = offset;
+    m_end = std::max(m_end, offset);
+    return false;
+  }
+
+  if (reinit_io_cache(&m_cache, WRITE_CACHE, static_cast<my_off_t>(offset), false, false)) return true;
+
+  m_position = offset;
+  m_end = std::max(m_end, offset);
+  return false;
+}
+
+bool TempFile::seek(uint64_t offset) {
+  if (!valid() || m_cache.type != READ_CACHE) return true;
+  my_b_seek(&m_cache, static_cast<my_off_t>(offset));
+  m_position = offset;
+  return false;
+}
+
+size_t TempFile::read(void *data, size_t bytes) {
+  if (!valid() || m_cache.type != READ_CACHE || data == nullptr || bytes == 0) return 0;
+
+  // An empty or fully consumed file has no fd yet (IO_CACHE creates it lazily).
+  if (at_eof()) return 0;
+
+  if (my_b_read(&m_cache, static_cast<uchar *>(data), bytes) == 0) {
+    m_position += bytes;
+    return bytes;
+  }
+
+  // On a short read the cache reports how many bytes it copied; -1 is an error.
+  const size_t got = m_cache.error > 0 ? static_cast<size_t>(m_cache.error) : 0;
+  m_position += got;
+  return got;
 }
 
 void TempFile::release_locked(uint64_t bytes) {
@@ -130,31 +229,39 @@ bool TempFile::append(std::initializer_list<Part> parts) {
     }
     bytes += part.bytes;
   }
+
   if (!bytes) return true;
-  if (!m_stream) {
+
+  if (!valid()) {
     my_error(ER_OUT_OF_RESOURCES, MYF(0));
     return false;
   }
+
   if (!reserve(bytes)) return false;
+
+  uint64_t remaining = bytes;
   for (const auto &part : parts) {
     if (!part.bytes) continue;
-    const auto written = std::fwrite(part.data, 1, part.bytes, m_stream);
-    bytes -= written;
-    if (written < part.bytes) {
-      release(bytes);
+
+    if (my_b_write(&m_cache, static_cast<const uchar *>(part.data), part.bytes) != 0) {
+      release(remaining);
       return false;
     }
+    remaining -= part.bytes;
   }
+
+  m_position += bytes;
+  m_end = std::max(m_end, m_position);
   return true;
 }
 
-SpillIoScope::SpillIoScope(THD *thd, FILE *file) {
-  if (work_governor().mode() != IsolationMode::AUTO || !file) return;
+SpillIoScope::SpillIoScope(THD *thd, File file) {
+  if (work_governor().mode() != IsolationMode::AUTO || file < 0) return;
 
   uint64_t device = 0;
 #ifdef SHANNON_LINUX_PLATFORM
   struct stat state;
-  if (!fstat(fileno(file), &state)) device = static_cast<uint64_t>(state.st_dev);
+  if (!fstat(file, &state)) device = static_cast<uint64_t>(state.st_dev);
 #endif
 
   // The shared depth follows the effective AP limit, capped conservatively.
