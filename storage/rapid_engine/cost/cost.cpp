@@ -35,11 +35,13 @@
 #include "sql/join_optimizer/access_path.h"           //AccessPath
 #include "sql/join_optimizer/make_join_hypergraph.h"  //HyperGraph
 #include "sql/join_optimizer/walk_access_paths.h"
+#include "sql/opt_trace.h"
 #include "sql/range_optimizer/range_optimizer.h"  //KEY_PART
 #include "sql/sql_optimizer.h"                    //JOIN
 #include "sql/table.h"                            //TABLE
 
 #include "storage/rapid_engine/cost/operator_cost.h"
+#include "storage/rapid_engine/cost/planning_statistics.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
 #include "storage/rapid_engine/imcs/col0stats.h"
 #include "storage/rapid_engine/imcs/imcs.h"
@@ -1511,6 +1513,106 @@ double RpdCostEstimator::cost(const Plan &plan) {
   return total_cost + node_self_cost;
 }
 
+// GROUP BY and both implementations of DISTINCT must agree on cardinality.
+// Use resolved keys, including fields introduced by subquery decorrelation.
+// An ART index alone does not imply records-per-key statistics.
+static void RefineGroupRows(THD *thd, const JoinHypergraph &graph, AccessPath *path) {
+  Item *key{nullptr};
+  AccessPath *child{nullptr};
+  if (path->type == AccessPath::AGGREGATE) {
+    const auto &keys = graph.join()->group_fields;
+    if (path->aggregate().olap != UNSPECIFIED_OLAP_TYPE || keys.size() != 1) return;
+
+    key = keys.cbegin()->get_item();
+    child = path->aggregate().child;
+  } else if (path->type == AccessPath::SORT && path->sort().remove_duplicates) {
+    const auto &sort = path->sort();
+    if (!sort.order || sort.order->next || !sort.order->item || sort.limit != HA_POS_ERROR) return;
+
+    key = *sort.order->item;
+    child = sort.child;
+  } else if (path->type == AccessPath::REMOVE_DUPLICATES && graph.join()->select_distinct) {
+    const auto &dedup = path->remove_duplicates();
+    if (dedup.group_items_size != 1) return;
+
+    key = dedup.group_items[0];
+    child = dedup.child;
+  }
+
+  if (!key || !child || child->num_output_rows() <= 0 || key->real_item()->type() != Item::FIELD_ITEM) return;
+
+  Field *field = down_cast<Item_field *>(key->real_item())->field;
+  ColumnEstimate column;
+  if (!field->table->file || !field->table->file->ha_get_primary_handler() ||
+      field->table->find_histogram(field->field_index()) || !PlanningStatistics::Column(thd, field, &column))
+    return;
+
+  const double groups = std::min(child->num_output_rows(), column.distinct_groups(field->table->is_nullable()));
+  path->set_num_output_rows(groups);
+  if (thd->opt_trace.is_started()) {
+    Opt_trace_object trace(&thd->opt_trace);
+    trace.add_alnum("decision", "rapid_group").add("ndv_groups", groups);
+  }
+}
+
+// Refine only residual field/literal equalities on base accesses. The server
+// has already multiplied their selectivities into the path, including REF
+// accesses parameterized by another table. Preserve all other factors.
+void RefinePathRows(THD *thd, const JoinHypergraph &graph, AccessPath *path) {
+  if (path->type == AccessPath::AGGREGATE || path->type == AccessPath::SORT ||
+      path->type == AccessPath::REMOVE_DUPLICATES)
+    return RefineGroupRows(thd, graph, path);
+
+  if (IsEmpty(path->filter_predicates) || !GetBasicTable(path)) return;
+
+  if (path->num_output_rows() <= 0 || path->num_output_rows_before_filter <= 0 ||
+      Overlaps(path->filter_predicates, graph.materializable_predicates))
+    return;
+
+  const double original_rows = path->num_output_rows();
+  const double original_before_filter = path->num_output_rows_before_filter;
+  double rows = original_rows;
+  bool changed = false;
+  for (int index : BitsSetIn(path->filter_predicates)) {
+    if (static_cast<unsigned>(index) >= graph.num_where_predicates) break;
+
+    const auto &predicate = graph.predicates[index];
+    if (predicate.selectivity <= 0 || !is_function_of_type(predicate.condition, Item_func::EQ_FUNC)) continue;
+
+    auto *eq = down_cast<Item_func_eq *>(predicate.condition);
+    Item *field_item = eq->arguments()[0]->real_item();
+    Item *literal = eq->arguments()[1]->real_item();
+
+    if (field_item->basic_const_item()) std::swap(field_item, literal);
+    if (field_item->type() != Item::FIELD_ITEM || !literal->basic_const_item() ||
+        literal->result_type() != field_item->result_type())
+      continue;
+
+    Field *field = down_cast<Item_field *>(field_item)->field;
+    if (!field->table->file || !field->table->file->ha_get_primary_handler() || field->is_nullable() ||
+        field->table->is_nullable() || !field->part_of_key.is_clear_all() ||
+        field->table->find_histogram(field->field_index()) ||
+        (field->result_type() == STRING_RESULT && eq->compare_collation() != field->charset()))
+      continue;
+
+    ColumnEstimate column;
+    if (!PlanningStatistics::Column(thd, field, &column) || column.non_null_distinct_values < 1) continue;
+
+    const double selectivity = 1.0 / column.non_null_distinct_values;
+    rows *= selectivity / predicate.selectivity;
+    changed = true;
+    if (thd->opt_trace.is_started()) {
+      Opt_trace_object trace(&thd->opt_trace);
+      trace.add_alnum("decision", "rapid_equality").add("ndv_selectivity", selectivity);
+    }
+  }
+  if (!changed) return;
+  // Ignore a stale before-filter estimate that sits below the current rows.
+  if (original_before_filter > 0 && original_before_filter >= original_rows)
+    rows = std::min(rows, original_before_filter);
+  path->set_num_output_rows(rows);
+}
+
 bool ModifyTableScanCost(const THD *thd, const JoinHypergraph &graph, const AccessPath *path,
                          const ShannonBase::Rapid_execution_context *rapid_exec_ctx) {
   TABLE *table = path->table_scan().table;
@@ -1535,8 +1637,8 @@ bool ModifyTableScanCost(const THD *thd, const JoinHypergraph &graph, const Acce
     return true;  // refuse to offload
   }
 
-  ha_rows total_rows;
-  size_t total_imcus;
+  ha_rows total_rows{0};
+  size_t total_imcus{0};
   bool is_part_table = (rpd_table->type() == ShannonBase::Imcs::RpdTable::TYPE::PARTTABLE);
   if (is_part_table) {
     auto *part_table = down_cast<ShannonBase::Imcs::PartTable *>(rpd_table);
@@ -1546,6 +1648,7 @@ bool ModifyTableScanCost(const THD *thd, const JoinHypergraph &graph, const Acce
     total_rows = rpd_table->count_total_rows();
     total_imcus = rpd_table->meta().total_imcus.load(std::memory_order_relaxed);
   }
+
   if (total_rows == 0) {
     auto *mutable_path = const_cast<AccessPath *>(path);
     mutable_path->set_num_output_rows(0.0);
@@ -1887,13 +1990,20 @@ HashSpillEstimate EstimateHashSpill(THD *thd, AccessPath *build, AccessPath *pro
   const double probe_width = columnar ? ProjectedJoinWidth(probe) : record_width(probe);
   const double build_rows = std::max(0.0, build->num_output_rows());
   const double probe_rows = std::max(0.0, probe->num_output_rows());
-  // Include retained hash metadata, not just the record image. A smaller
-  // execution-time grant can still cause an unpredicted spill under contention.
+  // Include retained hash metadata, not just the record image. Price the build
+  // against what execution can actually grant it: the build keeps three
+  // quarters of the grant (hash_join_iterator) and the grant grows up to the
+  // per-query limit. Both come from the configured pool limits, so plan choice
+  // stays deterministic and independent of live occupancy.
   const size_t requested = ShannonBase::Utils::Util::hash_join_memory_budget(thd);
-  const size_t nominal_grant =
-      std::min<size_t>(std::max<size_t>(requested, RapidCostConstants::kMinHashJoinMemoryGrant),
-                       ShannonBase::ResMgmt::system_memory_limits().operation);
-  const size_t build_budget = std::min(requested, nominal_grant / RapidCostConstants::kHashJoinGrantParts);
+  const auto limits = ShannonBase::ResMgmt::system_memory_limits();
+  const bool pinned_budget = DBUG_EVALUATE_IF("rapid_operator_budget_floor", true, false) ||
+                             DBUG_EVALUATE_IF("rapid_operator_tiny_budget", true, false);
+  const size_t planning_grant =
+      pinned_budget
+          ? std::min<size_t>(std::max<size_t>(requested, RapidCostConstants::kMinHashJoinMemoryGrant), limits.operation)
+          : std::max<size_t>(requested, limits.query);
+  const size_t build_budget = planning_grant - planning_grant / RapidCostConstants::kHashJoinBuildGrantDivisor;
   const double retained =
       columnar ? RpdCostEstimator::ColumnarJoinCostEstimator::estimate(build_rows, probe_rows, build_width, key_width)
                      .retained_bytes

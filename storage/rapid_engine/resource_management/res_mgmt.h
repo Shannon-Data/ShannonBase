@@ -23,8 +23,9 @@
 
    Copyright (c) 2023, Shannon Data AI and/or its affiliates.
 */
-#ifndef __SHANNONBASE_RES_MGMT_H__
-#define __SHANNONBASE_RES_MGMT_H__
+#ifndef SHANNONBASE_STORAGE_RAPID_ENGINE_RESOURCE_MANAGEMENT_RES_MGMT_H_
+#define SHANNONBASE_STORAGE_RAPID_ENGINE_RESOURCE_MANAGEMENT_RES_MGMT_H_
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -567,6 +568,10 @@ class MemoryBudget {
     return m_reserved;
   }
 
+  size_t limit() const {
+    std::lock_guard lock(m_mutex);
+    return m_global_limit;
+  }
   size_t reserved_for(const void *query) const {
     std::lock_guard lock(m_mutex);
     const auto found = m_queries.find(query);
@@ -877,4 +882,5 @@ class BoundedMemoryResource final : public std::pmr::memory_resource {
 };
 }  // namespace ResMgmt
 }  // namespace ShannonBase
-#endif
+
+#endif  // SHANNONBASE_STORAGE_RAPID_ENGINE_RESOURCE_MANAGEMENT_RES_MGMT_H_

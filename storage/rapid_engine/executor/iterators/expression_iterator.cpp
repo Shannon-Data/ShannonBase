@@ -28,6 +28,7 @@
 #include <cstring>
 #include <limits>
 
+#include "my_time.h"
 #include "sql/item_cmpfunc.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/utils/decimal_sum.h"
@@ -87,6 +88,122 @@ bool VectorizedExpression::Compile(Item *expression) {
   m_numbers.clear();
   m_nulls.clear();
   m_rows = 0;
+
+  // NEWDATE packs year, month and day monotonically in 3 bytes. Date
+  // predicates compare that physical integer with an encoded date literal.
+  if (expression && expression->type() == Item::FUNC_ITEM) {
+    auto *func = down_cast<Item_func *>(expression);
+    Op op;
+    bool comparison = false;
+    switch (func->functype()) {
+      case Item_func::EQ_FUNC:
+        op = Op::EQ;
+        comparison = true;
+        break;
+      case Item_func::NE_FUNC:
+        op = Op::NE;
+        comparison = true;
+        break;
+      case Item_func::LT_FUNC:
+        op = Op::LT;
+        comparison = true;
+        break;
+      case Item_func::LE_FUNC:
+        op = Op::LE;
+        comparison = true;
+        break;
+      case Item_func::GT_FUNC:
+        op = Op::GT;
+        comparison = true;
+        break;
+      case Item_func::GE_FUNC:
+        op = Op::GE;
+        comparison = true;
+        break;
+      default:
+        break;
+    }
+    if (comparison && func->argument_count() == 2) {
+      const auto date_field = [](Item *item) -> Field * {
+        if (item == nullptr || item->type() != Item::FIELD_ITEM) return nullptr;
+        Field *field = down_cast<Item_field *>(item)->field;
+        return field != nullptr && field->real_type() == MYSQL_TYPE_NEWDATE && field->pack_length() == 3 ? field
+                                                                                                         : nullptr;
+      };
+      Item *left = func->arguments()[0]->real_item();
+      Item *right = func->arguments()[1]->real_item();
+      Field *left_date = date_field(left);
+      Field *right_date = date_field(right);
+      if (left_date != nullptr || right_date != nullptr) {
+        if (left_date != nullptr && right_date != nullptr) {
+          if (!ShannonBase::Utils::Reserve(m_nodes, 3)) return false;
+          for (Field *field : {left_date, right_date}) {
+            Node node;
+            node.op = Op::FIELD;
+            node.field = field;
+            node.integer = true;
+            m_nodes.push_back(node);
+          }
+          Node cmp;
+          cmp.op = op;
+          cmp.integer = true;
+          cmp.left = 0;
+          cmp.right = 1;
+          m_nodes.push_back(cmp);
+          return true;
+        }
+
+        Item *constant = left_date != nullptr ? right : left;
+        Field *field = left_date != nullptr ? left_date : right_date;
+        const bool reversed = left_date == nullptr;
+        if (constant != nullptr && constant->const_item() && !constant->is_null()) {
+          MYSQL_TIME ltime;
+          if (!constant->get_date(&ltime, 0)) {
+            uchar packed[3] = {0, 0, 0};
+            my_date_to_binary(&ltime, packed);
+            const int128_t date_value = uint3korr(packed);
+            if (reversed) {
+              switch (op) {
+                case Op::LT:
+                  op = Op::GT;
+                  break;
+                case Op::LE:
+                  op = Op::GE;
+                  break;
+                case Op::GT:
+                  op = Op::LT;
+                  break;
+                case Op::GE:
+                  op = Op::LE;
+                  break;
+                default:
+                  break;
+              }
+            }
+            if (!ShannonBase::Utils::Reserve(m_nodes, 3)) return false;
+            Node field_node;
+            field_node.op = Op::FIELD;
+            field_node.field = field;
+            field_node.integer = true;
+            m_nodes.push_back(field_node);
+            Node constant_node;
+            constant_node.op = Op::CONSTANT;
+            constant_node.constant = {date_value, false};
+            constant_node.integer = true;
+            m_nodes.push_back(constant_node);
+            Node cmp;
+            cmp.op = op;
+            cmp.integer = true;
+            cmp.left = 0;
+            cmp.right = 1;
+            m_nodes.push_back(cmp);
+            return true;
+          }
+        }
+      }
+    }
+  }
+
   size_t root{0};
   if (CompileNode(expression, &root, 0)) return true;
 
@@ -97,7 +214,153 @@ bool VectorizedExpression::Compile(Item *expression) {
 bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned depth) {
   if (expression == nullptr || depth > 16 || m_nodes.size() >= 64) return false;
 
+  if (expression->type() == Item::COND_ITEM) {
+    auto *cond = down_cast<Item_cond *>(expression);
+    const bool is_and = cond->functype() == Item_func::COND_AND_FUNC;
+    const bool is_or = cond->functype() == Item_func::COND_OR_FUNC;
+    if (!is_and && !is_or) return false;
+    List_iterator<Item> args(*cond->argument_list());
+    size_t combined = 0;
+    bool have = false;
+    while (Item *arg = args++) {
+      size_t child = 0;
+      if (!CompileNode(arg, &child, depth + 1)) return false;
+      if (!have) {
+        combined = child;
+        have = true;
+        continue;
+      }
+      Node logical;
+      logical.op = is_and ? Op::AND : Op::OR;
+      logical.left = combined;
+      logical.right = child;
+      logical.integer = true;
+      if (!ShannonBase::Utils::Grow(m_nodes, m_nodes.size() + 1)) return false;
+      combined = m_nodes.size();
+      m_nodes.push_back(logical);
+    }
+    if (!have) return false;
+    *index = combined;
+    return true;
+  }
+
   Item *item = expression->real_item();
+  if (item != nullptr && item->type() == Item::FUNC_ITEM) {
+    auto *func = down_cast<Item_func *>(item);
+    Op op;
+    bool comparison = false;
+    switch (func->functype()) {
+      case Item_func::EQ_FUNC:
+        op = Op::EQ;
+        comparison = true;
+        break;
+      case Item_func::NE_FUNC:
+        op = Op::NE;
+        comparison = true;
+        break;
+      case Item_func::LT_FUNC:
+        op = Op::LT;
+        comparison = true;
+        break;
+      case Item_func::LE_FUNC:
+        op = Op::LE;
+        comparison = true;
+        break;
+      case Item_func::GT_FUNC:
+        op = Op::GT;
+        comparison = true;
+        break;
+      case Item_func::GE_FUNC:
+        op = Op::GE;
+        comparison = true;
+        break;
+      default:
+        break;
+    }
+    if (comparison && func->argument_count() == 2) {
+      const auto date_field = [](Item *candidate) -> Field * {
+        if (candidate == nullptr || candidate->type() != Item::FIELD_ITEM) return nullptr;
+        Field *field = down_cast<Item_field *>(candidate)->field;
+        return field != nullptr && field->real_type() == MYSQL_TYPE_NEWDATE && field->pack_length() == 3 ? field
+                                                                                                         : nullptr;
+      };
+      Item *left = func->arguments()[0]->real_item();
+      Item *right = func->arguments()[1]->real_item();
+      Field *left_date = date_field(left);
+      Field *right_date = date_field(right);
+      if (left_date != nullptr || right_date != nullptr) {
+        const size_t base = m_nodes.size();
+        if (!ShannonBase::Utils::Grow(m_nodes, m_nodes.size() + 3)) return false;
+        if (left_date != nullptr && right_date != nullptr) {
+          for (Field *field : {left_date, right_date}) {
+            Node node;
+            node.op = Op::FIELD;
+            node.field = field;
+            node.integer = true;
+            m_nodes.push_back(node);
+          }
+          Node cmp;
+          cmp.op = op;
+          cmp.integer = true;
+          cmp.left = base;
+          cmp.right = base + 1;
+          m_nodes.push_back(cmp);
+          *index = base + 2;
+          return true;
+        }
+
+        Item *constant = left_date != nullptr ? right : left;
+        Field *field = left_date != nullptr ? left_date : right_date;
+        const bool reversed = left_date == nullptr;
+        if (constant != nullptr && constant->const_item() && !constant->is_null()) {
+          MYSQL_TIME ltime;
+          if (!constant->get_date(&ltime, 0)) {
+            uchar packed[3] = {0, 0, 0};
+            my_date_to_binary(&ltime, packed);
+            const int128_t date_value = uint3korr(packed);
+            if (reversed) {
+              switch (op) {
+                case Op::LT:
+                  op = Op::GT;
+                  break;
+                case Op::LE:
+                  op = Op::GE;
+                  break;
+                case Op::GT:
+                  op = Op::LT;
+                  break;
+                case Op::GE:
+                  op = Op::LE;
+                  break;
+                default:
+                  break;
+              }
+            }
+            Node field_node;
+            field_node.op = Op::FIELD;
+            field_node.field = field;
+            field_node.integer = true;
+            m_nodes.push_back(field_node);
+            Node constant_node;
+            constant_node.op = Op::CONSTANT;
+            constant_node.constant = {date_value, false};
+            constant_node.integer = true;
+            m_nodes.push_back(constant_node);
+            Node cmp;
+            cmp.op = op;
+            cmp.integer = true;
+            cmp.left = base;
+            cmp.right = base + 1;
+            m_nodes.push_back(cmp);
+            *index = base + 2;
+            return true;
+          }
+        }
+        m_nodes.resize(base);
+      }
+    }
+  }
+
   if (!item || item->unsigned_flag) return false;
 
   Node node;
@@ -107,25 +370,35 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
 
   node.scale = node.integer ? 0 : item->decimals;
   if (node.scale > DECIMAL_MAX_SCALE) return false;
-  if (!node.integer && item->type() != Item::NULL_ITEM && item->type() != Item::FIELD_ITEM &&
-      item->decimal_precision() > kMaxExactPrecision)
-    return false;
+  // A product's declared precision can exceed 38 even when every scaled
+  // result fits. Arithmetic kernels check each operation for overflow and
+  // reject the whole batch before it is published. Keep the literal bound.
+  if (item->type() == Item::DECIMAL_ITEM && item->decimal_precision() > kMaxExactPrecision) return false;
 
   if (item->type() == Item::FIELD_ITEM) {
     node.op = Op::FIELD;
     node.field = down_cast<Item_field *>(item)->field;
     if (!node.field || node.field->is_unsigned()) return false;
 
-    switch (node.field->type()) {
+    switch (node.field->real_type()) {
       case MYSQL_TYPE_TINY:
       case MYSQL_TYPE_SHORT:
       case MYSQL_TYPE_INT24:
       case MYSQL_TYPE_LONG:
       case MYSQL_TYPE_LONGLONG:
         break;
-      case MYSQL_TYPE_NEWDECIMAL:
-        // Accepted at any precision; Evaluate() refuses the batches that do not fit.
+      case MYSQL_TYPE_NEWDATE:
         break;
+      case MYSQL_TYPE_NEWDECIMAL: {
+        // Accepted at any precision; Evaluate() refuses the batches that do not fit.
+        const auto *decimal_field = down_cast<Field_new_decimal *>(node.field);
+        if (node.scale == decimal_field->decimals() && decimal_field->precision <= 18 &&
+            Utils::BuildDecimal64Layout(decimal_field->precision, decimal_field->decimals(), &node.decimal_layout) &&
+            node.decimal_layout.total_bytes == node.field->pack_length()) {
+        } else {
+          node.decimal_layout = Utils::Decimal64Layout{};
+        }
+      } break;
       default:
         return false;
     }
@@ -259,47 +532,130 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
       }
 
       if (!input || input->width() != node.field->pack_length()) return false;
+      const bool has_selection = selection != nullptr && !selection->empty();
+      const size_t capacity = input->size();
+      if (!has_selection && rows > capacity) return false;
+      const size_t width = input->width();
+      const Field *field = node.field;
 
-      for (size_t row = 0; row < rows; ++row) {
-        const size_t physical = selection && !selection->empty() ? (*selection)[row] : row;
-        if (physical >= input->size()) return false;
-
-        if (input->nullable_fast(physical)) {
-          out[row] = 0;
-          out_null[row] = 1;
-          continue;
+      const auto decode_rows = [&](auto &&decode) -> bool {
+        for (size_t row = 0; row < rows; ++row) {
+          const size_t physical = has_selection ? (*selection)[row] : row;
+          if (physical >= capacity) return false;
+          if (input->nullable_fast(physical)) {
+            out[row] = 0;
+            out_null[row] = 1;
+            continue;
+          }
+          out_null[row] = 0;
+          if (!decode(input->data_fast(physical), &out[row])) return false;
         }
+        return true;
+      };
 
-        out_null[row] = 0;
-        const uchar *data = input->data_fast(physical);
-        if (node.field->type() == MYSQL_TYPE_TINY) {
-          out[row] = static_cast<int8_t>(data[0]);
-        } else if (node.field->type() == MYSQL_TYPE_SHORT) {
-          int16_t value;
-          std::memcpy(&value, data, sizeof(value));
-          out[row] = value;
-        } else if (node.field->type() == MYSQL_TYPE_INT24) {
-          const int32_t raw = data[0] | (data[1] << 8) | (data[2] << 16);
-          out[row] = (raw ^ 0x800000) - 0x800000;  // sign-extend 24 bits
-        } else if (node.field->type() == MYSQL_TYPE_LONG) {
-          int32_t value;
-          std::memcpy(&value, data, sizeof(value));
-          out[row] = value;
-        } else if (node.field->type() == MYSQL_TYPE_LONGLONG) {
-          int64_t value;
-          std::memcpy(&value, data, sizeof(value));
-          out[row] = value;
-        } else if (!Utils::DecodePackedDecimal128(data, input->width(),
-                                                  down_cast<Field_new_decimal *>(node.field)->precision, node.scale,
-                                                  &out[row])) {
+      bool ok = false;
+      switch (field->real_type()) {
+        case MYSQL_TYPE_NEWDATE:
+          ok = decode_rows([](const uchar *data, int128_t *value) {
+            *value = uint3korr(data);
+            return true;
+          });
+          break;
+        case MYSQL_TYPE_TINY:
+          ok = decode_rows([](const uchar *data, int128_t *value) {
+            *value = static_cast<int8_t>(data[0]);
+            return true;
+          });
+          break;
+        case MYSQL_TYPE_SHORT:
+          ok = decode_rows([](const uchar *data, int128_t *value) {
+            int16_t v;
+            std::memcpy(&v, data, sizeof(v));
+            *value = v;
+            return true;
+          });
+          break;
+        case MYSQL_TYPE_INT24:
+          ok = decode_rows([](const uchar *data, int128_t *value) {
+            const int32_t raw = data[0] | (data[1] << 8) | (data[2] << 16);
+            *value = (raw ^ 0x800000) - 0x800000;
+            return true;
+          });
+          break;
+        case MYSQL_TYPE_LONG:
+          ok = decode_rows([](const uchar *data, int128_t *value) {
+            int32_t v;
+            std::memcpy(&v, data, sizeof(v));
+            *value = v;
+            return true;
+          });
+          break;
+        case MYSQL_TYPE_LONGLONG:
+          ok = decode_rows([](const uchar *data, int128_t *value) {
+            int64_t v;
+            std::memcpy(&v, data, sizeof(v));
+            *value = v;
+            return true;
+          });
+          break;
+        case MYSQL_TYPE_NEWDECIMAL:
+          if (node.decimal_layout.valid && width == node.decimal_layout.total_bytes) {
+            ok = decode_rows([&](const uchar *data, int128_t *value) {
+              int64_t decoded;
+              if (!Utils::DecodePackedDecimal64(data, node.decimal_layout, &decoded)) return false;
+              *value = decoded;
+              return true;
+            });
+          } else {
+            const unsigned precision = down_cast<Field_new_decimal *>(node.field)->precision;
+            ok = decode_rows([&](const uchar *data, int128_t *value) {
+              return Utils::DecodePackedDecimal128(data, width, precision, node.scale, value);
+            });
+          }
+          break;
+        default:
           return false;
-        }
       }
+      if (!ok) return false;
       continue;
     }
 
     const int128_t *left = m_numbers.data() + node.left * rows, *right = m_numbers.data() + node.right * rows;
     const uint8_t *left_null = m_nulls.data() + node.left * rows, *right_null = m_nulls.data() + node.right * rows;
+    if (node.op == Op::AND || node.op == Op::OR) {
+      const bool is_and = node.op == Op::AND;
+      const size_t left_stride = m_nodes[node.left].op == Op::CONSTANT ? 0 : 1;
+      const size_t right_stride = m_nodes[node.right].op == Op::CONSTANT ? 0 : 1;
+      for (size_t row = 0; row < rows; ++row) {
+        const size_t li = row * left_stride, ri = row * right_stride;
+        const bool ln = left_null[li] != 0, rn = right_null[ri] != 0;
+        const bool lv = left[li] != 0, rv = right[ri] != 0;
+        if (is_and) {
+          if ((!ln && !lv) || (!rn && !rv)) {
+            out[row] = 0;
+            out_null[row] = 0;
+          } else if (ln || rn) {
+            out[row] = 0;
+            out_null[row] = 1;
+          } else {
+            out[row] = 1;
+            out_null[row] = 0;
+          }
+        } else {
+          if ((!ln && lv) || (!rn && rv)) {
+            out[row] = 1;
+            out_null[row] = 0;
+          } else if (ln || rn) {
+            out[row] = 0;
+            out_null[row] = 1;
+          } else {
+            out[row] = 0;
+            out_null[row] = 0;
+          }
+        }
+      }
+      continue;
+    }
     const unsigned left_scale = m_nodes[node.left].scale, right_scale = m_nodes[node.right].scale;
     const size_t left_stride = m_nodes[node.left].op == Op::CONSTANT ? 0 : 1;
     const size_t right_stride = m_nodes[node.right].op == Op::CONSTANT ? 0 : 1;
@@ -453,6 +809,15 @@ bool VectorizedExpression::Result(size_t row, int128_t *value, bool *is_null, un
   *value = m_numbers[index];
   *is_null = m_nulls[index] != 0;
   *scale = m_nodes.back().scale;
+  return true;
+}
+
+bool VectorizedExpression::GetResultView(const int128_t **values, const uint8_t **nulls, unsigned *scale) const {
+  if (m_nodes.empty() || m_rows == 0 || values == nullptr || nulls == nullptr) return false;
+  const size_t offset = (m_nodes.size() - 1) * m_rows;
+  *values = m_numbers.data() + offset;
+  *nulls = m_nulls.data() + offset;
+  if (scale != nullptr) *scale = m_nodes.back().scale;
   return true;
 }
 }  // namespace Executor

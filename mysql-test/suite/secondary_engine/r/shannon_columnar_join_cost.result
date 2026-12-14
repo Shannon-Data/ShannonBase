@@ -36,10 +36,10 @@ SET debug='+d,rapid_legacy_join_width_cost';
 EXPLAIN FORMAT=TREE SELECT COUNT(*),SUM(b.v) FROM a JOIN b ON a.k=b.k;
 EXPLAIN
 -> Vectorized aggregate: count(0), sum(b.v)  (...)
-    -> Vectorized nested loop inner join  (...)
-        -> Vectorized table scan on b in secondary engine Rapid  (...)
-        -> Filter: (a.k = b.k)  (...)
-            -> Vectorized table scan on a in secondary engine Rapid  (...)
+    -> Vectorized inner hash join (a.k = b.k)  (...)
+        -> Vectorized table scan on a in secondary engine Rapid  (...)
+        -> Hash
+            -> Vectorized table scan on b in secondary engine Rapid  (...)
 
 Warnings:
 Note	1003	Query is executed in secondary engine; the actual query plan may diverge from the printed one

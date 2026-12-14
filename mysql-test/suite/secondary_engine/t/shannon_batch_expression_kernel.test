@@ -23,6 +23,10 @@ SET SESSION debug='+d,rapid_require_batch_expression';
 --let $assert_query = SELECT SUM(d*(1-d)),AVG(d*2),COUNT(n*2),SUM(-n) FROM fact
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 
+# The product has a declared precision above 38 but all scaled values fit.
+--let $assert_query = SELECT SUM(d*(1-d)*(1+d)) FROM fact
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
 --echo # Grouped expressions and dictionary payloads cross a hash join.
 --let $assert_query = SELECT dim.s,SUM(fact.d*(1-dim.d)),AVG(fact.n*dim.d),COUNT(fact.s) FROM fact JOIN dim ON fact.g=dim.g GROUP BY dim.s
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc

@@ -21,20 +21,22 @@
 
    Copyright (c) 2026, Shannon Data AI and/or its affiliates.
 */
-#ifndef __SHANNONBASE_IO_SCHEDULER_H__
-#define __SHANNONBASE_IO_SCHEDULER_H__
+#ifndef SHANNONBASE_STORAGE_RAPID_ENGINE_RESOURCE_MANAGEMENT_IO_SCHEDULER_H_
+#define SHANNONBASE_STORAGE_RAPID_ENGINE_RESOURCE_MANAGEMENT_IO_SCHEDULER_H_
+
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <deque>
 #include <initializer_list>
 #include <map>
 #include <mutex>
 #include <utility>
-#include "storage/rapid_engine/resource_management/res_mgmt.h"
+
+#include "my_io.h"   // IO_SIZE, File
+#include "my_sys.h"  // IO_CACHE
 
 class THD;
 
@@ -151,7 +153,7 @@ class IoDepthGovernor {
 // AUTO chooses conservative depth; OFF/OBSERVE/manual CPU modes preserve I/O.
 class SpillIoScope {
  public:
-  SpillIoScope(THD *thd, FILE *file);
+  SpillIoScope(THD *thd, File file);
 
   explicit operator bool() const { return m_allowed; }
 
@@ -160,18 +162,29 @@ class SpillIoScope {
   bool m_allowed{true};
 };
 
-// One append-only anonymous file. Reads may seek; all growth goes through
-// append(), which reserves against the instance budget before writing.
+// One append-only anonymous file, built on MySQL's IO_CACHE: the same buffered
+// direct-I/O path filesort and HashJoinChunk use, and created through
+// mysql_tmpdir with UNLINK_FILE like every other server temp file. All growth
+// goes through append(), which reserves against the instance budget first.
 class TempFile {
  public:
-  TempFile(const char *prefix, const void *query);
+  // Same size filesort uses, so bulk payloads bypass the cache instead of
+  // paying a copy and a per-call stdio lock.
+  static constexpr size_t kDefaultBufferBytes = IO_SIZE * 16;
+
+  TempFile() = default;
+  TempFile(const char *prefix, const void *query, size_t buffer_bytes = kDefaultBufferBytes);
 
   ~TempFile() { close(); }
 
   TempFile(const TempFile &) = delete;
   TempFile &operator=(const TempFile &) = delete;
 
-  operator FILE *() const { return m_stream; }
+  bool open(const char *prefix, const void *query, size_t buffer_bytes = kDefaultBufferBytes);
+
+  bool valid() const { return my_b_inited(&m_cache); }
+
+  explicit operator bool() const { return valid(); }
 
   void close();
 
@@ -184,14 +197,39 @@ class TempFile {
 
   bool append(const void *data, size_t bytes) { return append({{data, bytes}}); }
 
+  // Appends stay in the IO_CACHE buffer until it fills, so a caller that hands
+  // the fd to pread() must flush() first.
+  bool flush();
+  // Writing and reading never interleave: rotate with rewind()/begin_append().
+  bool rewind();
+  bool begin_append(uint64_t offset);
+  bool seek(uint64_t offset);
+  /// Reads up to `bytes`; returns the number of bytes actually transferred.
+  size_t read(void *data, size_t bytes);
+
+  uint64_t tell() const { return m_position; }
+
+  bool at_eof() const { return m_position >= m_end; }
+
+  size_t buffer_bytes() const { return m_buffer_bytes; }
+
+  // A spill file's IO_CACHE buffer is a cache, not a requirement: a tight
+  // workspace gets a smaller one instead of failing to open the file.
+  static size_t BufferBytesFor(size_t limit, size_t used);
+
+  File fd() const { return m_cache.file; }
+
  private:
   bool reserve(uint64_t bytes);
   void release(uint64_t bytes);
   void release_locked(uint64_t bytes);
 
-  FILE *m_stream{nullptr};
+  IO_CACHE m_cache{};
   const void *m_query{nullptr};
   uint64_t m_reserved{0};
+  uint64_t m_position{0};
+  uint64_t m_end{0};
+  size_t m_buffer_bytes{0};
 };
 
 extern unsigned long long temp_space_limit;
@@ -205,4 +243,5 @@ TempSpaceUsage temp_space_usage();
 IoDepthGovernor::Snapshot spill_io_snapshot();
 }  // namespace ResMgmt
 }  // namespace ShannonBase
-#endif
+
+#endif  // SHANNONBASE_STORAGE_RAPID_ENGINE_RESOURCE_MANAGEMENT_IO_SCHEDULER_H_

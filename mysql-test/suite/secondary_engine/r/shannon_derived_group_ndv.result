@@ -1,0 +1,12 @@
+groups_including_null	input_rows
+500	1000
+used_column_ndv
+1
+groups_including_null	input_rows
+500	1000
+used_indexed_column_ndv
+1
+distinct_keys
+500
+used_distinct_ndv
+1

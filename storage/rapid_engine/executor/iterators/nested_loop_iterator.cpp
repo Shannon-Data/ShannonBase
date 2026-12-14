@@ -102,10 +102,17 @@ bool SelectVectorizedNestedLoop(THD *thd, AccessPath *path, bool batch_consumer)
   using NestedLoopBatchEstimator = ShannonBase::Optimizer::RpdCostEstimator::NestedLoopBatchEstimator;
   using ShannonBase::Optimizer::RapidCostConstants;
   const double budget = std::min<size_t>(Utils::Util::hash_join_memory_budget(thd), 2 * 1024 * 1024);
-  const auto work = NestedLoopBatchEstimator::estimate(
+  auto work = NestedLoopBatchEstimator::estimate(
       path->num_output_rows(), columns, strings, width, record_width, budget, RapidCostConstants::kHashBuildPerRow,
       RapidCostConstants::kVectorDecompCostPerCell, RapidCostConstants::kHashLookupPerRow,
       RapidCostConstants::kArtRangeSetupCost, RapidCostConstants::kHashBuildCopyPerByte);
+  // A sorted semijoin consumes the entire outer stream even when few
+  // probes match. Price the scalar sort-to-record boundary on rejected
+  // probes as well as the rows emitted to the aggregate.
+  const auto &loop = path->nested_loop_join();
+  if (work.valid && loop.join_type == JoinType::SEMI && loop.outer->type == AccessPath::SORT &&
+      loop.outer->num_output_rows() > path->num_output_rows())
+    work.scalar += (loop.outer->num_output_rows() - path->num_output_rows()) * RapidCostConstants::kHashBuildPerRow;
   const bool selected = force || work.choose_batches();
   Opt_trace_object trace(&thd->opt_trace, "rapid_nested_loop_transport");
   trace.add("batch_consumer", batch_consumer)

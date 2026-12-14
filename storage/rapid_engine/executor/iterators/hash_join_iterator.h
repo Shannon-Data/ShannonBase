@@ -43,6 +43,7 @@
 #include "sql/join_type.h"  //JoinType
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/imcs/cu.h"
+#include "storage/rapid_engine/include/rapid_arch_inf.h"
 #include "storage/rapid_engine/optimizer/runtime_bloom_filter.h"
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
@@ -240,6 +241,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   bool BuildHashTable();
   // -1: untouched input, use the serial/spilling builder; 0: published; 1: error.
   int TryBuildParallelHashTable();
+  int TryBuildAntiSummary();
   struct ParallelBuildState;
   std::unique_ptr<ParallelBuildState> m_parallel_build;
   // Resolve a canonical build row into its exclusively built column partition.
@@ -259,7 +261,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   void AdvanceProbeRow();
 
   // Read batches from input iterators
-  bool ReadBuildBatch();
+  bool ReadBuildBatch(size_t anti_column, std::pmr::vector<uint8_t> &seen);
   int ReadProbeBatch();
 
   // Extract data from table record buffers to column chunks
@@ -321,17 +323,17 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // partition in probe order, every run is already ordinal-sorted, so a k-way merge over the runs restores exact probe
   // order -- which is the whole reason this path cannot use an ordinary unordered spill.
   struct SpillFile {
-    SpillFile(const void *query, ResMgmt::MemoryBudget::Reservation memory);
+    SpillFile(THD *query, ResMgmt::MemoryBudget::Reservation memory, size_t buffer_bytes);
     SpillFile(const SpillFile &) = delete;
     SpillFile &operator=(const SpillFile &) = delete;
 
-    bool valid() const { return file != nullptr; }
+    bool valid() const { return file.valid(); }
 
     bool RewindForRead();
+    THD *thd;
 
+    // The file owns its IO_CACHE buffer; CreateSpillFile() charges it.
     ResMgmt::MemoryBudget::Reservation memory;
-    static constexpr size_t kIoBufferBytes = 4096;
-    std::array<char, kIoBufferBytes> buffer;
     ResMgmt::TempFile file;
     uint64_t records{0};
     size_t bytes_written{0};
@@ -364,6 +366,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   static size_t SerializedRowBytes(const std::pmr::vector<ColumnChunk> &chunks);
 
   bool CheckCancelled();
+  // Workspace share of one spill file's IO_CACHE buffer.
+  size_t SpillFileBufferBytes() const;
   std::unique_ptr<SpillFile> CreateSpillFile();
   // Returns the spill file in `slot`, creating it on demand; nullptr on failure.
   SpillFile *EnsureSpillFile(std::unique_ptr<SpillFile> *slot);
@@ -480,14 +484,36 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // Use ColumnChunk for vectorized data storage
   std::pmr::vector<ColumnChunk> m_build_columns{&m_build_memory};
   std::pmr::vector<ColumnChunk> m_probe_columns{&m_aux_memory};
+  std::pmr::vector<uint64_t> m_anti_summary{&m_build_memory};
+  size_t m_anti_key{0}, m_anti_value{0};
   std::pmr::vector<ColumnChunk> m_build_batch_columns{&m_aux_memory};
   std::pmr::vector<ColumnChunk> m_probe_batch_columns{&m_aux_memory};
   std::pmr::vector<uint32_t> m_build_selection{&m_aux_memory}, m_probe_selection{&m_aux_memory};
   size_t m_pending_build_rows{0};
 
-  // Cache-friendly chained hash table. Buckets and entries are dense arrays; keys live in one byte arena and are
-  // addressed by offsets. This removes one heap allocation per build row and pointer-chasing through unique_ptr nodes.
+  // Cache-friendly hash table: one bucket holds a full SIMD compare of 16-bit
+  // hash tags, the slot each tag refers to, and an overflow chain for the rare
+  // bucket that outgrows its inline slots. Keys live in one byte arena.
   static constexpr size_t kInvalidHashSlot = std::numeric_limits<size_t>::max();
+  static constexpr size_t kCacheLineBytes = CACHE_LINE_SIZE;
+
+#if defined(SHANNON_VECTORIZE_SUPPORT) && defined(SHANNON_VECTOR_WIDTH)
+  // One 16-bit tag per vector lane, so probing compares the whole bucket once.
+  static constexpr size_t kBucketSlots = SHANNON_VECTOR_WIDTH / (8 * sizeof(uint16_t));
+#else
+  // No vector to compare with: fill one cache line with 8-byte alignment units.
+  static constexpr size_t kBucketSlots = kCacheLineBytes / sizeof(uint64_t);
+#endif
+  static_assert(kBucketSlots >= 4 && (kBucketSlots & (kBucketSlots - 1)) == 0,
+                "Rapid join bucket tags must fill whole vectors");
+
+  struct alignas(kCacheLineBytes) Bucket {
+    uint16_t tag[kBucketSlots]{};
+    uint32_t slot[kBucketSlots]{};
+    uint32_t overflow{0};
+    uint32_t overflow_tail{0};
+  };
+
   struct HashSlot {
     uint64_t hash{0};
     size_t key_offset{0};
@@ -496,10 +522,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
     size_t next{kInvalidHashSlot};
   };
 
-  std::pmr::vector<size_t> m_hash_buckets{&m_build_memory};
-  // Temporary tails used only while building. Keeping them as a member makes their allocation visible to build-memory
-  // accounting. They are released immediately after the hash table has been built.
-  std::pmr::vector<size_t> m_hash_bucket_tails{&m_build_memory};
+  std::pmr::vector<Bucket> m_hash_buckets{&m_build_memory};
   std::pmr::vector<HashSlot> m_hash_slots{&m_build_memory};
   std::pmr::vector<uchar> m_hash_key_arena{&m_build_memory};
   Optimizer::Utils::RuntimeBloomFilter m_bloom{&m_build_memory};
@@ -510,19 +533,38 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   bool m_bloom_pushdown_disabled{false};
   size_t m_pushdown_checks{0}, m_pushdown_rejects{0};
   size_t m_bloom_sample_checks{0}, m_bloom_sample_rejects{0};
-  size_t m_hash_table_size{0};  // Number of buckets, power-of-two.
+  size_t m_hash_table_size{0};      // Number of buckets, power-of-two.
+  size_t m_build_row_footprint{0};  // Bytes per indexed build row, fixed at Init().
 
-  // Target load factor (rows per bucket); trade-off between memory and probe cost.
-  static constexpr size_t kTargetLoadFactor = 4;
+  // Half a bucket used keeps the tag compare selective; a tighter build budget
+  // buys fuller buckets instead of spilling. BucketCountFor() resolves that from
+  // the rows actually indexed and the current grant.
+  static constexpr size_t kPreferredLoadFactor = kBucketSlots / 2;
+  static constexpr size_t kMaxLoadFactor = kBucketSlots;
   static constexpr size_t kMinHashBuckets = 1024;
-
-  // ResetHashTable() sizes buckets from the optimizer's estimate, the only
-  // number available before the build side is read. Rehash at 4x target so
-  // ordinary estimate noise (a 2x miss) never pays for the re-link.
-  static constexpr size_t kRehashLoadFactor = kTargetLoadFactor * 4;
 
   // ResetHashTable()'s ceiling, repeated so growth cannot step past it.
   static constexpr size_t kMaxHashBuckets = 1ULL << 28;
+
+  // Indexed bytes per build row: slot, one machine word of key, and the column
+  // values the join retains for output.
+  size_t BuildRowFootprint() const { return m_build_row_footprint; }
+
+  // Bucket count for the rows indexed so far, honouring the build grant.
+  size_t BucketCountFor(size_t rows) const;
+
+  // 16-bit tag from the high hash bits; odd, so an empty slot's zero never matches.
+  static uint16_t BucketTag(uint64_t hash) { return static_cast<uint16_t>((hash >> 48) | 1u); }
+
+  // Bit i is set when inline slot i carries the tag, one vector compare per bucket.
+  static uint64_t BucketTagMask(const Bucket &bucket, uint16_t tag) {
+    uint64_t mask = 0;
+    for (size_t i = 0; i < kBucketSlots; ++i) mask |= static_cast<uint64_t>(bucket.tag[i] == tag) << i;
+    return mask;
+  }
+
+  // Links one indexed slot into its bucket, inline while a slot is free.
+  static void LinkSlot(Bucket *buckets, HashSlot *slots, size_t bucket_idx, size_t slot_idx, uint64_t hash);
 
   // Resumable probe cursor.  Retained state is O(1) regardless of join
   // fanout; m_join_key_buffer remains stable until the current probe row is
@@ -532,6 +574,9 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // Output materialization can overwrite them before the next batch refill.
   size_t m_probe_resume_row{kInvalidHashSlot};
   size_t m_probe_cursor_slot{kInvalidHashSlot};
+  // Inline bucket candidates still to test for the current probe row.
+  uint64_t m_probe_cursor_mask{0};
+  size_t m_probe_cursor_bucket{kInvalidHashSlot};
   uint64_t m_probe_cursor_hash{0};
   bool m_probe_cursor_key_ready{false};
   bool m_probe_cursor_found_match{false};

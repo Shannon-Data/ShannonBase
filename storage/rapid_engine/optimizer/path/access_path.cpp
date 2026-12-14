@@ -33,6 +33,7 @@
 #include "sql/sql_executor.h"
 #include "sql/sql_optimizer.h"
 #include "sql/sql_update.h"
+#include "sql/temp_table_param.h"
 
 #include "sql/iterators/basic_row_iterators.h"
 #include "sql/iterators/bka_iterator.h"
@@ -71,6 +72,7 @@
 #include "storage/rapid_engine/executor/iterators/limit_iterator.h"
 #include "storage/rapid_engine/executor/iterators/materialize_iterator.h"
 #include "storage/rapid_engine/executor/iterators/nested_loop_iterator.h"
+#include "storage/rapid_engine/executor/iterators/remove_duplicates_iterator.h"
 #include "storage/rapid_engine/executor/iterators/sort_iterator.h"
 #include "storage/rapid_engine/executor/iterators/stream_iterator.h"
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
@@ -147,6 +149,8 @@ struct IteratorToBeCreated {
   bool eligible_for_batch_mode;
   unique_ptr_destroy_only<RowIterator> *destination;
   Bounds_checked_array<unique_ptr_destroy_only<RowIterator>> children;
+
+  bool existence_only{false};
 
   void AllocChildren(MEM_ROOT *mem_root, int num_children) {
     children = Bounds_checked_array<unique_ptr_destroy_only<RowIterator>>::Alloc(mem_root, num_children);
@@ -347,6 +351,52 @@ static bool IsSimpleBatchMaterializeInput(const AccessPath *path) {
   }
 }
 
+// The resolver represents NOT EXISTS as a left join with a non-null
+// literal in the derived projection. Only an unmatched probe can satisfy
+// IS NULL on that literal. Duplicates on the build side cannot affect it.
+static bool CanStreamAntiBuild(AccessPath *path, Item *condition) {
+  if (!path || path->type != AccessPath::HASH_JOIN || !path->vectorized ||
+      !is_function_of_type(condition, Item_func::ISNULL_FUNC))
+    return false;
+  auto &hash = path->hash_join();
+  const auto *expr = hash.join_predicate ? hash.join_predicate->expr : nullptr;
+  if (!expr || expr->type != RelationalExpression::LEFT_JOIN || hash.allow_spill_to_disk || hash.store_rowids ||
+      !hash.outer || !hash.inner || !hash.inner->vectorized ||
+      !ShannonBase::Executor::VectorizedMaterializeIterator::CanVectorize(hash.inner) ||
+      HasVarlenReadColumn(GetUsedTables(hash.outer, true)) || HasVarlenReadColumn(GetUsedTables(hash.inner, true)))
+    return false;
+  for (Item *item : expr->join_conditions)
+    if (item->is_non_deterministic() || item->has_subquery()) return false;
+  for (Item *item : expr->equijoin_conditions)
+    if (item->is_non_deterministic() || item->has_subquery()) return false;
+
+  Item *arg = down_cast<Item_func *>(condition)->arguments()[0]->real_item();
+  if (arg->type() != Item::FIELD_ITEM) return false;
+  Field *marker = down_cast<Item_field *>(arg)->field;
+  const auto *param = hash.inner->materialize().param;
+  if (!marker || marker->table != param->table || !param->unit || param->m_operands.size() != 1 ||
+      param->ref_slice != -1 || param->reject_multiple_rows || param->limit_rows != HA_POS_ERROR)
+    return false;
+  const auto &input = param->m_operands[0];
+  const auto *projection = input.temp_table_param;
+  const auto *sort = input.subquery_path;
+  if (!input.copy_items || !input.join || input.join->query_expression()->uncacheable || !projection ||
+      !projection->copy_fields.empty() || !projection->items_to_copy || !sort || sort->type != AccessPath::SORT ||
+      !sort->sort().filesort || !sort->sort().filesort->m_remove_duplicates ||
+      sort->sort().filesort->limit != HA_POS_ERROR || sort->sort().unwrap_rollup ||
+      !IsSimpleBatchMaterializeInput(sort->sort().child))
+    return false;
+
+  bool found = false;
+  for (const Func_ptr &copy : *projection->items_to_copy) {
+    if (!copy.func() || !copy.result_field()) return false;
+    Item *item = copy.func()->real_item();
+    if (item->type() != Item::FIELD_ITEM && item->type() != Item::INT_ITEM) return false;
+    if (copy.result_field() == marker) found = item->type() == Item::INT_ITEM && !item->is_nullable();
+  }
+  return found;
+}
+
 static bool CanUseDirectBatchMaterialize(const AccessPath *path) {
   if (!path->vectorized || !ShannonBase::Executor::VectorizedMaterializeIterator::CanVectorize(path)) return false;
   const auto *param = path->materialize().param;
@@ -420,6 +470,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
                   [&memory_operators](const AccessPath *path, const JOIN *) {
                     if (!path->vectorized) return false;
                     switch (path->type) {
+                      case AccessPath::REMOVE_DUPLICATES:
                       case AccessPath::SORT:
                       case AccessPath::HASH_JOIN:
                       case AccessPath::AGGREGATE:
@@ -890,6 +941,8 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
         if (job.children.is_null()) {
           SetupJobsForChildren(mem_root, param.outer, param.inner, join,
                                /*inner_eligible_for_batch_mode=*/true, &job, &todo);
+          // The outer job is at the top of the stack, followed by the build.
+          todo[todo.size() - 2].existence_only = job.existence_only;
           continue;
         }
 
@@ -932,7 +985,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
               join_type = JoinType::INNER;
               break;
             case RelationalExpression::LEFT_JOIN:
-              join_type = JoinType::OUTER;
+              join_type = job.existence_only ? JoinType::ANTI : JoinType::OUTER;
               break;
             case RelationalExpression::ANTIJOIN:
               join_type = JoinType::ANTI;
@@ -1007,6 +1060,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
         const auto &param = path->filter();
         if (job.children.is_null()) {
           SetupJobsForChildren(mem_root, param.child, join, eligible_for_batch_mode, &job, &todo);
+          todo.back().existence_only = CanStreamAntiBuild(param.child, param.condition);
           continue;
         }
         if (FinalizeMaterializedSubqueries(thd, join, path)) {
@@ -1203,6 +1257,26 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
                path->materialize().table_path->type == AccessPath::DYNAMIC_INDEX_RANGE_SCAN);
 
         MaterializePathParameters *param = path->materialize().param;
+        if (job.existence_only) {
+          const auto &input = param->m_operands[0];
+          AccessPath *source = input.subquery_path->sort().child;
+          if (job.children.is_null()) {
+            SetupJobsForChildren(mem_root, source, input.join, true, &job, &todo);
+            continue;
+          }
+          // The hash table owns the surviving build records. Avoid both the
+          // DISTINCT sorter and a second, rewindable copy of the input.
+          if (ShannonBase::Executor::VectorizedStreamIterator::CanVectorize(input.temp_table_param, param->table,
+                                                                            false))
+            iterator = NewIterator<ShannonBase::Executor::VectorizedStreamIterator>(
+                thd, mem_root, std::move(job.children[0]), input.temp_table_param, param->table, false, input.join,
+                param->ref_slice, GetUsedTables(source, true),
+                std::min<size_t>(ShannonBase::Utils::Util::hash_join_memory_budget(thd), 2 * 1024 * 1024));
+          else
+            iterator = NewIterator<StreamingIterator>(thd, mem_root, std::move(job.children[0]), input.temp_table_param,
+                                                      param->table, false, input.join, param->ref_slice);
+          break;
+        }
         if (job.children.is_null()) {
           job.AllocChildren(mem_root, param->m_operands.size() + 1);
           todo.push_back(job);
@@ -1230,6 +1304,25 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
               param->limit_rows);
           job.children[0].reset();
           break;
+        }
+        // A private, scan-only derived aggregate can feed its result records
+        // straight into the rewindable column cache. StreamingIterator keeps
+        // the SQL aggregate expression bindings and copy_funcs semantics.
+        if (path->vectorized && param->m_operands.size() == 1 && !param->reject_multiple_rows &&
+            ShannonBase::Executor::VectorizedMaterializeIterator::CanVectorize(path) &&
+            !MaterializeIsDoingDeduplication(param->table)) {
+          const auto &input = param->m_operands[0];
+          if (param->unit && input.copy_items && input.join && input.temp_table_param && input.subquery_path &&
+              input.subquery_path->type == AccessPath::AGGREGATE && input.subquery_path->vectorized &&
+              param->ref_slice == -1 && !input.join->query_expression()->uncacheable) {
+            iterator = NewIterator<StreamingIterator>(thd, mem_root, std::move(job.children[1]), input.temp_table_param,
+                                                      param->table, false, input.join, -1);
+            iterator = NewIterator<ShannonBase::Executor::VectorizedMaterializeIterator>(
+                thd, mem_root, std::move(iterator), param->table,
+                ShannonBase::Utils::Util::hash_join_memory_budget(thd), param->limit_rows);
+            job.children[0].reset();
+            break;
+          }
         }
         unique_ptr_destroy_only<RowIterator> table_iterator = std::move(job.children[0]);
         Mem_root_array<materialize_iterator::Operand> operands(thd->mem_root, param->m_operands.size());
@@ -1347,6 +1440,17 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
         if (job.children.is_null()) {
           SetupJobsForChildren(mem_root, param.child, join, eligible_for_batch_mode, &job, &todo);
           continue;
+        }
+        if (path->vectorized) {
+          const auto tables = GetUsedTables(param.child, true);
+          const size_t budget = std::min<size_t>(ShannonBase::Utils::Util::sort_memory_budget(thd), 2 * 1024 * 1024);
+          auto input = NewIterator<ShannonBase::Executor::VectorizedRemoveDuplicatesIterator>(
+              thd, mem_root, std::move(job.children[0]), tables,
+              down_cast<Item_field *>(param.group_items[0]->real_item())->field, budget / 2,
+              param.child->num_output_rows());
+          iterator = NewIterator<ShannonBase::Executor::VectorizedRecordIterator>(
+              thd, mem_root, std::move(input), tables, budget / 2, path->num_output_rows(), "remove_duplicates");
+          break;
         }
         iterator = NewIterator<RemoveDuplicatesIterator>(thd, mem_root, std::move(job.children[0]), join,
                                                          param.group_items, param.group_items_size);

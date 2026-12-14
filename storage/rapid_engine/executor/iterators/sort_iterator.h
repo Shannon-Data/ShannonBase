@@ -250,9 +250,11 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
   bool MergePass();
   SpillStream OpenSpill(const char *prefix);
   bool ReadRunBytes(Run *run, void *data, size_t length);
-  bool WriteDescriptor(ResMgmt::TempFile &manifest, const Run &run);
-  bool ReadDescriptor(FILE *manifest, const SpillStream &file, Run *run);
+  bool FlushRun(Run &run);
+  bool WriteDescriptor(ResMgmt::TempFile &manifest, Run &run);
+  bool ReadDescriptor(ResMgmt::TempFile &manifest, const SpillStream &file, Run *run);
   bool WriteRunRecord(Run *run, const uchar *key, const uchar *payload, size_t length);
+  size_t m_max_record_bytes{0};
   static constexpr size_t kMaxOpenRuns = 8;
 
   size_t MergeFanIn() const { return std::clamp(m_memory_budget / (32 * 1024), size_t{2}, kMaxOpenRuns); }

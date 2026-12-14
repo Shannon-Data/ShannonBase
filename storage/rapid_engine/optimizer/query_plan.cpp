@@ -445,6 +445,11 @@ AccessPath *LocalAgg::ToAccessPath(THD *thd) {
                Executor::VectorizedMaterializeIterator::CanVectorize(node->original_path);
       case PlanNode::Type::SORT: {
         const auto *sort = static_cast<const Sort *>(node);
+        // Synthetic grouping sorts acquire their Filesort in ToAccessPath.
+        // Preserve batch transport to the filter until then.
+        if (!sort->original_path && !sort->filesort && sort->order && node->children.size() == 1 && node->children[0] &&
+            node->children[0]->type() == PlanNode::Type::FILTER)
+          return self(self, node->children[0].get());
         return node->children.size() == 1 && self(self, node->children[0].get()) &&
                Executor::VectorizedSortIterator::CanVectorize(sort->filesort, sort->unwrap_rollup,
                                                               sort->tables_to_get_rowid_for) &&
@@ -616,9 +621,10 @@ bool LocalAgg::FitsHashMemoryBudget(THD *thd) const {
 
   const double group_bytes =
       key_bytes + static_cast<double>(Executor::VectorizedAggregateIterator::HashGroupFixedBytes(aggregates.size()));
+  // Large hash aggregates request a larger grant before reading input.
+  // Cost against the floor; actual grants remain subject to query memory limits.
   const double budget = static_cast<double>(ShannonBase::Utils::Util::hash_aggregate_memory_budget(
-                            thd, Executor::VectorizedAggregateIterator::kDefaultHashMemoryLimit)) /
-                        2.0;
+      thd, Executor::VectorizedAggregateIterator::kDefaultHashMemoryLimit));
   return groups * group_bytes <= budget;
 }
 
@@ -698,6 +704,27 @@ AccessPath *WindowFunc::ToAccessPath(THD *thd) {
 std::string WindowFunc::ToString(int indent) const {
   std::string pad(indent, ' ');
   return pad + "→ Window (native, vectorized input)";
+}
+
+AccessPath *RemoveDuplicates::ToAccessPath(THD *thd) {
+  auto *path = new (thd->mem_root) AccessPath(*original_path);
+  path->iterator = nullptr;
+  path->secondary_engine_data = nullptr;
+  auto &dedup = path->remove_duplicates();
+  dedup.child = children[0]->ToAccessPath(thd);
+  if (!dedup.child) return nullptr;
+  Field *key = down_cast<Item_field *>(dedup.group_items[0]->real_item())->field;
+  path->vectorized = (key->type() == MYSQL_TYPE_LONG || key->type() == MYSQL_TYPE_LONGLONG) &&
+                     bitmap_is_set(key->table->read_set, key->field_index());
+  WalkTablesUnderAccessPath(
+      dedup.child,
+      [&](TABLE *table) {
+        if (!Executor::CanBatchRecords(table)) path->vectorized = false;
+        return false;
+      },
+      true);
+  produces_batches = path->vectorized;
+  return path;
 }
 
 AccessPath *Sort::ToAccessPath(THD *thd) {

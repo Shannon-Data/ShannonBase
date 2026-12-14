@@ -595,21 +595,21 @@ void VectorizedWindowIterator::ResetRecordBuffer() {
 
 bool VectorizedWindowIterator::SpillRecord(const uchar *record) {
   if (m_spill_file == nullptr) {
-    m_spill_file.reset(new (std::nothrow) ResMgmt::TempFile("rpdwin", thd()));
+    const size_t buffer_bytes = ResMgmt::TempFile::BufferBytesFor(m_memory.limit(), m_memory.used());
+    m_spill_file.reset(new (std::nothrow) ResMgmt::TempFile("rpdwin", thd(), buffer_bytes));
     if (!m_spill_file || !*m_spill_file) {
       my_error(ER_OUT_OF_RESOURCES, MYF(0));
       return true;
     }
   }
   if (m_spill_reading) {
-    std::clearerr(*m_spill_file);
-    if (std::fseek(*m_spill_file, static_cast<long>(m_spill_rows * m_record_length), SEEK_SET) != 0) {
+    if (m_spill_file->begin_append(static_cast<uint64_t>(m_spill_rows) * m_record_length)) {
       my_error(ER_OUT_OF_RESOURCES, MYF(0));
       return true;
     }
     m_spill_reading = false;
   }
-  ResMgmt::SpillIoScope io(thd(), *m_spill_file);
+  ResMgmt::SpillIoScope io(thd(), m_spill_file->fd());
   if (!io) return true;
   if (!m_spill_file->append(record, m_record_length)) {
     my_error(ER_OUT_OF_RESOURCES, MYF(0));
@@ -643,16 +643,15 @@ bool VectorizedWindowIterator::LoadRecord(size_t row) {
   [[maybe_unused]] const size_t file_row = row - m_mem_rows;
   assert(file_row == m_spill_read);
   if (!m_spill_reading) {
-    std::clearerr(*m_spill_file);
-    if (std::fseek(*m_spill_file, 0, SEEK_SET) != 0) {
+    if (m_spill_file->rewind()) {
       my_error(ER_OUT_OF_RESOURCES, MYF(0));
       return true;
     }
     m_spill_reading = true;
   }
-  ResMgmt::SpillIoScope io(thd(), *m_spill_file);
+  ResMgmt::SpillIoScope io(thd(), m_spill_file->fd());
   if (!io) return true;
-  if (std::fread(m_out_table->record[0], 1, m_record_length, *m_spill_file) != m_record_length) {
+  if (!m_spill_file->read(m_out_table->record[0], m_record_length)) {
     my_error(ER_OUT_OF_RESOURCES, MYF(0));
     return true;
   }

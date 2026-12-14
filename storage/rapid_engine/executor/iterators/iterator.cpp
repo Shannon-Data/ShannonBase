@@ -684,33 +684,35 @@ inline void add_decimal(my_decimal *total, const my_decimal &delta) {
   *total = result;
 }
 
-}  // namespace
+my_decimal decimal_from_scaled_int128(int128_t value, unsigned scale) {
+  char text[DECIMAL_MAX_PRECISION + 4];
+  char *end = text + sizeof(text), *cursor = end;
+  const bool negative = value < 0;
+  uint128_t magnitude = negative ? static_cast<uint128_t>(-(value + 1)) + 1 : static_cast<uint128_t>(value);
+  unsigned digits = 0;
+  do {
+    if (scale != 0 && digits == scale) *--cursor = '.';
+    *--cursor = static_cast<char>('0' + static_cast<int>(magnitude % 10));
+    magnitude /= 10;
+    ++digits;
+  } while (magnitude != 0 || digits <= scale);
+  if (negative) *--cursor = '-';
 
-/**
- * @brief Safe extraction with overflow checking
- */
-static bool extract_decimal_for_simd_safe(const ColumnChunk &chunk, size_t row_count,
-                                          std::vector<int64_t> &data_buffer) {
-  data_buffer.clear();
+  my_decimal result;
+  if (str2my_decimal(E_DEC_FATAL_ERROR, cursor, end - cursor, &my_charset_bin, &result) > 1)
+    int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
+  return result;
+}
 
+bool fast_decimal_layout(const ColumnChunk &chunk, Utils::Decimal64Layout *layout) {
   Field *source_field = chunk.source_field();
   if (!can_use_int64_for_decimal(source_field)) return false;
-
-  data_buffer.resize(row_count, 0);
-  const uint precision = get_decimal_precision(source_field);
-  const uint scale = get_decimal_scale(source_field);
-
-  for (size_t i = 0; i < row_count; ++i) {
-    if (chunk.nullable(i)) {
-      data_buffer[i] = 0;
-      continue;
-    }
-
-    if (!Utils::DecodePackedDecimal64(chunk.data(i), chunk.width(), precision, scale, &data_buffer[i])) return false;
-  }
-
-  return true;
+  if (!Utils::BuildDecimal64Layout(get_decimal_precision(source_field), get_decimal_scale(source_field), layout))
+    return false;
+  return chunk.width() == layout->total_bytes;
 }
+
+}  // namespace
 
 static my_decimal scalar_sum_as_decimal(const ColumnChunk &chunk, size_t row_count) {
   my_decimal total;
@@ -926,30 +928,25 @@ my_decimal ColumnChunkOper::Sum<my_decimal>(const ColumnChunk &chunk, size_t row
       (source_field->type() == MYSQL_TYPE_LONG || source_field->type() == MYSQL_TYPE_LONGLONG))
     return sum_integer_chunk_as_decimal(chunk, row_count);
 
-  uint scale = get_decimal_scale(source_field);
-
-  std::vector<int64_t> data_buffer;
-  bool simd_safe = extract_decimal_for_simd_safe(chunk, row_count, data_buffer);
-
   my_decimal result;
-  const size_t non_null = CountNonNull(chunk, row_count);
-  if (simd_safe && !data_buffer.empty() && non_null > 0) {
-    const int64_t min_value = Utils::SIMD::min<int64_t>(data_buffer.data(), chunk.get_null_mask()->data, row_count);
-    const int64_t max_value = Utils::SIMD::max<int64_t>(data_buffer.data(), chunk.get_null_mask()->data, row_count);
-    if (!int64_sum_overflow_safe(min_value, max_value, non_null)) return genericSum<my_decimal>(chunk, row_count);
-    // Use SIMD-accelerated sum
-    int64_t sum = Utils::SIMD::sum<int64_t>(data_buffer.data(), chunk.get_null_mask()->data, row_count);
-    // Convert back using MySQL API
-    int64_to_my_decimal(sum, scale, &result);
-    return result;
-  }
-
-  if (non_null == 0) {
+  if (row_count == 0 || !chunk.valid() || source_field == nullptr) {
     int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
     return result;
   }
 
-  // Fallback to scalar implementation
+  Utils::Decimal64Layout layout;
+  if (fast_decimal_layout(chunk, &layout)) {
+    int128_t sum = 0;
+    for (size_t i = 0; i < row_count; ++i) {
+      if (chunk.nullable_fast(i)) continue;
+      int64_t value;
+      if (!Utils::DecodePackedDecimal64(chunk.data_fast(i), layout, &value))
+        return genericSum<my_decimal>(chunk, row_count);
+      sum += value;
+    }
+    return decimal_from_scaled_int128(sum, get_decimal_scale(source_field));
+  }
+
   return genericSum<my_decimal>(chunk, row_count);
 }
 
@@ -959,21 +956,33 @@ my_decimal ColumnChunkOper::Sum<my_decimal>(const ColumnChunk &chunk, size_t row
 template <>
 my_decimal ColumnChunkOper::Min<my_decimal>(const ColumnChunk &chunk, size_t row_count) {
   Field *source_field = chunk.source_field();
-  uint scale = get_decimal_scale(source_field);
-
-  std::vector<int64_t> data_buffer;
-  bool simd_safe = extract_decimal_for_simd_safe(chunk, row_count, data_buffer);
-
   my_decimal result;
-  if (simd_safe && !data_buffer.empty()) {
-    // Use SIMD-accelerated min
-    int64_t min_val = Utils::SIMD::min<int64_t>(data_buffer.data(), chunk.get_null_mask()->data, row_count);
-    // Convert back using MySQL API
-    int64_to_my_decimal(min_val, scale, &result);
+  if (row_count == 0 || !chunk.valid() || source_field == nullptr) {
+    int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
     return result;
   }
 
-  // Fallback to scalar implementation
+  Utils::Decimal64Layout layout;
+  if (fast_decimal_layout(chunk, &layout)) {
+    bool found = false;
+    int64_t best = 0;
+    for (size_t i = 0; i < row_count; ++i) {
+      if (chunk.nullable_fast(i)) continue;
+      int64_t value;
+      if (!Utils::DecodePackedDecimal64(chunk.data_fast(i), layout, &value))
+        return genericMin<my_decimal>(chunk, row_count);
+      if (!found || value < best) {
+        best = value;
+        found = true;
+      }
+    }
+    if (!found)
+      int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
+    else
+      result = decimal_from_scaled_int128(best, get_decimal_scale(source_field));
+    return result;
+  }
+
   return genericMin<my_decimal>(chunk, row_count);
 }
 
@@ -983,21 +992,33 @@ my_decimal ColumnChunkOper::Min<my_decimal>(const ColumnChunk &chunk, size_t row
 template <>
 my_decimal ColumnChunkOper::Max<my_decimal>(const ColumnChunk &chunk, size_t row_count) {
   Field *source_field = chunk.source_field();
-  uint scale = get_decimal_scale(source_field);
-
-  std::vector<int64_t> data_buffer;
-  bool simd_safe = extract_decimal_for_simd_safe(chunk, row_count, data_buffer);
-
   my_decimal result;
-  if (simd_safe && !data_buffer.empty()) {
-    // Use SIMD-accelerated max
-    int64_t max_val = Utils::SIMD::max<int64_t>(data_buffer.data(), chunk.get_null_mask()->data, row_count);
-    // Convert back using MySQL API
-    int64_to_my_decimal(max_val, scale, &result);
+  if (row_count == 0 || !chunk.valid() || source_field == nullptr) {
+    int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
     return result;
   }
 
-  // Fallback to scalar implementation
+  Utils::Decimal64Layout layout;
+  if (fast_decimal_layout(chunk, &layout)) {
+    bool found = false;
+    int64_t best = 0;
+    for (size_t i = 0; i < row_count; ++i) {
+      if (chunk.nullable_fast(i)) continue;
+      int64_t value;
+      if (!Utils::DecodePackedDecimal64(chunk.data_fast(i), layout, &value))
+        return genericMax<my_decimal>(chunk, row_count);
+      if (!found || value > best) {
+        best = value;
+        found = true;
+      }
+    }
+    if (!found)
+      int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
+    else
+      result = decimal_from_scaled_int128(best, get_decimal_scale(source_field));
+    return result;
+  }
+
   return genericMax<my_decimal>(chunk, row_count);
 }
 
@@ -1458,19 +1479,29 @@ bool VectorizedFilterIterator::Init() {
   if (m_batch_source == nullptr) m_batch_source = dynamic_cast<BatchReadable *>(m_source->real_iterator());
   // Implementing BatchReadable does not mean this execution can serve a batch.
   if (m_batch_source != nullptr && !m_batch_source->SupportsBatchRead()) m_batch_source = nullptr;
-  if (m_batch_source && (!m_reservation || CollectConditionFields()))
-    return AllocationError("Rapid filter condition fields allocation failed");
+  // A nested-loop inner filter is Init()ed once per outer row. Its condition,
+  // fields and dictionary source do not change, so compile them only once.
+  const bool cacheable = m_condition == nullptr || !m_condition->is_non_deterministic();
+  const bool need_compile =
+      !cacheable || !m_condition_compiled || m_compiled_condition != m_condition || m_compiled_source != m_batch_source;
+  if (need_compile) {
+    if (m_batch_source && (!m_reservation || CollectConditionFields()))
+      return AllocationError("Rapid filter condition fields allocation failed");
 
-  // Pick the cheapest predicate evaluator this condition allows.
-  m_dictionary_predicate.reset();
-  m_dictionary_field = nullptr;
-  m_dictionary_residual = false;
-  if (m_condition && !m_condition->is_non_deterministic()) {
-    CompileDictionaryPredicate(m_condition, true);
-    CompileDictionaryPredicate(m_condition, false);
+    // Pick the cheapest predicate evaluator this condition allows.
+    m_dictionary_predicate.reset();
+    m_dictionary_field = nullptr;
+    m_dictionary_residual = false;
+    if (m_condition && !m_condition->is_non_deterministic()) {
+      CompileDictionaryPredicate(m_condition, true);
+      CompileDictionaryPredicate(m_condition, false);
+    }
+    CompileSimplePredicate();
+    m_expression.Compile(m_simple_predicate.valid ? nullptr : m_condition);
+    m_condition_compiled = cacheable;
+    m_compiled_condition = m_condition;
+    m_compiled_source = m_batch_source;
   }
-  CompileSimplePredicate();
-  m_expression.Compile(m_simple_predicate.valid ? nullptr : m_condition);
 
   return false;
 }

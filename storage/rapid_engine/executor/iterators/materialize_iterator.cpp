@@ -34,6 +34,7 @@
 #include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
+#include "storage/rapid_engine/resource_management/res_mgmt.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
@@ -59,6 +60,7 @@ bool VectorizedMaterializeIterator::CanVectorize(const AccessPath *path) {
     return false;
 
   for (uint i = 0; i < table->s->fields; ++i) {
+    if (!bitmap_is_set(table->read_set, i)) continue;
     const Field *field = table->field[i];
     // Temp-table strings have no immutable IMCS dictionary, so they stay on the SQL path.
     if (Utils::Util::is_off_page(field) || Utils::Util::is_string(field->type()) ||
@@ -85,29 +87,29 @@ bool VectorizedMaterializeIterator::WriteBlock() {
   if (m_rows == 0) return false;
 
   if (!m_file) {
+    const size_t buffer_bytes = ResMgmt::TempFile::BufferBytesFor(m_memory.limit(), m_memory.used());
+    if (buffer_bytes == 0) return Error("Rapid materialization spool workspace is exhausted");
+
     struct Owner {
       ResMgmt::BoundedMemoryResource::Reservation charge;
-      std::array<char, 1024> buffer{};
       ResMgmt::TempFile file;
-      Owner(ResMgmt::BoundedMemoryResource *memory, THD *query)
-          : charge(memory, sizeof(FILE)), file("rapid_materialize", query) {
-        if (file != nullptr && setvbuf(file, buffer.data(), _IOFBF, buffer.size())) {
-          file.close();
-        }
-      }
+
+      Owner(ResMgmt::BoundedMemoryResource *memory, THD *query, size_t buffer)
+          : charge(memory, buffer), file("rapid_materialize", query, buffer) {}
     };
 
     std::shared_ptr<Owner> owner;
-    if (!ShannonBase::Utils::TryAllocation([&] {
-          owner = std::allocate_shared<Owner>(std::pmr::polymorphic_allocator<Owner>(&m_memory), &m_memory, thd());
+    if (!ShannonBase::Utils::Allocation([&] {
+          owner = std::allocate_shared<Owner>(std::pmr::polymorphic_allocator<Owner>(&m_memory), &m_memory, thd(),
+                                              buffer_bytes);
         }))
       return Error("Rapid materialization spool descriptor allocation failed");
 
-    if (owner->file == nullptr) return Error("Rapid materialization could not create its column spool");
+    if (!owner->file.valid()) return Error("Rapid materialization could not create its column spool");
     m_file = std::shared_ptr<ResMgmt::TempFile>(owner, &owner->file);
   }
 
-  ResMgmt::SpillIoScope io(thd(), *m_file);
+  ResMgmt::SpillIoScope io(thd(), m_file->fd());
   if (!io) return true;
 
   const uint32_t count = static_cast<uint32_t>(m_rows);
@@ -140,7 +142,7 @@ bool VectorizedMaterializeIterator::InitImpl() {
     m_tail_start = m_tail_count = m_position = m_emitted = 0;
     if (m_file) {
       m_rows = 0;
-      if (fseek(*m_file, 0, SEEK_SET)) return Error("Rapid materialization cache rewind failed");
+      if (m_file->rewind()) return Error("Rapid materialization cache rewind failed");
     }
     return false;
   }
@@ -272,8 +274,7 @@ bool VectorizedMaterializeIterator::InitImpl() {
     ++m_total;
   }
   if (m_file) {
-    if (WriteBlock() || fflush(*m_file) || fseek(*m_file, 0, SEEK_SET))
-      return Error("Rapid materialization could not rewind its column spool");
+    if (WriteBlock() || m_file->rewind()) return Error("Rapid materialization could not rewind its column spool");
   }
   m_query_id = thd()->query_id;
   m_ready = true;
@@ -285,10 +286,10 @@ int VectorizedMaterializeIterator::EnsureBlock() {
   if (m_emitted >= m_total) return -1;
   if (!m_file) return Error("Rapid materialization lost its retained columns");
 
-  ResMgmt::SpillIoScope io(thd(), *m_file);
+  ResMgmt::SpillIoScope io(thd(), m_file->fd());
   if (!io) return 1;
   uint32_t rows{0};
-  if (fread(&rows, sizeof(rows), 1, *m_file) != 1 || rows == 0 || rows > m_max_rows)
+  if (!m_file->read(&rows, sizeof(rows)) || rows == 0 || rows > m_max_rows)
     return Error("Rapid materialization spool header is invalid");
 
   for (auto &column : m_columns) {
@@ -296,7 +297,7 @@ int VectorizedMaterializeIterator::EnsureBlock() {
     column.clear();
     const size_t width = column.width();
     m_encoded.resize(rows * (width + 1));
-    if (fread(m_encoded.data(), 1, m_encoded.size(), *m_file) != m_encoded.size())
+    if (!m_file->read(m_encoded.data(), m_encoded.size()))
       return Error("Rapid materialization spool column is truncated");
     for (size_t row = 0; row < rows; ++row) {
       const uchar *value = m_encoded.data() + row * (width + 1);

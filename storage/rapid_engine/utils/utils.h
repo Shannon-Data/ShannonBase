@@ -152,25 +152,6 @@ inline std::string rapid_partition_key(partition_info *part_info, uint32 part_id
 class Util {
  public:
   /**
-   * Create a spill file for an executor operator that has outgrown its memory
-   * budget, and return it as a stdio stream.
-   *
-   * std::tmpfile() puts the file in P_tmpdir (/tmp), which ignores --tmpdir,
-   * bypasses the server's temp-file accounting, and lands multi-gigabyte hash
-   * and aggregate spills on whatever filesystem /tmp happens to be -- often a
-   * tmpfs, where the "spill" consumes the RAM it was meant to relieve. This
-   * routes through mysql_tmpfile() instead, so spills obey mysql_tmpdir and
-   * are registered with mysys like every other server temp file. The file is
-   * already unlinked, so closing the stream deletes it.
-   *
-   * Returns nullptr on failure; close with close_spill_file().
-   */
-  static FILE *create_spill_file(const char *prefix);
-
-  /** Close a stream from create_spill_file(). Safe on nullptr. */
-  static void close_spill_file(FILE *stream);
-
-  /**
    * Build-side memory ceiling for the vectorized hash join, in bytes: the
    * unreserved part of rapid_memory_size_max, bounded by the host's
    * MemAvailable and floored at join_buffer_size.

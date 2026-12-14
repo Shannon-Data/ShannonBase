@@ -570,9 +570,9 @@ EXPLAIN FORMAT=TREE SELECT b.grp, SUM(a.val) FROM t_big a JOIN t_med b ON a.grp 
 EXPLAIN
 -> Group vectorized aggregate: sum(a.val)  (rows=10)
     -> Vectorized inner hash join (a.grp = b.grp)  (rows=1000)
-        -> Vectorized table scan on b in secondary engine Rapid  (rows=50)
+        -> Vectorized table scan on a in secondary engine Rapid  (rows=200)
         -> Hash
-            -> Vectorized table scan on a in secondary engine Rapid  (rows=200)
+            -> Vectorized table scan on b in secondary engine Rapid  (rows=50)
 
 Warnings:
 Note	1003	Query is executed in secondary engine; the actual query plan may diverge from the printed one
@@ -596,9 +596,9 @@ EXPLAIN FORMAT=TREE SELECT b.grp, SUM(a.val) FROM t_big a JOIN t_med b ON a.grp 
 EXPLAIN
 -> Group vectorized aggregate: sum(a.val)  (rows=10)
     -> Vectorized inner hash join (a.grp = b.grp)  (rows=1000)
-        -> Vectorized table scan on b in secondary engine Rapid  (rows=50)
+        -> Vectorized table scan on a in secondary engine Rapid  (rows=200)
         -> Hash
-            -> Vectorized table scan on a in secondary engine Rapid  (rows=200)
+            -> Vectorized table scan on b in secondary engine Rapid  (rows=50)
 
 Warnings:
 Note	1003	Query is executed in secondary engine; the actual query plan may diverge from the printed one

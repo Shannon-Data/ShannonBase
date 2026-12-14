@@ -219,7 +219,7 @@ TEST(RapidResourcesTest, TempFilesShareStatementAndInstanceBudgets) {
     ASSERT_TRUE(build.append(data.data(), 256));
     ASSERT_TRUE(aggregate.append(data.data(), 255));
     EXPECT_FALSE(aggregate.append({{data.data(), 1}, {data.data(), 1}}));
-    EXPECT_EQ(255L, std::ftell(aggregate));
+    EXPECT_EQ(255u, aggregate.tell());
     ASSERT_TRUE(da->is_error());
     EXPECT_EQ(ER_SECONDARY_ENGINE_PLUGIN, da->mysql_errno());
     EXPECT_STREQ("Rapid statement temporary space share exhausted (rapid_temp_space_limit=1024 bytes)",

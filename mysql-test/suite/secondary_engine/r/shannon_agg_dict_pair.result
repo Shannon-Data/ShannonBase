@@ -1,0 +1,20 @@
+CREATE TABLE t (
+id INT PRIMARY KEY,
+a VARCHAR(8) COLLATE utf8mb4_0900_ai_ci,
+b VARCHAR(8) COLLATE utf8mb4_bin,
+v INT
+) SECONDARY_ENGINE=rapid;
+INSERT INTO t VALUES
+(1,'A','x',1),(2,'á','x',2),(3,'A','X',3),(4,'B','x',4),
+(5,NULL,'x',5),(6,'A',NULL,6),(7,NULL,NULL,7),(8,'','',8);
+INSERT INTO t
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<600)
+SELECT seed.id+8*n,seed.a,seed.b,seed.v FROM seq JOIN (SELECT * FROM t) AS seed;
+ALTER TABLE t SECONDARY_LOAD;
+SET SESSION secondary_engine_cost_threshold=0;
+SET SESSION optimizer_switch='hypergraph_optimizer=on';
+Warnings:
+Warning	1287	The hypergraph optimizer is highly experimental and is meant for testing only. Do not enable it unless you are a MySQL developer.
+SET SESSION use_secondary_engine=FORCED;
+SET SESSION use_secondary_engine=OFF;
+DROP TABLE t;

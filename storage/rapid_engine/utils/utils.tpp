@@ -56,7 +56,7 @@ inline T load_unaligned(const uchar *p) {
 // operator body: callers name the failed buffer and choose spill or hard error.
 // Bounded resources retain the reason independently of this STL adapter.
 template <typename Allocate>
-inline bool TryAllocation(Allocate &&allocate) noexcept {
+inline bool Allocation(Allocate &&allocate) noexcept {
   try {
     allocate();
     return true;
@@ -69,7 +69,7 @@ template <typename Buffer>
 inline bool Reserve(Buffer &buffer, size_t capacity) noexcept {
   if (capacity <= buffer.capacity()) return true;
   if (capacity > buffer.max_size()) return false;
-  return TryAllocation([&] { buffer.reserve(capacity); });
+  return Allocation([&] { buffer.reserve(capacity); });
 }
 
 // Retained append-only state needs geometric growth, rather than reserve(size+1)
@@ -83,13 +83,13 @@ inline bool Grow(Buffer &buffer, size_t required) noexcept {
 }
 
 template <typename Container, typename... Args>
-inline bool TryEmplace(Container &container, Args &&...args) noexcept {
-  return TryAllocation([&] { container.emplace(std::forward<Args>(args)...); });
+inline bool Emplace(Container &container, Args &&...args) noexcept {
+  return Allocation([&] { container.emplace(std::forward<Args>(args)...); });
 }
 
 template <typename Container, typename... Args>
-inline bool TryEmplaceAt(Container &container, typename Container::iterator *result, Args &&...args) noexcept {
-  return TryAllocation([&] { *result = container.emplace(std::forward<Args>(args)...); });
+inline bool EmplaceAt(Container &container, typename Container::iterator *result, Args &&...args) noexcept {
+  return Allocation([&] { *result = container.emplace(std::forward<Args>(args)...); });
 }
 
 // POD byte I/O shared by every persistence path; trivial types only.
