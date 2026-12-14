@@ -148,6 +148,7 @@ int BatchError() {
   return 1;
 }
 }  // namespace
+
 VectorizedRecordIterator::VectorizedRecordIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source,
                                                    const Prealloced_array<TABLE *, 4> &tables, size_t budget,
                                                    double estimate, const char *operator_name,
@@ -497,6 +498,7 @@ bool VectorizedRecordIterator::PushbackBatchTailImpl(const std::pmr::vector<Colu
   m_cardinality.Invalidate();
   return false;
 }
+
 namespace detail {
 VectorizedLookup::VectorizedLookup(THD *thd, unique_ptr_destroy_only<RowIterator> native, TABLE *table,
                                    Index_lookup *ref, bool reverse, bool unique, bool or_null, ha_rows *examined)

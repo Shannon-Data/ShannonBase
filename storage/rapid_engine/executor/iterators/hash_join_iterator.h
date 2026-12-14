@@ -48,6 +48,7 @@
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 class Item_eq_base;
+
 namespace ShannonBase {
 namespace Executor {
 
@@ -205,7 +206,9 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
 
     // Morsel::ParallelSource interface
     size_t tasks() const override;
+
     uint64_t max_ordinal() const override { return child->max_ordinal() * ordinal_stride + ordinal_stride - 1; }
+
     size_t extra_scratch_bytes() const override;
     bool needs_serial_retry() const override;
     void CommitStats() override;
@@ -323,6 +326,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
     SpillFile &operator=(const SpillFile &) = delete;
 
     bool valid() const { return file != nullptr; }
+
     bool RewindForRead();
 
     ResMgmt::MemoryBudget::Reservation memory;
@@ -572,6 +576,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
     const std::pmr::vector<ColumnChunk> *source_columns;  // &m_build_columns or &m_probe_columns
     size_t source_col_idx;                                // index within source_columns
   };
+
   std::pmr::vector<ChunkMapping> m_chunk_map{&m_aux_memory};  // indexed by col_chunks position
 };
 }  // namespace Executor

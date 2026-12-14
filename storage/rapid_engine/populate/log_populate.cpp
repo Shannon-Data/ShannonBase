@@ -204,6 +204,7 @@ static std::condition_variable_any apply_cv;
 static bool apply_stopping{false};  // table_workers_mutex
 static std::atomic<size_t> apply_thread_count{0};
 static void shared_apply_worker();
+
 static void abandon_table_work(table_worker_context *ctx) {
   std::vector<change_candidate_t> abandoned;
   {
@@ -337,6 +338,7 @@ static void table_worker_func(table_worker_context *ctx);
 
 struct table_worker_trampoline {
   std::shared_ptr<table_worker_context> ctx;
+
   static void *launch(void *arg) {
     auto *self = static_cast<table_worker_trampoline *>(arg);
     auto ctx = std::move(self->ctx);
@@ -348,11 +350,13 @@ struct table_worker_trampoline {
 
 static void table_worker_func(table_worker_context *ctx) {
   ResMgmt::WorkerRegistration resource_registration;
+
   // Stay registered until the THD guard has released all handlerton data.
   // Shutdown joins registered workers before the plugin is destroyed.
   struct RegistrationGuard {
     table_worker_context *ctx;
     std::unique_lock<std::shared_mutex> exit_lock{table_workers_mutex, std::defer_lock};
+
     ~RegistrationGuard() {
       if (ctx->pooled) return;
 
@@ -387,10 +391,13 @@ static void table_worker_func(table_worker_context *ctx) {
   thd->system_thread = SYSTEM_THREAD_BACKGROUND;
   thd->security_context()->skip_grants();
   thd->store_globals();
+
   struct ThdGuard {
     THD *m_thd;
     bool m_end_thread;
+
     explicit ThdGuard(THD *thd, bool end_thread) : m_thd(thd), m_end_thread(end_thread) {}
+
     ~ThdGuard() {
       if (!m_thd) return;
 

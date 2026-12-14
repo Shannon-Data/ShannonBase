@@ -705,6 +705,7 @@ VectorizedSortIterator::SpillStream VectorizedSortIterator::OpenSpill(const char
       }
     }
   };
+
   std::shared_ptr<Owner> owner;
   if (!ShannonBase::Utils::TryAllocation([&] {
         owner = std::allocate_shared<Owner>(std::pmr::polymorphic_allocator<Owner>(&m_aux_memory), &m_aux_memory,

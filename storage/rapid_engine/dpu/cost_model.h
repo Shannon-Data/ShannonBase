@@ -86,6 +86,7 @@ double BenchmarkHostReduction(const KernelRequest &request);
 struct ReductionSample {
   double cpu_ns{0};
   double device_ns{0};
+
   bool valid() const { return std::isfinite(cpu_ns) && std::isfinite(device_ns) && cpu_ns > 0 && device_ns > 0; }
 };
 

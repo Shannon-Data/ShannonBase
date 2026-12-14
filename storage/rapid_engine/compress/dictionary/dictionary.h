@@ -106,7 +106,9 @@ class Dictionary {
   size_t length_of(uint64 strid) const;
 
   inline uint32 store(const uchar *str, size_t len, int) { return store(str, len, m_encoding_type); }
+
   inline ENCODING_TYPE get_algo() const { return m_encoding_type; }
+
   inline uint32 content_size() const { return static_cast<uint32>(m_next_id.load()); }
 
   size_t size() const { return m_next_id.load(); }
@@ -118,7 +120,9 @@ class Dictionary {
     uint64_t generation{0};
     std::vector<uint32_t> ranks;  // UINT32_MAX for holes in recovered dictionaries
   };
+
   std::shared_ptr<const OrderRanks> order_ranks(const CHARSET_INFO *charset, bool trim_char_padding) const;
+
   uint64_t generation() const { return m_generation.load(std::memory_order_acquire); }
 
   // Reverse lookup without allocating a temporary string for a scalar probe.
@@ -154,6 +158,7 @@ class Dictionary {
     /// two words, one per distinct value in the column.
     bool compressed() const { return length != decoded_length; }
   };
+
   static_assert(sizeof(Entry) == 16, "one Entry per distinct value; keep it two words");
 
   /// A chunk of packed value bytes. Chunks are never moved or freed while the

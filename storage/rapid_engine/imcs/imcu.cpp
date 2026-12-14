@@ -380,6 +380,7 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
     uint32 col_idx;
     bool was_null;
   };
+
   std::vector<AppliedColumn> applied;
   applied.reserve(updates.size());
 

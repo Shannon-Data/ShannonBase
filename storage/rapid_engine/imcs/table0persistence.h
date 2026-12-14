@@ -40,6 +40,7 @@
 #include "storage/rapid_engine/include/rapid_notification_tracker.h"
 #include "storage/rapid_engine/recovery/checkpoint_store.h"
 #include "storage/rapid_engine/recovery/durable_fs.h"
+
 namespace ShannonBase {
 namespace Imcs {
 class Imcu;
@@ -80,6 +81,7 @@ struct RecoveryManifest {
 };
 
 enum class PersistedLoadState : uint8_t { AVAILABLE = 0, STALE = 1 };
+
 // Periodic runtime metadata, not a source-transaction eligibility certificate.
 struct RecoveryTableState {
   uint64_t table_id{0}, generation{0}, snapshot_scn{0}, persisted_scn{0};
@@ -95,20 +97,27 @@ class TablePersistenceManager {
   ~TablePersistenceManager() = default;
 
   bool open();
+
   void close() {}
+
   bool reset_epoch();
   bool checkpoint_table_state(uint64_t table_id);
   bool persist_table_state(const RecoveryTableState &state);
 
   // SHANNON_SUCCESS or an HA_ERR_* code; *state is untouched on failure.
   int load_table_state(RecoveryTableState *state) const;
+
   std::filesystem::path table_state_path() const { return m_partition_dir / "table_state.checkpoint"; }
+
   bool erase_store() { return m_store->erase(m_db_name, m_tbl_name); }
+
   bool enable_notifications() { return reset_epoch(); }
+
   NotificationTracker *notifications() { return &m_notifications; }
 
   // Serialize recovery jobs for this table; source callbacks do not take it.
   std::mutex &recovery_mutex() { return m_recovery_mutex; }
+
   // deferred is true only for a retryable concurrent source change.
   bool checkpoint(Imcu *trigger, uint64_t sequence = 0, bool *deferred = nullptr);
   int load_snapshot(Imcu *imcu, uint64_t generation, uint64_t *snapshot_lsn);
@@ -125,15 +134,20 @@ class TablePersistenceManager {
 
   int load_manifest(uint64_t generation, RecoveryManifest *manifest) const;
   bool remove_generation(uint64_t generation);
+
   bool recovery_required() const { return m_recovery_required.load(); }
+
   void require_recovery() { m_recovery_required.store(true); }
+
   // Fence live recovery first; provider and persistence errors return false.
   bool revoke_fast_recovery() noexcept;
   bool mark_recovery_taint() noexcept;
 
   bool recovery_tainted() const;
   void clear_recovery_taint();
+
   std::filesystem::path recovery_taint_path() const { return m_partition_dir / "reload_required"; }
+
   std::filesystem::path recovery_taint_alt_path() const {
     return m_recovery_taint_root / m_db_name / m_tbl_name / "reload_required";
   }

@@ -1189,11 +1189,13 @@ bool NotifyAlterTable(THD *thd, const MDL_key *mdl_key, ha_notification_type not
 
 void NotifyAfterInsert(THD *thd, void *args) {
   if (!thd || !args) return;
+
   struct comb_args {
     TABLE *table;
     COPY_INFO *insert;
     COPY_INFO *update;
   };
+
   const auto *params = static_cast<comb_args *>(args);
   // LOAD DATA/XML has no ON DUPLICATE KEY UPDATE descriptor.
   if (!params->table || !params->insert) return;
@@ -1202,11 +1204,13 @@ void NotifyAfterInsert(THD *thd, void *args) {
 
 void NotifyAfterUpdate(THD *thd, void *args) {
   if (!thd || !args) return;
+
   struct comb_args {
     TABLE *table;
     const uchar *old_row;
     const uchar *new_row;
   };
+
   const auto *params = static_cast<comb_args *>(args);
   if (!params->table || !params->old_row || !params->new_row) return;
   ShannonBase::Service::notify_update(thd, params->table, params->old_row, params->new_row);
@@ -1214,10 +1218,12 @@ void NotifyAfterUpdate(THD *thd, void *args) {
 
 void NotifyAfterDelete(THD *thd, void *args) {
   if (!thd || !args) return;
+
   struct comb_args {
     TABLE *table;
     const uchar *old_row;
   };
+
   const auto *params = static_cast<comb_args *>(args);
   if (!params->table || !params->old_row) return;
   ShannonBase::Service::notify_delete(thd, params->table, params->old_row);
@@ -2030,6 +2036,7 @@ static const char *rapid_change_propagation_mode_names[] = {"CAPTURE", "COMMITTE
 static TYPELIB rapid_change_propagation_mode_typelib = {array_elements(rapid_change_propagation_mode_names) - 1,
                                                         "rapid_change_propagation_mode_typelib",
                                                         rapid_change_propagation_mode_names, nullptr};
+
 static bool rpd_change_propagation_mode_busy(ulong mode) {
   return mode != static_cast<ulong>(ShannonBase::Populate::configured_change_propagation_mode.load()) &&
          rpd_propagation_busy();

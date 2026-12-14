@@ -40,6 +40,7 @@ inline Status ExecuteWithBudget(KernelRequest request, const KernelResult &resul
     ResMgmt::BoundedMemoryResource *memory;
     ResMgmt::BoundedMemoryResource::Reservation charge;
   } context{&memory, {}};
+
   request.memory = {&context,
                     [](void *pointer, size_t bytes) {
                       auto &ctx = *static_cast<Context *>(pointer);

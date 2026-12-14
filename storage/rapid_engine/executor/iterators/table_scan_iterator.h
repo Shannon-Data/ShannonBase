@@ -58,9 +58,13 @@ class ParallelScan final : public ParallelSource {
                const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
                const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates, const std::pmr::vector<Field *> &fields,
                bool storage_index);
+
   size_t tasks() const override { return m_queue.size(); }
+
   uint64_t max_ordinal() const override { return m_max_ordinal; }
+
   size_t extra_scratch_bytes() const override { return m_storage_scratch_bytes; }
+
   bool ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
                    const Consumer &consume) override;
 
@@ -103,14 +107,18 @@ class ParallelIndexScan final : public ParallelSource {
                     const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates,
                     const std::pmr::vector<Field *> &fields, uint32_t rows_per_imcu, Imcs::Index::ART *index,
                     size_t row_bound);
+
   size_t tasks() const override {
     const size_t runs = m_ready_runs.load(std::memory_order_acquire);
     // Before collection the candidate count is unknown; the row bound is a safe
     // upper estimate for worker sizing.
     return runs != 0 ? runs : std::max<size_t>(1, m_row_bound / ParallelQueue::kClaimRows);
   }
+
   uint64_t max_ordinal() const override { return m_max_ordinal.load(std::memory_order_acquire); }
+
   size_t extra_scratch_bytes() const override { return m_storage_scratch_bytes; }
+
   bool ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
                    const Consumer &consume) override;
 
@@ -143,6 +151,7 @@ class ParallelIndexScan final : public ParallelSource {
 
 class TABLE;
 struct RapidShare;
+
 namespace ShannonBase {
 namespace Executor {
 // Batch-oriented table scan over columnar IMCU storage, with optional SIMD paths.
@@ -176,7 +185,9 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
   // Synchronous consumer: the callback and its owner never escape this call.
   // 1 keeps the row, 0 rejects it, and -1 reports an execution error.
   using RuntimeFilter = int (*)(void *, const std::pmr::vector<ColumnChunk> &, size_t);
+
   bool SupportsRuntimeFilter() const { return m_limit == HA_POS_ERROR && m_offset == 0 && !m_filter; }
+
   int ReadFilteredBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows_read,
                         std::pmr::vector<uint32_t> &selection, void *owner, RuntimeFilter filter,
                         const std::vector<std::unique_ptr<Imcs::Predicate>> *join_range);
@@ -190,7 +201,9 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
   bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &chunks, size_t from_row, size_t total_rows) override;
 
   void set_filter(filter_func_t filter) { m_filter = filter; }
+
   size_t GetCurrentBatchSize() const { return m_batch_size; }
+
   const VectorizedOperatorStats &GetOperatorStats() const { return m_operator_stats; }
 
  private:
@@ -296,6 +309,7 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
   std::vector<uint> m_field_indices;     ///< Field indices for column mapping
   bool m_fields_cached{false};           ///< Flag indicating if field caching is complete
   std::string m_str_buf;
+
   // Timing, throughput and error counters for adaptive tuning.
   struct PerformanceMetrics {
     std::chrono::high_resolution_clock::time_point start_time;       ///< Start time of current operation

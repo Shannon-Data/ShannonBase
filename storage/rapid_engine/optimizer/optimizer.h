@@ -114,6 +114,7 @@ struct TranslateState {
 class Optimizer : public MemoryObject {
  public:
   Optimizer() = default;
+
   explicit Optimizer(std::shared_ptr<Query_expression> &, const std::shared_ptr<CostEstimator> &) {}
 
   template <typename T, typename... Args>
@@ -215,6 +216,7 @@ class Optimizer : public MemoryObject {
     parent_state->plan_node = std::move(native);
     parent_state->state_map = ShannonBase::Optimizer::Utils::get_tablescovered(path);
   }
+
   /**
    * Convert QUICK_RANGE to Predicate
    *
@@ -252,6 +254,7 @@ class Optimizer : public MemoryObject {
   static Imcs::PredicateValue extract_value_from_item(const THD *thd, const Item *item,
                                                       enum_field_types target_type = MYSQL_TYPE_NULL,
                                                       const Field *target_field = nullptr);
+
   /** A constant bound, and whether the extractor lost a non-NULL constant on the
     way. A NULL bound is read as 0 by the vectorized comparison, so a predicate
     built on a lost one must not be pushed; a literal NULL is a value rather than
@@ -260,6 +263,7 @@ class Optimizer : public MemoryObject {
     Imcs::PredicateValue value;
     bool lost{false};
   };
+
   static ExtractedBound extract_bound(const THD *thd, const Item *item, enum_field_types target_type,
                                       const Field *target_field);
   static Imcs::PredicateOperator swap_operator(Imcs::PredicateOperator op);

@@ -47,6 +47,7 @@ namespace ShannonBase {
 namespace ResMgmt {
 class TempFile;
 }
+
 namespace Executor {
 /**
  * Vectorized replacement for MySQL's BufferingWindowIterator: running aggregates are
@@ -72,8 +73,11 @@ class VectorizedWindowIterator final : public RowIterator {
   int Read() override;
 
   void SetNullRowFlag(bool is_null_row) override { m_source->SetNullRowFlag(is_null_row); }
+
   void StartPSIBatchMode() override { m_source->StartPSIBatchMode(); }
+
   void EndPSIBatchModeIfStarted() override { m_source->EndPSIBatchModeIfStarted(); }
+
   void UnlockRow() override {}
 
   // Per-execution counters, published to status on restart/destroy by PublishStats().
@@ -101,6 +105,7 @@ class VectorizedWindowIterator final : public RowIterator {
   struct ArgColumn {
     explicit ArgColumn(ResMgmt::BoundedMemoryResource *resource)
         : ints(resource), reals(resource), decimals(resource), null_bits(*resource) {}
+
     Item *item{nullptr};
     ValueKind kind{ValueKind::kNone};
     /// COUNT() only needs to know whether the argument was NULL.
@@ -141,6 +146,7 @@ class VectorizedWindowIterator final : public RowIterator {
   struct WindowFn {
     explicit WindowFn(std::pmr::memory_resource *resource)
         : res_null(resource), res_int(resource), res_real(resource), res_dec(resource) {}
+
     Item_sum *item{nullptr};
     Field *result_field{nullptr};
     WfKind kind{WfKind::kRowNumber};

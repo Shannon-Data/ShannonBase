@@ -68,6 +68,7 @@
 #include "storage/rapid_engine/utils/concurrent.h"  //asio
 
 class Field;
+
 namespace ShannonBase {
 namespace Imcs {
 class RpdTable;
@@ -94,8 +95,9 @@ class RowBuffer {
    * - Supports both zero-copy and copy modes
    */
   struct SHANNON_ALIGNAS ColumnValue {
-    const uchar *data;              // Data pointer (may point to CU internal data or owned buffer)
-    size_t length;                  // Data length
+    const uchar *data;  // Data pointer (may point to CU internal data or owned buffer)
+    size_t length;      // Data length
+
     struct SHANNON_ALIGNAS Flags {  // Flags
       uint8_t is_null : 1;          // Whether NULL
       uint8_t is_zero_copy : 1;     // Whether zero-copy (directly points to CU)
@@ -103,6 +105,7 @@ class RowBuffer {
       uint8_t needs_decode : 1;     // Whether needs decoding
       uint8_t reserved : 4;
     } flags;
+
     std::unique_ptr<uchar[]> owned_buffer;  // Owned buffer (used when not zero-copy)
     enum_field_types type;                  // Column metadata
 
@@ -168,6 +171,7 @@ class RowBuffer {
   }
 
   void set_row_id(row_id_t row_id) { m_row_id = row_id; }
+
   row_id_t get_row_id() const { return m_row_id; }
 
   // Column Value Setting (Zero-Copy)
@@ -238,6 +242,7 @@ class RowBuffer {
    * Clear all column values
    */
   void clear();
+
   void reset() { clear(); }
 
   void resize(size_t num_columns, const std::vector<Field *> *field_metadata = nullptr) {

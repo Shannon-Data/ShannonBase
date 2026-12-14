@@ -626,6 +626,7 @@ std::string LocalAgg::ToString(int indent) const {
   std::string pad(indent, ' ');
   return pad + (strategy == AggregateStrategy::HASH ? "→ Hash Aggregate" : "→ Streaming Aggregate");
 }
+
 AccessPath *TopN::ToAccessPath(THD *thd) {
   auto *sort_path = new (thd->mem_root) AccessPath();
   sort_path->type = AccessPath::SORT;

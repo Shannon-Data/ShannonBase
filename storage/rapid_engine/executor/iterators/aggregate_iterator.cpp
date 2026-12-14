@@ -3521,6 +3521,7 @@ void VectorizedAggregateIterator::RequestPackedReductions() {
     uint8_t mask;
     bool blocked;  // some consumer needs the values
   };
+
   std::vector<Want> wants;
   const auto want_for = [&wants](size_t chunk_idx) -> Want & {
     for (auto &w : wants)
@@ -4205,7 +4206,9 @@ void VectorizedAggregateIterator::UpdateBatchSizeFromPerformance(double processi
 }
 
 void VectorizedAggregateIterator::SetNullRowFlag(bool is_null_row) { m_source->SetNullRowFlag(is_null_row); }
+
 void VectorizedAggregateIterator::StartPSIBatchMode() { m_source->StartPSIBatchMode(); }
+
 void VectorizedAggregateIterator::EndPSIBatchModeIfStarted() { m_source->EndPSIBatchModeIfStarted(); }
 
 void VectorizedAggregateIterator::UnlockRow() {

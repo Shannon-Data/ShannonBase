@@ -34,6 +34,7 @@ namespace ShannonBase {
 namespace ResMgmt {
 class TempFile;
 }
+
 namespace Executor {
 // SQL still owns deduplication, invalidation and LIMIT. Drain its table while
 // Init owns the build phase, then serve only Rapid-owned columns to consumers.
@@ -46,11 +47,16 @@ class VectorizedMaterializeIterator final : public RowIterator, public BatchRead
   int Read() override;
   int ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) override;
   bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &chunks, size_t from, size_t total) override;
+
   void SetNullRowFlag(bool value) override { value ? m_table->set_null_row() : m_table->reset_null_row(); }
+
   void UnlockRow() override {}
+
   void EndPSIBatchModeIfStarted() override { m_source->EndPSIBatchModeIfStarted(); }
+
   std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
                                                                const std::pmr::vector<Field *> &fields) override;
+
   bool SupportsBatchRead() const override { return true; }
 
  private:
@@ -58,6 +64,7 @@ class VectorizedMaterializeIterator final : public RowIterator, public BatchRead
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), message);
     return 1;
   }
+
   bool WriteBlock();
   bool InitImpl();
   int EnsureBlock();
@@ -93,7 +100,9 @@ class MaterializedSource final : public ParallelSource, public ReplayableParalle
   }
 
   size_t tasks() const override { return m_queue.size(); }
+
   uint64_t max_ordinal() const override { return m_max_ordinal; }
+
   size_t replay_row_count() const override { return m_row_count; }
 
   // Any thread may copy any range out of the block. Chunks must be bound to the

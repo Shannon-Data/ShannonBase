@@ -48,6 +48,7 @@ class Item_func;
 class ORDER;
 class Filesort;
 class JoinPredicate;
+
 namespace ShannonBase {
 enum class AggregateStrategy : uint8_t;
 
@@ -183,6 +184,7 @@ class Filter : public PlanNode {
   AccessPath *ToAccessPath(THD *thd) override;
 
   Type type() const override { return Type::FILTER; }
+
   std::string ToString(int indent) const override;
 };
 
@@ -226,6 +228,7 @@ class HashJoin : public PlanNode {
   AccessPath *ToAccessPath(THD *thd) override;
 
   Type type() const override { return Type::HASH_JOIN; }
+
   std::string ToString(int indent) const override;
 };
 
@@ -247,6 +250,7 @@ class NestLoopJoin : public PlanNode {
   AccessPath *ToAccessPath(THD *thd) override;
 
   Type type() const override { return Type::NESTED_LOOP_JOIN; }
+
   std::string ToString(int indent) const override;
 };
 
@@ -279,6 +283,7 @@ class LocalAgg : public PlanNode {
   AccessPath *ToAccessPath(THD *thd) override;
 
   Type type() const override { return Type::LOCAL_AGGREGATE; }
+
   std::string ToString(int indent) const override;
 
  private:
@@ -302,6 +307,7 @@ class TopN : public PlanNode {
   AccessPath *ToAccessPath(THD *thd) override;
 
   Type type() const override { return Type::TOP_N; }
+
   std::string ToString(int indent) const override;
 };
 
@@ -313,10 +319,11 @@ class WindowFunc : public PlanNode {
   AccessPath *ToAccessPath(THD *thd) override;
 
   Type type() const override { return Type::WINDOW; }
+
   std::string ToString(int indent) const override;
 };
 
-// Sort represents a `oder by` operation.
+// Sort represents an ORDER BY operation.
 class Sort : public PlanNode {
  public:
   Sort() = default;
@@ -334,6 +341,7 @@ class Sort : public PlanNode {
   AccessPath *ToAccessPath(THD *thd) override;
 
   Type type() const override { return Type::SORT; }
+
   std::string ToString(int indent) const override;
 };
 
@@ -346,6 +354,7 @@ class ZeroRows : public PlanNode {
   AccessPath *ToAccessPath(THD *thd) override;
 
   Type type() const override { return Type::ZERO_ROWS; }
+
   std::string ToString(int indent) const override;
 
   // estimated rows: 0 or 1(const table).
@@ -367,13 +376,16 @@ class Limit : public PlanNode {
   AccessPath *ToAccessPath(THD *thd) override;
 
   Type type() const override { return Type::LIMIT; }
+
   std::string ToString(int indent) const override;
 };
 
 class Union : public PlanNode {
  public:
   bool is_distinct{false};
+
   Type type() const override { return Type::UNION; }
+
   AccessPath *ToAccessPath(THD *thd) override;
   std::string ToString(int indent) const override;
 };
@@ -426,6 +438,7 @@ class Stream : public PlanNode {
   AccessPath *ToAccessPath(THD *thd) override;
 
   Type type() const override { return Type::STREAM; }
+
   std::string ToString(int indent) const override;
 };
 
@@ -437,7 +450,9 @@ class RefLookup : public PlanNode {
  public:
   bool costed_batch_consumer{false};
   AccessPath *ToAccessPath(THD *thd) override;
+
   Type type() const override { return Type::REF_LOOKUP; }
+
   std::string ToString(int indent = 0) const override { return std::string(indent, ' ') + "→ Batch lookup"; }
 };
 
@@ -449,6 +464,7 @@ class MySQLNative : public PlanNode {
   AccessPath *ToAccessPath(THD *thd) override;
 
   Type type() const override { return Type::MYSQL_NATIVE; }
+
   std::string ToString(int indent) const override;
 };
 
@@ -459,7 +475,9 @@ class QueryPlan : public MemoryObject {
   ~QueryPlan() = default;
 
   std::string Explain() const;
+
   std::string ToString() const { return root ? root->ToString() : "EMPTY PLAN"; }
+
   AccessPath *BuildAccessPath(THD *thd) const { return root ? root->ToAccessPath(thd) : nullptr; }
 
   Plan root;

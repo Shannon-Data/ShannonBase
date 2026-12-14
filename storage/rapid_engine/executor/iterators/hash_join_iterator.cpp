@@ -79,6 +79,7 @@ constexpr size_t kScalarJoinKeyBufferBytes = DECIMAL_MAX_STR_LENGTH + 2 * sizeof
 constexpr size_t kStringJoinKeyTagsBytes = sizeof(uint32_t) + sizeof(uint8_t);
 
 size_t CeilDivide(size_t value, size_t divisor) { return value / divisor + (value % divisor != 0); }
+
 size_t SaturatingMultiply(size_t left, size_t right) {
   return right && left > SIZE_MAX / right ? SIZE_MAX : left * right;
 }
@@ -142,11 +143,14 @@ size_t GrowthCapacity(size_t current, size_t required) {
 struct VectorizedHashJoinIterator::ParallelBuildState {
   struct Partition {
     explicit Partition(ResMgmt::BoundedMemoryResource *memory) : columns(memory) {}
+
     size_t begin{0}, count{0};
     std::pmr::vector<ColumnChunk> columns;
   };
+
   explicit ParallelBuildState(ResMgmt::BoundedMemoryResource *memory)
       : charge(memory, sizeof(ParallelBuildState)), partitions(memory) {}
+
   ResMgmt::BoundedMemoryResource::Reservation charge;
   std::pmr::vector<Partition> partitions;
 };
@@ -1266,21 +1270,27 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
     uint64_t ordinal, hash;
     size_t offset;
   };
+
   struct LocalBatch {
     explicit LocalBatch(ResMgmt::BoundedMemoryResource *memory) : rows(memory), bytes(memory) {}
+
     std::pmr::vector<LocalRow> rows;
     std::pmr::vector<uchar> bytes;
   };
+
   struct LocalBuild {
     explicit LocalBuild(size_t limit) : memory(limit), batches(&memory) {}
+
     ResMgmt::BoundedMemoryResource memory;
     std::pmr::list<LocalBatch> batches;
     size_t input_rows{0};
   };
+
   struct RowRef {
     const LocalRow *row;
     const LocalBatch *batch;
   };
+
   // Covers local payloads, final columns/index and row-reference metadata; this
   // only guides growth, real allocations stay hard bounded.
   constexpr size_t batch_rows = Morsel::ParallelSource::kBatchRows;
@@ -1615,10 +1625,13 @@ bool VectorizedHashJoinIterator::BuildHashTable() {
   if (parallel >= 0) return parallel != 0;
 
   size_t total_build_rows = 0;
+
   // An eviction request only arms a flag; this loop reacts at the next capacity check.
   struct BuildLoopScope {
     bool &in_loop;
+
     explicit BuildLoopScope(bool &flag) : in_loop(flag) { in_loop = true; }
+
     ~BuildLoopScope() { in_loop = false; }
   } build_loop_scope(m_in_build_loop);
 
@@ -2166,12 +2179,15 @@ int VectorizedHashJoinIterator::ProcessPartitionPairBlockwise(SpillFile *build_f
   if (build_file->RewindForRead()) return 1;
 
   const JoinType logical_type = m_join_type;
+
   // A block only knows "these rows match", so probe as INNER and restore the type.
   struct JoinTypeRestorer {
     VectorizedHashJoinIterator *self;
     JoinType saved;
+
     ~JoinTypeRestorer() { self->m_join_type = saved; }
   } restorer{this, logical_type};
+
   m_join_type = JoinType::INNER;
 
   const bool needs_flags = (logical_type != JoinType::INNER);

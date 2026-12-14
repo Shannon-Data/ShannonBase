@@ -47,10 +47,12 @@
 
 class TABLE;
 class Field;
+
 namespace ShannonBase {
 class Rapid_context;
 class Rapid_load_context;
 class Rapid_scan_context;
+
 namespace Imcs {
 class TablePersistenceManager;
 
@@ -319,12 +321,14 @@ class RpdTable : public MemoryObject {
   /** Shared ownership of the per-table manager, for callers that must keep it
    *  alive past this table (e.g. a background checkpoint upload). */
   std::shared_ptr<TablePersistenceManager> recovery_manager_shared() const { return m_recovery_manager; }
+
   TablePersistenceManager *recovery_manager() const { return m_recovery_manager.get(); }
 
   /** Partitioned tables use primary reload until checkpoints carry partition identities. */
   bool recovery_supported() const { return m_recovery_manager != nullptr; }
 
   void quarantine_propagation() noexcept { m_propagation_broken.store(true, std::memory_order_release); }
+
   bool propagation_broken() const noexcept { return m_propagation_broken.load(std::memory_order_acquire); }
 
   /** Detach this table from checkpointing (see recovery_supported()). */
@@ -339,6 +343,7 @@ class RpdTable : public MemoryObject {
    * 0 means "not populated by a load" and never skips.
    */
   void set_load_watermark(uint64_t watermark) { m_load_watermark.store(watermark, std::memory_order_release); }
+
   uint64_t load_watermark() const { return m_load_watermark.load(std::memory_order_acquire); }
 
   TableMetadata &meta() { return m_metadata; }
@@ -383,12 +388,14 @@ class RpdTable : public MemoryObject {
           max_values(SHANNON_MAX_COLUMNS, SHANNON_MIN_DOUBLE),
           has_deletes(false),
           delete_ratio(0.0) {}
+
     ImcuIndex(size_t col_num)
         : min_values(col_num, SHANNON_MAX_DOUBLE),
           max_values(col_num, SHANNON_MIN_DOUBLE),
           has_deletes(false),
           delete_ratio(0.0) {}
   };
+
   std::vector<ImcuIndex> m_imcu_index;
 
   // Table-level lock (coarse-grained, protects IMCU list)
@@ -759,6 +766,7 @@ class PartTable : public Table {
     // those cannot share one checkpoint manifest (see recovery_supported()).
     disable_recovery();
   }
+
   virtual ~PartTable() {
     std::unique_lock lock(m_partitions_mutex);
     m_partitions.clear();

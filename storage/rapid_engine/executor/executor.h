@@ -38,10 +38,12 @@
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 class THD;
+
 namespace ShannonBase {
 namespace ResMgmt {
 class BoundedMemoryResource;
 }
+
 namespace Executor {
 class ColumnChunk;
 
@@ -149,11 +151,15 @@ class ParallelSource {
   virtual ~ParallelSource() = default;
   virtual size_t tasks() const = 0;
   virtual uint64_t max_ordinal() const = 0;
+
   virtual size_t extra_scratch_bytes() const { return 0; }
+
   virtual bool needs_serial_retry() const { return m_serial_retry.load(std::memory_order_relaxed); }
+
   // Called once by the coordinator after all workers join and the consumer
   // accepts the complete result. Speculative retries discard pending stats.
   virtual void CommitStats() {}
+
   bool Execute(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
                const Consumer &consume);
 

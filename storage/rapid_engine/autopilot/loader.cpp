@@ -253,6 +253,7 @@ void refresh_propagation_health(std::vector<std::pair<std::string, std::string>>
     std::string full_name;
     uint tid;
   };
+
   std::vector<Probe> probes;
   Registry::for_each([&probes](const std::string &full_name, TableInfo &info) {
     if (info.stats.state != table_access_stats_t::LOADED) return;
@@ -487,6 +488,7 @@ int SelfLoadManager::load_mysql_tables_info() {
 }
 
 SelfLoadManager::SelfLoadManager() { initialize(); }
+
 SelfLoadManager::~SelfLoadManager() { deinitialize(); }
 
 int SelfLoadManager::initialize() {
@@ -647,9 +649,12 @@ static void self_load_coordinator_main() {
   thd->variables.option_bits &= ~OPTION_BIN_LOG;
   thd->security_context()->skip_grants();
   thd->store_globals();
+
   struct ThdGuard {
     THD *m_thd;
+
     explicit ThdGuard(THD *thd) : m_thd(thd) {}
+
     ~ThdGuard() {
       if (!m_thd) return;
 
@@ -684,9 +689,11 @@ static void self_load_coordinator_main() {
       first_cycle = false;
     }
     if (SelfLoadManager::m_worker_state.load() != loader_state_t::LOADER_STATE_RUN) break;
+
     // Every maintenance cycle must release transaction-duration MDL tickets.
     struct CycleGuard {
       THD *thd;
+
       ~CycleGuard() {
         trans_rollback_stmt(thd);
         trans_rollback(thd);
@@ -695,6 +702,7 @@ static void self_load_coordinator_main() {
         thd->clear_error();
       }
     } cycle_guard{thd};
+
     // Restart recovery owns table creation until DD discovery and every job
     // finish. The quiet-check override must not bypass that ownership.
     if (Service::RecoveryFramework::instance().restart_in_progress()) {

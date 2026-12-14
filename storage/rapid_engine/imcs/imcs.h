@@ -48,10 +48,13 @@
 #include "storage/rapid_engine/include/rapid_types.h"
 
 class ha_innobase;
+
 namespace ShannonBase {
 class Rapid_load_context;
+
 namespace Imcs {
 class DataTable;
+
 /** An IMCS is consist of CUs. Some chunks are made of a CU. Header and body is
  * two parts of a CU. Header has meta information about this CU, and the body
  * has the read data. All chunks stored consecutively in a CU.  key format of a
@@ -65,10 +68,12 @@ class Imcs : public MemoryObject {
 
   int initialize();
   int deinitialize();
+
   // gets initialized flag.
   inline bool initialized() { return m_inited; }
 
   inline static boost::asio::thread_pool *pool() { return m_imcs_pool.get(); }
+
   inline static Imcs *instance() {
     std::call_once(one, [&] { m_instance = new Imcs(); });
     return m_instance;

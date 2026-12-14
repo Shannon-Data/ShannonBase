@@ -122,6 +122,7 @@ class ART {
    */
   struct Art_node {
     explicit Art_node(NodeType t) : node_type(static_cast<uint8_t>(t)) {}
+
     Art_node(const Art_node &) = default;
     Art_node &operator=(const Art_node &) = default;
 
@@ -206,13 +207,17 @@ class ART {
     Art_leaf &operator=(const Art_leaf &) = delete;
 
     const unsigned char *key() const { return m_key_len ? Buffer() : nullptr; }
+
     uint32_t key_length() const { return m_key_len; }
+
     uint32_t value_count() const { return m_value_count; }
+
     uint32_t value_length() const { return m_value_len; }
 
     const unsigned char *value_at(uint32_t index) const {
       return (index < m_value_count) ? Buffer() + m_key_len + index * m_value_len : nullptr;
     }
+
     unsigned char *mutable_value_at(uint32_t index) {
       return (index < m_value_count) ? Buffer() + m_key_len + index * m_value_len : nullptr;
     }
@@ -288,7 +293,9 @@ class ART {
 
    private:
     bool Is_inline() const { return m_capacity <= INLINE_CAPACITY; }
+
     unsigned char *Buffer() { return Is_inline() ? m_inline : m_heap; }
+
     const unsigned char *Buffer() const { return Is_inline() ? m_inline : m_heap; }
 
     /**
@@ -313,6 +320,7 @@ class ART {
     uint32_t m_key_len{0};
     uint32_t m_value_count{0};
     uint32_t m_capacity{INLINE_CAPACITY};
+
     // Exactly one member is ever live, selected by Is_inline(): m_inline until
     // key + values outgrow it, m_heap from then on. Nothing reads the other.
     union {
@@ -326,6 +334,7 @@ class ART {
       std::memset(keys, 0, sizeof(keys));
       children.fill(nullptr);
     }
+
     unsigned char keys[4];
     std::array<std::shared_ptr<Art_node>, 4> children;
   };
@@ -335,6 +344,7 @@ class ART {
       std::memset(keys, 0, sizeof(keys));
       children.fill(nullptr);
     }
+
     unsigned char keys[16];
     std::array<std::shared_ptr<Art_node>, 16> children;
   };
@@ -344,12 +354,14 @@ class ART {
       std::memset(keys, 0, sizeof(keys));
       children.fill(nullptr);
     }
+
     unsigned char keys[256];
     std::array<std::shared_ptr<Art_node>, 48> children;
   };
 
   struct Art_node256 : public Art_inner_node {
     Art_node256() : Art_inner_node(NODE256) { children.fill(nullptr); }
+
     std::array<std::shared_ptr<Art_node>, 256> children;
   };
 
@@ -376,18 +388,22 @@ class ART {
     std::atomic<uint64_t> version{0};
     mutable std::shared_mutex tree_mutex;
   };
+
   using ArtTreePtr = std::unique_ptr<Art_tree>;
 
   static bool is_leaf(const Art_node *node) { return node && node->type() == LEAF; }
+
   static const Art_leaf *to_leaf(const Art_node *node) {
     return is_leaf(node) ? static_cast<const Art_leaf *>(node) : nullptr;
   }
+
   static Art_leaf *to_leaf(Art_node *node) { return is_leaf(node) ? static_cast<Art_leaf *>(node) : nullptr; }
 
   /** Narrow to the inner-node base, which alone owns partial[]/num_children. */
   static Art_inner_node *to_inner(Art_node *node) {
     return (node && node->type() != LEAF) ? static_cast<Art_inner_node *>(node) : nullptr;
   }
+
   static const Art_inner_node *to_inner(const Art_node *node) {
     return (node && node->type() != LEAF) ? static_cast<const Art_inner_node *>(node) : nullptr;
   }

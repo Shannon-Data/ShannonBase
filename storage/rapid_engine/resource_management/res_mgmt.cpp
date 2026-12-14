@@ -22,15 +22,35 @@
    Copyright (c) 2026, Shannon Data AI and/or its affiliates.
 */
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
-#include "storage/rapid_engine/include/rapid_arch_inf.h"
+
+#ifdef SHANNON_LINUX_PLATFORM
+#include <dirent.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <memory>
+#include <mutex>
+#include <new>
 #include <set>
 #include <sstream>
+#include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
+
 #include "mysql/components/services/pfs_notification.h"
 #include "mysql/psi/mysql_thread.h"
 #include "mysql/service_plugin_registry.h"
@@ -41,13 +61,8 @@
 #include "sql/resourcegroups/resource_group.h"
 #include "sql/resourcegroups/resource_group_mgr.h"
 #include "sql/sql_class.h"
+#include "storage/rapid_engine/include/rapid_arch_inf.h"
 #include "storage/rapid_engine/utils/memory_pool.h"
-#ifdef SHANNON_LINUX_PLATFORM
-#include <dirent.h>
-#include <sched.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
 
 namespace ShannonBase {
 namespace ResMgmt {
@@ -56,14 +71,17 @@ class SystemPoolState {
   SystemPoolState(std::shared_ptr<Utils::MemoryPool> parent, std::shared_ptr<Utils::MemoryPool> child,
                   SystemMemoryLimits policy)
       : root(std::move(parent)), pool(std::move(child)), limits(policy), budget(policy.query_total, policy.query) {}
+
   std::shared_ptr<Utils::MemoryPool> root;  // Destroy after the child.
   std::shared_ptr<Utils::MemoryPool> pool;
   SystemMemoryLimits limits;
   MemoryBudget budget;
 };
+
 namespace {
 std::mutex system_pool_mutex;
 std::shared_ptr<SystemPoolState> system_pool;
+
 std::shared_ptr<SystemPoolState> system_pool_state() {
   std::lock_guard lock(system_pool_mutex);
   return system_pool;
@@ -72,7 +90,9 @@ std::shared_ptr<SystemPoolState> system_pool_state() {
 
 SystemMemoryLimits system_memory_limits(size_t root_capacity) {
   constexpr size_t granule = 64 * 1024;
-  const size_t capacity = (root_capacity / 8 / granule) * granule;
+  // The system pool keeps one eighth of the root pool.
+  constexpr size_t kPoolShareDivisor = 8;
+  const size_t capacity = (root_capacity / kPoolShareDivisor / granule) * granule;
   if (capacity < 16 * granule) return {};
   // 1/16 is the per-operator FLOOR, not the grant; operator_memory_limit()
   // scales it with the pool's free space so a lone hash aggregate does not
@@ -156,10 +176,12 @@ void shutdown_system_pool() {
   std::lock_guard lock(system_pool_mutex);
   system_pool.reset();
 }
+
 SystemMemoryLimits system_memory_limits() {
   auto state = system_pool_state();
   return state ? state->limits : SystemMemoryLimits{};
 }
+
 SystemPoolStats system_pool_stats() {
   auto state = system_pool_state();
   if (!state) return {};
@@ -296,6 +318,7 @@ void MemoryBudget::Reservation::release_bytes(size_t bytes) {
 void SystemPoolDeleter::operator()(uint8_t *pointer) const noexcept {
   if (pointer) state->pool->deallocate(pointer, bytes);
 }
+
 SystemPoolBuffer allocate_system_buffer(size_t bytes) {
   auto state = system_pool_state();
   auto *pointer = state && bytes && bytes <= SIZE_MAX - CACHE_LINE_SIZE
@@ -305,28 +328,37 @@ SystemPoolBuffer allocate_system_buffer(size_t bytes) {
 }
 
 PoolMemoryResource::PoolMemoryResource() : m_state(system_pool_state()) {}
+
 void *PoolMemoryResource::try_allocate(size_t bytes, size_t alignment) {
   if (!m_state || !alignment || (alignment & (alignment - 1))) return nullptr;
+
   bytes = std::max<size_t>(bytes, 1);
   if (alignment <= CACHE_LINE_SIZE) {
     if (bytes > SIZE_MAX - CACHE_LINE_SIZE) return nullptr;
     return m_state->pool->allocate_auto(bytes);
   }
+
   if (alignment > SIZE_MAX - sizeof(void *) - CACHE_LINE_SIZE ||
       bytes > SIZE_MAX - alignment - sizeof(void *) - CACHE_LINE_SIZE)
     return nullptr;
+
   void *base = m_state->pool->allocate_auto(bytes + alignment + sizeof(void *));
   if (!base) return nullptr;
-  auto address = (reinterpret_cast<uintptr_t>(base) + sizeof(void *) + alignment - 1) & ~(alignment - 1);
-  auto pointer = reinterpret_cast<void *>(address);
+  // Over-aligned blocks store their raw base pointer immediately before the
+  // returned address, so do_deallocate() can hand it back to the pool.
+  const uintptr_t address =
+      (reinterpret_cast<uintptr_t>(base) + sizeof(void *) + alignment - 1) & ~(static_cast<uintptr_t>(alignment) - 1);
+  void *pointer = reinterpret_cast<void *>(address);
   reinterpret_cast<void **>(pointer)[-1] = base;
   return pointer;
 }
+
 void *PoolMemoryResource::do_allocate(size_t bytes, size_t alignment) {
   void *pointer = try_allocate(bytes, alignment);
   if (!pointer) throw std::bad_alloc();  // Required by the existing foreground PMR contract.
   return pointer;
 }
+
 void PoolMemoryResource::do_deallocate(void *pointer, size_t bytes, size_t alignment) {
   if (!pointer) return;
   if (alignment > CACHE_LINE_SIZE) {
@@ -335,6 +367,7 @@ void PoolMemoryResource::do_deallocate(void *pointer, size_t bytes, size_t align
   }
   m_state->pool->deallocate(pointer, std::max<size_t>(bytes, 1));
 }
+
 std::atomic<uint64_t> cpu_restore_failures{0};
 char *tp_resource_group = nullptr;
 char *ap_resource_group = nullptr;
@@ -346,16 +379,19 @@ WorkGovernor &work_governor() {
   static WorkGovernor governor;
   return governor;
 }
+
 namespace {
 std::mutex cpu_mutex;
 std::unordered_map<unsigned long long, size_t> rapid_threads;
 std::unordered_map<unsigned long long, size_t> native_scopes;
 PSI_thread_key resource_thread_key;
 std::once_flag thread_key_once;
+
 using Group = resourcegroups::Resource_group;
 using Manager = resourcegroups::Resource_group_mgr;
-const char *auto_names[] = {"__rapid_auto_tp", "__rapid_auto_ap", "__rapid_auto_sync", "__rapid_auto_maint",
-                            "__rapid_auto_maint_user"};
+constexpr std::array<const char *, 5> auto_names{"__rapid_auto_tp", "__rapid_auto_ap", "__rapid_auto_sync",
+                                                 "__rapid_auto_maint", "__rapid_auto_maint_user"};
+
 std::atomic<bool> auto_native{false};
 std::atomic<bool> auto_restoring{false};
 std::mutex auto_lifecycle_mutex;
@@ -365,27 +401,38 @@ std::array<size_t, 3> auto_limits{DEFAULT_AP_LIMIT, DEFAULT_SYNC_LIMIT, DEFAULT_
 std::unique_ptr<THD> auto_owner;
 std::array<Group *, 5> auto_groups{};
 std::array<MDL_ticket *, 5> auto_tickets{};
+
 SERVICE_TYPE(registry) * auto_registry{nullptr};
 my_h_service auto_service_handle{nullptr};
 SERVICE_TYPE(pfs_notification_v3) * auto_notifications{nullptr};
 int auto_notification_handle{0};
 thread_local bool rapid_notification{false};
+
 struct NotificationGuard {
-  bool previous{rapid_notification};
   NotificationGuard() { rapid_notification = true; }
+
   ~NotificationGuard() { rapid_notification = previous; }
+
+  NotificationGuard(const NotificationGuard &) = delete;
+  NotificationGuard &operator=(const NotificationGuard &) = delete;
+
+  const bool previous{rapid_notification};
 };
+
 const char *maint_user_name() { return auto_native.load() ? auto_names[4] : maint_user_resource_group; }
+
 const char *group_name(WorkClass kind) {
   if (auto_native.load()) return auto_names[static_cast<size_t>(kind) + 1];
   return kind == WorkClass::AP     ? ap_resource_group
          : kind == WorkClass::SYNC ? sync_resource_group
                                    : maint_resource_group;
 }
+
 #ifdef SHANNON_LINUX_PLATFORM
 class FindSourceThread final : public Find_THD_Impl {
  public:
   explicit FindSourceThread(unsigned long long tid) : m_tid(tid) {}
+
   bool operator()(THD *thd) override {
 #ifdef HAVE_PSI_THREAD_INTERFACE
     auto *psi = thd->get_psi();
@@ -401,48 +448,63 @@ class FindSourceThread final : public Find_THD_Impl {
  private:
   unsigned long long m_tid;
 };
+
 THD_ptr pin_source_thread(unsigned long long tid) {
   FindSourceThread find(tid);
   return Global_THD_manager::get_instance()->find_thd(&find);
 }
+
 struct SourceBinding {
-  cpu_set_t original, applied;
-  uint64_t start_time;
+  cpu_set_t original{};
+  cpu_set_t applied{};
+  uint64_t start_time{0};
 };
+
 std::unordered_map<unsigned long long, SourceBinding> auto_bindings;
 cpu_set_t auto_available;
+
 uint64_t thread_start(unsigned long long tid) {
   std::ifstream input("/proc/self/task/" + std::to_string(tid) + "/stat");
   std::string line;
   if (!std::getline(input, line)) return 0;
+
   const auto end = line.rfind(')');
   if (end == std::string::npos) return 0;
+
   std::istringstream fields(line.substr(end + 2));
   std::string field;
+
   for (int index = 3; index <= 22; ++index) {
     if (!(fields >> field)) return 0;
-    if (index == 22) return strtoull(field.c_str(), nullptr, 10);
+    if (index == 22) return std::strtoull(field.c_str(), nullptr, 10);
   }
+
   return 0;
 }
+
 bool default_group(const PSI_thread_attrs &attrs) {
   auto *mgr = Manager::instance();
   if (attrs.m_groupname_length > sizeof(attrs.m_groupname)) return false;
+
   const std::string name(attrs.m_groupname, attrs.m_groupname_length);
   return name.empty() || name == mgr->usr_default_resource_group_name() ||
          name == mgr->sys_default_resource_group_name();
 }
+
 // Only undo a binding while its exact affinity and Linux thread identity match.
 // SET RESOURCE GROUP or an external affinity change supersedes AUTO ownership.
 bool explicitly_assigned(unsigned long long tid);
+
 void restore_binding(unsigned long long tid) {
   auto found = auto_bindings.find(tid);
   if (found == auto_bindings.end()) return;
+
   auto source = pin_source_thread(tid);
   if (explicitly_assigned(tid)) {
     auto_bindings.erase(found);
     return;
   }
+
   cpu_set_t current;
   if (thread_start(tid) == found->second.start_time && !sched_getaffinity(tid, sizeof(current), &current) &&
       CPU_EQUAL(&current, &found->second.applied)) {
@@ -451,31 +513,40 @@ void restore_binding(unsigned long long tid) {
       return;
     }
   }
+
   auto_bindings.erase(found);
 }
+
 void degrade_auto(const char *reason) {
   if (auto_native.load() || !auto_bindings.empty()) auto_restoring.store(true);
   auto_native.store(false);
   auto_reason = reason;
+
   std::vector<unsigned long long> tids;
   for (const auto &entry : auto_bindings) tids.push_back(entry.first);
+
   for (auto tid : tids)
     if (!native_scopes.count(tid)) restore_binding(tid);
 }
+
 void auto_thread_callback(const PSI_thread_attrs *notification) {
   if (rapid_notification || (!auto_native.load() && !auto_restoring.load())) return;
+
   std::lock_guard lock(cpu_mutex);
   if (!auto_native.load() && !auto_restoring.load()) return;
+
   THD_ptr source(notification->m_thread_os_id == static_cast<unsigned long long>(syscall(SYS_gettid)) ? current_thd
                                                                                                       : nullptr);
   PSI_thread_attrs attrs{};
   if (Manager::instance()->get_thread_attributes(&attrs, notification->m_thread_internal_id) || !attrs.m_thread_os_id ||
       !default_group(attrs) || rapid_threads.count(attrs.m_thread_os_id))
     return;
+
   const auto tid = attrs.m_thread_os_id;
   cpu_set_t current, tp;
   CPU_ZERO(&tp);
   for (auto cpu : auto_plan.cpus[0]) CPU_SET(cpu, &tp);
+
   if (sched_getaffinity(tid, sizeof(current), &current)) {
     if (errno != ESRCH) {
       source = THD_ptr{};
@@ -483,6 +554,7 @@ void auto_thread_callback(const PSI_thread_attrs *notification) {
     }
     return;
   }
+
   if (!auto_native.load()) {
     // A child can inherit TP while its parent is being restored. Drain these
     // notifications before removing the groups or discarding the saved plan.
@@ -491,13 +563,16 @@ void auto_thread_callback(const PSI_thread_attrs *notification) {
     auto_bindings.erase(tid);
     return;
   }
+
   if (!CPU_EQUAL(&current, &auto_available) && !CPU_EQUAL(&current, &tp)) {
     source = THD_ptr{};
     degrade_auto("source thread has an explicit CPU restriction; software admission retained");
     return;
   }
+
   const auto start = thread_start(tid);
   if (!start) return;
+
   // Cached connection threads can outlive their PFS instrument. Keep ownership
   // until their OS thread exits, pruning dead identities periodically.
   static unsigned notifications = 0;
@@ -509,15 +584,19 @@ void auto_thread_callback(const PSI_thread_attrs *notification) {
         ++it;
     }
   }
+
   if (!auto_bindings.count(tid) || auto_bindings[tid].start_time != start)
     auto_bindings[tid] = SourceBinding{auto_available, tp, start};
+
   if (sched_setaffinity(tid, sizeof(tp), &tp) && errno != ESRCH) {
     source = THD_ptr{};
     degrade_auto("cannot bind new source thread to TP CPUs");
   }
 }
+
 // Guarded by cpu_mutex; explicit plan validation refreshes this topology.
 std::unordered_map<int, std::pair<int, int>> core_topology;
+
 bool cpu_mask(const Group *group, cpu_set_t &mask) {
   CPU_ZERO(&mask);
   if (group->controller()->vcpu_vector().empty()) return false;
@@ -527,10 +606,12 @@ bool cpu_mask(const Group *group, cpu_set_t &mask) {
   }
   return CPU_COUNT(&mask) != 0;
 }
+
 // Native groups express logical CPU IDs. Reject shared SMT cores as well.
 bool physical_cores(const cpu_set_t &mask, std::set<std::pair<int, int>> &cores) {
   for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
     if (!CPU_ISSET(cpu, &mask)) continue;
+
     auto found = core_topology.find(cpu);
     if (found == core_topology.end()) {
       const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/";
@@ -539,21 +620,26 @@ bool physical_cores(const cpu_set_t &mask, std::set<std::pair<int, int>> &cores)
         return false;
       found = core_topology.emplace(cpu, std::make_pair(package, core)).first;
     }
+
     cores.insert(found->second);
   }
+
   return true;
 }
 #endif
 class Pins {
  public:
   explicit Pins(THD *thd) : m_thd(thd) {}
+
   ~Pins() {
     if (m_tickets.empty()) return;
     auto *mgr = Manager::instance();
     for (auto *ticket : m_tickets) mgr->release_shared_mdl_for_resource_group(m_thd, ticket);
   }
+
   Group *get(const char *name) {
     if (!name || !*name) return nullptr;
+
     MDL_ticket *ticket = nullptr;
     auto *mgr = Manager::instance();
     // Never queue behind ALTER/DROP GROUP while holding a source table MDL.
@@ -561,9 +647,11 @@ class Pins {
     dd::Resource_group::create_mdl_key(name, &key);
     MDL_request request;
     MDL_REQUEST_INIT_BY_KEY(&request, &key, MDL_INTENTION_EXCLUSIVE, MDL_EXPLICIT);
+
     // An unavailable optional native binding must not set a SQL timeout error:
     // AUTO can continue with software admission after a failed nonblocking pin.
     if (m_thd->mdl_context.try_acquire_lock(&request) || !request.ticket) return nullptr;
+
     ticket = request.ticket;
     m_tickets.push_back(ticket);
     return mgr->get_resource_group(name);
@@ -576,19 +664,25 @@ class Pins {
 #ifdef SHANNON_LINUX_PLATFORM
 bool explicitly_assigned(unsigned long long tid) {
   if (!auto_owner) return false;
+
   auto *mgr = Manager::instance();
   Pins pins(auto_owner.get());
+
   for (const auto &name : mgr->resource_group_names()) {
     if (name == mgr->usr_default_resource_group_name() || name == mgr->sys_default_resource_group_name()) continue;
+
     auto *group = pins.get(name.c_str());
     if (!group) return true;
+
     bool assigned = false;
     group->apply_control_func([&](ulonglong id) {
       PSI_thread_attrs attrs{};
       if (!mgr->get_thread_attributes(&attrs, id) && attrs.m_thread_os_id == tid) assigned = true;
     });
+
     if (assigned) return true;
   }
+
   return false;
 }
 #endif
@@ -597,27 +691,33 @@ const char *check_plan(Pins &pins, std::unique_lock<std::mutex> &cpu_lock, unsig
 #ifndef SHANNON_LINUX_PLATFORM
   return "Rapid STRICT_CPU requires Linux CPU affinity and topology support";
 #else
-  const char *names[] = {automatic ? auto_names[0] : tp_resource_group, automatic ? auto_names[1] : ap_resource_group,
-                         automatic ? auto_names[2] : sync_resource_group,
-                         automatic ? auto_names[3] : maint_resource_group};
+  const std::array<const char *, 4> names{
+      automatic ? auto_names[0] : tp_resource_group, automatic ? auto_names[1] : ap_resource_group,
+      automatic ? auto_names[2] : sync_resource_group, automatic ? auto_names[3] : maint_resource_group};
   std::set<std::pair<int, int>> occupied;
   // Filled from the TP group in the first iteration; zeroed so the source
   // thread audit below can never read an indeterminate mask.
   cpu_set_t tp_mask;
   CPU_ZERO(&tp_mask);
   std::unordered_map<unsigned long long, cpu_set_t> classified;
+
   for (size_t i = 0; i < 4; ++i) {
     auto *group = pins.get(names[i]);
     if (!group || !group->enabled()) return "Rapid STRICT_CPU requires enabled TP/AP/SYNC/MAINT native resource groups";
+
     const auto expected =
         i < 2 ? resourcegroups::Type::USER_RESOURCE_GROUP : resourcegroups::Type::SYSTEM_RESOURCE_GROUP;
     if (group->type() != expected) return "Rapid resource group type mismatch: TP/AP must be USER, SYNC/MAINT SYSTEM";
+
     cpu_set_t mask;
     if (!cpu_mask(group, mask)) return "Rapid STRICT_CPU requires explicit nonempty CPU ranges";
+
     std::set<std::pair<int, int>> cores;
     if (!physical_cores(mask, cores)) return "Rapid cannot verify CPU topology";
+
     for (auto core : cores)
       if (!occupied.insert(core).second) return "Rapid STRICT_CPU groups share a physical CPU core";
+
     if (!i)
       tp_mask = mask;
     else
@@ -627,43 +727,51 @@ const char *check_plan(Pins &pins, std::unique_lock<std::mutex> &cpu_lock, unsig
           classified[attrs.m_thread_os_id] = mask;
       });
   }
+
   auto *maint_user = pins.get(automatic ? auto_names[4] : maint_user_resource_group);
   auto *maint_system = pins.get(names[3]);
   cpu_set_t user_mask, system_mask;
   if (!maint_user || !maint_user->enabled() || maint_user->type() != resourcegroups::Type::USER_RESOURCE_GROUP ||
       !cpu_mask(maint_user, user_mask) || !cpu_mask(maint_system, system_mask) || !CPU_EQUAL(&user_mask, &system_mask))
     return "Rapid STRICT_CPU foreground MAINT USER group must share the SYSTEM MAINT CPU range";
+
   maint_user->apply_control_func([&](ulonglong id) {
     PSI_thread_attrs attrs{};
     if (!Manager::instance()->get_thread_attributes(&attrs, id) && attrs.m_thread_os_id)
       classified[attrs.m_thread_os_id] = user_mask;
   });
+
   // Include uninstrumented source/background threads; PFS alone misses them.
   // Deployment must first bind all ordinary server threads to the TP partition.
   DIR *tasks = opendir("/proc/self/task");
   if (!tasks) return "Rapid cannot audit source thread CPU coverage";
+
   const char *error = nullptr;
   while (auto *entry = readdir(tasks)) {
     char *end = nullptr;
-    const auto tid = strtoull(entry->d_name, &end, 10);
+    const auto tid = std::strtoull(entry->d_name, &end, 10);
     if (!tid || *end || rapid_threads.count(tid)) continue;
+
     cpu_set_t mask;
     if (sched_getaffinity(tid, sizeof(mask), &mask)) {
       if (errno == ESRCH) continue;
       error = "Rapid cannot read source thread CPU affinity";
       break;
     }
+
     const auto covered = [&](const cpu_set_t &allowed) {
       cpu_set_t intersection;
       CPU_AND(&intersection, &mask, &allowed);
       return CPU_EQUAL(&intersection, &mask);
     };
+
     const auto known = classified.find(tid);
     if (!covered(tp_mask) && (known == classified.end() || !covered(known->second))) {
       error = "Rapid STRICT_CPU source threads are not confined to the TP CPU partition";
       break;
     }
   }
+
   closedir(tasks);
   if (error && retries) {
     // A worker born from an admitted SYNC/MAINT thread inherits that CPU
@@ -678,9 +786,11 @@ const char *check_plan(Pins &pins, std::unique_lock<std::mutex> &cpu_lock, unsig
 #endif
 }
 }  // namespace
+
 bool limits_execution(IsolationMode mode) {
   return mode == IsolationMode::SOFT || mode == IsolationMode::STRICT_CPU || mode == IsolationMode::AUTO;
 }
+
 void stop_auto_resources() {
   std::lock_guard lifecycle(auto_lifecycle_mutex);
   {
@@ -691,11 +801,13 @@ void stop_auto_resources() {
     auto_native.store(false);
 #endif
   }
+
   // Notification callbacks take cpu_mutex; drain them without that lock held.
   if (auto_notifications && auto_notification_handle) {
     while (auto_notifications->unregister_notification(auto_notification_handle)) std::this_thread::yield();
     auto_notification_handle = 0;
   }
+
   std::lock_guard lock(cpu_mutex);
   auto *mgr = Manager::instance();
   if (mgr && mgr->resource_group_support()) {
@@ -706,35 +818,43 @@ void stop_auto_resources() {
       auto_groups[i] = nullptr;
     }
   }
+
   if (auto_owner) {
     for (auto &ticket : auto_tickets) {
       if (ticket) auto_owner->mdl_context.release_lock(ticket);
       ticket = nullptr;
     }
   }
+
   if (auto_registry) {
     if (auto_service_handle) auto_registry->release(auto_service_handle);
     mysql_plugin_registry_release(auto_registry);
   }
+
   auto_service_handle = nullptr;
   auto_registry = nullptr;
   auto_notifications = nullptr;
   auto_restoring.store(false);
   auto_plan = {};
 }
+
 static void provision_auto_resources();
+
 // THD initialization/cleanup take LOCK_global_system_variables. The owner must
 // live across runtime SET GLOBAL callbacks, which already hold that mutex.
 void start_auto_resources() {
   std::lock_guard lifecycle(auto_lifecycle_mutex);
   std::lock_guard lock(cpu_mutex);
+
   if (!auto_owner && Manager::instance()->resource_group_support()) {
     auto_owner = std::make_unique<THD>();
     auto_owner->security_context()->skip_grants();
   }
 }
+
 void shutdown_auto_resources() {
   stop_auto_resources();
+
   std::lock_guard lifecycle(auto_lifecycle_mutex);
   std::lock_guard lock(cpu_mutex);
   if (auto_owner) {
@@ -742,6 +862,7 @@ void shutdown_auto_resources() {
     auto_owner.reset();
   }
 }
+
 bool configure_auto_resources(IsolationMode mode, std::array<size_t, 3> limits) {
   if (!work_governor().configure(mode, limits, false)) {
     std::lock_guard lock(cpu_mutex);
@@ -750,23 +871,28 @@ bool configure_auto_resources(IsolationMode mode, std::array<size_t, 3> limits) 
       auto_reason = "work is active during startup; software admission retained";
     return false;
   }
+
   stop_auto_resources();
   {
     std::lock_guard lock(cpu_mutex);
     auto_limits = limits;
     auto_reason = "startup initialization pending";
   }
+
   if (mode == IsolationMode::AUTO)
     provision_auto_resources();
   else
     work_governor().configure(mode, limits);
   return true;
 }
+
 static void provision_auto_resources() {
   if (work_governor().mode() != IsolationMode::AUTO) return;
+
   std::lock_guard lifecycle(auto_lifecycle_mutex);
   std::lock_guard lock(cpu_mutex);
   if (auto_registry) return;
+
   auto finish = create_scope_guard([&] {
     // Admission stays paused until all group setup and source binding is done.
     if (!work_governor().configure(IsolationMode::AUTO, auto_limits)) {
@@ -778,6 +904,7 @@ static void provision_auto_resources() {
     }
   });
   auto_reason = "native CPU isolation unavailable; software admission retained";
+
 #ifndef SHANNON_LINUX_PLATFORM
   auto_reason = "Linux CPU affinity is unavailable; software admission retained";
 #else
@@ -788,39 +915,48 @@ static void provision_auto_resources() {
     auto_reason = "explicit resource group configuration present; software admission retained";
     return;
   }
+
   if (sched_getaffinity(getpid(), sizeof(auto_available), &auto_available)) {
     auto_reason = "cannot read effective server CPU affinity";
     return;
   }
+
   core_topology.clear();
   std::vector<CpuTopologyEntry> topology;
   for (unsigned cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
     if (!CPU_ISSET(cpu, &auto_available)) continue;
+
     const std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/";
     int package, core;
     if (!(std::ifstream(path + "physical_package_id") >> package) || !(std::ifstream(path + "core_id") >> core)) {
       auto_reason = "cannot verify physical CPU topology";
       return;
     }
+
     topology.push_back({cpu, package, core});
   }
+
   auto_plan = make_auto_cpu_plan(topology, auto_limits);
   DBUG_EXECUTE_IF("rapid_auto_insufficient_cpus", { auto_plan.available = false; });
   const auto limits = auto_plan.available ? auto_plan.limits : std::array<size_t, 3>{1, 1, 1};
   auto_limits = limits;
+
   if (!auto_plan.available) {
     auto_reason = "fewer than five available physical CPU cores; software admission retained";
     return;
   }
+
   DBUG_EXECUTE_IF("rapid_auto_no_native_services", {
     auto_reason = "native resource services unavailable; software admission retained";
     return;
   });
+
   if (!mgr || !mgr->resource_group_support()) return;
   if (!auto_owner) {
     auto_reason = "native metadata lock owner unavailable; software admission retained";
     return;
   }
+
   Pins existing(auto_owner.get());
   for (const auto &name : mgr->resource_group_names()) {
     auto *group = existing.get(name.c_str());
@@ -830,38 +966,45 @@ static void provision_auto_resources() {
       return;
     }
   }
+
   // Fail closed on existing per-thread restrictions instead of replacing them.
   DIR *tasks = opendir("/proc/self/task");
   if (!tasks) {
     auto_reason = "cannot enumerate source threads";
     return;
   }
+
   bool compatible = true;
   while (auto *entry = readdir(tasks)) {
     char *end = nullptr;
-    auto tid = strtoull(entry->d_name, &end, 10);
+    const auto tid = std::strtoull(entry->d_name, &end, 10);
     if (!tid || *end || rapid_threads.count(tid)) continue;
+
     cpu_set_t mask;
     if (sched_getaffinity(tid, sizeof(mask), &mask)) {
       if (errno == ESRCH) continue;
       compatible = false;
       break;
     }
+
     if (!CPU_EQUAL(&mask, &auto_available)) {
       compatible = false;
       break;
     }
   }
+
   closedir(tasks);
   if (!compatible) {
     auto_reason = "existing source CPU restriction present; software admission retained";
     return;
   }
+
   auto_registry = mysql_plugin_registry_acquire();
   if (!auto_registry || auto_registry->acquire("pfs_notification_v3", &auto_service_handle)) {
     auto_reason = "thread notification service unavailable; software admission retained";
     return;
   }
+
   auto_notifications = reinterpret_cast<SERVICE_TYPE(pfs_notification_v3) *>(auto_service_handle);
   PSI_notification callbacks{};
   callbacks.thread_create = auto_thread_callback;
@@ -872,19 +1015,23 @@ static void provision_auto_resources() {
     auto_reason = "cannot register source thread notifications";
     return;
   }
+
   for (size_t i = 0; i < auto_groups.size(); ++i) {
     MDL_key key;
     dd::Resource_group::create_mdl_key(auto_names[i], &key);
     MDL_request request;
     MDL_REQUEST_INIT_BY_KEY(&request, &key, MDL_EXCLUSIVE, MDL_EXPLICIT);
+
     if (mgr->get_resource_group(auto_names[i]) || auto_owner->mdl_context.try_acquire_lock(&request) ||
         !request.ticket) {
       auto_reason = "reserved AUTO resource group name is in use; software admission retained";
       return;
     }
+
     auto_tickets[i] = request.ticket;
     auto ranges = std::make_unique<std::vector<resourcegroups::Range>>();
     for (auto cpu : auto_plan.cpus[i == 4 ? 3 : i]) ranges->emplace_back(cpu, cpu);
+
     const auto type =
         i < 2 || i == 4 ? resourcegroups::Type::USER_RESOURCE_GROUP : resourcegroups::Type::SYSTEM_RESOURCE_GROUP;
     auto_groups[i] = mgr->create_and_add_in_resource_group_hash({auto_names[i], strlen(auto_names[i])}, type, true,
@@ -893,40 +1040,49 @@ static void provision_auto_resources() {
       auto_reason = "cannot create AUTO native resource group";
       return;
     }
+
     request.ticket->downgrade_lock(MDL_INTENTION_EXCLUSIVE);
   }
+
   cpu_set_t tp;
   CPU_ZERO(&tp);
   for (auto cpu : auto_plan.cpus[0]) CPU_SET(cpu, &tp);
+
   tasks = opendir("/proc/self/task");
   if (!tasks) {
     auto_reason = "cannot enumerate source threads";
     return;
   }
   auto_native.store(true);
+
   while (auto *entry = readdir(tasks)) {
     char *end = nullptr;
-    auto tid = strtoull(entry->d_name, &end, 10);
+    const auto tid = std::strtoull(entry->d_name, &end, 10);
     if (!tid || *end || rapid_threads.count(tid)) continue;
+
     cpu_set_t current;
     const auto start = thread_start(tid);
     if (!start || sched_getaffinity(tid, sizeof(current), &current)) continue;
+
     if (!CPU_EQUAL(&current, &auto_available)) {
       degrade_auto("source affinity changed during AUTO setup; software admission retained");
       break;
     }
+
     auto source = pin_source_thread(tid);
     if (explicitly_assigned(tid)) {
       source = THD_ptr{};
       degrade_auto("DBA assignment changed during AUTO setup; software admission retained");
       break;
     }
+
     auto_bindings[tid] = {current, tp, start};
     bool denied = false;
     DBUG_EXECUTE_IF("rapid_auto_bind_denied", {
       denied = true;
       errno = EPERM;
     });
+
     if (denied || sched_setaffinity(tid, sizeof(tp), &tp)) {
       if (errno == ESRCH) {
         auto_bindings.erase(tid);
@@ -937,24 +1093,29 @@ static void provision_auto_resources() {
       break;
     }
   }
+
   closedir(tasks);
   if (auto_native.load()) {
     auto_reason = "none";
   }
 #endif
 }
+
 std::string auto_resource_status() {
   if (work_governor().mode() != IsolationMode::AUTO) return {};
+
   std::lock_guard lock(cpu_mutex);
   std::ostringstream out;
   out << "; configured=AUTO effective=" << (auto_native.load() ? "STRICT_CPU" : "SOFT") << " limits=" << auto_limits[0]
       << "/" << auto_limits[1] << "/" << auto_limits[2];
+
   if (auto_native.load()) {
     const char *roles[] = {"TP", "AP", "SYNC", "MAINT"};
     for (size_t i = 0; i < 4; ++i) {
       out << " " << roles[i] << "=";
       auto cpus = auto_plan.cpus[i];
       std::sort(cpus.begin(), cpus.end());
+
       for (size_t j = 0; j < cpus.size(); ++j) {
         if (j) out << ',';
         const auto first = cpus[j];
@@ -964,12 +1125,15 @@ std::string auto_resource_status() {
       }
     }
   }
+
   out << " fallback_reason=" << auto_reason;
   return out.str();
 }
+
 WorkerRegistration::WorkerRegistration() {
 #ifdef SHANNON_LINUX_PLATFORM
   m_tid = syscall(SYS_gettid);
+
   std::lock_guard lock(cpu_mutex);
   ++rapid_threads[m_tid];
   if (auto_native.load()) {
@@ -979,6 +1143,7 @@ WorkerRegistration::WorkerRegistration() {
         cpu_set_t owned;
         CPU_ZERO(&owned);
         for (auto cpu : cpus) CPU_SET(cpu, &owned);
+
         if (CPU_EQUAL(&current, &owned)) {
           auto_bindings[m_tid] = {auto_available, current, thread_start(m_tid)};
           break;
@@ -988,6 +1153,7 @@ WorkerRegistration::WorkerRegistration() {
   }
 #endif
 }
+
 WorkerRegistration::~WorkerRegistration() {
 #ifdef SHANNON_LINUX_PLATFORM
   std::lock_guard lock(cpu_mutex);
@@ -996,16 +1162,20 @@ WorkerRegistration::~WorkerRegistration() {
   auto_bindings.erase(m_tid);
 #endif
 }
+
 const char *validate_cpu_plan(THD *thd) {
   auto *mgr = Manager::instance();
   if (!mgr || !mgr->resource_group_support()) return "Rapid native CPU resource groups are unavailable";
+
   std::unique_lock lock(cpu_mutex);
 #ifdef SHANNON_LINUX_PLATFORM
   core_topology.clear();
 #endif
+
   Pins pins(thd);
   return check_plan(pins, lock);
 }
+
 struct WorkScope::State {
   THD *thd;
   WorkGovernor::Lease lease;
@@ -1019,11 +1189,14 @@ struct WorkScope::State {
   unsigned long long tid{0};
 #endif
   explicit State(THD *value) : thd(value), pins(value) {}
+
   ~State() {
     std::lock_guard lock(cpu_mutex);
+
     if (switched) {
       auto *mgr = Manager::instance();
       mysql_mutex_lock(&thd->LOCK_thd_data);
+
       // SET RESOURCE GROUP from another connection may have superseded us.
       if (thd->resource_group_ctx()->m_cur_resource_group == destination) {
 #ifdef SHANNON_LINUX_PLATFORM
@@ -1045,13 +1218,16 @@ struct WorkScope::State {
           thd->killed = THD::KILL_CONNECTION;
         }
       }
+
       mysql_mutex_unlock(&thd->LOCK_thd_data);
     }
+
 #ifdef SHANNON_LINUX_PLATFORM
     if (tid && --rapid_threads[tid] == 0) rapid_threads.erase(tid);
     if (tid && --native_scopes[tid] == 0) native_scopes.erase(tid);
     if (tid && !auto_native.load() && !native_scopes.count(tid)) restore_binding(tid);
 #endif
+
 #ifdef HAVE_PSI_THREAD_INTERFACE
     if (instrument) {
       NotificationGuard notification_guard;
@@ -1060,12 +1236,16 @@ struct WorkScope::State {
 #endif
   }
 };
+
 WorkScope::WorkScope() = default;
 WorkScope::~WorkScope() = default;
+
 void WorkScope::reset() { m_state.reset(); }
+
 const char *WorkScope::enter(THD *thd, WorkClass kind, bool wait, const std::function<bool()> &cancelled) {
   reset();
   if (!thd) return "Rapid resource operation has no SQL thread context";
+
   auto state = std::make_unique<State>(thd);
   state->lease = wait ? work_governor().acquire(kind, cancelled) : work_governor().try_acquire(kind);
   if (!state->lease) {
@@ -1082,6 +1262,7 @@ const char *WorkScope::enter(THD *thd, WorkClass kind, bool wait, const std::fun
         return "Rapid resource admission failed";
     }
   }
+
   const auto mode = work_governor().mode();
   const char *name = group_name(kind);
   if (mode == IsolationMode::AUTO && !auto_native.load()) {
@@ -1094,9 +1275,11 @@ const char *WorkScope::enter(THD *thd, WorkClass kind, bool wait, const std::fun
     m_state = std::move(state);
     return nullptr;
   }
+
   const auto native_error = [&]() -> const char * {
     auto *mgr = Manager::instance();
     if (!mgr || !mgr->resource_group_support()) return "Rapid native CPU resource groups are unavailable";
+
     std::unique_lock lock(cpu_mutex);
     // Register raw std::threads as SYSTEM threads, without changing user THDs.
 #ifdef HAVE_PSI_THREAD_INTERFACE
@@ -1113,6 +1296,7 @@ const char *WorkScope::enter(THD *thd, WorkClass kind, bool wait, const std::fun
         PSI_THREAD_CALL(set_thread)(state->instrument);
       }
     }
+
     PSI_thread_attrs attrs{};
     const auto pfs_id = PSI_THREAD_CALL(get_current_thread_internal_id)();
     if (mgr->get_thread_attributes(&attrs, pfs_id)) return "Rapid cannot identify native resource group thread type";
@@ -1129,23 +1313,28 @@ const char *WorkScope::enter(THD *thd, WorkClass kind, bool wait, const std::fun
       }
     }
 #endif
+
     const auto expected =
         attrs.m_system_thread ? resourcegroups::Type::SYSTEM_RESOURCE_GROUP : resourcegroups::Type::USER_RESOURCE_GROUP;
     if (kind != WorkClass::MAINT && attrs.m_system_thread != (kind != WorkClass::AP))
       return "Rapid native resource group thread type mismatch";
     if (kind == WorkClass::MAINT && !attrs.m_system_thread) name = maint_user_name();
+
     if (!name || !*name) {
       if (mode == IsolationMode::STRICT_CPU) return "Rapid STRICT_CPU resource group is not configured";
       return nullptr;
     }
+
     auto *destination = state->pins.get(name);
     if (!destination || !destination->enabled() || destination->type() != expected)
       return "Rapid configured resource group is missing, disabled or has the wrong type";
+
 #ifdef SHANNON_LINUX_PLATFORM
     state->tid = syscall(SYS_gettid);
     ++rapid_threads[state->tid];
     ++native_scopes[state->tid];
 #endif
+
     if (mode == IsolationMode::STRICT_CPU || mode == IsolationMode::AUTO) {
       if (const char *error = check_plan(state->pins, lock, 20, mode == IsolationMode::AUTO)) {
         if (mode != IsolationMode::AUTO) return error;
@@ -1159,10 +1348,13 @@ const char *WorkScope::enter(THD *thd, WorkClass kind, bool wait, const std::fun
                                           ? std::string(attrs.m_groupname, attrs.m_groupname_length)
                                           : std::string(attrs.m_system_thread ? mgr->sys_default_resource_group_name()
                                                                               : mgr->usr_default_resource_group_name());
+
     auto *original = state->pins.get(original_name.c_str());
     if (!original) return "Rapid cannot pin original native resource group";
+
     state->original = original;
     state->destination = destination;
+
     mysql_mutex_lock(&thd->LOCK_thd_data);
     PSI_thread_attrs latest{};
     if (mgr->get_thread_attributes(&latest, pfs_id) || latest.m_groupname_length > sizeof(latest.m_groupname) ||
@@ -1177,7 +1369,9 @@ const char *WorkScope::enter(THD *thd, WorkClass kind, bool wait, const std::fun
       return "Rapid cannot capture original CPU affinity";
     }
 #endif
+
     state->original_context = thd->resource_group_ctx()->m_cur_resource_group;
+
     // apply_control may set affinity before a priority change fails. Mark the
     // attempted binding for rollback even when move_resource_group returns false.
     thd->resource_group_ctx()->m_cur_resource_group = destination;
@@ -1186,6 +1380,7 @@ const char *WorkScope::enter(THD *thd, WorkClass kind, bool wait, const std::fun
       mysql_mutex_unlock(&thd->LOCK_thd_data);
       return "Rapid failed to apply native CPU resource group";
     }
+
 #ifdef SHANNON_LINUX_PLATFORM
     if (mode == IsolationMode::STRICT_CPU || mode == IsolationMode::AUTO) {
       cpu_set_t expected_mask, actual_mask;
@@ -1202,6 +1397,7 @@ const char *WorkScope::enter(THD *thd, WorkClass kind, bool wait, const std::fun
 #endif
     return nullptr;
   }();
+
   if (native_error) {
     if (mode != IsolationMode::AUTO) return native_error;
     auto lease = std::move(state->lease);
@@ -1219,6 +1415,7 @@ const char *WorkScope::enter(THD *thd, WorkClass kind, bool wait, const std::fun
     state = std::make_unique<State>(thd);
     state->lease = std::move(lease);
   }
+
   m_state = std::move(state);
   return nullptr;
 }

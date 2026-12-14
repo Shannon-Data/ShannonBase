@@ -99,6 +99,7 @@ class PredicatePushDown : public Rule {
   virtual ~PredicatePushDown() = default;
 
   void apply(Plan &root) override;
+
   std::string name() override { return std::string("PredicatePushDown"); }
 
   // True only if NULL-complementing these tables prevents the predicate being TRUE.
@@ -187,6 +188,7 @@ class PredicatePushDown : public Rule {
   double estimate_selectivity(Item *predicate, const TABLE *table = nullptr);
   double estimate_function_selectivity(Item_func *func);
   double estimate_equality_selectivity(Item_func *eq_func);
+
   /**
    * @brief Checks if there are any remaining predicates in pending_filters, and if so, wraps a Filter node above the
    * current node.
@@ -216,6 +218,7 @@ class AggregationPushDown : public Rule {
   virtual ~AggregationPushDown() = default;
 
   std::string name() override { return std::string("AggregationPushDown"); }
+
   void apply(Plan &root) override;
 
  private:
@@ -377,6 +380,7 @@ class TopNPushDown : public Rule {
   virtual ~TopNPushDown() = default;
 
   void apply(Plan &root) override;
+
   std::string name() override { return std::string("TopNPushDown"); }
 
  private:

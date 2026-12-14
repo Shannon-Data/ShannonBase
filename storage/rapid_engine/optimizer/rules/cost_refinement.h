@@ -28,6 +28,7 @@
 #include "storage/rapid_engine/optimizer/rules/rule.h"
 
 class THD;
+
 namespace ShannonBase {
 namespace Optimizer {
 class CostRefinement final : public Rule {

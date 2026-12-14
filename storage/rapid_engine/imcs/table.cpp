@@ -59,9 +59,11 @@
 #include "storage/rapid_engine/recovery/recovery.h"
 #include "storage/rapid_engine/utils/memory_pool.h"  //Blob
 #include "storage/rapid_engine/utils/utils.h"        //Blob
+
 namespace ShannonBase {
 // global memory pool
 extern std::shared_ptr<ShannonBase::Utils::MemoryPool> shannon_rpd_memory_pool;
+
 namespace Imcs {
 // Out-of-line special members of FieldMetadata, defined here because this TU has
 // the complete ColumnStatistics (table.h -> cu.h -> col0stats.h). Defining them
@@ -112,6 +114,7 @@ Field *ThreadLocalKeyField(Field *field) {
     std::unordered_map<const Field *, Field *> clones;
     uint64_t epoch{0};
   };
+
   static SHANNON_THREAD_LOCAL KeyFieldCache cache;
 
   const uint64_t epoch = g_key_field_epoch.load(std::memory_order_acquire);

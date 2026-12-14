@@ -37,6 +37,7 @@
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 class THD;
+
 namespace ShannonBase {
 namespace ResMgmt {
 // Logical spill-request depth, not kernel IOPS or device throughput.
@@ -47,13 +48,18 @@ class IoDepthGovernor {
     size_t active{0}, waiting{0}, peak{0};
     uint64_t admitted{0}, rejected{0};
   };
+
   class Lease {
    public:
     Lease() = default;
+
     ~Lease() { reset(); }
+
     Lease(const Lease &) = delete;
     Lease &operator=(const Lease &) = delete;
+
     Lease(Lease &&other) noexcept : m_owner(std::exchange(other.m_owner, nullptr)), m_device(other.m_device) {}
+
     Lease &operator=(Lease &&other) noexcept {
       if (this != &other) {
         reset();
@@ -62,17 +68,22 @@ class IoDepthGovernor {
       }
       return *this;
     }
+
     explicit operator bool() const { return m_owner != nullptr; }
+
     void reset() {
       if (auto *owner = std::exchange(m_owner, nullptr)) owner->release(m_device);
     }
 
    private:
     friend class IoDepthGovernor;
+
     Lease(IoDepthGovernor *owner, uint64_t device) : m_owner(owner), m_device(device) {}
+
     IoDepthGovernor *m_owner{nullptr};
     uint64_t m_device{0};
   };
+
   template <class Cancelled>
   Lease acquire(uint64_t device, size_t limit, std::chrono::milliseconds timeout, Cancelled cancelled) {
     std::unique_lock lock(m_mutex);
@@ -110,6 +121,7 @@ class IoDepthGovernor {
       m_cv.wait_until(lock, std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(10)));
     }
   }
+
   Snapshot snapshot() const {
     std::lock_guard lock(m_mutex);
     return m_stats;
@@ -120,12 +132,14 @@ class IoDepthGovernor {
     size_t active{0};
     std::deque<uint64_t> queue;
   };
+
   void release(uint64_t device) {
     std::lock_guard lock(m_mutex);
     --m_devices.at(device).active;
     --m_stats.active;
     m_cv.notify_all();
   }
+
   mutable std::mutex m_mutex;
   std::condition_variable m_cv;
   std::map<uint64_t, Device> m_devices;
@@ -138,27 +152,36 @@ class IoDepthGovernor {
 class SpillIoScope {
  public:
   SpillIoScope(THD *thd, FILE *file);
+
   explicit operator bool() const { return m_allowed; }
 
  private:
   IoDepthGovernor::Lease m_lease;
   bool m_allowed{true};
 };
+
 // One append-only anonymous file. Reads may seek; all growth goes through
 // append(), which reserves against the instance budget before writing.
 class TempFile {
  public:
   TempFile(const char *prefix, const void *query);
+
   ~TempFile() { close(); }
+
   TempFile(const TempFile &) = delete;
   TempFile &operator=(const TempFile &) = delete;
+
   operator FILE *() const { return m_stream; }
+
   void close();
+
   struct Part {
     const void *data;
     size_t bytes;
   };
+
   bool append(std::initializer_list<Part> parts);
+
   bool append(const void *data, size_t bytes) { return append({{data, bytes}}); }
 
  private:
@@ -172,9 +195,11 @@ class TempFile {
 };
 
 extern unsigned long long temp_space_limit;
+
 struct TempSpaceUsage {
   uint64_t current, peak, rejected;
 };
+
 TempSpaceUsage temp_space_usage();
 
 IoDepthGovernor::Snapshot spill_io_snapshot();

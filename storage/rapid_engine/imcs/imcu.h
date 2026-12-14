@@ -54,6 +54,7 @@
 #include "storage/rapid_engine/utils/memory_pool.h"
 
 class Field;
+
 namespace ShannonBase {
 namespace Imcs {
 class RpdTable;
@@ -149,6 +150,7 @@ class Imcu : public MemoryObject {
       COMPACTING,  // Being compacted
       TOMBSTONE    // Marked for deletion
     };
+
     std::atomic<Status> status{ACTIVE};
 
     imcu_header_t() = default;
@@ -315,6 +317,7 @@ class Imcu : public MemoryObject {
   inline std::shared_mutex &mutation_mutex() const { return m_mutation_mutex; }
 
   inline double deleted_ratio() const { return m_header.delete_ratio; }
+
   /**
    * Insert a row (IMCU-level entry point)
    * @param row_data: array of column data
@@ -644,6 +647,7 @@ class Imcu : public MemoryObject {
     grows.
   */
   static constexpr bool compaction_supported() { return false; }
+
   bool needs_compaction() const {
     auto last_compact = m_header.last_compact_time;
     auto now = std::chrono::system_clock::now();
@@ -848,7 +852,9 @@ class Imcu : public MemoryObject {
     std::shared_lock lock(m_header_mutex);
     m_active_readers.fetch_add(1, std::memory_order_acq_rel);
   }
+
   inline void release_reader() { m_active_readers.fetch_sub(1, std::memory_order_acq_rel); }
+
   inline bool has_active_readers() const { return m_active_readers.load(std::memory_order_acquire) > 0; }
 
   /**
@@ -1203,6 +1209,7 @@ class Imcu : public MemoryObject {
 class ImcuPruningAnalyzer {
  public:
   explicit ImcuPruningAnalyzer(RpdTable *rpd_table) : m_rpd_table(rpd_table) {}
+
   /**
    * @param condition WHERE condition
    * @return Skip ratio [0.0, 1.0]

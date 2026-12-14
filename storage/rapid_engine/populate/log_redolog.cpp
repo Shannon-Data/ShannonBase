@@ -62,6 +62,7 @@
 
 namespace ShannonBase {
 extern int shannon_rpd_async_column_threshold;
+
 namespace Populate {
 namespace RedoLog {
 namespace {
@@ -1518,9 +1519,11 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
   class BlockGuard {
    public:
     BlockGuard(buf_block_t *block) : m_block(block) {}
+
     ~BlockGuard() {
       if (m_block) buf_block_unfix(m_block);
     }
+
     buf_block_t *m_block;
   };
 

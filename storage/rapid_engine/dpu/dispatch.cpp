@@ -189,6 +189,7 @@ Status DeviceDispatcher::Execute(const KernelRequest &request, const KernelResul
 
   struct ActiveCall {
     std::atomic<size_t> &count;
+
     ~ActiveCall() { count.fetch_sub(1, std::memory_order_relaxed); }
   } active_call{claimant->m_active_calls};
 

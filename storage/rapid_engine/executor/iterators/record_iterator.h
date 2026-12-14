@@ -34,6 +34,7 @@ struct Index_lookup;
 
 namespace ShannonBase {
 class ha_rapid;
+
 namespace Executor {
 std::shared_ptr<Compress::Dictionary> RecordDictionary(const Field *field);
 bool CanBatchRecords(TABLE *table);
@@ -110,7 +111,9 @@ class VectorizedRecordIterator : public RowIterator, public BatchReadable {
   std::shared_ptr<Compress::Dictionary> Dictionary(const Field *field) const override;
   bool BatchNullRow(TABLE *table, size_t row) const override;
   bool SupportsBatchRead() const override;
+
   bool PreservesBatchNullRows() const override { return true; }
+
   // This adapter is a transport shim, not an operator: a parallel pipeline can
   // read the operator underneath it directly, so forward instead of declining.
   std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
@@ -118,11 +121,15 @@ class VectorizedRecordIterator : public RowIterator, public BatchReadable {
     if (m_batch_source == nullptr) return {};
     return m_batch_source->CreateParallelSource(memory, fields);
   }
+
   void SetNullRowFlag(bool value) override { m_source->SetNullRowFlag(value); }
+
   void UnlockRow() override {
     if (!m_replayed_row) m_source->UnlockRow();
   }
+
   void EndPSIBatchModeIfStarted() override { m_source->EndPSIBatchModeIfStarted(); }
+
   const VectorizedOperatorStats &GetOperatorStats() const { return m_stats; }
 
  private:

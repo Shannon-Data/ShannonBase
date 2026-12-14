@@ -79,6 +79,7 @@
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/optimizer/writable_access_path.inc"  //RapidScanParameters
 #include "storage/rapid_engine/utils/utils.h"
+
 namespace ShannonBase {
 namespace Optimizer {
 using pack_rows::TableCollection;
@@ -497,6 +498,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
         if (scan_table == nullptr || scan_table->s == nullptr) {
           return nullptr;
         }
+
         struct {
           TABLE *table;
         } const param{scan_table};

@@ -33,6 +33,7 @@
 
 class THD;
 class TABLE;
+
 namespace ShannonBase {
 namespace Imcs {
 class RpdTable;
@@ -97,6 +98,7 @@ class SourceRecoveryValidation {
     std::lock_guard lock(m_mutex);
     return m_policy;
   }
+
   static void install(SourceValidationPolicy policy) {
     std::lock_guard lock(m_mutex);
     m_policy = std::move(policy);

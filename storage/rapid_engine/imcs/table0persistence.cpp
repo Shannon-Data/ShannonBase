@@ -149,6 +149,7 @@ uint64_t compute_schema_fingerprint(const TableMetadata &meta) {
 }
 
 }  // namespace
+
 TablePersistenceManager::TablePersistenceManager(const std::string &dir, const std::string &db,
                                                  const std::string &table)
     : m_db_name(db),
@@ -156,6 +157,7 @@ TablePersistenceManager::TablePersistenceManager(const std::string &dir, const s
       m_partition_dir(fs::path(dir) / db / table),
       m_recovery_taint_root(fs::path(dir).parent_path() / "rapid_taint"),
       m_store(Recovery::CheckpointStores::current()) {}
+
 bool TablePersistenceManager::open() {
   if (!Recovery::DurableFileSystem::create_directories(m_partition_dir)) return false;
   // A provider restore may replace the table directory. Check local revocation
@@ -172,6 +174,7 @@ bool TablePersistenceManager::open() {
   }
   return true;
 }
+
 bool TablePersistenceManager::reset_epoch() {
   std::lock_guard checkpoint(m_checkpoint_mutex);
   std::lock_guard gate(m_notifications.mutex());
@@ -192,6 +195,7 @@ namespace {
 constexpr uint32_t TABLE_STATE_MAGIC = 0x53545052u;
 constexpr uint16_t TABLE_STATE_VERSION = 1u;
 constexpr size_t TABLE_STATE_BYTES = 44;
+
 bool valid_table_state(const RecoveryTableState &state) {
   if (state.persisted_scn < state.snapshot_scn ||
       state.stale_reason > static_cast<uint8_t>(stale_reason_t::UNIDENTIFIED_ERROR))
@@ -277,6 +281,7 @@ int TablePersistenceManager::load_table_state(RecoveryTableState *out) const {
   if (out) *out = state;
   return 0;
 }
+
 bool TablePersistenceManager::revoke_fast_recovery() noexcept {
   // Keep live reads/checkpoints fenced even if invalidation or persistence fails.
   require_recovery();

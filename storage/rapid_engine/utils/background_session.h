@@ -24,6 +24,7 @@
 #ifndef __SHANNON_BACKGROUND_SESSION_H__
 #define __SHANNON_BACKGROUND_SESSION_H__
 class THD;
+
 namespace ShannonBase {
 namespace Utils {
 class BackgroundSession {
@@ -35,6 +36,7 @@ class BackgroundSession {
   BackgroundSession &operator=(const BackgroundSession &) = delete;
 
   THD *thd() const { return m_thd; }
+
   bool is_valid() const { return m_thd != nullptr; }
 
  private:

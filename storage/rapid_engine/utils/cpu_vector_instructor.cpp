@@ -38,11 +38,13 @@
 
 #if defined(_MSC_VER)
 #include <intrin.h>
+
 static void do_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]) {
   __cpuidex(reinterpret_cast<int *>(out), (int)leaf, (int)subleaf);
 }
 #elif defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
+
 static void do_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]) {
   __cpuid_count(leaf, subleaf, out[0], out[1], out[2], out[3]);
 }
@@ -58,6 +60,7 @@ static void sigill_handler(int) { siglongjmp(s_jmp, 1); }
 static uint64_t safe_read_xcr0() {
   struct sigaction sa_new {
   }, sa_old{};
+
   sa_new.sa_handler = sigill_handler;
   sigemptyset(&sa_new.sa_mask);
   sa_new.sa_flags = 0;

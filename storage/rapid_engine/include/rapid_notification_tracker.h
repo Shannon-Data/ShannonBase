@@ -36,6 +36,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "storage/rapid_engine/include/rapid_change_record.h"
+
 namespace ShannonBase {
 // Volatile rendezvous only: no file, append, redo flush or durable commit marker.
 // The gate orders notification/enqueue, apply, outcomes and checkpoint freezing.

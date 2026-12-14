@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+
 namespace ShannonBase {
 namespace Recovery {
 /** Transport for immutable native-format recovery generations.
@@ -61,8 +62,11 @@ class LocalCheckpointStore final : public CheckpointStore {
   bool publish(const std::string &, const std::string &, uint64_t, const std::filesystem::path &) override {
     return true;
   }
+
   bool restore(const std::string &, const std::string &, const std::filesystem::path &) override { return true; }
+
   bool invalidate(const std::string &, const std::string &) override { return true; }
+
   bool erase(const std::string &, const std::string &) override { return true; }
 };
 
@@ -72,6 +76,7 @@ class CheckpointStores {
     std::lock_guard lock(m_mutex);
     return m_store;
   }
+
   static void install(std::shared_ptr<CheckpointStore> store) {
     std::lock_guard lock(m_mutex);
     m_store = store ? std::move(store) : std::make_shared<LocalCheckpointStore>();

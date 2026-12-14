@@ -33,6 +33,7 @@
 class THD;
 class Field;
 class Item;
+
 namespace ShannonBase {
 namespace Optimizer {
 // Owned by the query context, shared by all aliases and physical alternatives.
@@ -45,6 +46,7 @@ struct ColumnEstimate {
 class PlanningStatistics {
  public:
   explicit PlanningStatistics(uint64_t query_id) : m_query_id(query_id) {}
+
   static bool Column(THD *thd, const Field *field, ColumnEstimate *result);
   static bool Predicate(THD *thd, Item *condition, double *selectivity);
   static bool Groups(THD *thd, const std::vector<Item *> &keys, double input_rows, double *groups);

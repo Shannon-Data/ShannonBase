@@ -57,8 +57,10 @@
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
+
 namespace ShannonBase {
 extern std::shared_ptr<Utils::MemoryPool> shannon_rpd_memory_pool;
+
 namespace Utils {
 // open table by name. return table ptr, otherwise return nullptr.
 FILE *Util::create_spill_file(const char *prefix) {
@@ -345,6 +347,7 @@ bool Util::update_rpd_meta_info(const ShannonBase::Rapid_load_context *context, 
 }
 
 std::map<std::string, std::unique_ptr<Compress::Dictionary>> loaded_dictionaries;
+
 bool Util::is_support_type(enum_field_types type) {
   switch (type) {
     case MYSQL_TYPE_BIT:

@@ -42,6 +42,7 @@
 
 #include "storage/rapid_engine/include/rapid_arch_inf.h"  // CACHE_LINE_SIZE
 #include "storage/rapid_engine/include/rapid_const.h"
+
 namespace ShannonBase {
 namespace Populate {
 using ::ShannonBase::RowImageBufferPool;
@@ -75,8 +76,10 @@ class Ringbuffer {
   struct alignas(T) Storage {
     std::byte bytes[sizeof(T)];
   };
+
   static constexpr size_t chunk_size = BufferSize < 256 ? BufferSize : 256;
   static constexpr size_t chunk_count = BufferSize / chunk_size;
+
   bool ensure_chunk(size_t pos) noexcept {
     auto &slot = chunks_[pos / chunk_size];
     if (slot.load(std::memory_order_acquire)) return true;
@@ -89,15 +92,18 @@ class Ringbuffer {
       delete[] chunk;
     return true;
   }
+
   T *slot_ptr(size_t pos) noexcept {
     return reinterpret_cast<T *>(&chunks_[pos / chunk_size].load(std::memory_order_acquire)[pos % chunk_size]);
   }
+
   const T *slot_ptr(size_t pos) const noexcept {
     return reinterpret_cast<const T *>(&chunks_[pos / chunk_size].load(std::memory_order_acquire)[pos % chunk_size]);
   }
 
  public:
   constexpr static size_t capacity = BufferSize;
+
   Ringbuffer() noexcept {
     for (size_t i = 0; i < BufferSize; ++i) seqs_[i].store(i, std::memory_order_relaxed);
   }
@@ -111,7 +117,9 @@ class Ringbuffer {
   Ringbuffer &operator=(const Ringbuffer &) = delete;
 
   bool try_put(const T &item) noexcept { return try_put_impl(item); }
+
   bool try_put(T &&item) noexcept { return try_put_impl(std::move(item)); }
+
   size_t try_put_bulk(const T *items, size_t count) noexcept {
     size_t written = 0;
     while (written < count && try_put(items[written])) ++written;
@@ -150,11 +158,13 @@ class Ringbuffer {
     uint64_t pos = tail & mask_;
     return (seqs_[pos].load(std::memory_order_acquire) == tail + 1) ? slot_ptr(pos) : nullptr;
   }
+
   T *peek() noexcept {
     uint64_t tail = tail_.load(std::memory_order_acquire);
     uint64_t pos = tail & mask_;
     return (seqs_[pos].load(std::memory_order_acquire) == tail + 1) ? slot_ptr(pos) : nullptr;
   }
+
   void consume(size_t n = 1) noexcept {
     uint64_t tail = tail_.load(std::memory_order_relaxed);
 
@@ -170,18 +180,22 @@ class Ringbuffer {
   // Occupancy includes reserved, not-yet-published slots. Use try_pop()/peek()
   // to check readiness; a nonempty ring does not guarantee peek() is non-null.
   bool empty() const noexcept { return head_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire); }
+
   bool full() const noexcept {
     uint64_t head = head_.load(std::memory_order_acquire);
     uint64_t tail = tail_.load(std::memory_order_acquire);
     return (head - tail) >= BufferSize;
   }
+
   // Advisory only while producers/consumer are active.
   size_t size() const noexcept {
     uint64_t h = head_.load(std::memory_order_acquire);
     uint64_t t = tail_.load(std::memory_order_acquire);
     return h >= t ? std::min<size_t>(h - t, BufferSize) : 0;
   }
+
   size_t available() const noexcept { return capacity - size(); }
+
   void clear() noexcept {
     T dummy;
     while (try_pop(dummy)) {
@@ -218,6 +232,7 @@ class Ringbuffer {
       }
     }
   }
+
   static constexpr uint64_t mask_ = BufferSize - 1;
   alignas(CacheLine) std::atomic<uint64_t> head_{0};
   alignas(CacheLine) std::atomic<uint64_t> tail_{0};

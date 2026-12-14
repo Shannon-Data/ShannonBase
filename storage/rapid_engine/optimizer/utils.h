@@ -37,11 +37,13 @@
 #include "storage/rapid_engine/optimizer/query_plan.h"  // PlanNode, JoinMultiplicity
 
 class TABLE;
+
 namespace ShannonBase {
 namespace Imcs {
 class RpdTable;
 class Predicate;
 }  // namespace Imcs
+
 namespace Optimizer {
 namespace Utils {
 

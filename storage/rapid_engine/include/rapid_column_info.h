@@ -34,6 +34,7 @@
 
 namespace ShannonBase {
 class LoadedTables;
+
 // All the stats of loaded table of rapid.
 struct shannon_rpd_column_info_t {
   shannon_rpd_column_info_t() {

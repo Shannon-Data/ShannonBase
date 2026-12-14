@@ -664,6 +664,7 @@ JoinType ToJoinType(RelationalExpression::Type type) {
 }  // namespace
 
 Timer::Timer() { m_begin = std::chrono::steady_clock::now(); }
+
 std::chrono::nanoseconds Timer::lap() {
   const auto now = std::chrono::steady_clock::now();
   const auto lap_duration = std::chrono::nanoseconds{now - m_begin};

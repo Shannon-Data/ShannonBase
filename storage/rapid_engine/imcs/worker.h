@@ -41,6 +41,7 @@
 #include "storage/rapid_engine/utils/utils.h"
 
 #include "storage/rapid_engine/include/rapid_types.h"
+
 namespace ShannonBase {
 namespace Imcs {
 /**
@@ -57,6 +58,7 @@ namespace Imcs {
 // Forward declarations
 class RpdTable;
 class Imcu;
+
 /**
  * @brief Background worker pool for handling maintenance tasks asynchronously
  *
@@ -133,15 +135,19 @@ class BkgWorkerPool : public MemoryObject {
     uint64_t sequence{0};
     std::chrono::steady_clock::time_point scheduled_time{};
   };
+
   using TaskPtr = std::shared_ptr<Task>;
 
   static BkgWorkerPool &instance();
 
   explicit BkgWorkerPool(size_t num_workers = 4);
+
   ~BkgWorkerPool() { shutdown(true); }
 
   static BkgWorkerPool *try_instance();
+
   static inline bool is_shutdown() { return s_shutdown_called.load(std::memory_order_acquire); }
+
   static void shutdown_all(bool wait_completion = true);
 
   /**
@@ -202,6 +208,7 @@ class BkgWorkerPool : public MemoryObject {
   void shutdown(bool wait_completion) {
     shutdown(wait_completion ? ShutdownMode::kDrain : ShutdownMode::kCancelPending);
   }
+
   void shutdown(ShutdownMode mode);
 
   struct Metrics {
@@ -217,6 +224,7 @@ class BkgWorkerPool : public MemoryObject {
     std::atomic<uint32_t> concurrent_compact{0};
     std::atomic<uint32_t> concurrent_stats{0};
   };
+
   const Metrics &metrics() const { return m_metrics; }
 
  private:
@@ -236,6 +244,7 @@ class BkgWorkerPool : public MemoryObject {
     uint64_t sequence;
     TaskPtr task;
   };
+
   struct ScheduledTaskCompare {
     bool operator()(const ScheduledTask &a, const ScheduledTask &b) const {
       if (a.scheduled_time != b.scheduled_time) return a.scheduled_time > b.scheduled_time;

@@ -31,6 +31,7 @@
 #include "my_inttypes.h"
 
 extern char *mysql_llm_home_ptr;
+
 namespace ShannonBase {
 using row_id_t = size_t;
 using table_id_t = uint64_t;
@@ -167,9 +168,11 @@ constexpr auto SHANNON_MAX_TRX_ID = std::numeric_limits<uint64_t>::max();
 constexpr auto SHANNON_GC_RATIO_THRESHOLD = 0.8;
 
 constexpr double SHANNON_EPSILON = 1e-10;
+
 inline bool are_equal(double a, double b, double epsilon = SHANNON_EPSILON) { return (std::fabs(a - b) < epsilon); }
 
 inline bool is_less_than(double a, double b, double epsilon = SHANNON_EPSILON) { return ((b - a) > epsilon); }
+
 inline bool is_less_than_or_eq(double a, double b, double epsilon = SHANNON_EPSILON) {
   return (((b - a) > epsilon) || are_equal(a, b));
 }

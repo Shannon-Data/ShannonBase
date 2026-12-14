@@ -607,8 +607,11 @@ int RapidCursor::next(size_t batch_size, std::pmr::vector<ShannonBase::Executor:
     // Lightweight receiver: counts qualifying rows, stores nothing.
     struct SkipRecv : RecieverBase {
       ha_rows &skipped;
+
       explicit SkipRecv(ha_rows &s) : skipped(s) {}
+
       void on_row(row_id_t, const std::vector<const uchar *> &) noexcept { ++skipped; }
+
       ha_rows rows_received() const { return skipped; }
     } skip_recv{m_rows_skipped};
 

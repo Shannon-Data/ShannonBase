@@ -48,11 +48,13 @@
 class THD;
 class trx_t;
 class ReadView;
+
 namespace ShannonBase {
 namespace Imcs {
 class Imcu;
 }  // namespace Imcs
 }  // namespace ShannonBase
+
 namespace ShannonBase {
 class TransactionCoordinator;
 
@@ -83,9 +85,13 @@ class TransactionSubscriber {
   virtual ~TransactionSubscriber() = default;
 
   virtual void on_transaction_rollback(THD *) {}
+
   virtual void on_statement_commit(THD *) {}
+
   virtual void on_statement_rollback(THD *) {}
+
   virtual void on_savepoint_rollback(THD *, const char *reason = nullptr) {}
+
   virtual void on_transaction_detach(THD *) {}
 };
 
@@ -108,6 +114,7 @@ class Transaction : public MemoryObject {
     VersionManager &operator=(const VersionManager &) = delete;
 
     inline uint64_t get_current_scn() const { return m_global_scn.load(std::memory_order_acquire); }
+
     inline uint64_t allocate_scn() { return m_global_scn.fetch_add(1, std::memory_order_acq_rel); }
 
     // Recovery observes SCNs from a previous process. Never allocate below
@@ -221,6 +228,7 @@ class Transaction : public MemoryObject {
   virtual ::ReadView *get_snapshot() const;
 
   virtual bool is_auto_commit() const { return m_primary_trx != nullptr && m_primary_trx->auto_commit; }
+
   virtual bool is_active() const { return m_primary_trx != nullptr && trx_is_started(m_primary_trx); }
 
   void register_imcu_modification(std::shared_ptr<ShannonBase::Imcs::Imcu> imcu);
@@ -228,6 +236,7 @@ class Transaction : public MemoryObject {
   void reconcile_on_external_abort();
 
   uint64_t get_start_scn() const { return m_start_scn; }
+
   uint64_t get_commit_scn() const { return m_commit_scn; }
 
  private:
@@ -279,7 +288,9 @@ class TransactionCoordinator {
     uint64_t commit_scn{0};
     std::chrono::system_clock::time_point start_time{};
     std::chrono::system_clock::time_point commit_time{};
+
     enum Status { ACTIVE, PREPARING, COMMITTED, ABORTED } status{ACTIVE};
+
     std::vector<std::shared_ptr<ShannonBase::Imcs::Imcu>> modified_imcus;
   };
 
@@ -328,6 +339,7 @@ class TransactionCoordinator {
   inline uint64_t get_min_active_scn() const { return Transaction::VersionManager::instance().get_min_active_scn(); }
 
   uint64_t get_gc_safe_scn() const { return get_min_active_scn(); }
+
   uint64_t get_gc_source_trx_limit() const;
 
   inline size_t get_active_txn_count() const {
@@ -370,6 +382,7 @@ class TransactionCoordinator {
 class TransactionGuard {
  public:
   explicit TransactionGuard(Transaction *trx) : m_trx(trx) {}
+
   ~TransactionGuard() {
     // Guard covers Rapid-local physical work only; do not publish the SQL/source
     // transaction outcome from an internal load/mutation scope.
@@ -379,6 +392,7 @@ class TransactionGuard {
   void commit() {
     if (m_trx && m_trx->commit_internal() == SHANNON_SUCCESS) m_finished = true;
   }
+
   Transaction *get() const { return m_trx; }
 
  private:
@@ -401,6 +415,7 @@ class TransactionJournal {
   TransactionJournal(size_t capacity) : m_capacity(capacity) {
     m_shards = std::make_unique<JournalShard[]>(NUM_JOURNAL_SHARDS);
   }
+
   virtual ~TransactionJournal() { clear(); }
 
   TransactionJournal(const TransactionJournal &) = delete;

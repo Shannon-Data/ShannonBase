@@ -42,6 +42,7 @@
 #include "storage/rapid_engine/reader/reader.h"
 
 class key_range;
+
 namespace ShannonBase {
 namespace Reader {
 // CSV parsing helper class

@@ -22,7 +22,16 @@
    Copyright (c) 2026, Shannon Data AI and/or its affiliates.
 */
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
+
+#ifdef SHANNON_LINUX_PLATFORM
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include <algorithm>
+#include <cstdio>
 #include <unordered_map>
+
 #include "my_sys.h"
 #include "mysqld_error.h"
 #include "sql/sql_class.h"
@@ -30,13 +39,12 @@
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 #include "storage/rapid_engine/utils/utils.h"
-#ifdef SHANNON_LINUX_PLATFORM
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
+
 namespace ShannonBase {
 namespace ResMgmt {
 namespace {
+// The shared spill depth follows the effective AP limit, capped conservatively.
+constexpr size_t kMaxSpillIoDepth = 8;
 IoDepthGovernor spill_governor;
 std::mutex temp_mutex;
 TempSpaceUsage temp_usage{};
@@ -87,6 +95,7 @@ bool TempFile::reserve(uint64_t bytes) {
   const auto it = query_bytes.find(m_query);
   const uint64_t used = it == query_bytes.end() ? 0 : it->second;
   const bool instance_full = exceeds(temp_usage.current, temp_space_limit, bytes);
+
   if (instance_full || exceeds(used, statement_share(), bytes)) {
     ++temp_usage.rejected;
     lock.unlock();
@@ -96,6 +105,7 @@ bool TempFile::reserve(uint64_t bytes) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), message);
     return false;
   }
+
   try {
     query_bytes[m_query] = used + bytes;
   } catch (const std::bad_alloc &) {
@@ -104,6 +114,7 @@ bool TempFile::reserve(uint64_t bytes) {
     my_error(ER_OUT_OF_RESOURCES, MYF(0));
     return false;
   }
+
   temp_usage.current += bytes;
   temp_usage.peak = std::max(temp_usage.peak, temp_usage.current);
   m_reserved += bytes;
@@ -139,15 +150,17 @@ bool TempFile::append(std::initializer_list<Part> parts) {
 
 SpillIoScope::SpillIoScope(THD *thd, FILE *file) {
   if (work_governor().mode() != IsolationMode::AUTO || !file) return;
+
   uint64_t device = 0;
 #ifdef SHANNON_LINUX_PLATFORM
   struct stat state;
   if (!fstat(fileno(file), &state)) device = static_cast<uint64_t>(state.st_dev);
 #endif
+
   // The shared depth follows the effective AP limit, capped conservatively.
   // No throughput is inferred from buffered stdio or uncalibrated storage.
   // AP retains statement MDL: fail fast rather than add a resource wait.
-  const size_t depth = std::min<size_t>(8, work_governor().limit(WorkClass::AP));
+  const size_t depth = std::min<size_t>(kMaxSpillIoDepth, work_governor().limit(WorkClass::AP));
   m_lease = spill_governor.acquire(device, depth, std::chrono::milliseconds(0),
                                    [thd] { return work_governor().stopping() || (thd && thd->killed); });
   m_allowed = static_cast<bool>(m_lease);
@@ -158,6 +171,7 @@ SpillIoScope::SpillIoScope(THD *thd, FILE *file) {
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid spill I/O admission is busy or stopping");
   }
 }
+
 IoDepthGovernor::Snapshot spill_io_snapshot() { return spill_governor.snapshot(); }
 }  // namespace ResMgmt
 }  // namespace ShannonBase

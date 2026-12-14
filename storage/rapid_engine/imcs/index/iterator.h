@@ -39,6 +39,7 @@ namespace Index {
 class Iterator {
  public:
   explicit Iterator(ART * /*art*/) {}
+
   virtual ~Iterator() = default;
 
   /**

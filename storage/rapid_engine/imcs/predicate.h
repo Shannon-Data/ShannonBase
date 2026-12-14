@@ -74,6 +74,7 @@ namespace ShannonBase {
 namespace Compress {
 class Dictionary;
 }
+
 namespace Imcs {
 /**
  * Predicate operator enumeration
@@ -198,11 +199,16 @@ class PredicateValue {
   bool unsigned_int64{false};
 
   PredicateValue() : type(PredicateValueType::NULL_VALUE), ptr_value(nullptr) {}
+
   explicit PredicateValue(int64 val) : type(PredicateValueType::INT64), int_value(val) {}
+
   explicit PredicateValue(double val) : type(PredicateValueType::DOUBLE), double_value(val) {}
+
   explicit PredicateValue(const std::string &val) : type(PredicateValueType::STRING), string_value(val) {}
+
   explicit PredicateValue(const std::string &val, PredicateValueType value_type)
       : type(value_type), string_value(val) {}
+
   explicit PredicateValue(const char *val) : type(PredicateValueType::STRING), string_value(val) {}
 
   static PredicateValue null_value() {
@@ -421,6 +427,7 @@ class PredicateValue {
   }
 
   inline bool operator<=(const PredicateValue &other) const { return *this < other || *this == other; }
+
   // > and >= must not be spelled as the negation of <= / <.  operator< and
   // operator== return false when either side is NULL, so `!(*this <= other)`
   // reported a NULL operand as greater than every value and turned
@@ -431,10 +438,12 @@ class PredicateValue {
     if (type == PredicateValueType::NULL_VALUE || other.type == PredicateValueType::NULL_VALUE) return false;
     return other < *this;
   }
+
   inline bool operator>=(const PredicateValue &other) const {
     if (type == PredicateValueType::NULL_VALUE || other.type == PredicateValueType::NULL_VALUE) return false;
     return !(*this < other);
   }
+
   inline bool operator!=(const PredicateValue &other) const { return !(*this == other); }
 };
 
@@ -448,6 +457,7 @@ class Predicate {
   };
 
   Predicate(PredicateOperator oper, bool compound = false) : m_oper(oper), m_compound_pred(compound) {}
+
   virtual ~Predicate() = default;
 
   /** Three-valued evaluation (SQL semantics): TRUE_VALUE / FALSE_VALUE / UNKNOWN. */
@@ -471,6 +481,7 @@ class Predicate {
   virtual bool equals(const Predicate &other) const = 0;
 
   virtual bool is_compound() const { return m_compound_pred; }
+
   virtual double estimate_selectivity(const StorageIndex *storage_index = nullptr) const = 0;
 
   PredicateOperator m_oper;  // AND, OR, NOT
@@ -487,6 +498,7 @@ class Simple_Predicate : public Predicate {
   // belong to execution and are refreshed separately as dictionaries grow.
   Simple_Predicate(uint32 col_id, PredicateOperator op_type, const PredicateValue &val, enum_field_types type,
                    const CHARSET_INFO *charset, int escape);
+
   Simple_Predicate(uint32 col_id, PredicateOperator op_type, const PredicateValue &val,
                    enum_field_types type = MYSQL_TYPE_NULL)
       : Predicate(op_type, false), column_id(col_id), value(val), column_type(type) {
@@ -534,7 +546,9 @@ class Simple_Predicate : public Predicate {
 
   // Helper methods
   std::vector<uint32> get_columns() const override { return {column_id}; }
+
   std::unique_ptr<Predicate> clone() const override { return std::make_unique<Simple_Predicate>(*this); }
+
   std::string to_string() const override;
   bool equals(const Predicate &other) const override;
   double estimate_selectivity(const StorageIndex *storage_index = nullptr) const override;
@@ -564,7 +578,9 @@ class Simple_Predicate : public Predicate {
 
   /** Bind MySQL field metadata and set column_name, e.g. "t1.grp_low". */
   void set_column_name_from_field(const Field *field);
+
   bool has_mysql_like() const { return m_like_oper.has_value(); }
+
   std::shared_ptr<const std::vector<uint8_t>> dictionary_mask(
       const std::shared_ptr<Compress::Dictionary> &dictionary) const;
 
@@ -690,6 +706,7 @@ class Simple_Predicate : public Predicate {
     bool trim_char_padding;
     bool matches(std::string_view text, std::string_view pattern) const;
   };
+
   std::optional<LikeOper> m_like_oper;
   mutable uint64_t m_dictionary_generation{0};
   mutable std::mutex m_dictionary_mutex;
