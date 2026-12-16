@@ -50,6 +50,13 @@ namespace Utils {
 using RpdTableLookup = std::function<Imcs::RpdTable *(TABLE *)>;
 RpdTableLookup rpd_lookup_func();
 
+// Projected column footprint of an access path's input, in bytes per row.
+struct ProjectedInputLayout {
+  double row_width{0.0};
+  bool numeric_only{true};
+};
+ProjectedInputLayout projected_input_layout(const AccessPath *input);
+
 inline bool is_simple_equijoin(Item *item) {
   if (item->type() != Item::FUNC_ITEM) return false;
 

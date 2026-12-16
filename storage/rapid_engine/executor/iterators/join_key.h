@@ -1,0 +1,189 @@
+/**
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License, version 2.0,
+   as published by the Free Software Foundation.
+
+   This program is also distributed with certain software (including
+   but not limited to OpenSSL) that is licensed under separate terms,
+   as designated in a particular file or component or in included license
+   documentation.  The authors of MySQL hereby grant you an additional
+   permission to link the program and your derivative works with the
+   separately licensed software that they have included with MySQL.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License, version 2.0, for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+
+   Copyright (c) 2023, Shannon Data AI and/or its affiliates.
+
+   The fundmental code for imcs.
+*/
+#ifndef __SHANNONBASE_JOIN_KEY_H__
+#define __SHANNONBASE_JOIN_KEY_H__
+
+#include <cstdint>
+#include <cstring>
+
+#include "sql/field.h"
+#include "storage/rapid_engine/executor/iterators/iterator.h"
+#include "storage/rapid_engine/utils/decimal64.h"
+
+namespace ShannonBase {
+namespace Executor {
+constexpr size_t kMaxDirectJoinKeyParts = 4;
+// Canonical key: one type tag byte plus the sign-extended int64 value.
+constexpr size_t kDirectJoinKeyCanonicalBytes = 1 + sizeof(int64_t);
+
+struct DirectJoinKeyPart {
+  const ColumnChunk *build_chunk{nullptr};
+  const ColumnChunk *probe_chunk{nullptr};
+  uint8_t width{0};
+  uint8_t type{0};
+  enum_field_types field_type{MYSQL_TYPE_NULL};
+  bool decimal64{false};
+  Utils::Decimal64Layout decimal_layout{};
+};
+
+enum class DirectJoinKeyStatus { OK = 0, NULL_KEY, ERROR };
+
+// Join-key metadata for one fixed-width signed numeric, DATE or DECIMAL(<=18)
+// field. More complex keys keep the scalar Item path.
+inline bool BuildDirectJoinKeyPart(const Field *field, DirectJoinKeyPart *part) {
+  if (field == nullptr || part == nullptr) return false;
+
+  *part = DirectJoinKeyPart{};
+  uint8_t width{0};
+  bool decimal64{false};
+  Utils::Decimal64Layout layout;
+
+  switch (field->type()) {
+    case MYSQL_TYPE_TINY:
+      if (field->is_unsigned()) return false;
+      width = 1;
+      break;
+    case MYSQL_TYPE_SHORT:
+      if (field->is_unsigned()) return false;
+      width = 2;
+      break;
+    case MYSQL_TYPE_INT24:
+      if (field->is_unsigned()) return false;
+      width = 3;
+      break;
+    case MYSQL_TYPE_LONG:
+      if (field->is_unsigned()) return false;
+      width = 4;
+      break;
+    case MYSQL_TYPE_LONGLONG:
+      if (field->is_unsigned()) return false;
+      width = 8;
+      break;
+    case MYSQL_TYPE_DATE:
+      if (field->real_type() != MYSQL_TYPE_NEWDATE) return false;
+      width = 3;
+      break;
+    case MYSQL_TYPE_NEWDECIMAL: {
+      if (field->is_unsigned()) return false;
+      const auto *decimal = down_cast<const Field_new_decimal *>(field);
+      if (decimal->precision == 0 || decimal->precision > 18) return false;
+      if (!Utils::BuildDecimal64Layout(decimal->precision, decimal->decimals(), &layout)) return false;
+      width = static_cast<uint8_t>(layout.total_bytes);
+      if (width == 0 || width > sizeof(int64_t)) return false;
+      decimal64 = true;
+    } break;
+    default:
+      return false;
+  }
+
+  part->width = width;
+  part->type = static_cast<uint8_t>(field->type());
+  part->field_type = field->type();
+  part->decimal64 = decimal64;
+  part->decimal_layout = layout;
+  return true;
+}
+
+inline bool DirectJoinKeyFieldsCompatible(const Field *left, const Field *right) {
+  if (left == nullptr || right == nullptr) return false;
+  if (left->type() != right->type() || left->real_type() != right->real_type()) return false;
+  if (left->is_unsigned() || right->is_unsigned()) return false;
+  if (left->real_type() == MYSQL_TYPE_NEWDECIMAL) {
+    const auto *lhs = down_cast<const Field_new_decimal *>(left);
+    const auto *rhs = down_cast<const Field_new_decimal *>(right);
+    if (lhs->precision != rhs->precision || lhs->decimals() != rhs->decimals()) return false;
+  }
+  return true;
+}
+
+inline DirectJoinKeyStatus DecodeDirectJoinKeyValue(const ColumnChunk &chunk, size_t row, const DirectJoinKeyPart &part,
+                                                    uint64_t *value) {
+  if (value == nullptr || !chunk.valid() || row >= chunk.size() || chunk.width() != part.width)
+    return DirectJoinKeyStatus::ERROR;
+  if (chunk.nullable_fast(row)) return DirectJoinKeyStatus::NULL_KEY;
+
+  const uchar *data = chunk.data_fast(row);
+  switch (part.field_type) {
+    case MYSQL_TYPE_TINY: {
+      *value = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(data[0])));
+      return DirectJoinKeyStatus::OK;
+    }
+    case MYSQL_TYPE_SHORT: {
+      int16_t narrow{0};
+      std::memcpy(&narrow, data, sizeof(narrow));
+      *value = static_cast<uint64_t>(static_cast<int64_t>(narrow));
+      return DirectJoinKeyStatus::OK;
+    }
+    case MYSQL_TYPE_INT24: {
+      int32_t raw =
+          static_cast<int32_t>(data[0]) | (static_cast<int32_t>(data[1]) << 8) | (static_cast<int32_t>(data[2]) << 16);
+      if (raw & 0x800000) raw |= ~0xFFFFFF;
+      *value = static_cast<uint64_t>(static_cast<int64_t>(raw));
+      return DirectJoinKeyStatus::OK;
+    }
+    case MYSQL_TYPE_LONG: {
+      int32_t narrow{0};
+      std::memcpy(&narrow, data, sizeof(narrow));
+      *value = static_cast<uint64_t>(static_cast<int64_t>(narrow));
+      return DirectJoinKeyStatus::OK;
+    }
+    case MYSQL_TYPE_LONGLONG: {
+      int64_t wide{0};
+      std::memcpy(&wide, data, sizeof(wide));
+      *value = static_cast<uint64_t>(wide);
+      return DirectJoinKeyStatus::OK;
+    }
+    case MYSQL_TYPE_DATE: {
+      *value = static_cast<uint64_t>(data[0]) | (static_cast<uint64_t>(data[1]) << 8) |
+               (static_cast<uint64_t>(data[2]) << 16);
+      return DirectJoinKeyStatus::OK;
+    }
+    case MYSQL_TYPE_NEWDECIMAL: {
+      int64_t decoded{0};
+      if (!part.decimal64 || !Utils::DecodePackedDecimal64(data, part.decimal_layout, &decoded))
+        return DirectJoinKeyStatus::ERROR;
+      *value = static_cast<uint64_t>(decoded);
+      return DirectJoinKeyStatus::OK;
+    }
+    default:
+      return DirectJoinKeyStatus::ERROR;
+  }
+}
+
+inline uint64_t DirectJoinKeyBits(const DirectJoinKeyPart &part, uint64_t value) {
+  if (part.width >= sizeof(uint64_t)) return value;
+  return value & ((uint64_t{1} << (part.width * 8)) - 1);
+}
+
+inline size_t EncodeDirectJoinKeyCanonical(const DirectJoinKeyPart &part, uint64_t value, uint8_t *out) {
+  out[0] = part.type;
+  const int64_t canonical = static_cast<int64_t>(value);
+  std::memcpy(out + 1, &canonical, sizeof(canonical));
+  return kDirectJoinKeyCanonicalBytes;
+}
+}  // namespace Executor
+}  // namespace ShannonBase
+#endif

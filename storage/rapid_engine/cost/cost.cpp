@@ -2028,33 +2028,9 @@ struct HashSpillEstimate {
 };
 
 double ProjectedJoinWidth(AccessPath *input, bool *numeric = nullptr) {
-  double width = 0;
-  table_map visited = 0;
-  WalkTablesUnderAccessPath(
-      input,
-      [&width, &visited, numeric](TABLE *table) {
-        if (!table || !table->s) return false;
-        if (!table->pos_in_table_list || !table->read_set) {
-          width += table->s->rec_buff_length;
-          if (numeric) *numeric = false;
-          return false;
-        }
-        const table_map map = table->pos_in_table_list->map();
-        if (visited & map) return false;
-        visited |= map;
-        for (uint i = 0; i < table->s->fields; ++i) {
-          if (!bitmap_is_set(table->read_set, i)) continue;
-          const Field *field = table->field[i];
-          if (numeric &&
-              (ShannonBase::Utils::Util::is_string(field->type()) || ShannonBase::Utils::Util::is_off_page(field)))
-            *numeric = false;
-          width += std::max(field->pack_length(), ShannonBase::Utils::Util::normalized_length(field));
-          width += 0.125;  // ColumnChunk null bitmap, including NOT NULL fields.
-        }
-        return false;
-      },
-      /*include_pruned_tables=*/true);
-  return std::max(1.0, width);
+  const auto layout = Utils::projected_input_layout(input);
+  if (numeric != nullptr) *numeric = layout.numeric_only;
+  return layout.row_width;
 }
 
 double JoinKeyWidth(const RelationalExpression *expr) {
@@ -2070,20 +2046,9 @@ double JoinKeyWidth(const RelationalExpression *expr) {
 
 HashSpillEstimate EstimateHashSpill(THD *thd, AccessPath *build, AccessPath *probe, double output_rows,
                                     double key_width = -1) {
-  auto record_width = [](AccessPath *input) {
-    double width = 0;
-    WalkTablesUnderAccessPath(
-        input,
-        [&width](TABLE *table) {
-          if (table && table->s) width += table->s->rec_buff_length;
-          return false;
-        },
-        /*include_pruned_tables=*/true);
-    return std::max(1.0, width);
-  };
   const bool columnar = key_width >= 0;
-  const double build_width = columnar ? ProjectedJoinWidth(build) : record_width(build);
-  const double probe_width = columnar ? ProjectedJoinWidth(probe) : record_width(probe);
+  const double build_width = ProjectedJoinWidth(build);
+  const double probe_width = ProjectedJoinWidth(probe);
   const double build_rows = std::max(0.0, build->num_output_rows());
   const double probe_rows = std::max(0.0, probe->num_output_rows());
   // Include retained hash metadata, not just the record image. Price the build
@@ -2185,7 +2150,7 @@ static double VectorizedHashJoinCost(double build_rows, double probe_rows) {
                                                                               static_cast<ha_rows>(probe_rows));
 }
 
-bool WideningLookupPays(THD *thd, const AccessPath *lookup, double outer_rows) {
+bool WideningLookupPays(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer) {
   if (lookup == nullptr || outer_rows < 0.0) return false;
   TABLE *table = nullptr;
   const Index_lookup *ref = nullptr;
@@ -2215,7 +2180,8 @@ bool WideningLookupPays(THD *thd, const AccessPath *lookup, double outer_rows) {
 
   const double rows = (table->file->stats.records != HA_POS_ERROR) ? static_cast<double>(table->file->stats.records)
                                                                    : lookup->num_output_rows();
-  const double widened = cost + VectorizedHashJoinCost(rows, outer_rows);
+  const double widened =
+      cost + (build_outer ? VectorizedHashJoinCost(outer_rows, rows) : VectorizedHashJoinCost(rows, outer_rows));
   const double probed = outer_rows * (lookup->cost() + RapidCostConstants::kIndexLookupFixedOverhead);
   return widened <= probed;
 }

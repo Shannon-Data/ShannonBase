@@ -950,9 +950,9 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
         const JoinPredicate *join_predicate = param.join_predicate;
         const Prealloced_array<TABLE *, 4> build_tables = GetUsedTables(param.inner, /*include_pruned_tables=*/true);
         const Prealloced_array<TABLE *, 4> probe_tables = GetUsedTables(param.outer, /*include_pruned_tables=*/true);
-        const bool use_vectorized_hash_join = path->vectorized && !param.allow_spill_to_disk && !param.store_rowids &&
-                                              join_predicate != nullptr && join_predicate->expr != nullptr &&
-                                              !HasVarlenReadColumn(build_tables) && !HasVarlenReadColumn(probe_tables);
+        const bool use_vectorized_hash_join = path->vectorized && !param.store_rowids && join_predicate != nullptr &&
+                                              join_predicate->expr != nullptr && !HasVarlenReadColumn(build_tables) &&
+                                              !HasVarlenReadColumn(probe_tables);
 
         std::vector<HashJoinCondition> conditions;
         const Mem_root_array<Item *> *extra_conditions = nullptr;

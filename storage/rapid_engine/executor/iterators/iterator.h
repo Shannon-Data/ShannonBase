@@ -67,6 +67,9 @@ class Dictionary;
 }
 
 namespace Executor {
+// Physical row indexes shared by vector batches (empty means dense).
+using SelectionVector = std::pmr::vector<uint32_t>;
+
 // Batch sizing hints never affect query semantics or the memory ceiling. Every
 // figure comes from rapid_arch_inf.h, so nothing is probed at runtime.
 inline size_t SelectBatchRows(size_t row_bytes, size_t available_bytes, size_t live_batches = 1) {
@@ -327,6 +330,15 @@ class ColumnChunk {
 
   inline size_t width() const { return m_field_width; }
 
+  // Stored bytes per row in the normalized column format.
+  inline size_t projected_width() const noexcept { return m_field_width; }
+
+  // Bytes needed by a chunk of `capacity` rows: data, null bitmap, descriptor.
+  size_t storage_bytes_for(size_t capacity) const noexcept;
+
+  // Currently allocated capacity in bytes, including the descriptor.
+  size_t memory_bytes() const noexcept;
+
   inline size_t remaining() const { return m_chunk_size - m_current_size; }
 
   inline enum_field_types field_type() const { return m_type; }
@@ -384,7 +396,7 @@ class ColumnChunk {
     MemoryUsage usage{};
     usage.data_buffer_bytes = m_chunk_size * m_field_width;
     usage.null_mask_bytes = (m_chunk_size + 7) / 8;
-    usage.total_bytes = usage.data_buffer_bytes + usage.null_mask_bytes + sizeof(*this);
+    usage.total_bytes = memory_bytes();
 
     size_t current = m_current_size;
     usage.utilization_ratio = m_chunk_size > 0 ? static_cast<double>(current) / m_chunk_size : 0.0;
@@ -780,8 +792,8 @@ bool PushbackBatchTailShared(const std::pmr::vector<ColumnChunk> &chunks, size_t
 // ordinary row path but still return a batch.
 class VectorizedFilterIterator final : public RowIterator, public BatchReadable {
  public:
-  // Batch transport vocabulary that belongs to the iterator abstraction.
-  using SelectionVector = std::pmr::vector<uint32_t>;
+  // Batch transport vocabulary shared with the executor namespace.
+  using SelectionVector = ::ShannonBase::Executor::SelectionVector;
 
   VectorizedFilterIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, Item *condition,
                            double estimated_rows = -1.0);

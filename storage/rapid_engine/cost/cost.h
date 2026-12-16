@@ -349,7 +349,7 @@ bool ModifyMaterializeCost(THD *thd, const JoinHypergraph &graph, AccessPath *pa
  * hash-joined against the outer than probed once per outer row, priced from the
  * current row estimates. The translator's call; the plan is charged the lookup loop.
  */
-bool WideningLookupPays(THD *thd, const AccessPath *lookup, double outer_rows);
+bool WideningLookupPays(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer = false);
 
 /**
  * Cost Estimator Base Class

@@ -25,6 +25,7 @@
 */
 #include "storage/rapid_engine/utils/utils.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -459,6 +460,27 @@ uint Util::normalized_length(const Field *field) {
     return (real_type == MYSQL_TYPE_ENUM || real_type == MYSQL_TYPE_SET) ? field->pack_length() : sizeof(uint32);
   }
   return field->pack_length();
+}
+
+ProjectedColumnLayout Util::projected_column_layout(const TABLE *table) {
+  ProjectedColumnLayout layout;
+  if (table == nullptr || table->s == nullptr) return layout;
+
+  if (table->read_set == nullptr) {
+    layout.row_bytes = table->s->rec_buff_length;
+    layout.numeric_only = false;
+    return layout;
+  }
+
+  for (uint i = 0; i < table->s->fields; ++i) {
+    if (!bitmap_is_set(table->read_set, i)) continue;
+    const Field *field = table->field[i];
+    if (field == nullptr || field->is_flag_set(NOT_SECONDARY_FLAG)) continue;
+
+    if (is_string(field->type()) || is_off_page(field)) layout.numeric_only = false;
+    layout.row_bytes += std::max<size_t>(field->pack_length(), normalized_length(field)) + 0.125;
+  }
+  return layout;
 }
 
 bool Util::wait_for_server_bootup(int timeout_seconds) {

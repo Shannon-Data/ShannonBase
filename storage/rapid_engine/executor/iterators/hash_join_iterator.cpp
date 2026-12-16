@@ -154,15 +154,7 @@ inline size_t AuxiliaryGrantFor(size_t grant) { return SplitJoinGrant(0, grant).
 inline size_t SpillGrantFor(size_t requested, size_t grant) { return SplitJoinGrant(requested, grant).spill; }
 
 size_t ColumnChunkStorageBytes(const ColumnChunk &chunk, size_t capacity) {
-  if (!chunk.valid() || chunk.width() == 0 || capacity == 0) return 0;
-  if (capacity > std::numeric_limits<size_t>::max() / chunk.width()) return std::numeric_limits<size_t>::max();
-
-  const size_t data_bytes = capacity * chunk.width();
-  const size_t null_bytes = CeilDivide(capacity, CHAR_BIT);
-  if (null_bytes > SIZE_MAX - sizeof(bit_array_t) || data_bytes > SIZE_MAX - null_bytes - sizeof(bit_array_t))
-    return SIZE_MAX;
-
-  return data_bytes + null_bytes + sizeof(bit_array_t);
+  return chunk.valid() ? chunk.storage_bytes_for(capacity) : 0;
 }
 
 size_t GrowthCapacity(size_t current, size_t required) {
@@ -391,6 +383,7 @@ bool VectorizedHashJoinIterator::Init() {
 
   decltype(m_lookahead_chunks)(&m_aux_memory).swap(m_lookahead_chunks);
   decltype(m_chunk_map)(&m_aux_memory).swap(m_chunk_map);
+  ClearExtraConditionExpression();
 
   m_bloom.reset();
   m_bloom_active = false;
@@ -425,13 +418,7 @@ bool VectorizedHashJoinIterator::Init() {
   m_spill_rows = 0;
   m_spill_bytes = 0;
 
-  // Only the ordered spill protocol is implemented; the optimizer routes the
-  // unordered protocol to the server's own iterator.
-  if (m_allow_spill_to_disk) {
-    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
-             "Rapid vectorized hash join implements only ordered spill-to-disk, not the unordered protocol");
-    return true;
-  }
+  // Vectorized hash join spills through its ordered partition/merge protocol.
 
   // Similar to original HashJoinIterator::Init()
   m_build_input->SetNullRowFlag(false);
@@ -443,6 +430,7 @@ bool VectorizedHashJoinIterator::Init() {
     if (BuildMemoryWouldExceed(0)) return ReportBuildMemoryLimit();
 
     BuildRuntimeFilter();
+    CompileExtraConditionExpression();
 
     m_state = State::PROBING_HASH_TABLE;
     m_curr_probe_size = 0;
@@ -484,7 +472,8 @@ bool VectorizedHashJoinIterator::Init() {
     return true;
   }
 
-  ResolveDirectIntKey();
+  ResolveDirectKey();
+  CompileExtraConditionExpression();
 
   // Sizing policy reads this once; column widths are fixed for the execution.
   size_t footprint = sizeof(HashSlot) + sizeof(uint64_t);
@@ -1267,9 +1256,8 @@ void VectorizedHashJoinIterator::GrowHashTableIfNeeded() {
   UpdateBuildMemoryPeak();
 }
 
-// Indexes one resident build row; *overflowed means "does not fit", not an error.
-bool VectorizedHashJoinIterator::ResolveDirectIntKey() {
-  m_direct_int_key = false;
+bool VectorizedHashJoinIterator::ResolveDirectKey() {
+  m_direct_key = false;
   m_direct_key_parts_count = 0;
 
   if (m_join_conditions.empty()) return false;
@@ -1283,7 +1271,7 @@ bool VectorizedHashJoinIterator::ResolveDirectIntKey() {
 
   uint8_t total_bits = 0;
   for (const HashJoinCondition &condition : m_join_conditions) {
-    if (m_direct_key_parts_count >= kMaxDirectKeyParts) return false;
+    if (m_direct_key_parts_count >= kMaxDirectJoinKeyParts) return false;
 
     Item_eq_base *eq = condition.join_condition();
     if (eq == nullptr || eq->functype() != Item_func::EQ_FUNC || eq->argument_count() != 2) return false;
@@ -1295,103 +1283,64 @@ bool VectorizedHashJoinIterator::ResolveDirectIntKey() {
 
     Field *left_field = down_cast<Item_field *>(left)->field;
     Field *right_field = down_cast<Item_field *>(right)->field;
-    if (left_field == nullptr || right_field == nullptr || left_field->type() != right_field->type() ||
-        left_field->is_unsigned() || right_field->is_unsigned())
-      return false;
+    if (!DirectJoinKeyFieldsCompatible(left_field, right_field)) return false;
 
-    const bool longlong = left_field->type() == MYSQL_TYPE_LONGLONG;
-    if (!longlong && left_field->type() != MYSQL_TYPE_LONG) return false;
+    DirectJoinKeyPart part;
+    if (!BuildDirectJoinKeyPart(left_field, &part)) return false;
 
     const ColumnChunk *left_build = find_chunk(m_build_columns, left_field);
     const ColumnChunk *left_probe = find_chunk(m_probe_columns, left_field);
     const ColumnChunk *right_build = find_chunk(m_build_columns, right_field);
     const ColumnChunk *right_probe = find_chunk(m_probe_columns, right_field);
 
-    const ColumnChunk *build_chunk = nullptr;
-    const ColumnChunk *probe_chunk = nullptr;
     if (left_build != nullptr && right_probe != nullptr && left_probe == nullptr && right_build == nullptr) {
-      build_chunk = left_build;
-      probe_chunk = right_probe;
+      part.build_chunk = left_build;
+      part.probe_chunk = right_probe;
     } else if (right_build != nullptr && left_probe != nullptr && right_probe == nullptr && left_build == nullptr) {
-      build_chunk = right_build;
-      probe_chunk = left_probe;
+      part.build_chunk = right_build;
+      part.probe_chunk = left_probe;
     } else {
       return false;
     }
 
-    const uint8_t width = longlong ? sizeof(int64_t) : sizeof(int32_t);
-    if (build_chunk->width() != width || probe_chunk->width() != width) return false;
-    if (total_bits + width * 8 > 64) return false;
-    total_bits += static_cast<uint8_t>(width * 8);
-
-    m_direct_key_parts[m_direct_key_parts_count++] = {build_chunk, probe_chunk, width,
-                                                      static_cast<uint8_t>(left_field->type())};
+    if (part.build_chunk->width() != part.width || part.probe_chunk->width() != part.width) return false;
+    if (total_bits + part.width * 8 > 64) return false;
+    total_bits += static_cast<uint8_t>(part.width * 8);
+    m_direct_key_parts[m_direct_key_parts_count++] = part;
   }
 
-  m_direct_int_key = m_direct_key_parts_count > 0;
-  return m_direct_int_key;
-}
-
-VectorizedHashJoinIterator::DirectKeyResult VectorizedHashJoinIterator::ReadDirectIntKey(const ColumnChunk &chunk,
-                                                                                         size_t row, uint8_t width,
-                                                                                         uint64_t *value) const {
-  if (value == nullptr || !chunk.valid() || row >= chunk.size()) return DirectKeyResult::ERROR;
-  if (chunk.nullable_fast(row)) return DirectKeyResult::NULL_KEY;
-
-  if (width == sizeof(int64_t)) {
-    if (chunk.width() != sizeof(int64_t)) return DirectKeyResult::ERROR;
-    uint64_t raw = 0;
-    std::memcpy(&raw, chunk.data_fast(row), sizeof(raw));
-    *value = raw;
-    return DirectKeyResult::OK;
-  }
-
-  if (width != sizeof(int32_t) || chunk.width() != sizeof(int32_t)) return DirectKeyResult::ERROR;
-  uint32_t raw = 0;
-  std::memcpy(&raw, chunk.data_fast(row), sizeof(raw));
-  *value = raw;
-  return DirectKeyResult::OK;
+  m_direct_key = m_direct_key_parts_count > 0;
+  return m_direct_key;
 }
 
 VectorizedHashJoinIterator::DirectKeyResult VectorizedHashJoinIterator::ReadDirectKey(bool build, size_t row,
                                                                                       uint64_t *key,
                                                                                       uint64_t *hash) const {
-  uint8_t canonical[kMaxDirectKeyParts * (1 + sizeof(int64_t))];
+  uint8_t canonical[kMaxDirectJoinKeyParts * kDirectJoinKeyCanonicalBytes];
   size_t canonical_len = 0;
   uint64_t packed = 0;
   for (size_t i = 0; i < m_direct_key_parts_count; ++i) {
     const DirectKeyPart &part = m_direct_key_parts[i];
     uint64_t value = 0;
-    const DirectKeyResult result =
-        ReadDirectIntKey(build ? *part.build_chunk : *part.probe_chunk, row, part.width, &value);
-    if (result != DirectKeyResult::OK) return result;
+    const DirectJoinKeyStatus status =
+        DecodeDirectJoinKeyValue(build ? *part.build_chunk : *part.probe_chunk, row, part, &value);
+    if (status == DirectJoinKeyStatus::ERROR) return DirectKeyResult::ERROR;
+    if (status == DirectJoinKeyStatus::NULL_KEY) return DirectKeyResult::NULL_KEY;
 
-    canonical[canonical_len++] = part.type;
-    if (part.width == sizeof(int32_t)) {
-      const int32_t narrow = static_cast<int32_t>(static_cast<uint32_t>(value));
-      const int64_t wide = static_cast<int64_t>(narrow);
-      std::memcpy(canonical + canonical_len, &wide, sizeof(wide));
-      canonical_len += sizeof(wide);
-    } else {
-      std::memcpy(canonical + canonical_len, &value, sizeof(value));
-      canonical_len += sizeof(value);
-    }
-
-    if (i == 0) {
-      packed = value;
-    } else {
-      packed = (packed << (part.width * 8)) | value;
-    }
+    canonical_len += EncodeDirectJoinKeyCanonical(part, value, canonical + canonical_len);
+    const uint64_t bits = DirectJoinKeyBits(part, value);
+    packed = i == 0 ? bits : ((packed << (part.width * 8)) | bits);
   }
   *key = packed;
   *hash = XXH64(canonical, canonical_len, 0);
   return DirectKeyResult::OK;
 }
 
+// Indexes one resident build row; *overflowed means "does not fit", not an error.
 bool VectorizedHashJoinIterator::IndexBuildRow(size_t row_idx, bool *overflowed, uint64_t *out_hash) {
   if (overflowed != nullptr) *overflowed = false;
 
-  if (m_direct_int_key) {
+  if (m_direct_key) {
     uint64_t key_value = 0, hash = 0;
     const DirectKeyResult direct = ReadDirectKey(/*build=*/true, row_idx, &key_value, &hash);
     if (direct == DirectKeyResult::ERROR) return true;
@@ -2254,12 +2203,45 @@ bool VectorizedHashJoinIterator::CanPushRuntimeFilter() const {
 
     Field *a = down_cast<Item_field *>(left)->field;
     Field *b = down_cast<Item_field *>(right)->field;
-    if (!a || !b || a->type() != b->type() || a->is_unsigned() || b->is_unsigned() ||
-        (a->table == probe) == (b->table == probe))
-      return false;
+    if (!a || !b || (a->table == probe) == (b->table == probe)) return false;
 
-    if (a->type() != MYSQL_TYPE_LONG && a->type() != MYSQL_TYPE_LONGLONG) return false;
+    DirectJoinKeyPart part;
+    if (!DirectJoinKeyFieldsCompatible(a, b) || !BuildDirectJoinKeyPart(a, &part)) return false;
   }
+  return true;
+}
+
+bool VectorizedHashJoinIterator::TryHashDirectKey(const std::pmr::vector<ColumnChunk> &columns, size_t row,
+                                                  uint64_t *hash, JoinKeyResult *result) const {
+  if (!m_direct_key) return false;
+  uint8_t canonical[kMaxDirectJoinKeyParts * kDirectJoinKeyCanonicalBytes];
+  size_t canonical_len = 0;
+  for (size_t i = 0; i < m_direct_key_parts_count; ++i) {
+    const DirectKeyPart &part = m_direct_key_parts[i];
+    const Field *field = part.probe_chunk ? part.probe_chunk->source_field() : nullptr;
+    if (field == nullptr) return false;
+    const ColumnChunk *chunk = nullptr;
+    for (const ColumnChunk &candidate : columns) {
+      if (candidate.valid() && candidate.table() == field->table && candidate.field_index() == field->field_index()) {
+        chunk = &candidate;
+        break;
+      }
+    }
+    if (chunk == nullptr || chunk->width() != part.width) return false;
+    uint64_t value = 0;
+    const DirectJoinKeyStatus status = DecodeDirectJoinKeyValue(*chunk, row, part, &value);
+    if (status == DirectJoinKeyStatus::ERROR) {
+      *result = JoinKeyResult::ERROR;
+      return true;
+    }
+    if (status == DirectJoinKeyStatus::NULL_KEY) {
+      *result = JoinKeyResult::NULL_KEY;
+      return true;
+    }
+    canonical_len += EncodeDirectJoinKeyCanonical(part, value, canonical + canonical_len);
+  }
+  *hash = XXH64(canonical, canonical_len, 0);
+  *result = JoinKeyResult::OK;
   return true;
 }
 
@@ -2268,14 +2250,19 @@ int VectorizedHashJoinIterator::FilterScanRow(void *owner, const std::pmr::vecto
   if ((row & kCancellationCheckMask) == 0 && join->CheckCancelled()) return -1;
   if (!join->m_bloom_active || join->m_bloom_pushdown_disabled) return 1;
 
+  uint64_t hash = 0;
   JoinKeyResult key = JoinKeyResult::ERROR;
-  // Only the canonical direct signed INT/BIGINT equality encoding is eligible.
-  // Expressions, conversions and NULL-safe equality retain the original path.
-  if (!join->TryBuildDirectJoinKey(columns, row, &key)) return 1;
-  if (key == JoinKeyResult::ERROR) return -1;
-  if (key == JoinKeyResult::NULL_KEY) return 1;
+  if (join->TryHashDirectKey(columns, row, &hash, &key)) {
+    if (key == JoinKeyResult::ERROR) return -1;
+    if (key == JoinKeyResult::NULL_KEY) return 1;
+  } else {
+    // Fixed-width numeric/date/decimal equality keys use the canonical path.
+    if (!join->TryBuildDirectJoinKey(columns, row, &key)) return 1;
+    if (key == JoinKeyResult::ERROR) return -1;
+    if (key == JoinKeyResult::NULL_KEY) return 1;
+    hash = XXH64(join->m_join_key_buffer.ptr(), join->m_join_key_buffer.length(), 0);
+  }
 
-  const uint64_t hash = XXH64(join->m_join_key_buffer.ptr(), join->m_join_key_buffer.length(), 0);
   const bool rejected = join->RejectRuntimeHash(hash);
   if (rejected) ++join->m_stats.bloom_scan_rejects;
   return rejected ? 0 : 1;
@@ -3077,7 +3064,7 @@ int VectorizedHashJoinIterator::NextProbeOutput(OutputRow *out) {
 
       JoinKeyResult key_result = JoinKeyResult::OK;
       uint64_t direct_key = 0, direct_hash = 0;
-      const bool direct_key_path = m_direct_int_key && m_parallel_build == nullptr;
+      const bool direct_key_path = m_direct_key && m_parallel_build == nullptr;
       if (direct_key_path) {
         const DirectKeyResult direct = ReadDirectKey(/*build=*/false, probe_idx, &direct_key, &direct_hash);
         if (direct == DirectKeyResult::ERROR) return 1;
@@ -3126,7 +3113,7 @@ int VectorizedHashJoinIterator::NextProbeOutput(OutputRow *out) {
       const HashSlot &slot = m_hash_slots[slot_idx];
 
       bool same_key = false;
-      if (m_direct_int_key && m_parallel_build == nullptr) {
+      if (m_direct_key && m_parallel_build == nullptr) {
         same_key = slot.hash == m_probe_cursor_hash && slot.key_length == 0 &&
                    slot.key_offset == static_cast<size_t>(m_probe_cursor_direct_key);
       } else {
@@ -3144,13 +3131,15 @@ int VectorizedHashJoinIterator::NextProbeOutput(OutputRow *out) {
       if (m_extra_condition != nullptr) {
         size_t build_row = slot.build_row_idx;
         const auto &columns = BuildColumns(&build_row);
-        if (LoadRowFromColumnChunks(columns, build_row, m_build_input_tables) ||
-            LoadRowFromColumnChunks(m_probe_columns, probe_idx, m_probe_input_tables))
-          return 1;
+        if (!TryEvaluateExtraConditionsVectorized(columns, build_row, probe_idx, &passes_extra_conditions)) {
+          if (LoadRowFromColumnChunks(columns, build_row, m_build_input_tables) ||
+              LoadRowFromColumnChunks(m_probe_columns, probe_idx, m_probe_input_tables))
+            return 1;
 
-        m_stats.extra_condition_row_materializations += 2;
-        passes_extra_conditions = EvaluateExtraConditions();
-        if (thd()->is_error()) return 1;
+          m_stats.extra_condition_row_materializations += 2;
+          passes_extra_conditions = EvaluateExtraConditions();
+          if (thd()->is_error()) return 1;
+        }
       }
       if (!passes_extra_conditions) continue;
 
@@ -3274,46 +3263,30 @@ bool VectorizedHashJoinIterator::TryBuildDirectJoinKey(const std::pmr::vector<Co
 
     Field *left_field = down_cast<Item_field *>(left)->field;
     Field *right_field = down_cast<Item_field *>(right)->field;
-    if (left_field == nullptr || right_field == nullptr || left_field->type() != right_field->type() ||
-        left_field->is_unsigned() || right_field->is_unsigned())
+    DirectJoinKeyPart part;
+    if (!DirectJoinKeyFieldsCompatible(left_field, right_field) || !BuildDirectJoinKeyPart(left_field, &part))
       return false;
-
-    if (left_field->type() != MYSQL_TYPE_LONG && left_field->type() != MYSQL_TYPE_LONGLONG) return false;
 
     const ColumnChunk *left_chunk = find_chunk(left_field);
     const ColumnChunk *right_chunk = find_chunk(right_field);
     if ((left_chunk == nullptr) == (right_chunk == nullptr)) return false;
 
     const ColumnChunk *chunk = left_chunk != nullptr ? left_chunk : right_chunk;
-    Field *field = left_chunk != nullptr ? left_field : right_field;
-    if (row_idx >= chunk->size()) {
+    if (chunk == nullptr || chunk->width() != part.width) return false;
+    uint64_t value = 0;
+    const DirectJoinKeyStatus status = DecodeDirectJoinKeyValue(*chunk, row_idx, part, &value);
+    if (status == DirectJoinKeyStatus::ERROR) {
       *result = JoinKeyResult::ERROR;
       return true;
     }
-    if (chunk->nullable_fast(row_idx)) {
+    if (status == DirectJoinKeyStatus::NULL_KEY) {
       *result = JoinKeyResult::NULL_KEY;
       return true;
     }
 
-    const uint8_t type = static_cast<uint8_t>(field->type());
-    if (m_join_key_buffer.append(pointer_cast<const char *>(&type), sizeof(type))) {
-      *result = JoinKeyResult::ERROR;
-      return true;
-    }
-
-    longlong value = 0;
-    if (field->type() == MYSQL_TYPE_LONG && chunk->width() == sizeof(int32_t)) {
-      int32_t raw{0};
-      std::memcpy(&raw, chunk->data_fast(row_idx), sizeof(raw));
-      value = static_cast<longlong>(raw);
-    } else if (field->type() == MYSQL_TYPE_LONGLONG && chunk->width() == sizeof(int64_t)) {
-      int64_t raw{0};
-      std::memcpy(&raw, chunk->data_fast(row_idx), sizeof(raw));
-      value = static_cast<longlong>(raw);
-    } else
-      return false;
-
-    if (m_join_key_buffer.append(pointer_cast<const char *>(&value), sizeof(value))) {
+    uint8_t canonical[kDirectJoinKeyCanonicalBytes];
+    const size_t length = EncodeDirectJoinKeyCanonical(part, value, canonical);
+    if (m_join_key_buffer.append(pointer_cast<const char *>(canonical), length)) {
       *result = JoinKeyResult::ERROR;
       return true;
     }
@@ -3346,6 +3319,95 @@ bool VectorizedHashJoinIterator::EvaluateExtraConditions() {
   if (m_extra_condition == nullptr) return true;
 
   return m_extra_condition->val_int() != 0;
+}
+
+void VectorizedHashJoinIterator::ClearExtraConditionExpression() {
+  m_extra_expression.reset();
+  m_extra_condition_fields.clear();
+  m_extra_condition_chunks.clear();
+}
+
+void VectorizedHashJoinIterator::CompileExtraConditionExpression() {
+  ClearExtraConditionExpression();
+  if (m_extra_condition == nullptr) return;
+
+  auto expression = std::make_unique<VectorizedExpression>(&m_aux_memory);
+  if (!expression->Compile(m_extra_condition)) return;
+
+  std::vector<Field *> fields;
+  if (!expression->FieldList(&fields) || fields.empty()) return;
+
+  if (!ShannonBase::Utils::Reserve(m_extra_condition_fields, fields.size()) ||
+      !ShannonBase::Utils::Reserve(m_extra_condition_chunks, fields.size()))
+    return;
+
+  for (Field *field : fields) {
+    ExtraConditionField entry;
+    entry.field = field;
+    bool found = false;
+    for (size_t i = 0; i < m_probe_columns.size(); ++i) {
+      if (m_probe_columns[i].valid() && m_probe_columns[i].source_field() == field) {
+        entry.from_build = false;
+        entry.column_index = i;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      for (size_t i = 0; i < m_build_columns.size(); ++i) {
+        if (m_build_columns[i].valid() && m_build_columns[i].source_field() == field) {
+          entry.from_build = true;
+          entry.column_index = i;
+          found = true;
+          break;
+        }
+      }
+    }
+    if (!found) {
+      ClearExtraConditionExpression();
+      return;
+    }
+
+    m_extra_condition_chunks.emplace_back(field, 1, &m_aux_memory);
+    if (m_extra_condition_chunks.back().failed() || m_extra_condition_chunks.back().width() != field->pack_length()) {
+      ClearExtraConditionExpression();
+      return;
+    }
+    m_extra_condition_fields.push_back(entry);
+  }
+
+  m_extra_expression = std::move(expression);
+}
+
+bool VectorizedHashJoinIterator::TryEvaluateExtraConditionsVectorized(
+    const std::pmr::vector<ColumnChunk> &build_columns, size_t build_row, size_t probe_row, bool *result) {
+  if (!m_extra_expression || m_extra_condition_fields.empty() || result == nullptr) return false;
+
+  for (size_t i = 0; i < m_extra_condition_fields.size(); ++i) {
+    const ExtraConditionField &entry = m_extra_condition_fields[i];
+    ColumnChunk &scratch = m_extra_condition_chunks[i];
+    scratch.clear();
+
+    const ColumnChunk *source = nullptr;
+    size_t row = probe_row;
+    if (entry.from_build) {
+      if (entry.column_index >= build_columns.size()) return false;
+      source = &build_columns[entry.column_index];
+      row = build_row;
+    } else {
+      if (entry.column_index >= m_probe_columns.size()) return false;
+      source = &m_probe_columns[entry.column_index];
+    }
+    if (source == nullptr || !source->valid() || row >= source->size()) return false;
+
+    const bool is_null = source->nullable_fast(row);
+    if (!scratch.add(is_null ? nullptr : source->data_fast(row), is_null ? 0 : source->width(), is_null)) return false;
+  }
+
+  if (!m_extra_expression->Evaluate(m_extra_condition_chunks, 1, nullptr)) return false;
+  *result = m_extra_expression->Matches(0);
+  ++m_stats.extra_condition_vector_rows;
+  return true;
 }
 
 void VectorizedHashJoinIterator::EndPSIBatchModeIfStarted() {
@@ -3683,7 +3745,7 @@ bool VectorizedHashJoinIterator::JoinParallelSource::ExecuteImpl(THD *worker, Re
         const size_t count = selection.empty() ? rows : selection.size();
         local_stats.probe_rows += count;
         ++local_stats.probe_batches;
-        const bool direct_slot_key = join->m_direct_int_key && join->m_parallel_build == nullptr;
+        const bool direct_slot_key = join->m_direct_key && join->m_parallel_build == nullptr;
         for (size_t pos = 0; pos < count; ++pos) {
           if (cancelled.load(std::memory_order_relaxed)) return false;
 

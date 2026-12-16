@@ -391,9 +391,8 @@ AccessPath *HashJoin::ToAccessPath(THD *thd) {
     crashes inside InnoDB. MySQL's own iterator reads the build before the
     probe, so leave this join to it.
   */
-  path->vectorized = !this->row_mode && !materialized_input && !path->hash_join().allow_spill_to_disk &&
-                     !path->hash_join().store_rowids && path->hash_join().join_predicate != nullptr &&
-                     path->hash_join().join_predicate->expr != nullptr;
+  path->vectorized = !this->row_mode && !materialized_input && !path->hash_join().store_rowids &&
+                     path->hash_join().join_predicate != nullptr && path->hash_join().join_predicate->expr != nullptr;
   path->secondary_engine_data = nullptr;
   PropagateCostAndRows(this, path);
   // The join materializes chunks even over row-at-a-time inputs; Init() re-checks.
@@ -403,7 +402,7 @@ AccessPath *HashJoin::ToAccessPath(THD *thd) {
 
 std::string HashJoin::ToString(int indent) const {
   std::string pad(indent, ' ');
-  if (allow_spill) return pad + "→ Hash Join (native, spill-capable)";
+  if (allow_spill) return pad + "→ Hash Join (spill-capable)";
   return pad + (preserves_probe_order ? "→ Sorted Hash Join (vectorized)" : "→ Hash Join (vectorized)");
 }
 

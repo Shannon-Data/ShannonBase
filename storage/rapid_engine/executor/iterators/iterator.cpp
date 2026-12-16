@@ -149,6 +149,23 @@ void ColumnChunk::defer() noexcept {
   m_current_size = 0;
 }
 
+size_t ColumnChunk::storage_bytes_for(size_t capacity) const noexcept {
+  if (capacity == 0 || m_field_width == 0) return 0;
+  if (capacity > std::numeric_limits<size_t>::max() / m_field_width) return std::numeric_limits<size_t>::max();
+
+  const size_t data_bytes = capacity * m_field_width;
+  const size_t null_bytes = (capacity + 7) / 8;
+  if (data_bytes > std::numeric_limits<size_t>::max() - null_bytes - sizeof(bit_array_t))
+    return std::numeric_limits<size_t>::max();
+  return data_bytes + null_bytes + sizeof(bit_array_t);
+}
+
+size_t ColumnChunk::memory_bytes() const noexcept {
+  const size_t storage = storage_bytes_for(m_chunk_size);
+  if (storage > std::numeric_limits<size_t>::max() - sizeof(*this)) return std::numeric_limits<size_t>::max();
+  return storage == 0 ? sizeof(*this) : storage + sizeof(*this);
+}
+
 ColumnChunk::ColumnChunk(const ColumnChunk &other)
     : m_source_fld(nullptr),
       m_field_index(0),
