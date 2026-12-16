@@ -143,6 +143,9 @@ size_t filter_compare_int64(const int64_t *data, const uint8_t *null_mask, size_
 // current CPU. Every tier with a kernel covers all six operators.
 bool integer_compare_simd(bool is_int32, CompareOp op);
 
+// Bit i is set when tags[i] == tag, up to 64 lanes.
+uint64_t bucket_tag_mask(const uint16_t *tags, size_t count, uint16_t tag);
+
 // ============================================================================
 // Gathered integer filters (Rapid column batches)
 // ============================================================================

@@ -28,8 +28,11 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <memory_resource>
 
 #include "sql/field.h"
+#include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/utils/decimal64.h"
 
@@ -184,6 +187,43 @@ inline size_t EncodeDirectJoinKeyCanonical(const DirectJoinKeyPart &part, uint64
   std::memcpy(out + 1, &canonical, sizeof(canonical));
   return kDirectJoinKeyCanonicalBytes;
 }
+
+struct DictionaryStringJoinKeyPart {
+  const ColumnChunk *build_chunk{nullptr};
+  const ColumnChunk *probe_chunk{nullptr};
+  std::shared_ptr<Compress::Dictionary> build_dictionary;
+  std::shared_ptr<Compress::Dictionary> probe_dictionary;
+  const CHARSET_INFO *collation{nullptr};
+  size_t max_character_length{0};
+  bool use_padding{false};
+};
+
+// Caches each dictionary code's collation-transformed bytes once per execution.
+class DictionaryJoinKeyCache {
+ public:
+  explicit DictionaryJoinKeyCache(std::pmr::memory_resource *memory)
+      : m_offsets(memory), m_lengths(memory), m_arena(memory), m_decode(memory), m_encoded(memory) {}
+
+  void Clear() {
+    m_offsets.clear();
+    m_lengths.clear();
+    m_arena.clear();
+    m_decode.clear();
+    m_encoded.clear();
+  }
+
+  bool Resolve(uint32_t code, const Compress::Dictionary &dictionary, const CHARSET_INFO *collation,
+               size_t max_character_length, bool use_padding, uint32_t *offset, uint32_t *length);
+
+  const uint8_t *bytes(uint32_t offset) const { return m_arena.data() + offset; }
+
+ private:
+  std::pmr::vector<uint32_t> m_offsets;
+  std::pmr::vector<uint32_t> m_lengths;
+  std::pmr::vector<uchar> m_arena;
+  std::pmr::vector<uchar> m_decode;
+  std::pmr::vector<uchar> m_encoded;
+};
 }  // namespace Executor
 }  // namespace ShannonBase
 #endif

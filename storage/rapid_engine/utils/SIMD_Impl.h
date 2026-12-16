@@ -2087,6 +2087,73 @@ inline size_t filter_compare_int32(const int32_t *data, const uint8_t *null_mask
   return detail::filter_compare_indexed<int32_t>(data, null_mask, row_count, value, op, out);
 }
 
+inline uint32_t compress_even_bits(uint32_t value) {
+  value &= 0x55555555u;
+  value = (value | (value >> 1)) & 0x33333333u;
+  value = (value | (value >> 2)) & 0x0F0F0F0Fu;
+  value = (value | (value >> 4)) & 0x00FF00FFu;
+  value = (value | (value >> 8)) & 0x0000FFFFu;
+  return value;
+}
+
+#if defined(SHANNON_X86_PLATFORM)
+inline uint32_t bucket_tag_mask_sse2(const uint16_t *tags, uint16_t tag) {
+  const __m128i values = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tags));
+  const __m128i equal = _mm_cmpeq_epi16(values, _mm_set1_epi16(static_cast<short>(tag)));
+  return compress_even_bits(static_cast<uint32_t>(_mm_movemask_epi8(equal)));
+}
+#endif
+
+#if defined(SHANNON_X86_PLATFORM) && (defined(SHANNON_HAVE_AVX2) || defined(SHANNON_RUNTIME_AVX2))
+SHANNON_TARGET_AVX2 inline uint32_t bucket_tag_mask_avx2(const uint16_t *tags, uint16_t tag) {
+  const __m256i values = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(tags));
+  const __m256i equal = _mm256_cmpeq_epi16(values, _mm256_set1_epi16(static_cast<short>(tag)));
+  const uint32_t low = static_cast<uint32_t>(_mm_movemask_epi8(_mm256_castsi256_si128(equal)));
+  const uint32_t high = static_cast<uint32_t>(_mm_movemask_epi8(_mm256_extracti128_si256(equal, 1)));
+  return compress_even_bits(low) | (compress_even_bits(high) << 8);
+}
+#endif
+
+#if defined(SHANNON_HAVE_NEON)
+inline uint32_t bucket_tag_mask_neon(const uint16_t *tags, uint16_t tag) {
+  const uint16x8_t values = vld1q_u16(tags);
+  const uint16x8_t equal = vceqq_u16(values, vdupq_n_u16(tag));
+  uint16_t lanes[8];
+  vst1q_u16(lanes, equal);
+  uint32_t mask = 0;
+  for (size_t i = 0; i < 8; ++i) mask |= static_cast<uint32_t>(lanes[i] != 0) << i;
+  return mask;
+}
+#endif
+
+inline uint64_t bucket_tag_mask(const uint16_t *tags, size_t count, uint16_t tag) {
+  if (tags == nullptr || count == 0) return 0;
+  uint64_t mask = 0;
+  size_t i = 0;
+
+  const SIMDType simd_type = simd_support();
+#if defined(SHANNON_X86_PLATFORM) && (defined(SHANNON_HAVE_AVX2) || defined(SHANNON_RUNTIME_AVX2))
+  if (simd_type == SIMDType::AVX2) {
+    for (; i + 16 <= count; i += 16)
+      mask |= static_cast<uint64_t>(bucket_tag_mask_avx2(tags + i, tag)) << i;
+  }
+#endif
+#if defined(SHANNON_X86_PLATFORM)
+  if (simd_type != SIMDType::NONE) {
+    for (; i + 8 <= count; i += 8)
+      mask |= static_cast<uint64_t>(bucket_tag_mask_sse2(tags + i, tag)) << i;
+  }
+#endif
+#if defined(SHANNON_HAVE_NEON)
+  if (simd_type == SIMDType::NEON) {
+    for (; i + 8 <= count; i += 8)
+      mask |= static_cast<uint64_t>(bucket_tag_mask_neon(tags + i, tag)) << i;
+  }
+#endif
+  for (; i < count; ++i) mask |= static_cast<uint64_t>(tags[i] == tag) << i;
+  return mask;
+}
+
 template <typename Allocator>
 inline size_t filter_compare_int64(const int64_t *data, const uint8_t *null_mask, size_t row_count, int64_t value,
                                    CompareOp op, std::vector<size_t, Allocator> &out) {
