@@ -384,6 +384,7 @@ bool VectorizedHashJoinIterator::Init() {
   decltype(m_lookahead_chunks)(&m_aux_memory).swap(m_lookahead_chunks);
   decltype(m_chunk_map)(&m_aux_memory).swap(m_chunk_map);
   ClearExtraConditionExpression();
+  ClearStringKey();
 
   m_bloom.reset();
   m_bloom_active = false;
@@ -431,6 +432,7 @@ bool VectorizedHashJoinIterator::Init() {
 
     BuildRuntimeFilter();
     CompileExtraConditionExpression();
+    ResolveStringKey();
 
     m_state = State::PROBING_HASH_TABLE;
     m_curr_probe_size = 0;
@@ -473,6 +475,7 @@ bool VectorizedHashJoinIterator::Init() {
   }
 
   ResolveDirectKey();
+  ResolveStringKey();
   CompileExtraConditionExpression();
 
   // Sizing policy reads this once; column widths are fixed for the execution.
@@ -1334,6 +1337,188 @@ VectorizedHashJoinIterator::DirectKeyResult VectorizedHashJoinIterator::ReadDire
   *key = packed;
   *hash = XXH64(canonical, canonical_len, 0);
   return DirectKeyResult::OK;
+}
+
+bool DictionaryJoinKeyCache::Resolve(uint32_t code, const Compress::Dictionary &dictionary,
+                                     const CHARSET_INFO *collation, size_t max_character_length, bool use_padding,
+                                     uint32_t *offset, uint32_t *length) {
+  if (offset == nullptr || length == nullptr || collation == nullptr || collation->coll == nullptr ||
+      collation->cset == nullptr)
+    return false;
+  if (code == UINT32_MAX || code >= dictionary.size()) return false;
+
+  if (m_offsets.size() <= code) {
+    const size_t needed = static_cast<size_t>(code) + 1;
+    if (!ShannonBase::Utils::Reserve(m_offsets, needed) || !ShannonBase::Utils::Reserve(m_lengths, needed))
+      return false;
+    m_offsets.resize(needed, UINT32_MAX);
+    m_lengths.resize(needed, 0);
+  }
+  if (m_offsets[code] != UINT32_MAX) {
+    *offset = m_offsets[code];
+    *length = m_lengths[code];
+    return true;
+  }
+
+  std::string decoded;
+  std::string_view value = dictionary.get_view(code);
+  if (value.data() == nullptr) {
+    decoded = dictionary.get(code);
+    if (decoded.empty() && dictionary.length_of(code) != 0) return false;
+    value = std::string_view(decoded);
+  }
+
+  const char *begin = value.data() != nullptr ? value.data() : "";
+  const uint8_t *source = pointer_cast<const uint8_t *>(begin);
+  const size_t character_length =
+      use_padding ? max_character_length : collation->cset->numchars(collation, begin, begin + value.size());
+  if (character_length > UINT32_MAX / std::max<size_t>(1, collation->mbmaxlen)) return false;
+  const size_t buffer_size = collation->coll->strnxfrmlen(collation, character_length * collation->mbmaxlen);
+  if (buffer_size > UINT32_MAX) return false;
+
+  size_t actual = 0;
+  if (buffer_size > 0) {
+    if (!ShannonBase::Utils::Reserve(m_encoded, buffer_size)) return false;
+    m_encoded.resize(buffer_size);
+    actual = my_strnxfrm(collation, m_encoded.data(), buffer_size, source, value.size());
+    if (actual > buffer_size) return false;
+  }
+
+  const size_t arena_offset = m_arena.size();
+  if (arena_offset > UINT32_MAX || actual > UINT32_MAX - arena_offset) return false;
+  if (actual > 0) {
+    if (!ShannonBase::Utils::Reserve(m_arena, arena_offset + actual)) return false;
+    m_arena.insert(m_arena.end(), m_encoded.begin(), m_encoded.begin() + actual);
+  }
+
+  m_offsets[code] = static_cast<uint32_t>(arena_offset);
+  m_lengths[code] = static_cast<uint32_t>(actual);
+  *offset = m_offsets[code];
+  *length = m_lengths[code];
+  return true;
+}
+
+void VectorizedHashJoinIterator::ClearStringKey() {
+  m_string_key = false;
+  m_string_key_parts_count = 0;
+  for (auto &part : m_string_key_parts) part = DictionaryStringJoinKeyPart{};
+  m_build_string_key_cache.Clear();
+  m_probe_string_key_cache.Clear();
+}
+
+bool VectorizedHashJoinIterator::ResolveStringKey() {
+  ClearStringKey();
+  if (m_direct_key || m_join_conditions.empty() || !m_build_batch_input || !m_probe_batch_input) return false;
+
+  const auto find_chunk = [](const std::pmr::vector<ColumnChunk> &columns, Field *field) -> const ColumnChunk * {
+    for (const ColumnChunk &chunk : columns) {
+      if (chunk.valid() && chunk.table() == field->table && chunk.field_index() == field->field_index()) return &chunk;
+    }
+    return nullptr;
+  };
+  const bool pad_char_mode = (thd()->variables.sql_mode & MODE_PAD_CHAR_TO_FULL_LENGTH) != 0;
+
+  for (const HashJoinCondition &condition : m_join_conditions) {
+    if (m_string_key_parts_count >= kMaxDirectJoinKeyParts) return false;
+    Item_eq_base *eq = condition.join_condition();
+    if (eq == nullptr || eq->functype() != Item_func::EQ_FUNC || eq->argument_count() != 2 ||
+        eq->compare_type() != STRING_RESULT)
+      return false;
+
+    Item *left = eq->arguments()[0]->real_item();
+    Item *right = eq->arguments()[1]->real_item();
+    if (left == nullptr || right == nullptr || left->type() != Item::FIELD_ITEM || right->type() != Item::FIELD_ITEM)
+      return false;
+
+    Field *left_field = down_cast<Item_field *>(left)->field;
+    Field *right_field = down_cast<Item_field *>(right)->field;
+    if (left_field == nullptr || right_field == nullptr || left_field->type() != right_field->type() ||
+        left_field->type() == MYSQL_TYPE_JSON ||
+        !ShannonBase::Utils::Util::is_string(left_field->type()) ||
+        ShannonBase::Utils::Util::is_off_page(left_field) ||
+        ShannonBase::Utils::Util::is_off_page(right_field))
+      return false;
+
+    const ColumnChunk *left_build = find_chunk(m_build_columns, left_field);
+    const ColumnChunk *left_probe = find_chunk(m_probe_columns, left_field);
+    const ColumnChunk *right_build = find_chunk(m_build_columns, right_field);
+    const ColumnChunk *right_probe = find_chunk(m_probe_columns, right_field);
+
+    DictionaryStringJoinKeyPart part;
+    if (left_build != nullptr && right_probe != nullptr && left_probe == nullptr && right_build == nullptr) {
+      part.build_chunk = left_build;
+      part.probe_chunk = right_probe;
+      part.build_dictionary = m_build_batch_input->Dictionary(left_field);
+      part.probe_dictionary = m_probe_batch_input->Dictionary(right_field);
+    } else if (right_build != nullptr && left_probe != nullptr && right_probe == nullptr && left_build == nullptr) {
+      part.build_chunk = right_build;
+      part.probe_chunk = left_probe;
+      part.build_dictionary = m_build_batch_input->Dictionary(right_field);
+      part.probe_dictionary = m_probe_batch_input->Dictionary(left_field);
+    } else {
+      return false;
+    }
+
+    if (part.build_chunk->width() != sizeof(uint32_t) || part.probe_chunk->width() != sizeof(uint32_t) ||
+        !part.build_dictionary || !part.probe_dictionary)
+      return false;
+
+    const CHARSET_INFO *collation = eq->compare_collation();
+    if (collation == nullptr || collation->coll == nullptr || collation->cset == nullptr) return false;
+    if (left_field->charset() == nullptr || right_field->charset() == nullptr ||
+        left_field->charset()->number != collation->number || right_field->charset()->number != collation->number)
+      return false;
+    const size_t max_character_length = condition.max_character_length();
+    if (max_character_length == 0 || max_character_length > UINT32_MAX / std::max<size_t>(1, collation->mbmaxlen))
+      return false;
+    const bool use_padding = collation->pad_attribute == PAD_SPACE;
+    if (!use_padding && pad_char_mode &&
+        (left_field->type() == MYSQL_TYPE_STRING || right_field->type() == MYSQL_TYPE_STRING))
+      return false;
+
+    part.collation = collation;
+    part.max_character_length = max_character_length;
+    part.use_padding = use_padding;
+    m_string_key_parts[m_string_key_parts_count++] = std::move(part);
+  }
+
+  m_string_key = m_string_key_parts_count > 0;
+  return m_string_key;
+}
+
+VectorizedHashJoinIterator::JoinKeyResult VectorizedHashJoinIterator::BuildStringJoinKey(
+    bool build, const std::pmr::vector<ColumnChunk> &columns, size_t row_idx) {
+  if (!m_string_key || m_string_key_parts_count == 0) return JoinKeyResult::ERROR;
+  if (!((build && &columns == &m_build_columns) || (!build && &columns == &m_probe_columns)))
+    return JoinKeyResult::ERROR;
+  m_join_key_buffer.length(0);
+
+  for (size_t i = 0; i < m_string_key_parts_count; ++i) {
+    const DictionaryStringJoinKeyPart &part = m_string_key_parts[i];
+    const ColumnChunk *chunk = build ? part.build_chunk : part.probe_chunk;
+    DictionaryJoinKeyCache &cache = build ? m_build_string_key_cache : m_probe_string_key_cache;
+    const auto &dictionary = build ? part.build_dictionary : part.probe_dictionary;
+    if (chunk == nullptr || !chunk->valid() || row_idx >= chunk->size() || chunk->width() != sizeof(uint32_t) ||
+        !dictionary)
+      return JoinKeyResult::ERROR;
+    if (chunk->nullable_fast(row_idx)) return JoinKeyResult::NULL_KEY;
+
+    uint32_t code{0};
+    std::memcpy(&code, chunk->data_fast(row_idx), sizeof(code));
+    uint32_t offset{0}, length{0};
+    if (!cache.Resolve(code, *dictionary, part.collation, part.max_character_length, part.use_padding, &offset,
+                       &length))
+      return JoinKeyResult::ERROR;
+
+    if (m_join_key_buffer.append(pointer_cast<const char *>(&length), sizeof(length))) return JoinKeyResult::ERROR;
+    if (length != 0 &&
+        m_join_key_buffer.append(pointer_cast<const char *>(cache.bytes(offset)), length,
+                                 static_cast<size_t>(0)))
+      return JoinKeyResult::ERROR;
+  }
+
+  ++m_stats.string_join_key_rows;
+  return JoinKeyResult::OK;
 }
 
 // Indexes one resident build row; *overflowed means "does not fit", not an error.
@@ -3301,6 +3486,9 @@ VectorizedHashJoinIterator::JoinKeyResult VectorizedHashJoinIterator::BuildJoinK
     const std::pmr::vector<ColumnChunk> &columns, size_t row_idx, const pack_rows::TableCollection &tables) {
   JoinKeyResult direct_result = JoinKeyResult::ERROR;
   if (TryBuildDirectJoinKey(columns, row_idx, &direct_result)) return direct_result;
+
+  if (m_string_key && (&columns == &m_build_columns || &columns == &m_probe_columns))
+    return BuildStringJoinKey(&columns == &m_build_columns, columns, row_idx);
 
   if (LoadRowFromColumnChunks(columns, row_idx, tables)) return JoinKeyResult::ERROR;
   ++m_stats.join_key_row_materializations;
