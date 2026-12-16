@@ -53,6 +53,60 @@ Simple_Predicate::Simple_Predicate(uint32 col_id, PredicateOperator op_type, con
 bool Simple_Predicate::LikeOper::matches(std::string_view text, std::string_view pattern) const {
   const char *text_begin = text.empty() ? "" : text.data();
   if (trim_char_padding) text = std::string_view(text_begin, charset->cset->lengthsp(charset, text_begin, text.size()));
+
+  // Fast path: literal chunks separated by '%' on a case-sensitive single-byte collation.
+  const bool escape_in_pattern =
+      escape > 0 && escape < 256 && pattern.find(static_cast<char>(escape)) != std::string_view::npos;
+  // Single-character wildcards (and '*') must stay on the canonical matcher.
+  const bool has_single_char_wildcard =
+      pattern.find('_') != std::string_view::npos || pattern.find('*') != std::string_view::npos;
+  if (charset != nullptr && charset->mbmaxlen == 1 && (charset->state & (MY_CS_CSSORT | MY_CS_BINSORT)) &&
+      !escape_in_pattern && !has_single_char_wildcard) {
+    if (pattern.find('%') == std::string_view::npos) return text == pattern;
+    std::string_view chunks[8];
+    size_t count{0};
+    bool overflow{false};
+    size_t start{0};
+    while (start <= pattern.size()) {
+      const size_t wildcard = pattern.find('%', start);
+      const size_t end = wildcard == std::string_view::npos ? pattern.size() : wildcard;
+      if (end > start) {
+        if (count == 8) {
+          overflow = true;
+          break;
+        }
+        chunks[count++] = pattern.substr(start, end - start);
+      }
+      if (wildcard == std::string_view::npos) break;
+      start = wildcard + 1;
+    }
+    if (!overflow) {
+      size_t first{0};
+      if (pattern.empty() || pattern.front() != '%') {
+        if (count == 0 || text.size() < chunks[0].size() || text.compare(0, chunks[0].size(), chunks[0]) != 0)
+          return false;
+        first = 1;
+      }
+      size_t last{count};
+      size_t limit{text.size()};
+      if (!pattern.empty() && pattern.back() != '%') {
+        if (count == 0 || text.size() < chunks[count - 1].size() ||
+            text.compare(text.size() - chunks[count - 1].size(), chunks[count - 1].size(), chunks[count - 1]) != 0)
+          return false;
+        last = count - 1;
+        limit = text.size() - chunks[last].size();
+      }
+      size_t position = first == 0 ? 0 : chunks[0].size();
+      for (size_t i = first; i < last; ++i) {
+        if (position > limit) return false;
+        const size_t found = text.find(chunks[i], position);
+        if (found == std::string_view::npos || found + chunks[i].size() > limit) return false;
+        position = found + chunks[i].size();
+      }
+      return position <= limit;
+    }
+  }
+
   const char *pattern_begin = pattern.empty() ? "" : pattern.data();
   return my_wildcmp(charset, text_begin, text_begin + text.size(), pattern_begin, pattern_begin + pattern.size(),
                     escape, escape == '_' ? -1 : '_', escape == '%' ? -1 : '%') == 0;

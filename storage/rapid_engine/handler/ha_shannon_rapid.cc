@@ -1605,6 +1605,9 @@ static bool ModifyAccessPathCost(THD *thd, const JoinHypergraph &hypergraph, Acc
     case AccessPath::SORT:
       rejected = ShannonBase::Optimizer::ModifySortCost(thd, hypergraph, path, rapid_ctx);
       break;
+    case AccessPath::REMOVE_DUPLICATES:
+      rejected = ShannonBase::Optimizer::ModifyRemoveDuplicatesCost(thd, hypergraph, path, rapid_ctx);
+      break;
     case AccessPath::LIMIT_OFFSET:
       rejected = ShannonBase::Optimizer::ModifyLimitCost(thd, hypergraph, path, rapid_ctx);
       break;

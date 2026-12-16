@@ -28,6 +28,7 @@
 #ifndef __SHANNONBASE_DPU_DISPATCH_H__
 #define __SHANNONBASE_DPU_DISPATCH_H__
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -38,6 +39,10 @@ namespace ShannonBase {
 namespace Dpu {
 
 inline constexpr size_t kDefaultDeviceMinRows = 1024;
+
+// Process-wide gate set only when a usable non-host backend is enabled.
+inline std::atomic<bool> g_device_dispatch_enabled{false};
+inline bool DispatchEnabled() noexcept { return g_device_dispatch_enabled.load(std::memory_order_relaxed); }
 
 /** Internal dispatch policy; no SQL configuration is required. */
 struct DispatchPolicy {
@@ -84,6 +89,9 @@ class DeviceDispatcher {
   /** False when the backend was rejected (null, or the backend limit is hit). */
   bool RegisterBackend(std::unique_ptr<DeviceBackend> backend);
   size_t BackendCount() const;
+
+  /** Lock-free policy gate for hot paths; false on CPU-only servers. */
+  bool Allows(size_t rows) const noexcept;
 
   /**
    * Planner-facing capability probe. It ignores the runtime policy and the row

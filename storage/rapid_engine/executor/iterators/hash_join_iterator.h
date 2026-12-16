@@ -276,6 +276,22 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
                              const pack_rows::TableCollection &tables);
   bool TryBuildDirectJoinKey(const std::pmr::vector<ColumnChunk> &columns, size_t row_idx, JoinKeyResult *result);
 
+  enum class DirectKeyResult { OK = 0, NULL_KEY, ERROR };
+  struct DirectKeyPart {
+    const ColumnChunk *build_chunk{nullptr};
+    const ColumnChunk *probe_chunk{nullptr};
+    uint8_t width{0};
+    uint8_t type{0};
+  };
+  static constexpr size_t kMaxDirectKeyParts = 4;
+  bool ResolveDirectIntKey();
+  DirectKeyResult ReadDirectIntKey(const ColumnChunk &chunk, size_t row, uint8_t width, uint64_t *value) const;
+  DirectKeyResult ReadDirectKey(bool build, size_t row, uint64_t *key, uint64_t *hash) const;
+  bool m_direct_int_key{false};
+  size_t m_direct_key_parts_count{0};
+  std::array<DirectKeyPart, kMaxDirectKeyParts> m_direct_key_parts{};
+  uint64_t m_probe_cursor_direct_key{0};
+
   // Extra condition evaluation
   bool EvaluateExtraConditions();
 

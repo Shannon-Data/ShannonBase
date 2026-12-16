@@ -56,6 +56,12 @@ struct DeviceDispatcher::Impl {
   mutable std::mutex mutex;  // guards `backends` and `policy`
   std::vector<std::unique_ptr<DeviceBackend>> backends;
   DispatchPolicy policy;
+  std::atomic<size_t> min_rows{kDefaultDeviceMinRows};
+
+  void RefreshFastPolicy() {
+    g_device_dispatch_enabled.store(policy.enabled, std::memory_order_relaxed);
+    min_rows.store(policy.min_rows, std::memory_order_relaxed);
+  }
 
   // Hot-path counters live outside the mutex.
   std::atomic<uint64_t> requests{0};
@@ -90,11 +96,13 @@ void DeviceDispatcher::ConfigureAutomaticPolicy(bool enabled, size_t min_rows) {
   m_impl->policy.enabled =
       enabled && std::any_of(m_impl->backends.begin(), m_impl->backends.end(),
                              [](const auto &backend) { return backend->capabilities().kind != BackendKind::HOST; });
+  m_impl->RefreshFastPolicy();
 }
 
 void DeviceDispatcher::SetPolicy(const DispatchPolicy &policy) {
   std::lock_guard<std::mutex> lock(m_impl->mutex);
   m_impl->policy = policy;
+  m_impl->RefreshFastPolicy();
 }
 
 DispatchPolicy DeviceDispatcher::GetPolicy() const {
@@ -117,6 +125,10 @@ size_t DeviceDispatcher::BackendCount() const {
   return m_impl->backends.size();
 }
 
+bool DeviceDispatcher::Allows(size_t rows) const noexcept {
+  return DispatchEnabled() && rows >= m_impl->min_rows.load(std::memory_order_relaxed);
+}
+
 bool DeviceDispatcher::Supports(const KernelRequest &request) const {
   std::lock_guard<std::mutex> lock(m_impl->mutex);
   for (const auto &backend : m_impl->backends) {
@@ -135,6 +147,13 @@ size_t DeviceDispatcher::PreferredRows(const KernelRequest &request) const {
 }
 
 Status DeviceDispatcher::Execute(const KernelRequest &request, const KernelResult &result) {
+  // CPU-only servers never touch the dispatcher lock or counters.
+  if (!DispatchEnabled()) return Status::UNCLAIMED;
+  if (!Allows(RequestRows(request))) {
+    m_impl->requests.fetch_add(1, std::memory_order_relaxed);
+    m_impl->refused_small.fetch_add(1, std::memory_order_relaxed);
+    return Status::UNCLAIMED;
+  }
   m_impl->requests.fetch_add(1, std::memory_order_relaxed);
 
   // Snapshot the claimant, then run it without the registry lock: a kernel must
