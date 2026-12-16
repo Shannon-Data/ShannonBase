@@ -2134,20 +2134,17 @@ inline uint64_t bucket_tag_mask(const uint16_t *tags, size_t count, uint16_t tag
   const SIMDType simd_type = simd_support();
 #if defined(SHANNON_X86_PLATFORM) && (defined(SHANNON_HAVE_AVX2) || defined(SHANNON_RUNTIME_AVX2))
   if (simd_type == SIMDType::AVX2) {
-    for (; i + 16 <= count; i += 16)
-      mask |= static_cast<uint64_t>(bucket_tag_mask_avx2(tags + i, tag)) << i;
+    for (; i + 16 <= count; i += 16) mask |= static_cast<uint64_t>(bucket_tag_mask_avx2(tags + i, tag)) << i;
   }
 #endif
 #if defined(SHANNON_X86_PLATFORM)
   if (simd_type != SIMDType::NONE) {
-    for (; i + 8 <= count; i += 8)
-      mask |= static_cast<uint64_t>(bucket_tag_mask_sse2(tags + i, tag)) << i;
+    for (; i + 8 <= count; i += 8) mask |= static_cast<uint64_t>(bucket_tag_mask_sse2(tags + i, tag)) << i;
   }
 #endif
 #if defined(SHANNON_HAVE_NEON)
   if (simd_type == SIMDType::NEON) {
-    for (; i + 8 <= count; i += 8)
-      mask |= static_cast<uint64_t>(bucket_tag_mask_neon(tags + i, tag)) << i;
+    for (; i + 8 <= count; i += 8) mask |= static_cast<uint64_t>(bucket_tag_mask_neon(tags + i, tag)) << i;
   }
 #endif
   for (; i < count; ++i) mask |= static_cast<uint64_t>(tags[i] == tag) << i;
