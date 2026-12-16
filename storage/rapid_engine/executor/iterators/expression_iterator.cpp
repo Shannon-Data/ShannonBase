@@ -25,6 +25,7 @@
 */
 #include "storage/rapid_engine/executor/iterators/expression_iterator.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -801,6 +802,15 @@ bool VectorizedExpression::CopyProgram(const VectorizedExpression &source) {
   if (!ShannonBase::Utils::Reserve(m_nodes, source.m_nodes.size())) return false;
   m_nodes.assign(source.m_nodes.begin(), source.m_nodes.end());
   return !m_nodes.empty();
+}
+
+bool VectorizedExpression::FieldList(std::vector<Field *> *fields) const {
+  if (fields == nullptr) return false;
+  for (const Node &node : m_nodes) {
+    if (node.op != Op::FIELD || node.field == nullptr) continue;
+    if (std::find(fields->begin(), fields->end(), node.field) == fields->end()) fields->push_back(node.field);
+  }
+  return !fields->empty();
 }
 
 bool VectorizedExpression::Result(size_t row, int128_t *value, bool *is_null, unsigned *scale) const {

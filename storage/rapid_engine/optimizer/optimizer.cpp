@@ -540,18 +540,11 @@ bool NoSpillBuildWouldNotFit(const THD *thd, AccessPath *build_side, AccessPath 
   const size_t budget = ShannonBase::Utils::Util::hash_join_memory_budget(thd);
   if (budget == 0 || build_side == nullptr) return false;
 
-  size_t row_width = 0;
-  WalkTablesUnderAccessPath(
-      build_side,
-      [&row_width](TABLE *table) {
-        if (table != nullptr && table->s != nullptr) row_width += table->s->rec_buff_length;
-        return false;
-      },
-      /*include_pruned_tables=*/true);
-  if (row_width == 0) return false;  // No width information; leave the decision to the executor.
+  const double row_width = Utils::projected_input_layout(build_side).row_width;
+  if (row_width <= 1.0) return false;  // No width information; leave the decision to the executor.
 
   const double build_rows = std::max(0.0, build_side->num_output_rows());
-  if (build_rows * static_cast<double>(row_width) <= static_cast<double>(budget)) return false;  // fits; no spill
+  if (build_rows * row_width <= static_cast<double>(budget)) return false;  // fits; no spill
 
   // Overflow alone is fine. Only bail out when the build side is also far
   // larger than the probe side, i.e. when the forced orientation is what makes
@@ -559,6 +552,58 @@ bool NoSpillBuildWouldNotFit(const THD *thd, AccessPath *build_side, AccessPath 
   const double probe_rows = (probe_side != nullptr) ? std::max(1.0, probe_side->num_output_rows()) : 1.0;
   constexpr double kAbsurdBuildToProbeRatio = 8.0;
   return build_rows > probe_rows * kAbsurdBuildToProbeRatio;
+}
+
+bool BuildExceedsMemoryBudget(const THD *thd, const AccessPath *build_side) {
+  const size_t budget = ShannonBase::Utils::Util::hash_join_memory_budget(thd);
+  if (budget == 0 || build_side == nullptr) return false;
+
+  const double row_width = Utils::projected_input_layout(build_side).row_width;
+  if (row_width <= 1.0) return false;
+
+  const double build_rows = std::max(0.0, build_side->num_output_rows());
+  return build_rows * row_width > static_cast<double>(budget);
+}
+
+// Compare projected build footprints; keep a 2x margin so small sampling
+// differences do not flip join orientation.
+bool OuterIsCheaperBuild(const AccessPath *outer, const AccessPath *inner) {
+  if (outer == nullptr || inner == nullptr) return false;
+  if (outer->type == AccessPath::STREAM || inner->type == AccessPath::STREAM) return false;
+  if (outer->parameter_tables != 0 || inner->parameter_tables != 0) return false;
+
+  const double outer_rows = outer->num_output_rows();
+  const double inner_rows = inner->num_output_rows();
+  if (!(outer_rows > 0.0) || !(inner_rows > 0.0)) return false;
+
+  const double outer_width = Utils::projected_input_layout(outer).row_width;
+  const double inner_width = Utils::projected_input_layout(inner).row_width;
+  if (!(outer_width > 0.0) || !(inner_width > 0.0)) return false;
+  return outer_rows * outer_width * 2.0 <= inner_rows * inner_width;
+}
+
+double TableRowsForJoin(const TABLE *table) {
+  if (table == nullptr || table->s == nullptr) return 0.0;
+  auto share = ShannonBase::shannon_loaded_tables->get(table->s->db.str, table->s->table_name.str);
+  if (share != nullptr) {
+    Imcs::RpdTable *rpd = Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
+    if (rpd != nullptr && rpd->count_total_rows() > 0) return static_cast<double>(rpd->count_total_rows());
+  }
+  if (table->file != nullptr && table->file->stats.records != HA_POS_ERROR && table->file->stats.records > 0)
+    return static_cast<double>(table->file->stats.records);
+  return 0.0;
+}
+
+bool OuterIsCheaperBuildThanTable(const AccessPath *outer, const TABLE *table) {
+  if (outer == nullptr || table == nullptr) return false;
+  if (outer->type == AccessPath::STREAM || outer->parameter_tables != 0) return false;
+
+  const double outer_rows = outer->num_output_rows();
+  const double inner_rows = TableRowsForJoin(table);
+  const double outer_width = Utils::projected_input_layout(outer).row_width;
+  const double inner_width = ShannonBase::Utils::Util::projected_column_layout(table).row_bytes;
+  if (!(outer_rows > 0.0) || !(inner_rows > 0.0) || !(outer_width > 0.0) || !(inner_width > 0.0)) return false;
+  return outer_rows * outer_width * 2.0 <= inner_rows * inner_width;
 }
 
 // Decomposes a field=field equality into its two Fields. Returns false for anything else.
@@ -1197,15 +1242,25 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       while (lookup_path != nullptr && lookup_path->type == AccessPath::FILTER)
         lookup_path = lookup_path->filter().child;
       const Index_lookup *lookup = nullptr;
-      if (lookup_path != nullptr && lookup_path->type == AccessPath::REF) lookup = lookup_path->ref().ref;
-      if (lookup_path != nullptr && lookup_path->type == AccessPath::EQ_REF) lookup = lookup_path->eq_ref().ref;
+      TABLE *lookup_table = nullptr;
+      if (lookup_path != nullptr && lookup_path->type == AccessPath::REF) {
+        lookup = lookup_path->ref().ref;
+        lookup_table = lookup_path->ref().table;
+      }
+      if (lookup_path != nullptr && lookup_path->type == AccessPath::EQ_REF) {
+        lookup = lookup_path->eq_ref().ref;
+        lookup_table = lookup_path->eq_ref().table;
+      }
       // Transport pricing cannot preempt an already cheaper hash-join candidate.
       const double raw_outer_rows = (nlj.outer != nullptr) ? nlj.outer->num_output_rows() : -1.0;
       const double nlj_outer_rows = PathHasAggregateFilter(nlj.outer) && raw_outer_rows > 0
                                         ? std::max(1.0, raw_outer_rows * 0.01)
                                         : raw_outer_rows;
+      const bool build_outer_lookup = nlj.join_type == JoinType::INNER && lookup_table != nullptr &&
+                                      OuterIsCheaperBuildThanTable(nlj.outer, lookup_table);
       bool prefer_hash = thd->lex->using_hypergraph_optimizer() && lookup != nullptr &&
-                         ref_keys_supplied_by_outer(lookup) && WideningLookupPays(thd, lookup_path, nlj_outer_rows);
+                         ref_keys_supplied_by_outer(lookup) &&
+                         WideningLookupPays(thd, lookup_path, nlj_outer_rows, build_outer_lookup);
       DBUG_EXECUTE_IF("rapid_force_vectorized_nlj", { prefer_hash = false; });
       if (!prefer_hash && Executor::SelectVectorizedNestedLoop(thd, path, state->batch_requested)) {
         TranslateState outer, inner;
@@ -1318,18 +1373,17 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         case AccessPath::REF: {
           if (!ref_keys_supplied_by_outer(lookup_child->ref().ref)) break;  // keep the lookup
           TABLE *ref_table = lookup_child->ref().table;
-          if (!WideningLookupPays(thd, lookup_child, nlj_outer_rows)) {
+          const bool build_outer =
+              nlj.join_type == JoinType::INNER && OuterIsCheaperBuildThanTable(nlj.outer, ref_table);
+          if (!WideningLookupPays(thd, lookup_child, nlj_outer_rows, build_outer)) {
             // Keep the lookup, but not at the price of the island: the outer
             // side is often a filtered full scan, which stays vectorized under
             // a nested loop. make_native_plan() would drain it row at a time.
             keep_point_lookup = true;
             break;
           }
-          inner_scan_storage.type = AccessPath::INDEX_SCAN;
-          inner_scan_storage.index_scan().table = ref_table;
-          inner_scan_storage.index_scan().idx = lookup_child->ref().ref->key;
-          inner_scan_storage.index_scan().use_order = lookup_child->ref().use_order;
-          inner_scan_storage.index_scan().reverse = lookup_child->ref().reverse;
+          inner_scan_storage.type = AccessPath::TABLE_SCAN;
+          inner_scan_storage.table_scan().table = ref_table;
           inner_scan_storage.set_cost(widened_scan_cost(ref_table, lookup_child));
           const double full_scan_rows = widened_table_rows(ref_table, lookup_child->num_output_rows());
           inner_scan_storage.set_num_output_rows(full_scan_rows);
@@ -1341,16 +1395,15 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         case AccessPath::EQ_REF: {
           if (!ref_keys_supplied_by_outer(lookup_child->eq_ref().ref)) break;  // keep the lookup
           TABLE *ref_table = lookup_child->eq_ref().table;
-          if (!WideningLookupPays(thd, lookup_child, nlj_outer_rows)) {
+          const bool build_outer =
+              nlj.join_type == JoinType::INNER && OuterIsCheaperBuildThanTable(nlj.outer, ref_table);
+          if (!WideningLookupPays(thd, lookup_child, nlj_outer_rows, build_outer)) {
             // As in the REF case: keep the lookup, keep the island.
             keep_point_lookup = true;
             break;
           }
-          inner_scan_storage.type = AccessPath::INDEX_SCAN;
-          inner_scan_storage.index_scan().table = ref_table;
-          inner_scan_storage.index_scan().idx = lookup_child->eq_ref().ref->key;
-          inner_scan_storage.index_scan().use_order = false;
-          inner_scan_storage.index_scan().reverse = false;
+          inner_scan_storage.type = AccessPath::TABLE_SCAN;
+          inner_scan_storage.table_scan().table = ref_table;
           inner_scan_storage.set_cost(widened_scan_cost(ref_table, lookup_child));
           const double full_scan_rows = widened_table_rows(ref_table, lookup_child->num_output_rows());
           inner_scan_storage.set_num_output_rows(full_scan_rows);
@@ -1382,12 +1435,13 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         inner_child = filtered;
       }
 
-      // Keep batched lookups for oversized REF builds; a sorted outer runs faster native.
+      // Once the outer side is the cheaper build, build there instead of keeping the point lookup.
+      const bool swap_build = nlj.join_type == JoinType::INNER && OuterIsCheaperBuild(nlj.outer, inner_child);
       const bool widened_is_ref = lookup_child != nullptr && lookup_child->type == AccessPath::REF;
       const bool oversized_widened_build = nlj.outer != nullptr && inner_child != nullptr &&
                                            inner_child->num_output_rows() > nlj.outer->num_output_rows() * 2.0;
       const bool sorted_outer = nlj.outer != nullptr && nlj.outer->type == AccessPath::SORT;
-      if (widened_lookup && widened_is_ref && !sorted_outer &&
+      if (widened_lookup && widened_is_ref && !sorted_outer && !swap_build &&
           (NoSpillBuildWouldNotFit(thd, inner_child, nlj.outer) || oversized_widened_build)) {
         inner_child = nlj.inner;
         keep_point_lookup = true;
@@ -1441,16 +1495,9 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       node->original_path = path;
 
       const bool using_hypergraph = thd->lex->using_hypergraph_optimizer();
-      node->preserves_probe_order =
-          IsGroupingSortOfJoin(nlj.outer, join, nlj.join_predicate) || IsGroupOrderedIndexScan(nlj.outer, join);
-
-      node->allow_spill = false;
-      if (!node->allow_spill && NoSpillBuildWouldNotFit(thd, inner_child, nlj.outer)) {
-        // Rapid's join would be forced to hash the far larger input; MySQL's
-        // can choose. Let it.
-        make_native_plan(state, path);
-        return false;
-      }
+      node->preserves_probe_order = !swap_build && (IsGroupingSortOfJoin(nlj.outer, join, nlj.join_predicate) ||
+                                                    IsGroupOrderedIndexScan(nlj.outer, join));
+      node->allow_spill = BuildExceedsMemoryBudget(thd, swap_build ? nlj.outer : inner_child);
       if (using_hypergraph) {
         if (nlj.join_predicate && nlj.join_predicate->expr)
           extract_join_conditions(nlj.join_predicate->expr, node->join_conditions);
@@ -1483,13 +1530,13 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         extract_post_join_filters(nlj.join_predicate, Utils::get_tablescovered(path), post_join_filters);
       }
 
-      node->children.push_back(std::move(outer_state.plan_node));
+      Plan inner_plan = std::move(inner_state.plan_node);
       // A legacy NLJ inner Filter may contain both the cross-table lookup
       // predicate and genuine inner-table predicates. Dropping the entire
-      // Filter loses the latter. Keep local predicates on the build side and
+      // Filter loses the latter. Keep local predicates on the inner input and
       // only remove simple cross-table equijoins represented by the hash key.
-      if (inner_state.plan_node && inner_state.plan_node->type() == PlanNode::Type::FILTER) {
-        auto *filter_node = static_cast<Filter *>(inner_state.plan_node.get());
+      if (inner_plan && inner_plan->type() == PlanNode::Type::FILTER) {
+        auto *filter_node = static_cast<Filter *>(inner_plan.get());
         std::vector<Item *> conjuncts;
         SplitConjunctions(filter_node->condition, &conjuncts);
         std::vector<Item *> local_predicates;
@@ -1525,12 +1572,18 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
           auto local_filter = std::make_unique<Filter>();
           local_filter->condition = Utils::combine_with_and(local_predicates, thd);
           local_filter->children.push_back(std::move(inner_child_plan));
-          node->children.push_back(std::move(local_filter));
+          inner_plan = std::move(local_filter);
         } else {
-          node->children.push_back(std::move(inner_child_plan));
+          inner_plan = std::move(inner_child_plan);
         }
+      }
+
+      if (swap_build) {
+        node->children.push_back(std::move(inner_plan));
+        node->children.push_back(std::move(outer_state.plan_node));
       } else {
-        node->children.push_back(std::move(inner_state.plan_node));
+        node->children.push_back(std::move(outer_state.plan_node));
+        node->children.push_back(std::move(inner_plan));
       }
 
       // Hash join emits probe rows in input order. The sorted outer side stays
@@ -1579,14 +1632,11 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       const bool group_side_is_inner = can_swap_join_inputs && grouping_tables != 0 &&
                                        (grouping_tables & inner_state.state_map) != 0 &&
                                        (grouping_tables & outer_state.state_map) == 0 && IsGroupingSort(hj.inner, join);
-      node->preserves_probe_order = group_side_is_inner || IsGroupingSort(hj.outer, join);
-      // Same protocol choice as the NLJ->HASH_JOIN path above.
-      node->allow_spill = false;
-      if (!node->allow_spill && NoSpillBuildWouldNotFit(thd, group_side_is_inner ? hj.outer : hj.inner,
-                                                        group_side_is_inner ? hj.inner : hj.outer)) {
-        make_native_plan(state, path);
-        return false;
-      }
+      const bool build_outer_for_cost =
+          can_swap_join_inputs && !group_side_is_inner && OuterIsCheaperBuild(hj.outer, hj.inner);
+      const bool swap_build = group_side_is_inner || build_outer_for_cost;
+      node->preserves_probe_order = group_side_is_inner || (!swap_build && IsGroupingSort(hj.outer, join));
+      node->allow_spill = BuildExceedsMemoryBudget(thd, swap_build ? hj.outer : hj.inner);
       // 1: extra join condition.
       if (hj.join_predicate) {
         extract_join_conditions(hj.join_predicate->expr, node->join_conditions);
@@ -1608,7 +1658,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
 
       node->children.push_back(std::move(outer_state.plan_node));
       node->children.push_back(std::move(inner_state.plan_node));
-      if (group_side_is_inner) std::swap(node->children[0], node->children[1]);
+      if (swap_build) std::swap(node->children[0], node->children[1]);
 
       // Groundwork for rules that must not change join result cardinality (eager aggregation
       // pushdown, join reordering): record the join's SQL type and, per child, whether it's

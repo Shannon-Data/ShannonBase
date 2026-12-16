@@ -149,6 +149,13 @@ inline std::string rapid_partition_key(partition_info *part_info, uint32 part_id
   return key;
 }
 
+// Per-row footprint of the ColumnChunks a vectorized operator materializes for
+// one table.
+struct ProjectedColumnLayout {
+  double row_bytes{0.0};
+  bool numeric_only{true};
+};
+
 class Util {
  public:
   /**
@@ -346,6 +353,8 @@ class Util {
   static std::vector<std::string> split(const std::string &str, char delimiter);
 
   static uint normalized_length(const Field *field);
+
+  static ProjectedColumnLayout projected_column_layout(const TABLE *table);
 
   static inline std::string currenttime_to_string() {
     auto now = std::chrono::system_clock::now();

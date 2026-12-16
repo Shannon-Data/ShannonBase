@@ -63,6 +63,9 @@ class VectorizedExpression {
 
   bool compiled() const { return !m_nodes.empty(); }
 
+  // Appends distinct source fields referenced by the compiled program.
+  bool FieldList(std::vector<Field *> *fields) const;
+
   // Evaluation bytes per row: one value and one null flag per instruction.
   size_t row_bytes() const { return m_nodes.size() * (sizeof(int128_t) + sizeof(uint8_t)); }
 

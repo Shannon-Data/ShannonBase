@@ -25,6 +25,7 @@
 */
 #include "storage/rapid_engine/optimizer/utils.h"
 
+#include <algorithm>
 #include <unordered_set>
 
 #include "sql/field.h"
@@ -38,6 +39,7 @@
 #include "storage/rapid_engine/imcs/predicate.h"
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/optimizer/query_plan.h"
+#include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
 namespace Optimizer {
@@ -57,7 +59,30 @@ RpdTableLookup rpd_lookup_func() {
 // Materialized temp tables have no pos_in_table_list — they don't correspond
 // to any bit in the outer query's table_map.
 inline table_map safe_map(TABLE *t) { return (t && t->pos_in_table_list) ? t->pos_in_table_list->map() : 0; }
+ProjectedInputLayout projected_input_layout(const AccessPath *input) {
+  ProjectedInputLayout layout;
+  if (input == nullptr) return layout;
 
+  table_map visited = 0;
+  WalkTablesUnderAccessPath(
+      const_cast<AccessPath *>(input),
+      [&layout, &visited](TABLE *table) {
+        if (table == nullptr || table->s == nullptr) return false;
+        if (table->pos_in_table_list != nullptr) {
+          const table_map map = table->pos_in_table_list->map();
+          if (visited & map) return false;
+          visited |= map;
+        }
+
+        const auto table_layout = ShannonBase::Utils::Util::projected_column_layout(table);
+        layout.row_width += table_layout.row_bytes;
+        if (!table_layout.numeric_only) layout.numeric_only = false;
+        return false;
+      },
+      /*include_pruned_tables=*/true);
+  layout.row_width = std::max(1.0, layout.row_width);
+  return layout;
+}
 table_map get_tablescovered(const AccessPath *path) {
   if (!path) return 0;
 

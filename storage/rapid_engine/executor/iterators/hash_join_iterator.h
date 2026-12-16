@@ -42,6 +42,7 @@
 #include "sql/iterators/hash_join_iterator.h"
 #include "sql/join_type.h"  //JoinType
 #include "storage/rapid_engine/executor/iterators/iterator.h"
+#include "storage/rapid_engine/executor/iterators/join_key.h"
 #include "storage/rapid_engine/imcs/cu.h"
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
 #include "storage/rapid_engine/optimizer/runtime_bloom_filter.h"
@@ -156,6 +157,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
     size_t hash_slots_visited{0};
     size_t hash_key_mismatches{0};
     size_t extra_condition_row_materializations{0};
+    size_t extra_condition_vector_rows{0};
     size_t join_key_row_materializations{0};
     size_t direct_join_key_rows{0};
     size_t key_bytes{0};
@@ -277,23 +279,29 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   bool TryBuildDirectJoinKey(const std::pmr::vector<ColumnChunk> &columns, size_t row_idx, JoinKeyResult *result);
 
   enum class DirectKeyResult { OK = 0, NULL_KEY, ERROR };
-  struct DirectKeyPart {
-    const ColumnChunk *build_chunk{nullptr};
-    const ColumnChunk *probe_chunk{nullptr};
-    uint8_t width{0};
-    uint8_t type{0};
-  };
-  static constexpr size_t kMaxDirectKeyParts = 4;
-  bool ResolveDirectIntKey();
-  DirectKeyResult ReadDirectIntKey(const ColumnChunk &chunk, size_t row, uint8_t width, uint64_t *value) const;
+  using DirectKeyPart = DirectJoinKeyPart;
+  bool ResolveDirectKey();
   DirectKeyResult ReadDirectKey(bool build, size_t row, uint64_t *key, uint64_t *hash) const;
-  bool m_direct_int_key{false};
+  bool TryHashDirectKey(const std::pmr::vector<ColumnChunk> &columns, size_t row, uint64_t *hash,
+                        JoinKeyResult *result) const;
+  bool m_direct_key{false};
   size_t m_direct_key_parts_count{0};
-  std::array<DirectKeyPart, kMaxDirectKeyParts> m_direct_key_parts{};
+  std::array<DirectKeyPart, kMaxDirectJoinKeyParts> m_direct_key_parts{};
   uint64_t m_probe_cursor_direct_key{0};
 
   // Extra condition evaluation
   bool EvaluateExtraConditions();
+  void CompileExtraConditionExpression();
+  bool TryEvaluateExtraConditionsVectorized(const std::pmr::vector<ColumnChunk> &build_columns, size_t build_row,
+                                            size_t probe_row, bool *result);
+  struct ExtraConditionField {
+    Field *field{nullptr};
+    bool from_build{false};
+    size_t column_index{0};
+  };
+  std::unique_ptr<VectorizedExpression> m_extra_expression;
+  std::pmr::vector<ExtraConditionField> m_extra_condition_fields{&m_aux_memory};
+  std::pmr::vector<ColumnChunk> m_extra_condition_chunks{&m_aux_memory};
 
   // Initialize column chunks based on table schema
   // `row_image` selects the element width of the produced chunks: true stores a
@@ -381,6 +389,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // needed and the layout is recovered from the chunk vector itself.
   static size_t SerializedRowBytes(const std::pmr::vector<ColumnChunk> &chunks);
 
+  void ClearExtraConditionExpression();
   bool CheckCancelled();
   // Workspace share of one spill file's IO_CACHE buffer.
   size_t SpillFileBufferBytes() const;
