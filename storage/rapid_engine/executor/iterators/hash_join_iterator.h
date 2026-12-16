@@ -160,7 +160,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
     size_t extra_condition_vector_rows{0};
     size_t join_key_row_materializations{0};
     size_t direct_join_key_rows{0};
-    size_t string_join_key_rows{0};
+    size_t buffered_join_key_rows{0};
     size_t key_bytes{0};
     size_t bytes_copied{0};
     size_t build_memory_limit_bytes{0};
@@ -290,12 +290,12 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   std::array<DirectKeyPart, kMaxDirectJoinKeyParts> m_direct_key_parts{};
   uint64_t m_probe_cursor_direct_key{0};
 
-  bool ResolveStringKey();
-  JoinKeyResult BuildStringJoinKey(bool build, const std::pmr::vector<ColumnChunk> &columns, size_t row_idx);
-  void ClearStringKey();
-  bool m_string_key{false};
-  size_t m_string_key_parts_count{0};
-  std::array<DictionaryStringJoinKeyPart, kMaxDirectJoinKeyParts> m_string_key_parts{};
+  bool ResolveBufferedKey();
+  JoinKeyResult BuildBufferedKey(bool build, const std::pmr::vector<ColumnChunk> &columns, size_t row_idx);
+  void ClearBufferedKey();
+  bool m_buffered_key{false};
+  size_t m_buffered_key_parts_count{0};
+  std::array<BufferedJoinKeyPart, kMaxBufferedJoinKeyParts> m_buffered_key_parts{};
   DictionaryJoinKeyCache m_build_string_key_cache{&m_aux_memory};
   DictionaryJoinKeyCache m_probe_string_key_cache{&m_aux_memory};
 

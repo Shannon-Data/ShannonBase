@@ -39,6 +39,7 @@
 namespace ShannonBase {
 namespace Executor {
 constexpr size_t kMaxDirectJoinKeyParts = 4;
+constexpr size_t kMaxBufferedJoinKeyParts = 8;
 // Canonical key: one type tag byte plus the sign-extended int64 value.
 constexpr size_t kDirectJoinKeyCanonicalBytes = 1 + sizeof(int64_t);
 
@@ -196,6 +197,12 @@ struct DictionaryStringJoinKeyPart {
   const CHARSET_INFO *collation{nullptr};
   size_t max_character_length{0};
   bool use_padding{false};
+};
+
+struct BufferedJoinKeyPart {
+  bool is_string{false};
+  DirectJoinKeyPart direct;
+  DictionaryStringJoinKeyPart string_part;
 };
 
 // Caches each dictionary code's collation-transformed bytes once per execution.
