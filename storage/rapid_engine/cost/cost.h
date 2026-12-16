@@ -238,6 +238,9 @@ struct RapidCostConstants {
   // of a factor: the ART lives in memory and is priced directly.
   // Fixed setup for positioning an ART range cursor, before any row is read.
   static constexpr double kArtRangeSetupCost = 0.01;
+  // Per-probe cost of a nested-loop index lookup as executed: iterator restart,
+  // ART descent and row materialisation that a batch does not amortise.
+  static constexpr double kIndexLookupFixedOverhead = 0.4;
   // Walking one row of an ART range once the cursor is positioned.
   static constexpr double kArtRangePerRow = 0.0001;
   // Walking one row of a full ART scan, which has no range to narrow it.
@@ -336,6 +339,8 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
                               Rapid_execution_context *rapid_ctx);
 bool ModifyAggregateCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
 bool ModifySortCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
+bool ModifyRemoveDuplicatesCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
+                                Rapid_execution_context *rapid_ctx);
 bool ModifyLimitCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
 bool ModifyMaterializeCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
 

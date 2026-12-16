@@ -1618,6 +1618,52 @@ bool ModifyTableScanCost(const THD *thd, const JoinHypergraph &graph, const Acce
   TABLE *table = path->table_scan().table;
   if (!table) return false;
 
+  auto *mutable_thd = const_cast<THD *>(thd);
+  auto *mutable_path = const_cast<AccessPath *>(path);
+  // Refine residual field/literal equalities using IMCS NDV, preserving all other factors.
+  if (mutable_thd != nullptr && GetBasicTable(path) != nullptr && !IsEmpty(path->filter_predicates) &&
+      path->num_output_rows() > 0 && path->num_output_rows_before_filter > 0 &&
+      !Overlaps(path->filter_predicates, graph.materializable_predicates)) {
+    const double original_rows = path->num_output_rows();
+    const double original_before_filter = path->num_output_rows_before_filter;
+    double rows = original_rows;
+    bool changed = false;
+    for (int index : BitsSetIn(path->filter_predicates)) {
+      if (static_cast<unsigned>(index) >= graph.num_where_predicates) break;
+      const auto &predicate = graph.predicates[index];
+      if (predicate.selectivity <= 0 || !is_function_of_type(predicate.condition, Item_func::EQ_FUNC)) continue;
+      auto *eq = down_cast<Item_func_eq *>(predicate.condition);
+      Item *field_item = eq->arguments()[0]->real_item();
+      Item *literal = eq->arguments()[1]->real_item();
+      if (field_item->basic_const_item()) std::swap(field_item, literal);
+      if (field_item->type() != Item::FIELD_ITEM || !literal->basic_const_item() ||
+          literal->result_type() != field_item->result_type())
+        continue;
+      Field *field = down_cast<Item_field *>(field_item)->field;
+      if (!field->table->file || !field->table->file->ha_get_primary_handler() || field->is_nullable() ||
+          field->table->is_nullable() || !field->part_of_key.is_clear_all() ||
+          field->table->find_histogram(field->field_index()) ||
+          (field->result_type() == STRING_RESULT && eq->compare_collation() != field->charset()))
+        continue;
+      ColumnEstimate column;
+      if (!PlanningStatistics::Column(mutable_thd, field, &column) || column.non_null_distinct_values < 1) continue;
+      const double selectivity = 1.0 / column.non_null_distinct_values;
+      rows *= selectivity / predicate.selectivity;
+      changed = true;
+      if (mutable_thd->opt_trace.is_started()) {
+        Opt_trace_object trace(&mutable_thd->opt_trace);
+        trace.add_alnum("decision", "rapid_equality").add("ndv_selectivity", selectivity);
+      }
+    }
+    if (changed) {
+      // Ignore a stale before-filter estimate that sits below the current rows.
+      if (original_before_filter > 0 && original_before_filter >= original_rows)
+        rows = std::min(rows, original_before_filter);
+      mutable_path->set_num_output_rows(rows);
+    }
+  }
+  if (mutable_thd != nullptr && mutable_thd->is_error()) return true;
+
   // An internal temporary table -- a materialised UNION or derived result --
   // is not a user table and can never be loaded in IMCS, so the check below
   // would reject the whole plan for it. Hypergraph materialises UNION into
@@ -1774,6 +1820,56 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
       return false;
   }
   if (!table) return false;
+
+  // Refine residual field/literal equalities using IMCS NDV before pricing the lookup.
+  if (thd != nullptr && GetBasicTable(path) != nullptr && !IsEmpty(path->filter_predicates) &&
+      path->num_output_rows() > 0 && path->num_output_rows_before_filter > 0 &&
+      !Overlaps(path->filter_predicates, graph.materializable_predicates)) {
+    const double original_rows = path->num_output_rows();
+    const double original_before_filter = path->num_output_rows_before_filter;
+    double rows = original_rows;
+    bool changed = false;
+    for (int index : BitsSetIn(path->filter_predicates)) {
+      if (static_cast<unsigned>(index) >= graph.num_where_predicates) break;
+
+      const auto &predicate = graph.predicates[index];
+      if (predicate.selectivity <= 0 || !is_function_of_type(predicate.condition, Item_func::EQ_FUNC)) continue;
+
+      auto *eq = down_cast<Item_func_eq *>(predicate.condition);
+      Item *field_item = eq->arguments()[0]->real_item();
+      Item *literal = eq->arguments()[1]->real_item();
+      if (field_item->basic_const_item()) std::swap(field_item, literal);
+      if (field_item->type() != Item::FIELD_ITEM || !literal->basic_const_item() ||
+          literal->result_type() != field_item->result_type())
+        continue;
+
+      Field *field = down_cast<Item_field *>(field_item)->field;
+      if (!field->table->file || !field->table->file->ha_get_primary_handler() || field->is_nullable() ||
+          field->table->is_nullable() || !field->part_of_key.is_clear_all() ||
+          field->table->find_histogram(field->field_index()) ||
+          (field->result_type() == STRING_RESULT && eq->compare_collation() != field->charset()))
+        continue;
+
+      ColumnEstimate column;
+      if (!PlanningStatistics::Column(thd, field, &column) || column.non_null_distinct_values < 1) continue;
+
+      const double selectivity = 1.0 / column.non_null_distinct_values;
+      rows *= selectivity / predicate.selectivity;
+      changed = true;
+      if (thd->opt_trace.is_started()) {
+        Opt_trace_object trace(&thd->opt_trace);
+        trace.add_alnum("decision", "rapid_equality").add("ndv_selectivity", selectivity);
+      }
+    }
+    if (changed) {
+      // Ignore a stale before-filter estimate that sits below the current rows.
+      if (original_before_filter > 0 && original_before_filter >= original_rows)
+        rows = std::min(rows, original_before_filter);
+      path->set_num_output_rows(rows);
+    }
+  }
+  if (thd != nullptr && thd->is_error()) return true;
+
   auto get_rpd_table = [&](TABLE *table) -> ShannonBase::Imcs::RpdTable * {
     auto share = ShannonBase::shannon_loaded_tables->get(table->s->db.str, table->s->table_name.str);
     if (!share) return nullptr;
@@ -2120,7 +2216,7 @@ bool WideningLookupPays(THD *thd, const AccessPath *lookup, double outer_rows) {
   const double rows = (table->file->stats.records != HA_POS_ERROR) ? static_cast<double>(table->file->stats.records)
                                                                    : lookup->num_output_rows();
   const double widened = cost + VectorizedHashJoinCost(rows, outer_rows);
-  const double probed = outer_rows * lookup->cost();
+  const double probed = outer_rows * (lookup->cost() + RapidCostConstants::kIndexLookupFixedOverhead);
   return widened <= probed;
 }
 
@@ -2186,6 +2282,30 @@ bool ModifyAggregateCost(THD *thd, const JoinHypergraph &graph, AccessPath *path
     ::SetSecondaryEngineOffloadFailedReason(thd, "GROUP BY CUBE is not supported in the secondary engine", false);
     return true;
   }
+  // Single-key grouping uses resolved IMCS NDV; an ART index alone implies no key statistics.
+  if (thd != nullptr && graph.join() != nullptr && agg.olap == UNSPECIFIED_OLAP_TYPE) {
+    const auto &keys = graph.join()->group_fields;
+    if (keys.size() == 1) {
+      Item *key = keys.cbegin()->get_item();
+      AccessPath *child = agg.child;
+      if (key != nullptr && child != nullptr && child->num_output_rows() > 0 &&
+          key->real_item()->type() == Item::FIELD_ITEM) {
+        Field *field = down_cast<Item_field *>(key->real_item())->field;
+        ColumnEstimate column;
+        if (field != nullptr && field->table != nullptr && field->table->file != nullptr &&
+            field->table->file->ha_get_primary_handler() && !field->table->find_histogram(field->field_index()) &&
+            PlanningStatistics::Column(thd, field, &column)) {
+          const double groups = std::min(child->num_output_rows(), column.distinct_groups(field->table->is_nullable()));
+          path->set_num_output_rows(groups);
+          if (thd->opt_trace.is_started()) {
+            Opt_trace_object trace(&thd->opt_trace);
+            trace.add_alnum("decision", "rapid_group").add("ndv_groups", groups);
+          }
+        }
+      }
+    }
+  }
+  if (thd != nullptr && thd->is_error()) return true;
   // The sort the optimizer adds for grouping skips the cost hook and keeps
   // MySQL's row-store price, which pushed plans onto ordered index lookups.
   if (agg.child->type == AccessPath::SORT) ModifySortCost(thd, graph, agg.child, rapid_ctx);
@@ -2201,6 +2321,27 @@ bool ModifyAggregateCost(THD *thd, const JoinHypergraph &graph, AccessPath *path
 bool ModifySortCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
                     ShannonBase::Rapid_execution_context *rapid_ctx) {
   auto &s = path->sort();
+  if (thd != nullptr && s.remove_duplicates && s.child != nullptr && s.child->num_output_rows() > 0 &&
+      s.order != nullptr && s.order->next == nullptr && s.order->item != nullptr && *s.order->item != nullptr &&
+      s.limit == HA_POS_ERROR) {
+    Item *key = *s.order->item;
+    if (key->real_item()->type() == Item::FIELD_ITEM) {
+      Field *field = down_cast<Item_field *>(key->real_item())->field;
+      ColumnEstimate column;
+      if (field != nullptr && field->table != nullptr && field->table->file != nullptr &&
+          field->table->file->ha_get_primary_handler() && !field->table->find_histogram(field->field_index()) &&
+          PlanningStatistics::Column(thd, field, &column)) {
+        const double groups = std::min(s.child->num_output_rows(), column.distinct_groups(field->table->is_nullable()));
+        path->set_num_output_rows(groups);
+        if (thd->opt_trace.is_started()) {
+          Opt_trace_object trace(&thd->opt_trace);
+          trace.add_alnum("decision", "rapid_group").add("ndv_groups", groups);
+        }
+      }
+    }
+  }
+
+  if (thd != nullptr && thd->is_error()) return true;
   double child_rows = s.child->num_output_rows();
   double child_cost = s.child->cost();
 
@@ -2214,6 +2355,32 @@ bool ModifySortCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
   return false;
 }
 
+bool ModifyRemoveDuplicatesCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
+                                ShannonBase::Rapid_execution_context *rapid_ctx) {
+  auto &dedup = path->remove_duplicates();
+  if (thd != nullptr && graph.join() != nullptr && graph.join()->select_distinct && dedup.group_items_size == 1 &&
+      dedup.child != nullptr && dedup.child->num_output_rows() > 0) {
+    Item *key = dedup.group_items[0];
+    if (key != nullptr && key->real_item()->type() == Item::FIELD_ITEM) {
+      Field *field = down_cast<Item_field *>(key->real_item())->field;
+      ColumnEstimate column;
+      if (field != nullptr && field->table != nullptr && field->table->file != nullptr &&
+          field->table->file->ha_get_primary_handler() && !field->table->find_histogram(field->field_index()) &&
+          PlanningStatistics::Column(thd, field, &column)) {
+        const double groups =
+            std::min(dedup.child->num_output_rows(), column.distinct_groups(field->table->is_nullable()));
+        path->set_num_output_rows(groups);
+        if (thd->opt_trace.is_started()) {
+          Opt_trace_object trace(&thd->opt_trace);
+          trace.add_alnum("decision", "rapid_group").add("ndv_groups", groups);
+        }
+      }
+    }
+  }
+  if (thd != nullptr && thd->is_error()) return true;
+  return false;
+}
+
 bool ModifyLimitCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
                      ShannonBase::Rapid_execution_context *rapid_ctx) {
   auto &lo = path->limit_offset();
@@ -2221,6 +2388,7 @@ bool ModifyLimitCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
 
   const auto child = PathCost(lo.child);
   if (!child) return false;
+
   const auto cost =
       LimitCost(*child, child_rows, static_cast<double>(lo.limit), static_cast<double>(lo.offset), lo.count_all_rows);
   if (cost) SetPathCost(path, *cost);
@@ -2266,6 +2434,5 @@ bool ModifyMaterializeCost(THD *thd, const JoinHypergraph &graph, AccessPath *pa
   if (cost) SetPathCost(path, *cost);
   return false;
 }
-
 }  // namespace Optimizer
 }  // namespace ShannonBase

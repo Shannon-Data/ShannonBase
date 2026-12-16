@@ -296,6 +296,7 @@ class ColumnChunk {
   inline uchar *mutable_data_base() noexcept { return m_cols_buffer_data; }
 
   inline uint8_t *mutable_null_mask_data() noexcept { return m_null_mask_data; }
+  inline const uint8_t *null_mask_data() const noexcept { return m_null_mask_data; }
 
   // Remove the last row and clear its null bit, or a reused slot would read NULL.
   inline bool remove() {
@@ -899,6 +900,7 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
 
   std::unique_ptr<Imcs::Predicate> m_dictionary_predicate{nullptr};
   Field *m_dictionary_field{nullptr};
+  std::shared_ptr<Compress::Dictionary> m_dictionary_cache;
   bool m_dictionary_residual{false};
   VectorizedExpression m_expression{&m_memory};
 

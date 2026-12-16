@@ -80,20 +80,21 @@ struct ColumnChunkRecv : RecieverBase {
   std::pmr::vector<Executor::ColumnChunk> &chunks;
   std::vector<row_id_t> &row_ids;
   size_t &read_cnt;
-  std::vector<size_t> projection_lengths;
+  // Scratch buffers owned by the cursor, reused across point lookups.
+  std::vector<size_t> &projection_lengths;
   /// A row could not be stored: the scan must fail, never silently drop it.
   bool append_failed{false};
 
   // Projected columns whose chunk asked for a reduction instead of values. They
   // are left out of the scan projection and reduced straight from the codes.
-  std::vector<uint32_t> reduced_cols;
+  std::vector<uint32_t> &reduced_cols;
   // projection_cols minus reduced_cols, in the order the scan returns data.
-  std::vector<uint32_t> effective_proj;
-  std::vector<size_t> effective_lengths;
+  std::vector<uint32_t> &effective_proj;
+  std::vector<size_t> &effective_lengths;
 
   // CUs of reduced_cols for the IMCU the current row belongs to. Rows arrive in
   // IMCU order, so this is refreshed once per IMCU, not once per row.
-  std::vector<CU *> reduced_cus;
+  std::vector<CU *> &reduced_cus;
   row_id_t cached_begin{0};
   row_id_t cached_end{0};
   bool cache_valid{false};
@@ -133,6 +134,8 @@ struct ColumnChunkRecv : RecieverBase {
 };
 
 class RapidCursor : public MemoryObject {
+  friend struct ColumnChunkRecv;
+
  public:
   // Cursor state is thread-confined: a single consumer owns the cursor at any
   // time.  The few atomic members are for cheap cross-checks / counters, not
@@ -386,6 +389,15 @@ class RapidCursor : public MemoryObject {
 
   /// Single-element row list reused by the one-row gather paths.
   std::vector<uint32_t> m_single_row_offset{0};
+
+  // Reused by ColumnChunkRecv and index_batch so point lookups stay allocation-free.
+  std::vector<size_t> m_recv_projection_lengths;
+  std::vector<uint32_t> m_recv_reduced_cols;
+  std::vector<uint32_t> m_recv_effective_proj;
+  std::vector<size_t> m_recv_effective_lengths;
+  std::vector<CU *> m_recv_reduced_cus;
+  std::vector<uint32_t> m_run_offsets;
+  std::vector<std::vector<uchar>> m_run_keys;
 
   // Read by position(const uchar*) for rnd_pos() support.
   row_id_t m_last_returned_rowid{INVALID_ROW_ID};

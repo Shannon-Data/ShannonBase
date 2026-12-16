@@ -42,7 +42,7 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   BatchNestedLoop(THD *thd, unique_ptr_destroy_only<RowIterator> outer, unique_ptr_destroy_only<RowIterator> inner,
                   JoinType type, bool pfs, const Prealloced_array<TABLE *, 4> &tables,
                   const Prealloced_array<TABLE *, 4> &outer_tables, const Prealloced_array<TABLE *, 4> &inner_tables,
-                  size_t budget);
+                  size_t budget, bool inner_single_row = false);
   bool Init() override;
   bool SupportsBatchRead() const override;
   bool PreservesBatchNullRows() const override;
@@ -102,6 +102,7 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   BatchReadable *m_outer_batch{nullptr}, *m_inner_batch{nullptr}, *m_inner_active{nullptr};
   size_t m_outer_pos{0}, m_outer_rows{0}, m_inner_pos{0}, m_inner_rows{0}, m_capacity{0};
   bool m_enabled{false}, m_outer_eof{false}, m_inner_eof{false}, m_probe{false}, m_found{false};
+  bool m_inner_single_row{false}, m_outer_bound{false};
 };
 }  // namespace detail
 
@@ -113,7 +114,8 @@ class VectorizedNestedLoopIterator final : public VectorizedRecordIterator {
                                unique_ptr_destroy_only<RowIterator> inner, JoinType type, bool pfs_batch_mode,
                                const Prealloced_array<TABLE *, 4> &tables,
                                const Prealloced_array<TABLE *, 4> &outer_tables,
-                               const Prealloced_array<TABLE *, 4> &inner_tables, size_t budget, double estimate);
+                               const Prealloced_array<TABLE *, 4> &inner_tables, size_t budget, double estimate,
+                               bool inner_single_row = false);
   VectorizedNestedLoopIterator(THD *thd, unique_ptr_destroy_only<RowIterator> outer,
                                unique_ptr_destroy_only<RowIterator> inner, JoinType type, bool pfs_batch_mode,
                                const Prealloced_array<TABLE *, 4> &tables, size_t budget, double estimate);

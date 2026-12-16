@@ -63,6 +63,7 @@ struct RapidAggregateParameters {
 
 struct RapidNestedLoopParameters {
   size_t memory_budget{0};
+  bool inner_single_row{false};
 };
 }  // namespace Optimizer
 }  // namespace ShannonBase

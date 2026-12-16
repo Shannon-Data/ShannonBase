@@ -1286,8 +1286,10 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
   receiver.disable_reductions();
 
   // Offsets of the current same-IMCU run, materialized in one shot on flush.
-  std::vector<uint32_t> run_offsets;
-  std::vector<std::vector<uchar>> run_keys;
+  auto &run_offsets = m_run_offsets;
+  auto &run_keys = m_run_keys;
+  run_offsets.clear();
+  run_keys.clear();
   run_offsets.reserve(window);
   size_t run_imcu = std::numeric_limits<size_t>::max();
   Imcu *run_imcu_ptr = nullptr;
@@ -1434,7 +1436,21 @@ size_t RapidCursor::scan_batch_internal(size_t batch_size, const std::vector<uin
 
 ColumnChunkRecv::ColumnChunkRecv(RapidCursor *c, const std::vector<uint32_t> &proj,
                                  std::pmr::vector<Executor::ColumnChunk> &ch, std::vector<row_id_t> &ids, size_t &cnt)
-    : cursor(c), projection_cols(proj), chunks(ch), row_ids(ids), read_cnt(cnt) {
+    : cursor(c),
+      projection_cols(proj),
+      chunks(ch),
+      row_ids(ids),
+      read_cnt(cnt),
+      projection_lengths(c->m_recv_projection_lengths),
+      reduced_cols(c->m_recv_reduced_cols),
+      effective_proj(c->m_recv_effective_proj),
+      effective_lengths(c->m_recv_effective_lengths),
+      reduced_cus(c->m_recv_reduced_cus) {
+  projection_lengths.clear();
+  reduced_cols.clear();
+  effective_proj.clear();
+  effective_lengths.clear();
+  reduced_cus.clear();
   // Resolve each projected column's storage width once instead of re-indexing
   // the table metadata for every column of every row.
   projection_lengths.reserve(proj.size());

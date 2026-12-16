@@ -1145,10 +1145,13 @@ bool VectorizedFilterIterator::EvaluateDictionaryPredicateBatch(const std::pmr::
   const ColumnChunk *column = nullptr;
   for (const auto &chunk : chunks)
     if (chunk.valid() && chunk.source_field() == m_dictionary_field) column = &chunk;
-  auto dictionary = Dictionary(m_dictionary_field);
-  if (!column || column->width() != sizeof(uint32_t) || !dictionary) return false;
+  if (!column || column->width() != sizeof(uint32_t)) return false;
+  if (!m_dictionary_cache) m_dictionary_cache = Dictionary(m_dictionary_field);
+  const auto &dictionary = m_dictionary_cache;
+  if (!dictionary) return false;
   auto *predicate = static_cast<Imcs::Simple_Predicate *>(m_dictionary_predicate.get());
-  const auto mask = predicate->dictionary_mask(dictionary);
+  const auto mask = dictionary->size() > (size_t{1} << 16) ? std::shared_ptr<const std::vector<uint8_t>>{}
+                                                           : predicate->dictionary_mask(dictionary);
   m_selection.clear();
   if (!ShannonBase::Utils::Reserve(m_selection, rows)) {
     AllocationError("Rapid dictionary predicate selection allocation failed");
@@ -1166,13 +1169,19 @@ bool VectorizedFilterIterator::EvaluateDictionaryPredicateBatch(const std::pmr::
       matched = (*mask)[id];
     } else {
       ++scalar;
-      const auto length = dictionary->get(id, m_condition_decode.data(), m_condition_decode.size());
-      if (!length) {
-        AllocationError("Rapid dictionary predicate could not decode a value");
-        return false;
+      const std::string_view borrowed = dictionary->get_view(id);
+      if (borrowed.data() != nullptr) {
+        matched = predicate->evaluate(reinterpret_cast<const uchar *>(borrowed.data()), borrowed.size()) ==
+                  Imcs::TruthValue::TRUE_VALUE;
+      } else {
+        const auto length = dictionary->get(id, m_condition_decode.data(), m_condition_decode.size());
+        if (!length) {
+          AllocationError("Rapid dictionary predicate could not decode a value");
+          return false;
+        }
+        matched = predicate->evaluate(reinterpret_cast<const uchar *>(m_condition_decode.data()), *length) ==
+                  Imcs::TruthValue::TRUE_VALUE;
       }
-      matched = predicate->evaluate(reinterpret_cast<const uchar *>(m_condition_decode.data()), *length) ==
-                Imcs::TruthValue::TRUE_VALUE;
     }
     if (matched) m_selection.push_back(row);
   }
@@ -1501,6 +1510,7 @@ bool VectorizedFilterIterator::Init() {
     m_condition_compiled = cacheable;
     m_compiled_condition = m_condition;
     m_compiled_source = m_batch_source;
+    m_dictionary_cache = (m_dictionary_predicate && m_batch_source) ? Dictionary(m_dictionary_field) : nullptr;
   }
 
   return false;

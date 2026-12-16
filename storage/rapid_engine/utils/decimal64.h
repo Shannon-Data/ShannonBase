@@ -40,6 +40,7 @@ struct Decimal64Layout {
   uint32_t powers[4]{};
   size_t total_bytes{0};
   bool valid{false};
+  uint8_t kind{0};
 };
 
 inline bool BuildDecimal64Layout(unsigned precision, unsigned scale, Decimal64Layout *layout) {
@@ -65,13 +66,31 @@ inline bool BuildDecimal64Layout(unsigned precision, unsigned scale, Decimal64La
   add(scale % 9);
 
   result.valid = result.groups > 0;
+  if (precision == 15 && scale == 2 && result.groups == 3) result.kind = 1;
   *layout = result;
   return result.valid;
+}
+
+// Decode one packed DECIMAL(15,2) group layout directly.
+inline bool DecodePackedDecimal64_15_2(const uint8_t *data, int64_t *out) {
+  const bool negative = (data[0] & 0x80) == 0;
+  const uint8_t mask = negative ? 0xff : 0;
+  const uint32_t part0 = (static_cast<uint32_t>(data[0] ^ mask ^ 0x80) << 8) | static_cast<uint32_t>(data[1] ^ mask);
+  const uint32_t part1 = (static_cast<uint32_t>(data[2] ^ mask) << 24) | (static_cast<uint32_t>(data[3] ^ mask) << 16) |
+                         (static_cast<uint32_t>(data[4] ^ mask) << 8) | static_cast<uint32_t>(data[5] ^ mask);
+  const uint32_t part2 = static_cast<uint32_t>(data[6] ^ mask);
+  if (part0 >= 10000 || part1 >= 1000000000u || part2 >= 100) return false;
+
+  const int64_t value =
+      static_cast<int64_t>(part0) * 100000000000LL + static_cast<int64_t>(part1) * 100 + static_cast<int64_t>(part2);
+  *out = negative ? -value : value;
+  return true;
 }
 
 // Decode using a layout whose total_bytes must equal the packed column width.
 inline bool DecodePackedDecimal64(const uint8_t *data, const Decimal64Layout &layout, int64_t *out) {
   if (data == nullptr || out == nullptr || !layout.valid) return false;
+  if (layout.kind == 1) return DecodePackedDecimal64_15_2(data, out);
 
   const bool negative = (data[0] & 0x80) == 0;
   const uint8_t mask = negative ? 0xff : 0;
@@ -106,6 +125,7 @@ inline bool DecodePackedDecimal64(const uint8_t *data, size_t bytes, unsigned pr
   const size_t expected = (integers / 9 + scale / 9) * 4 + dig_bytes[integers % 9] + dig_bytes[scale % 9];
 
   if (bytes != expected) return false;
+  if (precision == 15 && scale == 2) return DecodePackedDecimal64_15_2(data, out);
 
   const bool negative = (data[0] & 0x80) == 0;
   const uint8_t mask = negative ? 0xff : 0;

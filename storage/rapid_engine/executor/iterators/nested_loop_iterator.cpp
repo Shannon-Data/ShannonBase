@@ -134,7 +134,7 @@ BatchNestedLoop::BatchNestedLoop(THD *thd, unique_ptr_destroy_only<RowIterator> 
                                  unique_ptr_destroy_only<RowIterator> inner, JoinType type, bool pfs,
                                  const Prealloced_array<TABLE *, 4> &tables,
                                  const Prealloced_array<TABLE *, 4> &outer_tables,
-                                 const Prealloced_array<TABLE *, 4> &inner_tables, size_t budget)
+                                 const Prealloced_array<TABLE *, 4> &inner_tables, size_t budget, bool inner_single_row)
     : RowIterator(thd),
       m_outer(std::move(outer)),
       m_inner(std::move(inner)),
@@ -155,14 +155,15 @@ BatchNestedLoop::BatchNestedLoop(THD *thd, unique_ptr_destroy_only<RowIterator> 
       m_outer_nulls(&m_memory),
       m_inner_nulls(&m_memory),
       m_output_nulls(&m_memory),
-      m_decode(&m_memory) {}
+      m_decode(&m_memory),
+      m_inner_single_row(inner_single_row) {}
 
 bool BatchNestedLoop::Init() {
   if (m_pfs) m_inner->EndPSIBatchModeIfStarted();
   m_skip_outer_init = false;
   m_enabled = false;
   m_outer_pos = m_outer_rows = m_inner_pos = m_inner_rows = 0;
-  m_outer_eof = m_inner_eof = m_probe = m_found = false;
+  m_outer_eof = m_inner_eof = m_probe = m_found = m_outer_bound = false;
   m_output_nulls.clear();
   m_inner_block.clear();
   m_inner_block_rows = 0;
@@ -260,6 +261,7 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
   // Consumers may change their projection between calls, so bind by Field
   // identity once per batch and store indices, never pointers.
   m_output_columns.clear();
+  m_outer_bound = false;
   if (!ShannonBase::Utils::Reserve(m_output_columns, chunks.size()))
     return AllocationError("Rapid nested loop output mapping allocation failed");
   for (size_t target = 0; target < chunks.size(); ++target) {
@@ -294,6 +296,7 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
         if (!m_outer_rows) return HA_ERR_END_OF_FILE;
       }
       if (BindOuter()) return 1;
+      m_outer_bound = true;
 
       m_inner->SetNullRowFlag(false);
       if (m_pfs) m_inner->StartPSIBatchMode();
@@ -307,7 +310,10 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
 
     if (m_inner_pos == m_inner_rows && !m_inner_eof) {
       // A consumer may overwrite every TABLE buffer after each output batch.
-      if (BindOuter()) return 1;
+      if (!m_outer_bound) {
+        if (BindOuter()) return 1;
+        m_outer_bound = true;
+      }
 
       const int error = m_inner_active ? Fetch(m_inner_active, m_inner_chunks, m_inner_selection, m_inner_nulls,
                                                m_inner_rows, m_inner_eof)
@@ -333,7 +339,7 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
 
     ++rows;
     ++m_inner_pos;
-    if (m_type == JoinType::SEMI) FinishProbe();
+    if (m_type == JoinType::SEMI || m_inner_single_row) FinishProbe();
   }
   return 0;
 }
@@ -750,11 +756,11 @@ VectorizedNestedLoopIterator::VectorizedNestedLoopIterator(THD *thd, unique_ptr_
                                                            bool pfs, const Prealloced_array<TABLE *, 4> &tables,
                                                            const Prealloced_array<TABLE *, 4> &outer_tables,
                                                            const Prealloced_array<TABLE *, 4> &inner_tables,
-                                                           size_t budget, double estimate)
+                                                           size_t budget, double estimate, bool inner_single_row)
     : VectorizedRecordIterator(
           thd,
           NewIterator<detail::BatchNestedLoop>(thd, thd->mem_root, std::move(outer), std::move(inner), type, pfs,
-                                               tables, outer_tables, inner_tables, budget / 2),
+                                               tables, outer_tables, inner_tables, budget / 2, inner_single_row),
           tables, budget / 2, estimate, "nested_loop_join", ResMgmt::QueryMemoryOperator::kNestedLoop) {}
 }  // namespace Executor
 }  // namespace ShannonBase

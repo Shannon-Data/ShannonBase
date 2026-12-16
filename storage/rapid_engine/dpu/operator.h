@@ -36,6 +36,7 @@ namespace Dpu {
  * device memory before this charge is returned to the operator. */
 inline Status ExecuteWithBudget(KernelRequest request, const KernelResult &result,
                                 ResMgmt::BoundedMemoryResource &memory) {
+  if (!DispatchEnabled()) return Status::UNCLAIMED;
   struct Context {
     ResMgmt::BoundedMemoryResource *memory;
     ResMgmt::BoundedMemoryResource::Reservation charge;

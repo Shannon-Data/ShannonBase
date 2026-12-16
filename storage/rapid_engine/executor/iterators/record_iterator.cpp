@@ -177,48 +177,54 @@ bool VectorizedRecordIterator::Init() {
   m_tail_nulls.clear();
   m_batch_nulls.clear();
   m_have_resume = m_replayed_row = false;
-  m_can_encode_rows = false;
-  m_encodings.clear();
-  size_t decode_width{0};
-  size_t column_count{0}, row_bytes{sizeof(uint64_t)};
-  for (const auto &entry : m_tables.tables()) column_count += entry.table->s->fields;
+  if (!m_setup_done) {
+    m_can_encode_rows = false;
+    m_encodings.clear();
+    size_t decode_width{0};
+    size_t column_count{0}, row_bytes{sizeof(uint64_t)};
+    for (const auto &entry : m_tables.tables()) column_count += entry.table->s->fields;
 
-  if (!ShannonBase::Utils::Reserve(m_encodings, column_count)) return BatchError();
+    if (!ShannonBase::Utils::Reserve(m_encodings, column_count)) return BatchError();
 
-  for (const auto &entry : m_tables.tables()) {
-    TABLE *table = entry.table;
-    for (uint i = 0; i < table->s->fields; ++i) {
-      if (!bitmap_is_set(table->read_set, i) && !bitmap_is_set(&table->read_set_internal, i)) continue;
-      Field *field = table->field[i];
-      m_encodings.push_back({field, RecordDictionary(field)});
-      decode_width = std::max(decode_width, static_cast<size_t>(field->pack_length()));
-      row_bytes += Utils::Util::normalized_length(field) + 1;
+    for (const auto &entry : m_tables.tables()) {
+      TABLE *table = entry.table;
+      for (uint i = 0; i < table->s->fields; ++i) {
+        if (!bitmap_is_set(table->read_set, i) && !bitmap_is_set(&table->read_set_internal, i)) continue;
+        Field *field = table->field[i];
+        m_encodings.push_back({field, RecordDictionary(field)});
+        decode_width = std::max(decode_width, static_cast<size_t>(field->pack_length()));
+        row_bytes += Utils::Util::normalized_length(field) + 1;
+      }
     }
+
+    if (!ShannonBase::Utils::Reserve(m_decode_storage, decode_width)) return BatchError();
+    if (m_decode_storage.size() < decode_width) m_decode_storage.resize(decode_width);
+    if (!PrepareBudgetedString(&m_resume, &m_resume_storage, pack_rows::ComputeRowSizeUpperBound(m_tables)))
+      return BatchError();
+
+    m_batch_capacity = SelectBatchRows(row_bytes, m_memory.limit() - m_memory.used(), 2);
+    if (m_batch_capacity == 0 || !ShannonBase::Utils::Reserve(m_batch_nulls, m_batch_capacity)) return BatchError();
+    m_setup_done = true;
   }
-
-  if (!ShannonBase::Utils::Reserve(m_decode_storage, decode_width)) return BatchError();
-  if (m_decode_storage.size() < decode_width) m_decode_storage.resize(decode_width);
-  if (!PrepareBudgetedString(&m_resume, &m_resume_storage, pack_rows::ComputeRowSizeUpperBound(m_tables)))
-    return BatchError();
-
-  m_batch_capacity = SelectBatchRows(row_bytes, m_memory.limit() - m_memory.used(), 2);
-  if (m_batch_capacity == 0 || !ShannonBase::Utils::Reserve(m_batch_nulls, m_batch_capacity)) return BatchError();
   DBUG_EXECUTE_IF("rapid_nlj_aux_bad_alloc", { return BatchError(); });
 
   if (m_source->Init()) return true;
 
-  m_batch_source = dynamic_cast<BatchReadable *>(m_source->real_iterator());
-  if (m_batch_source && !m_batch_source->SupportsBatchRead()) m_batch_source = nullptr;
+  if (!m_source_setup_done) {
+    m_batch_source = dynamic_cast<BatchReadable *>(m_source->real_iterator());
+    if (m_batch_source && !m_batch_source->SupportsBatchRead()) m_batch_source = nullptr;
 
-  m_can_encode_rows = true;
-  for (const auto &entry : m_tables.tables()) m_can_encode_rows = m_can_encode_rows && CanBatchRecords(entry.table);
-  if (m_batch_source) {
-    // Projection/limit wrappers can expose an immutable dictionary for a temp
-    // Field which is not itself owned by an IMCS table.
-    for (auto &encoding : m_encodings) {
-      auto dictionary = m_batch_source->Dictionary(encoding.field);
-      if (dictionary) encoding.dictionary = std::move(dictionary);
+    m_can_encode_rows = true;
+    for (const auto &entry : m_tables.tables()) m_can_encode_rows = m_can_encode_rows && CanBatchRecords(entry.table);
+    if (m_batch_source) {
+      // Projection/limit wrappers can expose an immutable dictionary for a temp
+      // Field which is not itself owned by an IMCS table.
+      for (auto &encoding : m_encodings) {
+        auto dictionary = m_batch_source->Dictionary(encoding.field);
+        if (dictionary) encoding.dictionary = std::move(dictionary);
+      }
     }
+    m_source_setup_done = true;
   }
   return false;
 }

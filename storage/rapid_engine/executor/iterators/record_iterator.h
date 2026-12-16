@@ -167,6 +167,7 @@ class VectorizedRecordIterator : public RowIterator, public BatchReadable {
   size_t m_tail_start{0}, m_tail_count{0};
   bool m_have_resume{false}, m_replayed_row{false};
   bool m_can_encode_rows{false};
+  bool m_setup_done{false}, m_source_setup_done{false};
   VectorizedOperatorStats m_stats;
   CardinalityObservation m_cardinality;
 };

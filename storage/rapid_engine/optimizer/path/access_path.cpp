@@ -895,7 +895,8 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
           iterator = NewIterator<ShannonBase::Executor::VectorizedNestedLoopIterator>(
               thd, mem_root, std::move(job.children[0]), std::move(job.children[1]), param.join_type,
               param.pfs_batch_mode, GetUsedTables(path, true), GetUsedTables(param.outer, true),
-              GetUsedTables(param.inner, true), params->memory_budget, path->num_output_rows());
+              GetUsedTables(param.inner, true), params->memory_budget, path->num_output_rows(),
+              params->inner_single_row);
           path->secondary_engine_data = nullptr;
         } else {
           iterator = NewIterator<NestedLoopIterator>(thd, mem_root, std::move(job.children[0]),

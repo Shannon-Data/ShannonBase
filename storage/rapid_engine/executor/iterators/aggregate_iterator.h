@@ -375,9 +375,14 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     double recent_processing_times[10]{0.0};
     size_t time_index{0};
 
+    bool batch_use_ready{false};
+    bool batch_use{false};
+
     void reset() {
       current_batch.clear();
       can_vectorize_curr_grp = false;
+      batch_use_ready = false;
+      batch_use = false;
     }
 
     template <typename T>
@@ -470,9 +475,11 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     double real_sum{0.0};
     Utils::DecimalSum decimal_sum;
     std::pmr::vector<uchar> extremum;
+    int64_t extremum_scaled{0};
     // Optional acceleration only. The canonical row image remains authoritative
     // across row input, spill serialization and replay.
     uint32_t extremum_code{UINT32_MAX};
+    bool extremum_scaled_valid{false};
   };
 
   // Canonical fixed-width keys (including NULL tags) live in the group slot.
@@ -672,6 +679,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   };
 
   std::pmr::vector<GroupKeyField> m_group_key_fields{&m_aux_memory};
+  std::pmr::vector<uint32_t> m_dense_row_groups{&m_aux_memory};
   // False when a grouping field could not be resolved to a batch chunk, which is what the old per-row lookup reported
   // by failing on every row.
   bool m_group_key_fields_resolved{false};
@@ -782,7 +790,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   int BeginHashSpill(size_t packed_row_capacity, bool spill_current_row = true, uint64_t current_ordinal = UINT64_MAX);
   // Grow the grant (doubling) between input rows before reaching the arena
   // boundary, so growth never has to unwind a partially applied update.
-  void GrowHashBudget();
+  bool GrowHashBudget(bool force = false);
   size_t Evict(size_t target) override;
   bool m_in_hash_update{false};
   bool m_evict_requested{false};
@@ -900,6 +908,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // Batch processing
   int ProcessVectorizedAggregates();
   int ProcessVectorizedAggregates(const std::pmr::vector<ColumnChunk> &col_chunks, size_t row_count);
+  int ReduceSingleAggregateRange(const std::pmr::vector<ColumnChunk> &col_chunks, size_t start, size_t row_count);
   void RestoreRowFromBatch(size_t row_idx, size_t agg_idx);
 
   // Aggregate type handlers

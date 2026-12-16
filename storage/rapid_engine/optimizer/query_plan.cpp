@@ -283,6 +283,8 @@ AccessPath *NestLoopJoin::ToAccessPath(THD *thd) {
   if (path->vectorized) {
     auto *params = new (thd->mem_root) RapidNestedLoopParameters;
     params->memory_budget = std::min<size_t>(ShannonBase::Utils::Util::hash_join_memory_budget(thd), 2 * 1024 * 1024);
+    params->inner_single_row =
+        path->nested_loop_join().inner != nullptr && path->nested_loop_join().inner->type == AccessPath::EQ_REF;
     DBUG_EXECUTE_IF("rapid_nlj_tiny_budget", { params->memory_budget = 64; });
     path->secondary_engine_data = params;
   }

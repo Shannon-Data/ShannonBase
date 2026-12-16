@@ -1193,16 +1193,19 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         }
         return true;
       };
+      const AccessPath *lookup_path = nlj.inner;
+      while (lookup_path != nullptr && lookup_path->type == AccessPath::FILTER)
+        lookup_path = lookup_path->filter().child;
       const Index_lookup *lookup = nullptr;
-      if (nlj.inner->type == AccessPath::REF) lookup = nlj.inner->ref().ref;
-      if (nlj.inner->type == AccessPath::EQ_REF) lookup = nlj.inner->eq_ref().ref;
+      if (lookup_path != nullptr && lookup_path->type == AccessPath::REF) lookup = lookup_path->ref().ref;
+      if (lookup_path != nullptr && lookup_path->type == AccessPath::EQ_REF) lookup = lookup_path->eq_ref().ref;
       // Transport pricing cannot preempt an already cheaper hash-join candidate.
       const double raw_outer_rows = (nlj.outer != nullptr) ? nlj.outer->num_output_rows() : -1.0;
       const double nlj_outer_rows = PathHasAggregateFilter(nlj.outer) && raw_outer_rows > 0
                                         ? std::max(1.0, raw_outer_rows * 0.01)
                                         : raw_outer_rows;
       bool prefer_hash = thd->lex->using_hypergraph_optimizer() && lookup != nullptr &&
-                         ref_keys_supplied_by_outer(lookup) && WideningLookupPays(thd, nlj.inner, nlj_outer_rows);
+                         ref_keys_supplied_by_outer(lookup) && WideningLookupPays(thd, lookup_path, nlj_outer_rows);
       DBUG_EXECUTE_IF("rapid_force_vectorized_nlj", { prefer_hash = false; });
       if (!prefer_hash && Executor::SelectVectorizedNestedLoop(thd, path, state->batch_requested)) {
         TranslateState outer, inner;
@@ -1260,6 +1263,15 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       // widened to an index or table scan.
       AccessPath &inner_scan_storage = *new (thd->mem_root) AccessPath();
       AccessPath *inner_child = nlj.inner;
+      AccessPath *inner_filter = nullptr;
+      AccessPath *lookup_child = inner_child;
+      if (lookup_child != nullptr && lookup_child->type == AccessPath::FILTER &&
+          lookup_child->filter().child != nullptr &&
+          (lookup_child->filter().child->type == AccessPath::REF ||
+           lookup_child->filter().child->type == AccessPath::EQ_REF)) {
+        inner_filter = lookup_child;
+        lookup_child = lookup_child->filter().child;
+      }
 
       std::vector<Item *> widened_key_conditions;
       auto rebuild_ref_key_conditions = [&](TABLE *ref_table, const Index_lookup *ref) {
@@ -1284,16 +1296,29 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         return std::max(lookup_cost, tbl->file->table_scan_cost().total_cost());
       };
 
+      auto widened_table_rows = [](TABLE *tbl, double fallback) {
+        if (tbl == nullptr || tbl->file == nullptr) return fallback;
+        auto share = ShannonBase::shannon_loaded_tables->get(tbl->s->db.str, tbl->s->table_name.str);
+        if (share != nullptr) {
+          Imcs::RpdTable *rpd = Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
+          if (rpd != nullptr && rpd->count_total_rows() > 0) return static_cast<double>(rpd->count_total_rows());
+        }
+        if (tbl->file->stats.records != HA_POS_ERROR && tbl->file->stats.records > 0)
+          return static_cast<double>(tbl->file->stats.records);
+        return fallback;
+      };
+
       // Widening trades one lookup per outer row for one scan of the table plus
       // a hash build, priced by the cost model from the row estimates. The plan
       // was charged the lookup loop, so widening can only make it cheaper.
       bool keep_point_lookup = false;
+      bool widened_lookup = false;
 
-      switch (inner_child->type) {
+      switch (lookup_child->type) {
         case AccessPath::REF: {
-          if (!ref_keys_supplied_by_outer(inner_child->ref().ref)) break;  // keep the lookup
-          TABLE *ref_table = inner_child->ref().table;
-          if (!WideningLookupPays(thd, inner_child, nlj_outer_rows)) {
+          if (!ref_keys_supplied_by_outer(lookup_child->ref().ref)) break;  // keep the lookup
+          TABLE *ref_table = lookup_child->ref().table;
+          if (!WideningLookupPays(thd, lookup_child, nlj_outer_rows)) {
             // Keep the lookup, but not at the price of the island: the outer
             // side is often a filtered full scan, which stays vectorized under
             // a nested loop. make_native_plan() would drain it row at a time.
@@ -1302,41 +1327,37 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
           }
           inner_scan_storage.type = AccessPath::INDEX_SCAN;
           inner_scan_storage.index_scan().table = ref_table;
-          inner_scan_storage.index_scan().idx = inner_child->ref().ref->key;
-          inner_scan_storage.index_scan().use_order = inner_child->ref().use_order;
-          inner_scan_storage.index_scan().reverse = inner_child->ref().reverse;
-          inner_scan_storage.set_cost(widened_scan_cost(ref_table, inner_child));
-          const double full_scan_rows =
-              (ref_table != nullptr && ref_table->file != nullptr && ref_table->file->stats.records != HA_POS_ERROR)
-                  ? static_cast<double>(ref_table->file->stats.records)
-                  : inner_child->num_output_rows();
+          inner_scan_storage.index_scan().idx = lookup_child->ref().ref->key;
+          inner_scan_storage.index_scan().use_order = lookup_child->ref().use_order;
+          inner_scan_storage.index_scan().reverse = lookup_child->ref().reverse;
+          inner_scan_storage.set_cost(widened_scan_cost(ref_table, lookup_child));
+          const double full_scan_rows = widened_table_rows(ref_table, lookup_child->num_output_rows());
           inner_scan_storage.set_num_output_rows(full_scan_rows);
           inner_scan_storage.vectorized = true;
-          rebuild_ref_key_conditions(ref_table, inner_child->ref().ref);
+          rebuild_ref_key_conditions(ref_table, lookup_child->ref().ref);
           inner_child = &inner_scan_storage;
+          widened_lookup = true;
         } break;
         case AccessPath::EQ_REF: {
-          if (!ref_keys_supplied_by_outer(inner_child->eq_ref().ref)) break;  // keep the lookup
-          TABLE *ref_table = inner_child->eq_ref().table;
-          if (!WideningLookupPays(thd, inner_child, nlj_outer_rows)) {
+          if (!ref_keys_supplied_by_outer(lookup_child->eq_ref().ref)) break;  // keep the lookup
+          TABLE *ref_table = lookup_child->eq_ref().table;
+          if (!WideningLookupPays(thd, lookup_child, nlj_outer_rows)) {
             // As in the REF case: keep the lookup, keep the island.
             keep_point_lookup = true;
             break;
           }
           inner_scan_storage.type = AccessPath::INDEX_SCAN;
           inner_scan_storage.index_scan().table = ref_table;
-          inner_scan_storage.index_scan().idx = inner_child->eq_ref().ref->key;
+          inner_scan_storage.index_scan().idx = lookup_child->eq_ref().ref->key;
           inner_scan_storage.index_scan().use_order = false;
           inner_scan_storage.index_scan().reverse = false;
-          inner_scan_storage.set_cost(widened_scan_cost(ref_table, inner_child));
-          const double full_scan_rows =
-              (ref_table != nullptr && ref_table->file != nullptr && ref_table->file->stats.records != HA_POS_ERROR)
-                  ? static_cast<double>(ref_table->file->stats.records)
-                  : inner_child->num_output_rows();
+          inner_scan_storage.set_cost(widened_scan_cost(ref_table, lookup_child));
+          const double full_scan_rows = widened_table_rows(ref_table, lookup_child->num_output_rows());
           inner_scan_storage.set_num_output_rows(full_scan_rows);
           inner_scan_storage.vectorized = true;
-          rebuild_ref_key_conditions(ref_table, inner_child->eq_ref().ref);
+          rebuild_ref_key_conditions(ref_table, lookup_child->eq_ref().ref);
           inner_child = &inner_scan_storage;
+          widened_lookup = true;
         } break;
         case AccessPath::INDEX_SCAN:
           // Already an index scan — keep as-is, no conversion needed.
@@ -1344,8 +1365,41 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         default:
           break;  // Use inner child as-is (e.g. TABLE_SCAN, FILTER, etc.).
       }
+      if (widened_lookup && inner_filter != nullptr) {
+        const double lookup_rows = lookup_child->num_output_rows();
+        const double filtered_rows = inner_filter->num_output_rows();
+        const double filter_ratio =
+            lookup_rows > 0 && filtered_rows > 0 && filtered_rows < lookup_rows ? filtered_rows / lookup_rows : 1.0;
+        AccessPath *filtered = NewFilterAccessPath(thd, &inner_scan_storage, inner_filter->filter().condition);
+        filtered->filter().materialize_subqueries = inner_filter->filter().materialize_subqueries;
+        filtered->set_cost(inner_scan_storage.cost());
+        filtered->set_cost_before_filter(inner_scan_storage.cost());
+        filtered->set_init_cost(inner_scan_storage.init_cost());
+        filtered->set_init_once_cost(inner_scan_storage.init_once_cost());
+        filtered->set_num_output_rows(inner_scan_storage.num_output_rows() * filter_ratio);
+        filtered->num_output_rows_before_filter = inner_scan_storage.num_output_rows();
+        filtered->vectorized = true;
+        inner_child = filtered;
+      }
+
+      // Keep batched lookups for oversized REF builds; a sorted outer runs faster native.
+      const bool widened_is_ref = lookup_child != nullptr && lookup_child->type == AccessPath::REF;
+      const bool oversized_widened_build = nlj.outer != nullptr && inner_child != nullptr &&
+                                           inner_child->num_output_rows() > nlj.outer->num_output_rows() * 2.0;
+      const bool sorted_outer = nlj.outer != nullptr && nlj.outer->type == AccessPath::SORT;
+      if (widened_lookup && widened_is_ref && !sorted_outer &&
+          (NoSpillBuildWouldNotFit(thd, inner_child, nlj.outer) || oversized_widened_build)) {
+        inner_child = nlj.inner;
+        keep_point_lookup = true;
+        widened_lookup = false;
+        widened_key_conditions.clear();
+      }
 
       TranslateState outer_state, inner_state;
+      // This join becomes a hash join (or a batch nested loop that keeps the
+      // inner point lookup); either way both inputs can transport batches.
+      outer_state.batch_requested = inner_state.batch_requested = true;
+      inner_state.costed_batch_lookup = true;
       if (translate_access_path(&outer_state, thd, nlj.outer, join)) return true;
       if (translate_access_path(&inner_state, thd, inner_child, join)) return true;
 
@@ -1368,6 +1422,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         auto nl_node = std::make_unique<NestLoopJoin>();
         nl_node->original_path = path;
         nl_node->source_join_predicate = nlj.join_predicate;
+        nl_node->batch_output_requested = state->batch_requested;
         nl_node->pfs_batch_mode = false;
 
         nl_node->children.push_back(std::move(outer_state.plan_node));
