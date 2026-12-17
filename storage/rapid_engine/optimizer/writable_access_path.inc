@@ -65,6 +65,10 @@ struct RapidNestedLoopParameters {
   size_t memory_budget{0};
   bool inner_single_row{false};
 };
+
+struct RapidHashJoinParameters {
+  bool preserves_probe_order{false};
+};
 }  // namespace Optimizer
 }  // namespace ShannonBase
 #endif  //__SHANNONBASE_WRITABLE_ACCESS_PATH_H__

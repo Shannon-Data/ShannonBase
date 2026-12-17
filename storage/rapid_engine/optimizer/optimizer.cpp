@@ -817,8 +817,9 @@ ParallelClass ClassifyParallelInput(const PlanNode *node) {
   }
   if (node->type() == PlanNode::Type::HASH_JOIN) {
     const auto *join = static_cast<const HashJoin *>(node);
-    if (join->join_type != JoinType::INNER && join->join_type != JoinType::SEMI) {
-      result = {false, "join_type_not_inner_or_semi"};
+    if (join->join_type != JoinType::INNER && join->join_type != JoinType::SEMI && join->join_type != JoinType::OUTER &&
+        join->join_type != JoinType::ANTI) {
+      result = {false, "unsupported_join_type"};
       return result;
     }
     if (join->join_conditions.empty()) {
@@ -925,7 +926,9 @@ void TraceParallelPlan(Opt_trace_context &trace, const PlanNode *root, const THD
   const bool isolation_ok = mode != ResMgmt::IsolationMode::STRICT_CPU && mode != ResMgmt::IsolationMode::AUTO;
   const bool plan_ok = PlanHasParallelCandidate(root);
   Opt_trace_object parallel(&trace, "rapid_parallel");
+  const unsigned recommended = std::min<unsigned>(4u, SHANNON_HARDWARE_WORKERS);
   parallel.add("session_workers", static_cast<ulonglong>(workers));
+  parallel.add("recommended_workers", static_cast<ulonglong>(recommended));
   parallel.add("worker_limit", static_cast<ulonglong>(ResMgmt::work_governor().parallel_limit()));
   parallel.add_alnum("isolation", IsolationName(mode));
   parallel.add_alnum("parallel_capable", (workers > 1 && isolation_ok && plan_ok) ? "yes" : "no");

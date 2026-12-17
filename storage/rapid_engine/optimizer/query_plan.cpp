@@ -394,6 +394,11 @@ AccessPath *HashJoin::ToAccessPath(THD *thd) {
   path->vectorized = !this->row_mode && !materialized_input && !path->hash_join().store_rowids &&
                      path->hash_join().join_predicate != nullptr && path->hash_join().join_predicate->expr != nullptr;
   path->secondary_engine_data = nullptr;
+  if (path->vectorized) {
+    auto *params = new (thd->mem_root) RapidHashJoinParameters;
+    params->preserves_probe_order = this->preserves_probe_order;
+    path->secondary_engine_data = params;
+  }
   PropagateCostAndRows(this, path);
   // The join materializes chunks even over row-at-a-time inputs; Init() re-checks.
   this->produces_batches = path->vectorized;

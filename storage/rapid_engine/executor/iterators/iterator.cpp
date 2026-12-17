@@ -117,6 +117,7 @@ ColumnChunk::ColumnChunk(Field *mysql_fld, size_t chunk_size, ResMgmt::BoundedMe
     m_field_width = Utils::Util::normalized_length(mysql_fld);
     m_field_index = static_cast<uint16_t>(mysql_fld->field_index());
     m_table = mysql_fld->table;
+    m_varlen_capable = Utils::Util::is_off_page(mysql_fld);
   }
 
   initialize_buffers();
@@ -133,6 +134,10 @@ ColumnChunk::ColumnChunk(Field *mysql_fld, size_t chunk_size, size_t field_width
     m_type = mysql_fld->type();
     m_field_index = static_cast<uint16_t>(mysql_fld->field_index());
     m_table = mysql_fld->table;
+    // Row-image chunks still need a varlen slot for off-page columns: the
+    // record image only holds a pointer to a buffer the source reuses, so the
+    // payload must be copied into the chunk arena to survive the build phase.
+    m_varlen_capable = Utils::Util::is_off_page(mysql_fld);
   }
 
   initialize_buffers();
@@ -147,6 +152,8 @@ ColumnChunk ColumnChunk::Deferred(Field *mysql_fld) {
 void ColumnChunk::defer() noexcept {
   m_deferred = true;
   m_current_size = 0;
+  m_payload_size = 0;
+  m_varlen_payloads = false;
 }
 
 size_t ColumnChunk::storage_bytes_for(size_t capacity) const noexcept {
@@ -163,7 +170,101 @@ size_t ColumnChunk::storage_bytes_for(size_t capacity) const noexcept {
 size_t ColumnChunk::memory_bytes() const noexcept {
   const size_t storage = storage_bytes_for(m_chunk_size);
   if (storage > std::numeric_limits<size_t>::max() - sizeof(*this)) return std::numeric_limits<size_t>::max();
-  return storage == 0 ? sizeof(*this) : storage + sizeof(*this);
+  const size_t base = storage == 0 ? sizeof(*this) : storage + sizeof(*this);
+  if (m_payload_capacity > std::numeric_limits<size_t>::max() - base) return std::numeric_limits<size_t>::max();
+  return base + m_payload_capacity;
+}
+
+ColumnChunk::PayloadBuffer ColumnChunk::allocate_payload(size_t capacity) {
+  PayloadDeleter deleter;
+  deleter.memory = m_memory;
+  deleter.bytes = capacity;
+  auto *data = static_cast<uchar *>(m_memory ? m_memory->try_allocate(capacity, alignof(uchar))
+                                             : deleter.pool.try_allocate(capacity, alignof(uchar)));
+  if (data == nullptr) return PayloadBuffer(nullptr, PayloadDeleter{});
+  return PayloadBuffer(data, std::move(deleter));
+}
+
+bool ColumnChunk::ensure_payload(size_t additional) {
+  if (additional == 0) return true;
+  if (additional > std::numeric_limits<size_t>::max() - m_payload_size) return false;
+  const size_t needed = m_payload_size + additional;
+  if (needed <= m_payload_capacity) return true;
+
+  size_t capacity = std::max<size_t>(64, m_payload_capacity);
+  while (capacity < needed) {
+    if (capacity > std::numeric_limits<size_t>::max() / 2) return false;
+    capacity *= 2;
+  }
+  auto next = allocate_payload(capacity);
+  if (!next) return false;
+  if (m_payload_size != 0) std::memcpy(next.get(), m_payload.get(), m_payload_size);
+  m_payload = std::move(next);
+  m_payload_capacity = capacity;
+  return true;
+}
+
+bool ColumnChunk::write_varlen_slot(size_t index, const uchar *data, size_t length, bool null) {
+  if (!valid() || index >= m_chunk_size || m_field_width < 2 * sizeof(uint32_t)) return false;
+  if (!null && data == nullptr && length != 0) return false;
+  if (length > std::numeric_limits<uint32_t>::max()) return false;
+
+  uchar *slot = m_cols_buffer_data + index * m_field_width;
+  const uint8_t bit = static_cast<uint8_t>(1u << (index & 7));
+  if (null) {
+    std::memset(slot, 0, 2 * sizeof(uint32_t));
+    m_null_mask_data[index >> 3] |= bit;
+    return true;
+  }
+
+  if (!ensure_payload(length)) return false;
+  const uint32_t offset = static_cast<uint32_t>(m_payload_size);
+  if (length != 0) std::memcpy(m_payload.get() + m_payload_size, data, length);
+  m_payload_size += length;
+  m_null_mask_data[index >> 3] &= static_cast<uint8_t>(~bit);
+  std::memset(slot, 0, m_field_width);
+  std::memcpy(slot, &offset, sizeof(offset));
+  const uint32_t len32 = static_cast<uint32_t>(length);
+  std::memcpy(slot + sizeof(offset), &len32, sizeof(len32));
+  m_varlen_payloads = true;
+  return true;
+}
+
+bool ColumnChunk::add_varlen(const uchar *data, size_t length, bool null) {
+  if (!m_varlen_capable || !valid()) return false;
+  const size_t index = m_current_size;
+  if (index >= m_chunk_size) return false;
+  if (!write_varlen_slot(index, data, length, null)) return false;
+  m_current_size = index + 1;
+  m_varlen_payloads = true;
+  return true;
+}
+
+bool ColumnChunk::set_varlen(size_t index, const uchar *data, size_t length, bool null) {
+  if (!m_varlen_capable || !valid() || index >= m_current_size) return false;
+  if (!write_varlen_slot(index, data, length, null)) return false;
+  m_varlen_payloads = true;
+  return true;
+}
+
+bool ColumnChunk::varlen_value(size_t row, const uchar **data, size_t *length) const noexcept {
+  if (!m_varlen_payloads || row >= m_current_size || !m_cols_buffer || m_field_width < 2 * sizeof(uint32_t))
+    return false;
+  if (nullable_fast(row)) {
+    *data = nullptr;
+    *length = 0;
+    return true;
+  }
+
+  const uchar *slot = data_fast(row);
+  uint32_t offset{0}, len{0};
+  std::memcpy(&offset, slot, sizeof(offset));
+  std::memcpy(&len, slot + sizeof(offset), sizeof(len));
+  if (static_cast<size_t>(offset) > m_payload_size || static_cast<size_t>(len) > m_payload_size - offset) return false;
+  static const uchar kEmpty = 0;
+  *data = len == 0 ? &kEmpty : m_payload.get() + offset;
+  *length = len;
+  return true;
 }
 
 ColumnChunk::ColumnChunk(const ColumnChunk &other)
@@ -202,7 +303,12 @@ ColumnChunk::ColumnChunk(ColumnChunk &&other) noexcept
       m_null_mask_data(other.m_null_mask_data),
       m_reduce_mask(other.m_reduce_mask),
       m_reduction(other.m_reduction),
-      m_deferred(other.m_deferred) {
+      m_deferred(other.m_deferred),
+      m_varlen_capable(other.m_varlen_capable),
+      m_varlen_payloads(other.m_varlen_payloads),
+      m_payload(std::move(other.m_payload)),
+      m_payload_size(other.m_payload_size),
+      m_payload_capacity(other.m_payload_capacity) {
   other.m_source_fld = nullptr;
   other.m_type = MYSQL_TYPE_NULL;
   other.m_field_width = 0;
@@ -215,6 +321,10 @@ ColumnChunk::ColumnChunk(ColumnChunk &&other) noexcept
   other.m_reduce_mask = 0;
   other.m_reduction.reset();
   other.m_deferred = false;
+  other.m_varlen_capable = false;
+  other.m_varlen_payloads = false;
+  other.m_payload_size = 0;
+  other.m_payload_capacity = 0;
 }
 
 ColumnChunk &ColumnChunk::operator=(ColumnChunk &&other) noexcept {
@@ -242,6 +352,11 @@ void ColumnChunk::swap(ColumnChunk &other) {
   std::swap(m_reduce_mask, other.m_reduce_mask);
   std::swap(m_reduction, other.m_reduction);
   std::swap(m_deferred, other.m_deferred);
+  std::swap(m_varlen_capable, other.m_varlen_capable);
+  std::swap(m_varlen_payloads, other.m_varlen_payloads);
+  std::swap(m_payload, other.m_payload);
+  std::swap(m_payload_size, other.m_payload_size);
+  std::swap(m_payload_capacity, other.m_payload_capacity);
 }
 
 ColumnChunk::Buffer ColumnChunk::allocate_buffer(size_t capacity) {
@@ -301,9 +416,20 @@ void ColumnChunk::copy_from(const ColumnChunk &other) {
   m_reduce_mask = other.m_reduce_mask;
   m_reduction = other.m_reduction;
   m_deferred = other.m_deferred;
+  m_varlen_capable = other.m_varlen_capable;
+  m_varlen_payloads = other.m_varlen_payloads;
 
   // A failed allocation leaves this copy invalid; checked by valid().
   if (!initialize_buffers()) return;
+
+  if (other.m_payload_size != 0) {
+    auto payload = allocate_payload(other.m_payload_size);
+    if (!payload) return;
+    std::memcpy(payload.get(), other.m_payload.get(), other.m_payload_size);
+    m_payload = std::move(payload);
+    m_payload_size = other.m_payload_size;
+    m_payload_capacity = other.m_payload_size;
+  }
 
   if (other.m_cols_buffer && m_cols_buffer && m_current_size != 0) {
     const size_t data_size = m_current_size * m_field_width;
@@ -320,6 +446,8 @@ bool ColumnChunk::reset(Field *mysql_fld, size_t chunk_size) {
   if ((mysql_fld == m_source_fld) && (chunk_size == m_chunk_size)) {
     // Fast path: logical reset only. append() overwrites each touched null bit.
     m_current_size = 0;
+    m_payload_size = 0;
+    m_varlen_payloads = false;
     m_deferred = false;
     return true;
   }
@@ -332,14 +460,18 @@ bool ColumnChunk::reset(Field *mysql_fld, size_t chunk_size) {
     m_field_width = Utils::Util::normalized_length(mysql_fld);
     m_field_index = static_cast<uint16_t>(mysql_fld->field_index());
     m_table = mysql_fld->table;
+    m_varlen_capable = Utils::Util::is_off_page(mysql_fld);
   } else {
     m_type = MYSQL_TYPE_NULL;
     m_field_width = 0;
     m_field_index = 0;
     m_table = nullptr;
+    m_varlen_capable = false;
   }
 
   m_current_size = 0;
+  m_payload_size = 0;
+  m_varlen_payloads = false;
   m_deferred = false;
   return initialize_buffers();  // realloc only when necessary
 }
@@ -467,6 +599,12 @@ bool ColumnChunk::append_from(const ColumnChunk &source, size_t source_row) {
   if (!valid() || !source.valid() || source_row >= source.size()) return false;
   if (source.width() != width() || source.table() != table() || source.field_index() != field_index()) return false;
   const bool is_null = source.nullable_fast(source_row);
+  if (source.has_varlen_payloads()) {
+    const uchar *payload = nullptr;
+    size_t length = 0;
+    if (!source.varlen_value(source_row, &payload, &length)) return false;
+    return add_varlen(payload, length, is_null);
+  }
   return add(is_null ? nullptr : source.data_fast(source_row), is_null ? 0 : source.width(), is_null);
 }
 
@@ -477,6 +615,17 @@ bool ColumnChunk::append_range_from(const ColumnChunk &source, size_t source_row
     return false;
   if (source_row > source.size() || count > source.size() - source_row) return false;
   if (count > capacity() - m_current_size) return false;
+
+  if (source.has_varlen_payloads()) {
+    for (size_t i = 0; i < count; ++i) {
+      const bool is_null = source.nullable_fast(source_row + i);
+      const uchar *payload = nullptr;
+      size_t length = 0;
+      if (!source.varlen_value(source_row + i, &payload, &length)) return false;
+      if (!add_varlen(payload, length, is_null)) return false;
+    }
+    return true;
+  }
 
   std::memcpy(m_cols_buffer_data + m_current_size * m_field_width,
               source.m_cols_buffer_data + source_row * m_field_width, count * m_field_width);
@@ -499,6 +648,19 @@ bool ColumnChunk::append_rows_from(const ColumnChunk &source, const uint32_t *ro
   if (!valid() || !source.valid() || source.width() != width()) return false;
   if (count > capacity() - m_current_size) return false;
   if (rows == nullptr && source.size() < count) return false;
+
+  if (source.has_varlen_payloads()) {
+    for (size_t i = 0; i < count; ++i) {
+      const size_t source_row = rows ? rows[i] : i;
+      if (source_row >= source.size()) return false;
+      const bool is_null = source.nullable_fast(source_row);
+      const uchar *payload = nullptr;
+      size_t length = 0;
+      if (!source.varlen_value(source_row, &payload, &length)) return false;
+      if (!add_varlen(payload, length, is_null)) return false;
+    }
+    return true;
+  }
 
   const size_t start = m_current_size;
   if (rows == nullptr) {
@@ -545,6 +707,38 @@ bool ColumnChunk::GatherRows(const uint32_t *selection, size_t count, size_t *by
   for (size_t i = 0; i < count; ++i) {
     if (selection[i] >= old_size) return false;
     if (i != 0 && selection[i - 1] >= selection[i]) return false;
+  }
+
+  if (m_varlen_payloads) {
+    size_t payload_used = 0;
+    for (size_t dst = 0; dst < count; ++dst) {
+      const size_t src = selection[dst];
+      const bool is_null = nullable_fast(src);
+      if (is_null) {
+        ShannonBase::Utils::Util::bit_array_set(m_null_mask.get(), dst);
+        continue;
+      }
+
+      const uchar *slot = data_fast(src);
+      uint32_t offset{0}, length{0};
+      std::memcpy(&offset, slot, sizeof(offset));
+      std::memcpy(&length, slot + sizeof(offset), sizeof(length));
+      if (static_cast<size_t>(offset) > m_payload_size || static_cast<size_t>(length) > m_payload_size - offset)
+        return false;
+      const uchar *payload = m_payload.get() + offset;
+      if (payload_used != offset) std::memmove(m_payload.get() + payload_used, payload, length);
+      ShannonBase::Utils::Util::bit_array_reset(m_null_mask.get(), dst);
+      uchar *dst_slot = m_cols_buffer_data + dst * m_field_width;
+      const uint32_t new_offset = static_cast<uint32_t>(payload_used);
+      std::memset(dst_slot, 0, m_field_width);
+      std::memcpy(dst_slot, &new_offset, sizeof(new_offset));
+      std::memcpy(dst_slot + sizeof(new_offset), &length, sizeof(length));
+      payload_used += length;
+      if (bytes_moved != nullptr) *bytes_moved += length;
+    }
+    m_payload_size = payload_used;
+    m_current_size = count;
+    return true;
   }
 
   for (size_t dst = 0; dst < count; ++dst) {

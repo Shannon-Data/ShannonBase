@@ -339,6 +339,18 @@ bool VectorizedTableScanIterator::ProcessStringField(Field *field, const Shannon
 
   auto fld_idx = field->field_index();
   if (Utils::Util::is_off_page(field)) {
+    if (col_chunk.has_varlen_payloads()) {
+      const uchar *payload = nullptr;
+      size_t length = 0;
+      if (!col_chunk.varlen_value(rowid, &payload, &length)) return false;
+      if (payload == nullptr) {
+        field->set_null();
+      } else {
+        Utils::Util::store_blob_data(field, reinterpret_cast<const char *>(payload), length);
+      }
+      return true;
+    }
+
     Imcs::VarlenDataPool::VarlenReference ref{};
     std::memcpy(&ref, col_chunk.data(rowid), std::min(sizeof(ref), col_chunk.width()));
 
@@ -840,16 +852,37 @@ bool ParallelScan::ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memo
       ordinals.clear();
       bool failed = false;
       const size_t count = std::min(capacity, parallel.count - offset);
+      std::string varlen_scratch;
       // scan() takes a physical range length, so selective filters cannot run
       // into a neighbouring parallel. Its mutation lock encloses all slot copies.
       imcu->scan(&context, parallel.begin + offset, count, m_predicates, m_projection,
                  [&](row_id_t id, const std::vector<const uchar *> &values) {
                    if (failed) return;
-                   for (size_t col = 0; col < chunks.size(); ++col)
-                     if (!chunks[col].add(values[col], values[col] ? chunks[col].width() : 0, !values[col])) {
+                   for (size_t col = 0; col < chunks.size(); ++col) {
+                     const uchar *value = values[col];
+                     if (!chunks[col].varlen_capable()) {
+                       if (!chunks[col].add(value, value ? chunks[col].width() : 0, value == nullptr)) {
+                         failed = true;
+                         return;
+                       }
+                       continue;
+                     }
+                     if (value == nullptr) {
+                       if (!chunks[col].add_varlen(nullptr, 0, true)) {
+                         failed = true;
+                         return;
+                       }
+                       continue;
+                     }
+                     Imcs::CU *cu = imcu->get_cu(m_fields[col]->field_index());
+                     const uchar *payload = nullptr;
+                     size_t payload_len = 0;
+                     if (cu == nullptr || !cu->copy_varlen_cell(value, varlen_scratch, &payload, &payload_len) ||
+                         !chunks[col].add_varlen(payload, payload_len, false)) {
                        failed = true;
                        return;
                      }
+                   }
                    ordinals.push_back(m_ordinal_bases[parallel.partition] + id - imcu->get_start_row());
                  });
       // scan() has returned: the shared mutation lock is no longer held.
@@ -991,27 +1024,45 @@ bool ParallelIndexScan::ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource 
       const uint32_t *offsets = m_offsets.data() + run.begin + offset;
       size_t next_candidate{0};
       bool failed{false};
+      std::string varlen_scratch;
       gather.assign(offsets, offsets + count);
-      imcu->scan_rows_vectorized(&context, gather, m_predicates, m_projection,
-                                 [&](row_id_t id, const std::vector<const uchar *> &values) {
-                                   if (failed) return;
-                                   const uint32_t offset_in_imcu = static_cast<uint32_t>(id % m_rows_per_imcu);
-                                   while (next_candidate < count && offsets[next_candidate] != offset_in_imcu)
-                                     ++next_candidate;
-                                   if (next_candidate == count) {
-                                     failed = true;
-                                     return;
-                                   }
-                                   for (size_t col = 0; col < chunks.size(); ++col) {
-                                     const uchar *value = values[col];
-                                     if (!chunks[col].add(value, value ? chunks[col].width() : 0, value == nullptr)) {
-                                       failed = true;
-                                       return;
-                                     }
-                                   }
-                                   ordinals.push_back(run.ordinal + offset + next_candidate);
-                                   ++next_candidate;
-                                 });
+      imcu->scan_rows_vectorized(
+          &context, gather, m_predicates, m_projection, [&](row_id_t id, const std::vector<const uchar *> &values) {
+            if (failed) return;
+            const uint32_t offset_in_imcu = static_cast<uint32_t>(id % m_rows_per_imcu);
+            while (next_candidate < count && offsets[next_candidate] != offset_in_imcu) ++next_candidate;
+            if (next_candidate == count) {
+              failed = true;
+              return;
+            }
+            for (size_t col = 0; col < chunks.size(); ++col) {
+              const uchar *value = values[col];
+              if (!chunks[col].varlen_capable()) {
+                if (!chunks[col].add(value, value ? chunks[col].width() : 0, value == nullptr)) {
+                  failed = true;
+                  return;
+                }
+                continue;
+              }
+              if (value == nullptr) {
+                if (!chunks[col].add_varlen(nullptr, 0, true)) {
+                  failed = true;
+                  return;
+                }
+                continue;
+              }
+              Imcs::CU *cu = imcu->get_cu(m_fields[col]->field_index());
+              const uchar *payload = nullptr;
+              size_t payload_len = 0;
+              if (cu == nullptr || !cu->copy_varlen_cell(value, varlen_scratch, &payload, &payload_len) ||
+                  !chunks[col].add_varlen(payload, payload_len, false)) {
+                failed = true;
+                return;
+              }
+            }
+            ordinals.push_back(run.ordinal + offset + next_candidate);
+            ++next_candidate;
+          });
       if (failed) return true;
       if (!ordinals.empty() && consume(chunks, ordinals.size(), selection, ordinals)) return true;
     }

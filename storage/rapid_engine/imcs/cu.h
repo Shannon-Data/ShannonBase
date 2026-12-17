@@ -402,6 +402,12 @@ class CU : public MemoryObject {
   VarlenDataPool::VarlenReadGuard resolve_data(const VarlenDataPool::VarlenReference &ref) const;
 
   /**
+   * Copy a cell's logical payload into scratch when it is not directly addressable.
+   * The returned pointer stays valid until scratch is modified.
+   */
+  bool copy_varlen_cell(const uchar *slot, std::string &scratch, const uchar **data, size_t *length) const;
+
+  /**
    * Logical byte length of a cell.  Lock-free on purpose: see the note on
    * resolve_data(row_id_t, size_t &).  Prefer that overload whenever the
    * payload is read as well.

@@ -538,6 +538,55 @@ VarlenDataPool::VarlenReadGuard CU::resolve_data(const VarlenDataPool::VarlenRef
   return m_varlen_pool->get_data_ptr(ref);
 }
 
+bool CU::copy_varlen_cell(const uchar *slot, std::string &scratch, const uchar **data, size_t *length) const {
+  if (!slot || !data || !length) return false;
+
+  if (auto *dict = dictionary();
+      dict && real_type() != MYSQL_TYPE_ENUM && real_type() != MYSQL_TYPE_SET && !is_blob_like()) {
+    uint32 dict_id{0};
+    std::memcpy(&dict_id, slot, sizeof(dict_id));
+    const std::string_view view = dict->get_view(dict_id);
+    if (view.data() != nullptr) {
+      *data = reinterpret_cast<const uchar *>(view.data());
+      *length = view.size();
+      return true;
+    }
+    scratch = dict->get(dict_id);
+    *data = reinterpret_cast<const uchar *>(scratch.data());
+    *length = scratch.size();
+    return true;
+  }
+
+  const size_t width = m_header.field_desc.normalized_length;
+  if (!m_varlen_pool) {
+    *data = slot;
+    *length = width;
+    return true;
+  }
+
+  VarlenDataPool::VarlenReference ref{};
+  std::memcpy(&ref, slot, std::min(sizeof(ref), width));
+  if (ref.length == 0) {
+    static const uchar kEmpty = 0;
+    *data = &kEmpty;
+    *length = 0;
+    return true;
+  }
+  if (ref.is_inline()) {
+    if (width <= sizeof(ref) || ref.length > width - sizeof(ref)) return false;
+    *data = slot + sizeof(ref);
+    *length = ref.length;
+    return true;
+  }
+  if (!ref.is_pool()) return false;
+  scratch.resize(ref.length);
+  size_t copied{0};
+  if (!m_varlen_pool->copy_data(ref, scratch.data(), scratch.size(), copied) || copied != ref.length) return false;
+  *data = reinterpret_cast<const uchar *>(scratch.data());
+  *length = copied;
+  return true;
+}
+
 size_t CU::get_logical_length(row_id_t local_row_id) const {
   if (!m_data) return 0;
   auto cap = m_header.owner_imcu ? m_header.owner_imcu->get_capacity() : 0u;
