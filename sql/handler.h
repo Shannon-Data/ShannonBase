@@ -2554,6 +2554,8 @@ enum class SecondaryEngineFlag : SecondaryEngineFlags {
   /// FinalizePlanForQueryBlock() will not make any changes to the plan, and
   /// CreateIteratorFromAccessPath() will not be called.
   USE_EXTERNAL_EXECUTOR = 3,
+
+  SUPPORTS_ANTI_JOIN = 4,
 };
 
 /// Creates an empty bitmap of access path types. This is the base

@@ -115,6 +115,51 @@ bool PlanningStatistics::Groups(THD *thd, const std::vector<Item *> &keys, doubl
   return true;
 }
 
+bool PlanningStatistics::ExtractLikePrefix(Item *condition, const Field **field, std::string *prefix) {
+  if (!condition || !field || !prefix || condition->type() != Item::FUNC_ITEM) return false;
+
+  auto *function = down_cast<Item_func *>(condition);
+  if (function->functype() != Item_func::LIKE_FUNC || function->argument_count() < 2) return false;
+
+  auto *like = down_cast<Item_func_like *>(function);
+  Item *left = like->arguments()[0] ? like->arguments()[0]->real_item() : nullptr;
+  if (left == nullptr || left->type() != Item::FIELD_ITEM) return false;
+
+  Item *pattern_item = like->arguments()[1];
+  if (pattern_item == nullptr || !pattern_item->const_item()) return false;
+
+  String buffer;
+  const String *pattern = pattern_item->val_str(&buffer);
+  if (pattern == nullptr || pattern->length() < 2) return false;
+
+  std::string value(pattern->ptr(), pattern->length());
+  if (value.back() != '%') return false;
+  value.pop_back();
+  if (value.empty()) return false;
+  for (char c : value) {
+    if (c == '%' || c == '_' || c == '\\') return false;
+  }
+
+  Field *matched_field = down_cast<Item_field *>(left)->field;
+  if (matched_field == nullptr) return false;
+
+  *field = matched_field;
+  *prefix = value;
+  return true;
+}
+
+bool PlanningStatistics::LikeSelectivity(THD *thd, const Field *field, const std::string &prefix, double *selectivity) {
+  if (!thd || !field || !field->table || !selectivity) return false;
+
+  auto *table = Utils::rpd_lookup_func()(field->table);
+  if (table == nullptr) return false;
+
+  const auto *stats = table->get_column_stats(field->field_index());
+  if (stats == nullptr) return false;
+
+  return stats->estimate_like_prefix_selectivity(prefix, true, selectivity);
+}
+
 bool PlanningStatistics::Predicate(THD *thd, Item *condition, double *selectivity) {
   // Local field/constant comparisons only. Join equalities retain the SQL
   // optimizer's common-NDV and multiple-equality consistency rules.

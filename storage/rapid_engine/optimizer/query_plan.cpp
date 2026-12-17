@@ -397,6 +397,8 @@ AccessPath *HashJoin::ToAccessPath(THD *thd) {
   if (path->vectorized) {
     auto *params = new (thd->mem_root) RapidHashJoinParameters;
     params->preserves_probe_order = this->preserves_probe_order;
+    params->key_domain = this->key_domain;
+    params->key_domain_capture_field = this->key_domain_capture_field;
     path->secondary_engine_data = params;
   }
   PropagateCostAndRows(this, path);
@@ -574,6 +576,8 @@ AccessPath *LocalAgg::ToAccessPath(THD *thd) {
   auto *params = new (thd->mem_root) RapidAggregateParameters{};
   params->strategy = strategy;
   params->hash_output_order = hash_output_order;
+  params->key_domain = key_domain;
+  params->key_domain_group_field = key_domain_group_field;
 
   // Legacy unsorted GROUP BY: keep the temp-table plan shape so no Item/Field
   // rebinding is needed; VectorizedTemptableAggregateIterator fills that temp

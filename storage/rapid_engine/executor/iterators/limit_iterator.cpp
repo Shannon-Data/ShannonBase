@@ -158,6 +158,7 @@ bool VectorizedLimitIterator::PushbackBatchTail(const std::pmr::vector<ColumnChu
 bool VectorizedLimitIterator::CanVectorize(const Prealloced_array<TABLE *, 4> &tables) {
   for (TABLE *table : tables) {
     if (!table || !table->s || !table->read_set) return false;
+    if (!CanBatchRecords(table)) return false;
     for (uint i = 0; i < table->s->fields; ++i) {
       if (!bitmap_is_set(table->read_set, i)) continue;
       Field *field = table->field[i];

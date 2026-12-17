@@ -58,14 +58,14 @@ struct ProjectedInputLayout {
 ProjectedInputLayout projected_input_layout(const AccessPath *input);
 
 inline bool is_simple_equijoin(Item *item) {
-  if (item->type() != Item::FUNC_ITEM) return false;
+  if (item == nullptr || item->type() != Item::FUNC_ITEM) return false;
 
   auto *func = down_cast<Item_func *>(item);
   if (func->functype() != Item_func::EQ_FUNC) return false;
   if (func->argument_count() != 2) return false;
-  Item *arg0 = func->arguments()[0];
-  Item *arg1 = func->arguments()[1];
-  return (arg0->type() == Item::FIELD_ITEM && arg1->type() == Item::FIELD_ITEM);
+  Item *arg0 = func->arguments()[0] ? func->arguments()[0]->real_item() : nullptr;
+  Item *arg1 = func->arguments()[1] ? func->arguments()[1]->real_item() : nullptr;
+  return arg0 != nullptr && arg1 != nullptr && arg0->type() == Item::FIELD_ITEM && arg1->type() == Item::FIELD_ITEM;
 }
 
 inline bool is_outerjoin(const JoinPredicate *pred) {
@@ -221,7 +221,7 @@ void collect_join_conditions(const RelationalExpression *expr, std::vector<Item 
  * @param path Candidate AccessPath, checked to be a NESTED_LOOP_JOIN
  * @param graph Hypergraph the path was built from
  */
-bool can_convert_to_hash_join(const AccessPath *path, const JoinHypergraph &graph);
+bool can_convert_to_hash_join(const AccessPath *path, const JoinHypergraph &graph, bool allow_filtered_lookup = false);
 
 /**
  * @brief Checks whether an already-converted IMCS predicate is safe to hand to the Rapid

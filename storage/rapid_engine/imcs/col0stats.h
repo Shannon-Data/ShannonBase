@@ -106,6 +106,10 @@ class ColumnStatistics : public MemoryObject {
     // "uninitialized" from a legitimate empty-string value.
     uint64 string_non_null_count{0};
     bool has_string_seen{false};
+
+    // Bounded reservoir used only for LIKE prefix selectivity.
+    std::vector<std::string> samples;
+    uint64 sample_seen{0};
   };
 
   /**
@@ -291,6 +295,7 @@ class ColumnStatistics : public MemoryObject {
   double estimate_range_selectivity(double lower, double upper) const;
   double estimate_equality_selectivity(double value) const;
   double estimate_null_selectivity() const;
+  bool estimate_like_prefix_selectivity(const std::string &prefix, bool case_insensitive, double *selectivity) const;
 
   bool serialize(std::ostream &out) const;
   bool deserialize(std::istream &in);

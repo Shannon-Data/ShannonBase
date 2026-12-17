@@ -9030,9 +9030,15 @@ bool JOIN::attach_join_conditions(plan_idx last_tab) {
     lt->table()->reginfo.not_exists_optimize = true;
 
     // The relevant secondary engines don't support antijoin, so don't enable
-    // this optimization for them.
+    // this optimization for them -- unless the engine declares antijoin support.
+    const handlerton *secondary_engine = SecondaryEngineHandlerton(thd);
+    const bool supports_antijoin =
+        secondary_engine != nullptr &&
+        IsBitSet(static_cast<int>(SecondaryEngineFlag::SUPPORTS_ANTI_JOIN),
+                 secondary_engine->secondary_engine_flags);
     assert(thd->secondary_engine_optimization() !=
-           Secondary_engine_optimization::SECONDARY);
+               Secondary_engine_optimization::SECONDARY ||
+           supports_antijoin);
   }
 
   return false;

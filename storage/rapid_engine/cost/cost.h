@@ -240,7 +240,7 @@ struct RapidCostConstants {
   static constexpr double kArtRangeSetupCost = 0.01;
   // Per-probe cost of a nested-loop index lookup as executed: iterator restart,
   // ART descent and row materialisation that a batch does not amortise.
-  static constexpr double kIndexLookupFixedOverhead = 0.4;
+  static constexpr double kIndexLookupFixedOverhead = 0.01;
   // Walking one row of an ART range once the cursor is positioned.
   static constexpr double kArtRangePerRow = 0.0001;
   // Walking one row of a full ART scan, which has no range to narrow it.
@@ -252,6 +252,11 @@ struct RapidCostConstants {
   // Ceiling on the share of a table an equality lookup is assumed to return,
   // so a bad/absent NDV cannot make an index lookup look like a full scan.
   static constexpr double kIndexLookupMaxSelectivity = 0.1;
+  // Above this many outer rows, a nested-loop index lookup is rejected in
+  // favour of a hash join: per-row ART probes and row materialization do not
+  // amortize once the loop runs into the thousands.
+  static constexpr double kMaxNestedLoopIndexLookups = 4096.0;
+  static constexpr double kMaxAntiJoinIndexLookups = 1024.0;
   // Below this selectivity an index scan is assumed to beat a column scan.
   static constexpr double kArtScanSelectivityThreshold = 0.5;
   // Storage-index skipping is less effective than raw selectivity suggests --
@@ -349,7 +354,7 @@ bool ModifyMaterializeCost(THD *thd, const JoinHypergraph &graph, AccessPath *pa
  * hash-joined against the outer than probed once per outer row, priced from the
  * current row estimates. The translator's call; the plan is charged the lookup loop.
  */
-bool WideningLookupPays(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer = false);
+bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer = false);
 
 /**
  * Cost Estimator Base Class

@@ -48,20 +48,60 @@ bool CostRefinement::Refine(THD *thd, PlanNode *node) {
     if (node->children.size() == 1) child_refined = refined;
   }
 
-  if (node->children.empty() || !node->children[0]) return false;
+  bool inner_refined{false};
+  if (node->type() == PlanNode::Type::MATERIALIZE_DERIVED) {
+    auto *derived = static_cast<MaterializeDerived *>(node);
+    for (auto &inner : derived->inner_plans) {
+      inner_refined |= Refine(thd, inner.get());
+    }
+    if (!derived->has_union && derived->inner_plans.size() == 1 && derived->inner_plans[0] &&
+        derived->inner_plans[0]->estimated_rows > 0) {
+      const auto refined_rows = derived->inner_plans[0]->estimated_rows;
+      if (refined_rows != derived->estimated_rows) {
+        derived->estimated_rows = refined_rows;
+        inner_refined = true;
+      }
+    }
+  } else if (node->type() == PlanNode::Type::MATERIALIZE_CTE) {
+    auto *cte = static_cast<MaterializeCTE *>(node);
+    for (auto &inner : cte->inner_plans) {
+      inner_refined |= Refine(thd, inner.get());
+    }
+  }
+
+  if (node->children.empty() || !node->children[0]) return inner_refined;
 
   if (node->type() != PlanNode::Type::LOCAL_AGGREGATE) {
-    if (!child_refined) return false;
-    if (node->type() == PlanNode::Type::STREAM) {
+    if (!child_refined && !inner_refined) return false;
+    if (node->type() == PlanNode::Type::STREAM && node->children[0]) {
       node->estimated_rows = node->children[0]->estimated_rows;
       return true;
     }
 
-    if (node->type() == PlanNode::Type::SORT && !static_cast<Sort *>(node)->remove_duplicates) {
-      node->estimated_rows = std::min(node->children[0]->estimated_rows, static_cast<Sort *>(node)->limit);
+    if (node->type() == PlanNode::Type::SORT) {
+      auto *sort = static_cast<Sort *>(node);
+      if (sort->remove_duplicates) {
+        if (sort->order == nullptr || !sort->children[0] || sort->children[0]->estimated_rows == 0) return false;
+        std::vector<Item *> keys;
+        for (ORDER *order = sort->order; order != nullptr; order = order->next) {
+          if (order->item == nullptr || *order->item == nullptr) return false;
+          keys.push_back(*order->item);
+        }
+        double groups{0.0};
+        if (!PlanningStatistics::Groups(thd, keys, sort->children[0]->estimated_rows, &groups) ||
+            !std::isfinite(groups))
+          return false;
+        const auto refined_rows =
+            static_cast<ha_rows>(std::ceil(std::min(groups, static_cast<double>(sort->children[0]->estimated_rows))));
+        if (refined_rows == sort->estimated_rows) return inner_refined;
+        sort->estimated_rows = refined_rows;
+        return true;
+      }
+      if (!child_refined) return inner_refined;
+      node->estimated_rows = std::min(node->children[0]->estimated_rows, sort->limit);
       return true;
     }
-    return false;
+    return inner_refined;
   }
 
   auto *aggregate = static_cast<LocalAgg *>(node);

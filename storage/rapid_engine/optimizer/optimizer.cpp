@@ -29,6 +29,7 @@
 #include "storage/rapid_engine/optimizer/rules/cost_refinement.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 
@@ -43,7 +44,9 @@
 #include "sql_string.h"  // StringBuffer
 
 #include "sql/join_optimizer/cost_model.h"
+#include "sql/join_optimizer/materialize_path_parameters.h"
 #include "sql/join_optimizer/walk_access_paths.h"
+#include "sql/temp_table_param.h"  // Func_ptr_array for derived column mapping
 // #include "sql/range_optimizer/range_optimizer.h"  //KEY_PART,QUICK_RANGE
 #include "sql/opt_trace.h"
 #include "sql/range_optimizer/tree.h"  //SEL_ARG
@@ -68,6 +71,7 @@
 
 #include "storage/rapid_engine/executor/iterators/aggregate_iterator.h"
 #include "storage/rapid_engine/executor/iterators/materialize_iterator.h"
+#include "storage/rapid_engine/executor/iterators/runtime_key_domain.h"
 #include "storage/rapid_engine/executor/iterators/sort_iterator.h"
 #include "storage/rapid_engine/executor/iterators/stream_iterator.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
@@ -196,7 +200,11 @@ bool PreferOrderedAggregate(THD *thd, const JOIN *join, const AccessPath *input)
   // multi-column NDVs into a large memory estimate without correlation stats.
   Item *key = nullptr;
   if (group) {
-    if (group->next || !group->item || !*group->item) return false;
+    size_t key_count = 0;
+    for (ORDER *item = group; item != nullptr; item = item->next) {
+      if (item->item != nullptr && *item->item != nullptr) ++key_count;
+    }
+    if (key_count != 1 || group->item == nullptr || *group->item == nullptr) return false;
     key = *group->item;
   } else {
     for (const Cached_item &cached : join->group_fields) {
@@ -261,8 +269,17 @@ bool IsHashAggregateValueField(const Field *field) {
                           MYSQL_TYPE_NEWDECIMAL);
 }
 
-bool CanUseHashAggregate(const JOIN *join) {
-  if (!HasGrouping(join) || join->sum_funcs == nullptr || join->rollup_state != JOIN::RollupState::NONE) return false;
+bool CanUseHashAggregate(const JOIN *join, THD *trace_thd = nullptr) {
+  auto fail = [&](const char *reason) {
+    if (trace_thd != nullptr && trace_thd->opt_trace.is_started()) {
+      Opt_trace_object trace(&trace_thd->opt_trace);
+      trace.add_alnum("decision", "rapid_hash_aggregate_miss").add_alnum("reason", reason);
+    }
+    return false;
+  };
+  if (join == nullptr || !HasGrouping(join) || join->sum_funcs == nullptr ||
+      join->rollup_state != JOIN::RollupState::NONE)
+    return fail("not_grouped_or_rollup");
 
   const auto valid_group_item = [](Item *item) {
     if (item == nullptr) return false;
@@ -276,33 +293,33 @@ bool CanUseHashAggregate(const JOIN *join) {
   if (group == nullptr && join->query_block != nullptr) group = join->query_block->group_list.first;
   if (group != nullptr) {
     for (; group != nullptr; group = group->next) {
-      if (group->item == nullptr || !valid_group_item(*group->item)) return false;
+      if (group->item == nullptr || !valid_group_item(*group->item)) return fail("group_item");
     }
   } else {
     // The legacy optimizer cleans group_list after creating its temporary
     // table path, but retains the resolved grouping expressions here.
-    if (join->group_fields.is_empty()) return false;
+    if (join->group_fields.is_empty()) return fail("no_group_keys");
     for (const Cached_item &cached : join->group_fields) {
-      if (!valid_group_item(cached.get_item())) return false;
+      if (!valid_group_item(cached.get_item())) return fail("group_field_item");
     }
   }
 
   for (Item_sum **sum = join->sum_funcs; *sum != nullptr; ++sum) {
     Item_sum *agg = *sum;
-    if (agg->has_with_distinct()) return false;
+    if (agg->has_with_distinct()) return fail("aggregate_distinct");
 
     switch (agg->sum_func()) {
       case Item_sum::COUNT_FUNC:
         if (agg->arg_count == 0) continue;  // COUNT(*)
-        if (agg->get_arg(0) == nullptr) return false;
+        if (agg->get_arg(0) == nullptr) return fail("count_arg_null");
         if (agg->get_arg(0)->const_item()) {
           // COUNT(NULL) has different state semantics from COUNT(non-NULL
           // constant); keep it on the native/scalar path for now.
-          if (agg->get_arg(0)->is_null()) return false;
+          if (agg->get_arg(0)->is_null()) return fail("count_const_null");
           continue;
         }
         if (agg->get_arg(0)->real_item()->type() != Item::FIELD_ITEM) {
-          if (ShannonBase::Executor::VectorizableAggregateValueExpr(agg) == nullptr) return false;
+          if (ShannonBase::Executor::VectorizableAggregateValueExpr(agg) == nullptr) return fail("count_expression");
           continue;
         }
         // COUNT(col) reads only the NULL flag, so any column type will do.
@@ -313,9 +330,9 @@ bool CanUseHashAggregate(const JOIN *join) {
       case Item_sum::AVG_FUNC:
         break;
       default:
-        return false;
+        return fail("aggregate_kind");
     }
-    if (agg->arg_count == 0 || agg->get_arg(0) == nullptr) return false;
+    if (agg->arg_count == 0 || agg->get_arg(0) == nullptr) return fail("aggregate_arg_missing");
     Item *argument = agg->get_arg(0)->real_item();
     if (argument->type() != Item::FIELD_ITEM) {
       // SUM/AVG over an arithmetic expression -- SUM(l_extendedprice * (1 -
@@ -323,12 +340,12 @@ bool CanUseHashAggregate(const JOIN *join) {
       // evaluates the argument into a synthetic field per row; asking the
       // executor keeps that safety argument in one place, and it answers no for
       // MIN/MAX, which therefore still need a bare column here.
-      if (ShannonBase::Executor::VectorizableAggregateValueExpr(agg) == nullptr) return false;
+      if (ShannonBase::Executor::VectorizableAggregateValueExpr(agg) == nullptr) return fail("aggregate_expression");
       continue;
     }
     if (!IsHashAggregateValueField(down_cast<Item_field *>(argument)->field) &&
         !Executor::VectorizableStringExtremum(agg))
-      return false;
+      return fail("aggregate_field_type");
   }
   return true;
 }
@@ -686,6 +703,190 @@ bool HasUnorderedHashOutput(const PlanNode *node) {
 // estimated". PlanNode::estimated_rows is unsigned (ha_rows); a naive static_cast<ha_rows> of
 // that negative sentinel wraps to a value near UINT64_MAX instead of clamping to 0.
 inline ha_rows SafeRowEstimate(double rows) { return rows > 0.0 ? static_cast<ha_rows>(rows) : 0; }
+
+LocalAgg *FindPlanLocalAgg(PlanNode *node) {
+  if (node == nullptr) return nullptr;
+  if (node->type() == PlanNode::Type::LOCAL_AGGREGATE) return static_cast<LocalAgg *>(node);
+  for (auto &child : node->children) {
+    if (LocalAgg *found = FindPlanLocalAgg(child.get())) return found;
+  }
+  if (node->type() == PlanNode::Type::MATERIALIZE_DERIVED) {
+    for (auto &inner : static_cast<MaterializeDerived *>(node)->inner_plans) {
+      if (LocalAgg *found = FindPlanLocalAgg(inner.get())) return found;
+    }
+  } else if (node->type() == PlanNode::Type::MATERIALIZE_CTE) {
+    for (auto &inner : static_cast<MaterializeCTE *>(node)->inner_plans) {
+      if (LocalAgg *found = FindPlanLocalAgg(inner.get())) return found;
+    }
+  }
+  return nullptr;
+}
+
+Field *FindDerivedGroupField(const MaterializeDerived *derived, const LocalAgg *aggregate, Field *derived_field) {
+  if (derived == nullptr || aggregate == nullptr || derived_field == nullptr) return nullptr;
+  const AccessPath *original = derived->original_path;
+  if (original == nullptr || original->type != AccessPath::MATERIALIZE) return nullptr;
+  const MaterializePathParameters *param = original->materialize().param;
+  if (param == nullptr) return nullptr;
+
+  for (const MaterializePathParameters::Operand &operand : param->m_operands) {
+    Temp_table_param *ttp = operand.temp_table_param;
+    if (ttp == nullptr || ttp->items_to_copy == nullptr) continue;
+    for (const Func_ptr &func : *ttp->items_to_copy) {
+      Field *result = func.result_field();
+      if (result == nullptr) continue;
+      if (result != derived_field &&
+          (result->table != derived_field->table || result->field_index() != derived_field->field_index()))
+        continue;
+      Item *source = func.func() ? func.func()->real_item() : nullptr;
+      if (source == nullptr) continue;
+      for (Item *group_item : aggregate->group_by) {
+        Item *group = group_item ? group_item->real_item() : nullptr;
+        if (group == nullptr) continue;
+        if (source == group || source->eq(group, /*binary_cmp=*/false)) {
+          if (group->type() == Item::FIELD_ITEM) return down_cast<Item_field *>(group)->field;
+        }
+        if (source->type() == Item::FIELD_ITEM && group->type() == Item::FIELD_ITEM &&
+            down_cast<Item_field *>(source)->field == down_cast<Item_field *>(group)->field) {
+          return down_cast<Item_field *>(group)->field;
+        }
+      }
+    }
+  }
+  return nullptr;
+}
+
+// True when the sort emits exactly the aggregate's group keys.
+static bool SortCoversGroupBy(const Sort *sort, const LocalAgg *aggregate) {
+  if (sort == nullptr || sort->order == nullptr || aggregate == nullptr || aggregate->group_by.empty()) return false;
+  size_t order_count = 0;
+  for (ORDER *o = sort->order; o != nullptr; o = o->next) {
+    if (++order_count > aggregate->group_by.size()) return false;
+    Item *item = (o->item != nullptr && o->item[0] != nullptr) ? o->item[0]->real_item() : nullptr;
+    if (item == nullptr || item->type() != Item::FIELD_ITEM) return false;
+    auto *field = down_cast<Item_field *>(item)->field;
+    bool found = false;
+    for (Item *group : aggregate->group_by) {
+      Item *group_item = group ? group->real_item() : nullptr;
+      if (group_item != nullptr && group_item->type() == Item::FIELD_ITEM &&
+          down_cast<Item_field *>(group_item)->field == field) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+  return order_count == aggregate->group_by.size();
+}
+
+// Push a build-side join key domain into a probe-side materialized aggregate.
+bool AttachKeyDomainPushdown(THD *thd, HashJoin *join) {
+  if (thd == nullptr || join == nullptr || join->children.size() < 2 || join->children[0] == nullptr ||
+      join->children[1] == nullptr)
+    return false;
+  auto miss = [&](const char *reason, const char *detail = "") -> bool {
+    if (thd->opt_trace.is_started()) {
+      Opt_trace_object trace(&thd->opt_trace);
+      trace.add_alnum("decision", "rapid_key_domain_miss").add_alnum("reason", reason);
+      if (detail != nullptr && detail[0] != '\0') trace.add_utf8("detail", detail);
+    }
+    return false;
+  };
+  if (join->children[0]->type() != PlanNode::Type::MATERIALIZE_DERIVED)
+    return miss("probe_not_derived", join->children[0]->type() == PlanNode::Type::HASH_JOIN ? "hash_join" : "other");
+
+  auto *derived = static_cast<MaterializeDerived *>(join->children[0].get());
+  if (derived->inner_plans.empty() || derived->inner_plans[0] == nullptr) return miss("derived_empty");
+  LocalAgg *aggregate = FindPlanLocalAgg(derived->inner_plans[0].get());
+  if (aggregate == nullptr)
+    return miss("no_local_agg", derived->inner_plans[0]->type() == PlanNode::Type::SCAN ? "scan_root" : "other_root");
+  if (aggregate->strategy != AggregateStrategy::HASH) {
+    if (aggregate->strategy == AggregateStrategy::STREAMING && aggregate->children.size() == 1 &&
+        aggregate->children[0] != nullptr && aggregate->children[0]->type() == PlanNode::Type::SORT) {
+      auto *grouping_sort = static_cast<Sort *>(aggregate->children[0].get());
+      if (grouping_sort->remove_duplicates || grouping_sort->limit != HA_POS_ERROR || grouping_sort->order == nullptr ||
+          grouping_sort->children.empty() || !grouping_sort->children[0] ||
+          !SortCoversGroupBy(grouping_sort, aggregate)) {
+        return miss("aggregate_not_hash");
+      }
+      aggregate->hash_output_order = grouping_sort->order;
+      aggregate->children[0] = std::move(grouping_sort->children[0]);
+      aggregate->strategy = AggregateStrategy::HASH;
+      if (thd->opt_trace.is_started()) {
+        Opt_trace_object trace(&thd->opt_trace);
+        trace.add_alnum("decision", "rapid_key_domain_force_hash");
+      }
+    } else {
+      return miss("aggregate_not_hash");
+    }
+  }
+
+  const AccessPath *original = join->original_path;
+  if (original == nullptr || original->type != AccessPath::HASH_JOIN) return miss("no_hash_join_path");
+  const RelationalExpression *expr =
+      original->hash_join().join_predicate ? original->hash_join().join_predicate->expr : nullptr;
+  if (expr == nullptr ||
+      (expr->type != RelationalExpression::INNER_JOIN && expr->type != RelationalExpression::STRAIGHT_INNER_JOIN))
+    return miss("join_type_not_inner");
+
+  TABLE *tmp_table = derived->tmp_table;
+  if (tmp_table == nullptr && original->hash_join().outer != nullptr &&
+      original->hash_join().outer->type == AccessPath::MATERIALIZE &&
+      original->hash_join().outer->materialize().param != nullptr) {
+    tmp_table = original->hash_join().outer->materialize().param->table;
+  }
+  if (tmp_table == nullptr) return miss("no_tmp_table");
+
+  const char *unmapped_detail = nullptr;
+  for (Item_eq_base *condition : expr->equijoin_conditions) {
+    if (condition == nullptr) continue;
+    Item *left = condition->get_arg(0) ? condition->get_arg(0)->real_item() : nullptr;
+    Item *right = condition->get_arg(1) ? condition->get_arg(1)->real_item() : nullptr;
+    if (left == nullptr || right == nullptr || left->type() != Item::FIELD_ITEM || right->type() != Item::FIELD_ITEM)
+      continue;
+    Field *left_field = down_cast<Item_field *>(left)->field;
+    Field *right_field = down_cast<Item_field *>(right)->field;
+    if (left_field == nullptr || right_field == nullptr) continue;
+
+    Field *derived_field = nullptr;
+    Field *capture_field = nullptr;
+    if (left_field->table == tmp_table && right_field->table != tmp_table) {
+      derived_field = left_field;
+      capture_field = right_field;
+    } else if (right_field->table == tmp_table && left_field->table != tmp_table) {
+      derived_field = right_field;
+      capture_field = left_field;
+    }
+    if (derived_field == nullptr || capture_field == nullptr) continue;
+
+    Field *group_field = FindDerivedGroupField(derived, aggregate, derived_field);
+    if (group_field == nullptr) {
+      if (unmapped_detail == nullptr) unmapped_detail = derived_field->field_name;
+      continue;
+    }
+
+    auto *context = down_cast<Rapid_execution_context *>(thd->lex->secondary_engine_execution_context());
+    if (context == nullptr) return miss("no_rapid_context");
+    auto domain_holder = std::make_shared<Executor::RuntimeKeyDomain>();
+    auto *domain = domain_holder.get();
+    context->RegisterRuntimeKeyDomain(std::move(domain_holder));
+
+    aggregate->key_domain = domain;
+    aggregate->key_domain_group_field = group_field;
+    join->key_domain = domain;
+    join->key_domain_capture_field = capture_field;
+
+    if (thd->opt_trace.is_started()) {
+      Opt_trace_object trace(&thd->opt_trace);
+      trace.add_alnum("decision", "rapid_key_domain_pushdown")
+          .add_alnum("group_field", group_field->field_name)
+          .add_alnum("capture_field", capture_field->field_name);
+    }
+    return true;
+  }
+  if (unmapped_detail != nullptr) return miss("group_field_unmapped", unmapped_detail);
+  return miss("no_equijoin_key");
+}
 
 JoinType ToJoinType(RelationalExpression::Type type) {
   switch (type) {
@@ -1263,7 +1464,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
                                       OuterIsCheaperBuildThanTable(nlj.outer, lookup_table);
       bool prefer_hash = thd->lex->using_hypergraph_optimizer() && lookup != nullptr &&
                          ref_keys_supplied_by_outer(lookup) &&
-                         WideningLookupPays(thd, lookup_path, nlj_outer_rows, build_outer_lookup);
+                         WideningLookupCost(thd, lookup_path, nlj_outer_rows, build_outer_lookup);
       DBUG_EXECUTE_IF("rapid_force_vectorized_nlj", { prefer_hash = false; });
       if (!prefer_hash && Executor::SelectVectorizedNestedLoop(thd, path, state->batch_requested)) {
         TranslateState outer, inner;
@@ -1378,7 +1579,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
           TABLE *ref_table = lookup_child->ref().table;
           const bool build_outer =
               nlj.join_type == JoinType::INNER && OuterIsCheaperBuildThanTable(nlj.outer, ref_table);
-          if (!WideningLookupPays(thd, lookup_child, nlj_outer_rows, build_outer)) {
+          if (!WideningLookupCost(thd, lookup_child, nlj_outer_rows, build_outer)) {
             // Keep the lookup, but not at the price of the island: the outer
             // side is often a filtered full scan, which stays vectorized under
             // a nested loop. make_native_plan() would drain it row at a time.
@@ -1400,7 +1601,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
           TABLE *ref_table = lookup_child->eq_ref().table;
           const bool build_outer =
               nlj.join_type == JoinType::INNER && OuterIsCheaperBuildThanTable(nlj.outer, ref_table);
-          if (!WideningLookupPays(thd, lookup_child, nlj_outer_rows, build_outer)) {
+          if (!WideningLookupCost(thd, lookup_child, nlj_outer_rows, build_outer)) {
             // As in the REF case: keep the lookup, keep the island.
             keep_point_lookup = true;
             break;
@@ -1670,6 +1871,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       node->join_type = ToJoinType(hj.join_predicate->expr->type);
       node->child_multiplicity[0] = Utils::prove_at_most_one(node->children[0].get(), node->join_conditions);
       node->child_multiplicity[1] = Utils::prove_at_most_one(node->children[1].get(), node->join_conditions);
+      AttachKeyDomainPushdown(thd, node.get());
 
       if (!post_join_filters.empty()) {
         auto filter = std::make_unique<Filter>();
@@ -1774,14 +1976,21 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       // Hypergraph does not bind the SELECT list to the native temporary
       // table, so it can also stream groups from a costed ART scan. Keep the
       // legacy temporary-table binding contract unchanged.
-      AccessPath *ordered_input = !legacy_optimizer && has_grouping && CanUseHashAggregate(join)
-                                      ? ChooseOrderedAggregateInput(thd, join, tta.subquery_path, false)
+      AccessPath *aggregate_input = tta.subquery_path;
+      ORDER *hash_output_order = nullptr;
+      const bool has_grouping_sort = IsGroupingSort(aggregate_input, join);
+      AccessPath *ordered_input = !legacy_optimizer && has_grouping && CanUseHashAggregate(join, thd)
+                                      ? ChooseOrderedAggregateInput(thd, join, aggregate_input, has_grouping_sort)
                                       : nullptr;
+      if (ordered_input == nullptr && !legacy_optimizer && has_grouping && has_grouping_sort &&
+          CanUseHashAggregate(join, thd) && !PreferSortedAggregateForDictionary(join, aggregate_input)) {
+        hash_output_order = aggregate_input->sort().order;
+        aggregate_input = aggregate_input->sort().child;
+      }
       const bool prefer_ordered_scan = ordered_input != nullptr;
       TranslateState child_state;
       child_state.batch_requested = true;
-      if (translate_access_path(&child_state, thd, ordered_input ? ordered_input : tta.subquery_path, join))
-        return true;
+      if (translate_access_path(&child_state, thd, ordered_input ? ordered_input : aggregate_input, join)) return true;
       if (prefer_ordered_scan && child_state.plan_node && child_state.plan_node->type() == PlanNode::Type::SCAN)
         static_cast<ScanTable *>(child_state.plan_node.get())->has_required_order = true;
 
@@ -1795,7 +2004,16 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       const bool use_sorted_hash_join = child_state.plan_node != nullptr &&
                                         child_state.plan_node->type() == PlanNode::Type::HASH_JOIN &&
                                         !HasUnorderedHashOutput(child_state.plan_node.get());
-      const bool use_hash_aggregate = CanUseHashAggregate(join) && !use_sorted_hash_join && !prefer_ordered_scan;
+      const bool use_hash_aggregate = CanUseHashAggregate(join, thd) && !use_sorted_hash_join && !prefer_ordered_scan;
+      if (thd->opt_trace.is_started()) {
+        Opt_trace_object trace(&thd->opt_trace);
+        trace.add_alnum("decision", "rapid_agg_plan")
+            .add_alnum("strategy", use_hash_aggregate ? "hash" : "streaming")
+            .add("can_hash", CanUseHashAggregate(join))
+            .add("grouping_sort", has_grouping_sort)
+            .add("sorted_hash_join", use_sorted_hash_join)
+            .add("prefer_ordered_scan", prefer_ordered_scan);
+      }
       if (has_grouping && !use_hash_aggregate && !use_sorted_hash_join && !prefer_ordered_scan) {
         make_native_plan(state, path);
         return false;
@@ -1833,6 +2051,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       node->olap = UNSPECIFIED_OLAP_TYPE;
       node->is_global = !has_grouping;
       node->strategy = use_hash_aggregate ? AggregateStrategy::HASH : AggregateStrategy::STREAMING;
+      node->hash_output_order = use_hash_aggregate ? hash_output_order : nullptr;
       node->streaming_over_sorted_hash = !use_hash_aggregate && use_sorted_hash_join;
       if (legacy_temptable) node->temptable_src = path;
 
@@ -1869,8 +2088,13 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
           group_order != nullptr && !DeliversGroupOrder(child_state.plan_node.get(), group_order)) {
         auto sort_node = std::make_unique<Sort>();
         sort_node->order = group_order;
+        const double sort_rows = static_cast<double>(child_state.plan_node ? child_state.plan_node->estimated_rows : 0);
+        const double child_cost = child_state.plan_node ? child_state.plan_node->cost : 0.0;
         sort_node->children.push_back(std::move(child_state.plan_node));
         sort_node->estimated_rows = node->estimated_rows;
+        sort_node->cost = child_cost + (sort_rows > 1 ? sort_rows * (1.0 + std::log2(sort_rows)) *
+                                                            RapidCostConstants::kVectorCpuPerRow
+                                                      : sort_rows * RapidCostConstants::kVectorCpuPerRow);
         node->children.push_back(std::move(sort_node));
       } else {
         node->children.push_back(std::move(child_state.plan_node));
@@ -1898,7 +2122,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       ORDER *hash_output_order = nullptr;
       const bool has_grouping_sort = IsGroupingSort(aggregate_child, join);
 
-      AccessPath *ordered_input = has_grouping && CanUseHashAggregate(join)
+      AccessPath *ordered_input = has_grouping && CanUseHashAggregate(join, thd)
                                       ? ChooseOrderedAggregateInput(thd, join, aggregate_child, has_grouping_sort)
                                       : nullptr;
       // A filter retains the order of its input. In particular, do not
@@ -1920,7 +2144,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
           !prefer_ordered_scan && has_grouping_sort && PreferSortedAggregateForDictionary(join, aggregate_child);
       if (prefer_ordered_scan) {
         aggregate_child = ordered_input;
-      } else if (has_grouping && CanUseHashAggregate(join) && has_grouping_sort && !prefer_sorted_dictionary) {
+      } else if (has_grouping && CanUseHashAggregate(join, thd) && has_grouping_sort && !prefer_sorted_dictionary) {
         hash_output_order = aggregate_child->sort().order;
         aggregate_child = aggregate_child->sort().child;
       }
@@ -1948,7 +2172,17 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
                                         child_state.plan_node->type() == PlanNode::Type::HASH_JOIN &&
                                         !HasUnorderedHashOutput(child_state.plan_node.get());
       const bool use_hash_aggregate =
-          CanUseHashAggregate(join) && !use_sorted_hash_join && !prefer_sorted_dictionary && !prefer_ordered_scan;
+          CanUseHashAggregate(join, thd) && !use_sorted_hash_join && !prefer_sorted_dictionary && !prefer_ordered_scan;
+      if (thd->opt_trace.is_started()) {
+        Opt_trace_object trace(&thd->opt_trace);
+        trace.add_alnum("decision", "rapid_agg_plan")
+            .add_alnum("strategy", use_hash_aggregate ? "hash" : "streaming")
+            .add("can_hash", CanUseHashAggregate(join))
+            .add("grouping_sort", has_grouping_sort)
+            .add("sorted_hash_join", use_sorted_hash_join)
+            .add("prefer_sorted_dictionary", prefer_sorted_dictionary)
+            .add("prefer_ordered_scan", prefer_ordered_scan);
+      }
       // A grouping sort that already sits below the aggregate can feed a
       // streaming aggregate directly, whether or not a join sits under it.
       // Restricting this to join pipelines forced every single-table GROUP BY
@@ -2066,7 +2300,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       // row in key order. Sort only survivors, retaining an explicit order
       // even if the aggregate or its input falls back to row transport.
       bool sort_filtered_input = false;
-      if (filtered_order && group_order && thd->lex->using_hypergraph_optimizer() && CanUseHashAggregate(join) &&
+      if (filtered_order && group_order && thd->lex->using_hypergraph_optimizer() && CanUseHashAggregate(join, thd) &&
           join->query_expression()->derived_table && !join->query_block->order_list.elements &&
           !join->query_block->select_limit && !join->query_block->has_windows() &&
           !aggregate_child->filter().condition->is_non_deterministic()) {
@@ -2087,8 +2321,13 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
                                   !DeliversGroupOrder(child_state.plan_node.get(), group_order))) {
         auto sort_node = std::make_unique<Sort>();
         sort_node->order = group_order;
+        const double sort_rows = static_cast<double>(child_state.plan_node ? child_state.plan_node->estimated_rows : 0);
+        const double child_cost = child_state.plan_node ? child_state.plan_node->cost : 0.0;
         sort_node->children.push_back(std::move(child_state.plan_node));
         sort_node->estimated_rows = sort_filtered_input ? aggregate_child->num_output_rows() : node->estimated_rows;
+        sort_node->cost = child_cost + (sort_rows > 1 ? sort_rows * (1.0 + std::log2(sort_rows)) *
+                                                            RapidCostConstants::kVectorCpuPerRow
+                                                      : sort_rows * RapidCostConstants::kVectorCpuPerRow);
         node->children.push_back(std::move(sort_node));
       } else {
         node->children.push_back(std::move(child_state.plan_node));

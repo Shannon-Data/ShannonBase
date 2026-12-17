@@ -203,7 +203,8 @@ VectorizedHashJoinIterator::VectorizedHashJoinIterator(
     size_t max_memory_available, const std::vector<HashJoinCondition> &join_conditions, bool allow_spill_to_disk,
     JoinType join_type, const Mem_root_array<Item *> &extra_conditions, HashJoinInput first_input,
     bool probe_input_batch_mode, uint64_t *hash_table_generation, double estimated_probe_rows,
-    double estimated_output_rows, bool preserve_probe_order)
+    double estimated_output_rows, bool preserve_probe_order, RuntimeKeyDomain *key_domain,
+    Field *key_domain_capture_field)
     : RowIterator(thd),
       // Recursive 16-way partitions need workspace independently of the build
       // buffer. This is a request; global/query/operator caps still take precedence.
@@ -233,6 +234,8 @@ VectorizedHashJoinIterator::VectorizedHashJoinIterator(
       m_last_hash_table_gen(0),
       m_estimated_build_rows(estimated_build_rows),
       m_estimated_probe_rows(estimated_probe_rows) {
+  m_key_domain = key_domain;
+  m_key_domain_capture_field = key_domain_capture_field;
   if (AllocateJoinAux([&] {
         m_join_conditions.reserve(join_conditions.size());
         for (const auto &condition : join_conditions) m_join_conditions.emplace_back(condition);
@@ -430,9 +433,11 @@ bool VectorizedHashJoinIterator::Init() {
 
   // Similar to original HashJoinIterator::Init()
   m_build_input->SetNullRowFlag(false);
+  const bool defer_probe_init = m_key_domain != nullptr;
 
   // Check for hash table reuse optimization
-  if (m_hash_table_gen != nullptr && *m_hash_table_gen == m_last_hash_table_gen && !m_build_columns.empty()) {
+  if (!defer_probe_init && m_hash_table_gen != nullptr && *m_hash_table_gen == m_last_hash_table_gen &&
+      !m_build_columns.empty()) {
     UpdateBuildMemoryPeak();
 
     if (BuildMemoryWouldExceed(0)) return ReportBuildMemoryLimit();
@@ -451,7 +456,7 @@ bool VectorizedHashJoinIterator::Init() {
     return false;
   }
 
-  if (m_build_input->Init() || m_probe_input->Init()) return true;
+  if (m_build_input->Init() || (!defer_probe_init && m_probe_input->Init())) return true;
   m_parallel_build.reset();
   decltype(m_anti_summary)(&m_build_memory).swap(m_anti_summary);
 
@@ -523,6 +528,14 @@ bool VectorizedHashJoinIterator::Init() {
   m_state = State::BUILDING_HASH_TABLE;
   m_curr_probe_size = 0;
   ResetProbeCursor();
+
+  if (defer_probe_init) {
+    if (BuildHashTable()) return true;
+    m_state = State::PROBING_HASH_TABLE;
+    ResetProbeCursor();
+    if (m_probe_input->Init()) return true;
+    if (m_spilled && RunSpilledJoin() != 0) return true;
+  }
 
   // Start only after fallible setup, so an Init failure cannot leak batching.
   if (m_probe_input_batch_mode) m_probe_input->StartPSIBatchMode();
@@ -2861,8 +2874,84 @@ bool VectorizedHashJoinIterator::BuildHashTable() {
   if (m_build_error) return true;
 
   // Tails are construction-only state. Free them before probing.
+  CaptureRuntimeKeyDomain(total_build_rows);
   BuildRuntimeFilter();
   return false;
+}
+
+void VectorizedHashJoinIterator::CaptureRuntimeKeyDomain(size_t build_rows) {
+  if (m_key_domain == nullptr || m_key_domain_capture_field == nullptr) return;
+  auto note = [&](const char *outcome, size_t keys) {
+    if (thd()->opt_trace.is_started()) {
+      Opt_trace_object trace(&thd()->opt_trace);
+      trace.add_alnum("decision", "rapid_key_domain_capture").add_alnum("outcome", outcome).add("keys", keys);
+    }
+  };
+  m_key_domain->Reset();
+  if (m_spilled) {
+    m_key_domain->Disable();
+    note("spilled", 0);
+    return;
+  }
+
+  Field *target = m_key_domain_capture_field;
+  const char *failure = nullptr;
+  auto capture_columns = [&](const std::pmr::vector<ColumnChunk> &columns, size_t rows) {
+    const ColumnChunk *chunk = nullptr;
+    for (const ColumnChunk &candidate : columns) {
+      if (!candidate.valid()) continue;
+      if (candidate.source_field() == target ||
+          (candidate.table() == target->table && candidate.field_index() == target->field_index())) {
+        chunk = &candidate;
+        break;
+      }
+    }
+    if (chunk == nullptr) {
+      failure = "capture_chunk_missing";
+      m_key_domain->Disable();
+      return false;
+    }
+    if (chunk->width() != sizeof(int32_t) && chunk->width() != sizeof(int64_t)) {
+      failure = "capture_chunk_width";
+      m_key_domain->Disable();
+      return false;
+    }
+    for (size_t row = 0; row < rows; ++row) {
+      if (row >= chunk->size()) {
+        failure = "capture_row_overflow";
+        m_key_domain->Disable();
+        return false;
+      }
+      if (chunk->nullable_fast(row)) continue;
+      int64_t key{0};
+      if (chunk->width() == sizeof(int32_t)) {
+        int32_t value{0};
+        std::memcpy(&value, chunk->data_fast(row), sizeof(value));
+        key = value;
+      } else {
+        std::memcpy(&key, chunk->data_fast(row), sizeof(key));
+      }
+      if (!m_key_domain->Add(key)) {
+        failure = "capture_key_limit";
+        return false;
+      }
+    }
+    return true;
+  };
+
+  if (m_parallel_build != nullptr) {
+    for (const auto &partition : m_parallel_build->partitions) {
+      if (!capture_columns(partition.columns, partition.count)) {
+        note(failure != nullptr ? failure : "capture_failed", 0);
+        return;
+      }
+    }
+  } else if (!capture_columns(m_build_columns, build_rows)) {
+    note(failure != nullptr ? failure : "capture_failed", 0);
+    return;
+  }
+  m_key_domain->Finalize();
+  note(m_key_domain->IsDisabled() ? "capture_disabled" : "captured", m_key_domain->size());
 }
 
 void VectorizedHashJoinIterator::BuildRuntimeFilter() {
