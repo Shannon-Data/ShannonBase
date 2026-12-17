@@ -119,11 +119,12 @@ bool VectorizedMaterializeIterator::WriteBlock() {
     if (!column.valid()) continue;
 
     const size_t width = column.width();
-    m_encoded.assign(m_rows * (width + 1), 0);
-    for (size_t row = 0; row < m_rows; ++row) {
-      uchar *to = m_encoded.data() + row * (width + 1);
-      to[0] = column.nullable_fast(row);
-      if (to[0] == 0) memcpy(to + 1, column.data_fast(row), width);
+    m_encoded.resize(m_rows * (width + 1));
+    uchar *to = m_encoded.data();
+    for (size_t row = 0; row < m_rows; ++row, to += width + 1) {
+      const bool is_null = column.nullable_fast(row);
+      to[0] = is_null ? 1 : 0;
+      if (!is_null) std::memcpy(to + 1, column.data_fast(row), width);
     }
 
     if (!m_file->append(m_encoded.data(), m_encoded.size())) return Error("Rapid materialization column write failed");
@@ -355,33 +356,54 @@ int VectorizedMaterializeIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chun
     // Rows pushed back by a child are served before the resident block.
     const auto *source = &m_columns;
     size_t position = m_position;
-    if (m_tail_count != 0) {
+    size_t available = 0;
+    bool from_tail = m_tail_count != 0;
+    if (from_tail) {
       source = &m_tail;
       position = m_tail_start;
+      available = m_tail_count;
     } else {
       const int result = EnsureBlock();
       if (result != 0) return result == -1 ? HA_ERR_END_OF_FILE : result;
       position = m_position;
+      available = m_rows > m_position ? m_rows - m_position : 0;
     }
+    if (available == 0) {
+      if (from_tail) {
+        m_tail_start = m_tail_count = 0;
+        continue;
+      }
+      return HA_ERR_END_OF_FILE;
+    }
+
+    const size_t take = std::min(capacity - rows, available);
     for (auto &target : chunks) {
       if (!target.valid()) continue;
 
       const ColumnChunk *column = nullptr;
       for (const auto &candidate : *source) {
-        if (candidate.valid() && candidate.source_field() == target.source_field()) column = &candidate;
+        if (candidate.valid() && candidate.source_field() == target.source_field()) {
+          column = &candidate;
+          break;
+        }
       }
-      if (column == nullptr || !target.append_from(*column, position))
-        return Error("Rapid materialization batch replay failed");
+      if (column == nullptr) return Error("Rapid materialization batch replay failed");
+      if (!target.append_range_from(*column, position, take)) {
+        for (size_t r = 0; r < take; ++r) {
+          if (!target.append_from(*column, position + r)) return Error("Rapid materialization batch replay failed");
+        }
+      }
     }
 
-    if (m_tail_count != 0) {
-      ++m_tail_start;
-      --m_tail_count;
+    if (from_tail) {
+      m_tail_start += take;
+      m_tail_count -= take;
+      if (m_tail_count == 0) m_tail_start = 0;
     } else {
-      ++m_position;
-      ++m_emitted;
+      m_position += take;
+      m_emitted += take;
     }
-    ++rows;
+    rows += take;
   }
   return 0;
 }
