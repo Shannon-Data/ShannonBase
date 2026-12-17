@@ -1524,10 +1524,19 @@ bool Item_exists_subselect::is_semijoin_candidate(THD *thd) {
         is made to prefer hash antijoin over nested loop antijoin for the cases
         of (b) (hash antijoin has efficient handling of them).
   */
+  SecondaryEngineFlags engine_flags = 0;
+  if (const handlerton *secondary_engine = SecondaryEngineHandlerton(thd);
+      secondary_engine != nullptr) {
+    engine_flags = secondary_engine->secondary_engine_flags;
+  }
+  const bool supports_antijoin =
+      Overlaps(engine_flags,
+               MakeSecondaryEngineFlags(SecondaryEngineFlag::SUPPORTS_ANTI_JOIN));
   const bool cannot_do_antijoin =
       (thd->lex->m_sql_cmd != nullptr &&  // (a)
        thd->secondary_engine_optimization() ==
-           Secondary_engine_optimization::SECONDARY) ||
+           Secondary_engine_optimization::SECONDARY &&
+       !supports_antijoin) ||
       ((left_expr == nullptr || left_expr->const_item()) &&  // (b)
        (query_expr()->uncacheable & UNCACHEABLE_DEPENDENT) == 0);
 
@@ -1562,11 +1571,6 @@ bool Item_exists_subselect::is_semijoin_candidate(THD *thd) {
       14. Antijoins are supported, or it's not an antijoin (it's a semijoin).
       15. OFFSET starts from the first row and LIMIT is not 0.
   */
-  SecondaryEngineFlags engine_flags = 0;
-  if (const handlerton *secondary_engine = SecondaryEngineHandlerton(thd);
-      secondary_engine != nullptr) {
-    engine_flags = secondary_engine->secondary_engine_flags;
-  }
   if (inner->semijoin_enabled(thd) &&                              // 1
       inner->is_simple_query_block() &&                            // 2
       !inner->is_grouped() && !inner->with_sum_func &&             // 3

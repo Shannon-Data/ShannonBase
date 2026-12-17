@@ -50,6 +50,7 @@
 #include "sql/mem_root_array.h"
 #include "sql/pack_rows.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
+#include "storage/rapid_engine/executor/iterators/runtime_key_domain.h"
 #include "storage/rapid_engine/imcs/cu.h"
 #include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/imcs/table0view.h"
@@ -191,7 +192,8 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   VectorizedAggregateIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, JOIN *join,
                               pack_rows::TableCollection tables, bool rollup, AggregateStrategy strategy,
                               ORDER *hash_output_order = nullptr, double expected_rows = 0.0,
-                              size_t hash_memory_limit = kDefaultHashMemoryLimit);
+                              size_t hash_memory_limit = kDefaultHashMemoryLimit,
+                              RuntimeKeyDomain *key_domain = nullptr, Field *key_domain_field = nullptr);
 
   ~VectorizedAggregateIterator() override;
 
@@ -648,6 +650,11 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
 
   std::pmr::vector<ColumnChunk> m_batch_col_chunks{&m_aux_memory};
   std::pmr::vector<uint32_t> m_hash_batch_selection{&m_aux_memory};
+  std::pmr::vector<uint32_t> m_key_domain_selection{&m_aux_memory};
+  RuntimeKeyDomain *m_key_domain{nullptr};
+  Field *m_key_domain_field{nullptr};
+  bool m_key_domain_discarded_batch{false};
+  bool m_key_domain_traced{false};
   // Synthetic expression columns belong to this operator, not its child.
   size_t m_source_batch_columns{0};
   std::pmr::vector<ColumnChunk> m_expression_chunk_scratch{&m_aux_memory};
@@ -861,6 +868,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   bool RestoreFieldFromChunk(Field *field, const ColumnChunk &chunk, size_t row_idx);
   bool CanMaterializeBatchRows() const;
   bool CanBuildHashGroupKeyFromBatch() const;
+  void FilterBatchByRuntimeKeyDomain(size_t &rows);
   bool CanUseBatchGrouping() const;
   bool ReserveHashGroupKey(std::pmr::string *key) const;
   bool BuildHashGroupKey(std::pmr::string *key) const;

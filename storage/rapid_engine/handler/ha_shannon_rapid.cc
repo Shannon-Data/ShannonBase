@@ -2833,7 +2833,8 @@ static int Shannonbase_Rapid_Init(MYSQL_PLUGIN p) {
   shannon_rapid_hton->optimize_secondary_engine = OptimizeSecondaryEngine;
   shannon_rapid_hton->compare_secondary_engine_cost = CompareJoinCost;
   shannon_rapid_hton->secondary_engine_flags =
-      MakeSecondaryEngineFlags(SecondaryEngineFlag::SUPPORTS_HASH_JOIN, SecondaryEngineFlag::SUPPORTS_NESTED_LOOP_JOIN);
+      MakeSecondaryEngineFlags(SecondaryEngineFlag::SUPPORTS_HASH_JOIN, SecondaryEngineFlag::SUPPORTS_NESTED_LOOP_JOIN,
+                               SecondaryEngineFlag::SUPPORTS_ANTI_JOIN);
   shannon_rapid_hton->secondary_engine_modify_access_path_cost = ModifyAccessPathCost;
   shannon_rapid_hton->get_secondary_engine_offload_or_exec_fail_reason = GetSecondaryEngineOffloadorExecFailedReason;
   shannon_rapid_hton->find_secondary_engine_offload_fail_reason = FindSecondaryEngineOffloadFailedReason;

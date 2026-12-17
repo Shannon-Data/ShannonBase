@@ -17,7 +17,7 @@ Warning	1287	The hypergraph optimizer is highly experimental and is meant for te
 EXPLAIN FORMAT=TREE SELECT id FROM like_pushdown WHERE s LIKE 'a%' ORDER BY id;
 EXPLAIN
 -> Sort: like_pushdown.id  (rows=1)
-    -> Vectorized table scan on like_pushdown in secondary engine Rapid [filter: like_pushdown.s LIKE a%]  (rows=1)
+    -> Vectorized table scan on like_pushdown in secondary engine Rapid [filter: like_pushdown.s LIKE a%]  (rows=5)
 
 Warnings:
 Note	1003	Query is executed in secondary engine; the actual query plan may diverge from the printed one
@@ -31,15 +31,15 @@ Note	1003	Query is executed in secondary engine; the actual query plan may diver
 EXPLAIN FORMAT=TREE SELECT id FROM like_pushdown WHERE s LIKE 'a%' AND LENGTH(s)>5 ORDER BY id;
 EXPLAIN
 -> Sort: like_pushdown.id  (rows=1)
-    -> Filter: (length(like_pushdown.s) > 5)  (rows=1)
-        -> Vectorized table scan on like_pushdown in secondary engine Rapid [filter: like_pushdown.s LIKE a%]  (rows=1)
+    -> Filter: (length(like_pushdown.s) > 5)  (rows=2)
+        -> Vectorized table scan on like_pushdown in secondary engine Rapid [filter: like_pushdown.s LIKE a%]  (rows=5)
 
 Warnings:
 Note	1003	Query is executed in secondary engine; the actual query plan may diverge from the printed one
 EXPLAIN FORMAT=TREE SELECT id FROM like_pushdown WHERE s LIKE 'a%' OR id=3 ORDER BY id;
 EXPLAIN
 -> Sort: like_pushdown.id  (rows=1)
-    -> Filter: ((like_pushdown.s like 'a%') or (like_pushdown.id = 3))  (rows=1)
+    -> Filter: ((like_pushdown.s like 'a%') or (like_pushdown.id = 3))  (rows=5)
         -> Vectorized table scan on like_pushdown in secondary engine Rapid  (rows=10)
 
 Warnings:

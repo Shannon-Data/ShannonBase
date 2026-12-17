@@ -359,6 +359,19 @@ void ColumnStatistics::update(const std::string &value) {
     m_string_stats->avg_length += (static_cast<double>(len) - m_string_stats->avg_length) / nn_count;
     m_string_stats->max_length = std::max(m_string_stats->max_length, len);
     m_string_stats->min_length = std::min(m_string_stats->min_length, len);
+
+    constexpr size_t kMaxSamples = 1024;
+    const uint64 seen = ++m_string_stats->sample_seen;
+    if (m_string_stats->samples.size() < kMaxSamples) {
+      m_string_stats->samples.push_back(value);
+    } else {
+      uint64 mixed = hash ^ (seen * 0x9e3779b97f4a7c15ULL);
+      mixed ^= mixed >> 30;
+      mixed *= 0xbf58476d1ce4e5b9ULL;
+      mixed ^= mixed >> 27;
+      const uint64 slot = mixed % seen;
+      if (slot < kMaxSamples) m_string_stats->samples[slot] = value;
+    }
   }
 
   m_hll->add(hash);
@@ -528,7 +541,36 @@ double ColumnStatistics::estimate_null_selectivity() const {
   // null_fraction is a plain double set in finalize(); no atomic needed.
   return m_basic_stats.null_fraction;
 }
+bool ColumnStatistics::estimate_like_prefix_selectivity(const std::string &prefix, bool case_insensitive,
+                                                        double *selectivity) const {
+  if (!selectivity || prefix.empty() || !m_string_stats) return false;
 
+  std::lock_guard<std::mutex> lk(m_string_mutex);
+  const auto &samples = m_string_stats->samples;
+  if (samples.empty()) return false;
+
+  auto ascii_lower = [](unsigned char c) -> unsigned char {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : c;
+  };
+  auto matches = [&](const std::string &value) {
+    if (value.size() < prefix.size()) return false;
+    if (!case_insensitive) return value.compare(0, prefix.size(), prefix) == 0;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+      if (ascii_lower(static_cast<unsigned char>(value[i])) != ascii_lower(static_cast<unsigned char>(prefix[i])))
+        return false;
+    }
+    return true;
+  };
+
+  size_t matched = 0;
+  for (const auto &sample : samples) {
+    if (matches(sample)) ++matched;
+  }
+  // Laplace smoothing keeps rare/empty buckets from collapsing to zero.
+  const double total = static_cast<double>(samples.size());
+  *selectivity = (static_cast<double>(matched) + 0.5) / (total + 1.0);
+  return true;
+}
 // ---------------------------------------------------------------------------
 // Binary layout (all multi-byte values are native-endian):
 //

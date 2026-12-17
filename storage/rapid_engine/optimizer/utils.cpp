@@ -532,7 +532,7 @@ void collect_join_conditions(const RelationalExpression *expr, std::vector<Item 
   }
 }
 
-bool can_convert_to_hash_join(const AccessPath *path, const JoinHypergraph &graph) {
+bool can_convert_to_hash_join(const AccessPath *path, const JoinHypergraph &graph, bool allow_filtered_lookup) {
   if (path->type != AccessPath::NESTED_LOOP_JOIN) return false;
 
   const auto &nlj = path->nested_loop_join();
@@ -541,8 +541,15 @@ bool can_convert_to_hash_join(const AccessPath *path, const JoinHypergraph &grap
   // A REF/EQ_REF *directly* on the inner is not disqualifying: the translator
   // widens it to a full INDEX_SCAN build side, which drops the parameterization.
   // Only look deeper when the inner is something else.
+  const AccessPath *inner_lookup = nlj.inner;
+  if (allow_filtered_lookup) {
+    while (inner_lookup != nullptr && inner_lookup->type == AccessPath::FILTER)
+      inner_lookup = inner_lookup->filter().child;
+  }
   if (nlj.inner->type == AccessPath::STREAM) return false;
-  if (nlj.inner->type != AccessPath::REF && nlj.inner->type != AccessPath::EQ_REF && has_parameterization(nlj.inner))
+  if ((inner_lookup == nullptr ||
+       (inner_lookup->type != AccessPath::REF && inner_lookup->type != AccessPath::EQ_REF)) &&
+      has_parameterization(nlj.inner))
     return false;
 
   std::vector<Item *> conditions;
@@ -550,9 +557,11 @@ bool can_convert_to_hash_join(const AccessPath *path, const JoinHypergraph &grap
   if (conditions.empty()) return false;
 
   const table_map outer_tables = get_tablescovered(nlj.outer);
+  const bool filtered_lookup = allow_filtered_lookup && inner_lookup != nullptr &&
+                               (inner_lookup->type == AccessPath::REF || inner_lookup->type == AccessPath::EQ_REF);
   for (Item *cond : conditions) {
     if (cond == nullptr || !is_simple_equijoin(cond)) continue;
-    if (!has_correlation(nlj.inner, graph, outer_tables)) return true;
+    if (filtered_lookup || !has_correlation(nlj.inner, graph, outer_tables)) return true;
   }
   return false;
 }

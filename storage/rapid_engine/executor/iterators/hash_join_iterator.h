@@ -43,6 +43,7 @@
 #include "sql/join_type.h"  //JoinType
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/executor/iterators/join_key.h"
+#include "storage/rapid_engine/executor/iterators/runtime_key_domain.h"
 #include "storage/rapid_engine/imcs/cu.h"
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
 #include "storage/rapid_engine/optimizer/runtime_bloom_filter.h"
@@ -127,7 +128,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
                              JoinType join_type, const Mem_root_array<Item *> &extra_conditions,
                              HashJoinInput first_input, bool probe_input_batch_mode, uint64_t *hash_table_generation,
                              double estimated_probe_rows, double estimated_output_rows = -1.0,
-                             bool preserve_probe_order = false);
+                             bool preserve_probe_order = false, RuntimeKeyDomain *key_domain = nullptr,
+                             Field *key_domain_capture_field = nullptr);
 
   ~VectorizedHashJoinIterator() override;
   bool Init() override;
@@ -170,6 +172,9 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   };
 
   const PerformanceStats &GetPerformanceStats() const { return m_stats; }
+
+  // Publish build-side join key values for a probe aggregate's key filter.
+  void CaptureRuntimeKeyDomain(size_t build_rows);
 
   VectorizedOperatorStats GetOperatorStats() const {
     VectorizedOperatorStats stats;
@@ -254,6 +259,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   std::unique_ptr<ParallelBuildState> m_parallel_build;
   // Resolve a canonical build row into its exclusively built column partition.
   const std::pmr::vector<ColumnChunk> &BuildColumns(size_t *row) const;
+  RuntimeKeyDomain *m_key_domain{nullptr};
+  Field *m_key_domain_capture_field{nullptr};
   void BuildRuntimeFilter();
   void PublishBloomStats();
   Optimizer::Utils::RuntimeBloomPolicy RuntimeFilterPolicy() const;

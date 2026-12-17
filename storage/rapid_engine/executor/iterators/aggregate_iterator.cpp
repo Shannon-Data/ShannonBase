@@ -42,6 +42,7 @@
 #include "sql/dd/cache/dictionary_client.h"
 #include "sql/debug_sync.h"
 #include "sql/iterators/timing_iterator.h"  // NewIterator
+#include "sql/opt_trace.h"
 #include "sql/sql_class.h"
 #include "sql/sql_executor.h"
 #include "sql/sql_optimizer.h"
@@ -280,7 +281,8 @@ struct VectorizedAggregateIterator::ParallelOutput {
 VectorizedAggregateIterator::VectorizedAggregateIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source,
                                                          JOIN *join, pack_rows::TableCollection tables, bool rollup,
                                                          AggregateStrategy strategy, ORDER *hash_output_order,
-                                                         double expected_rows, size_t hash_memory_limit)
+                                                         double expected_rows, size_t hash_memory_limit,
+                                                         RuntimeKeyDomain *key_domain, Field *key_domain_field)
     : RowIterator(thd),
       m_memory_reservation(ResMgmt::reserve_query_memory(thd, ResMgmt::QueryMemoryOperator::kHashAggregate,
                                                          std::max<size_t>(hash_memory_limit, 4 * 1024 * 1024))),
@@ -297,6 +299,8 @@ VectorizedAggregateIterator::VectorizedAggregateIterator(THD *thd, unique_ptr_de
       m_last_unchanged_grp_item_idx(0),
       m_current_rollup_pos(-1),
       m_output_slice(-1) {
+  m_key_domain = key_domain;
+  m_key_domain_field = key_domain_field;
   const bool pinned = DBUG_EVALUATE_IF("rapid_hash_aggregate_tiny_budget", true, false);
   if (m_strategy == AggregateStrategy::HASH && expected_rows > 0 && !pinned) {
     // Every group retains its representative row image, so high-NDV GROUP BYs
@@ -2088,7 +2092,11 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
     if (m_hash_arena != nullptr)
       m_stats.hash_memory_peak_bytes = std::max(m_stats.hash_memory_peak_bytes, m_hash_arena->memory.peak_bytes());
 
-    if (result == HA_ERR_END_OF_FILE || rows == 0) break;
+    if (result == HA_ERR_END_OF_FILE) break;
+    if (rows == 0) {
+      if (m_key_domain_discarded_batch) continue;
+      break;
+    }
   }
 
   return SHANNON_SUCCESS;
@@ -4832,6 +4840,7 @@ bool VectorizedAggregateIterator::CanEvaluateExpressionsFromBatch() const {
 }
 
 int VectorizedAggregateIterator::ReadSourceBatch(size_t &rows, bool selected) {
+  m_key_domain_discarded_batch = false;
   // Synthetic expression slots are owned by this operator. The child sees
   // only its own schema, for both HASH and STREAMING ingestion.
   m_expression_chunk_scratch.clear();
@@ -4870,7 +4879,90 @@ int VectorizedAggregateIterator::ReadSourceBatch(size_t &rows, bool selected) {
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid aggregate could not evaluate its input expressions");
     return 1;
   }
+  if (rows && m_key_domain != nullptr && m_strategy == AggregateStrategy::HASH) FilterBatchByRuntimeKeyDomain(rows);
   return result;
+}
+
+void VectorizedAggregateIterator::FilterBatchByRuntimeKeyDomain(size_t &rows) {
+  m_key_domain_discarded_batch = false;
+  if (m_key_domain == nullptr || m_key_domain_field == nullptr || rows == 0) return;
+  const size_t rows_before = rows;
+  auto note = [&](const char *outcome) {
+    if (m_key_domain_traced || !thd()->opt_trace.is_started()) return;
+    if (std::strcmp(outcome, "not_ready") != 0) m_key_domain_traced = true;
+    Opt_trace_object trace(&thd()->opt_trace);
+    trace.add_alnum("decision", "rapid_key_domain_filter")
+        .add_alnum("outcome", outcome)
+        .add("domain_keys", m_key_domain->size())
+        .add("rows_before", rows_before)
+        .add("rows_after", rows);
+  };
+  if (!m_key_domain->IsReady()) {
+    note("not_ready");
+    return;
+  }
+  if (m_key_domain->IsDisabled()) {
+    note("disabled");
+    return;
+  }
+
+  const ColumnChunk *domain_chunk = nullptr;
+  for (const ColumnChunk &chunk : m_batch_col_chunks) {
+    if (chunk.valid() && chunk.source_field() == m_key_domain_field) {
+      domain_chunk = &chunk;
+      break;
+    }
+  }
+  if (domain_chunk == nullptr ||
+      (domain_chunk->width() != sizeof(int32_t) && domain_chunk->width() != sizeof(int64_t))) {
+    m_key_domain->Disable();
+    note("chunk_missing");
+    return;
+  }
+
+  m_key_domain_selection.clear();
+  if (!ShannonBase::Utils::Reserve(m_key_domain_selection, rows)) {
+    m_key_domain->Disable();
+    note("selection_alloc_failed");
+    return;
+  }
+
+  const bool has_input_selection = !m_hash_batch_selection.empty();
+  const uint32_t *input_selection = has_input_selection ? m_hash_batch_selection.data() : nullptr;
+  for (size_t logical = 0; logical < rows; ++logical) {
+    const size_t row = input_selection != nullptr ? input_selection[logical] : logical;
+    if (row >= domain_chunk->size()) {
+      m_key_domain->Disable();
+      note("row_overflow");
+      return;
+    }
+    if (domain_chunk->nullable_fast(row)) continue;
+
+    int64_t key{0};
+    if (domain_chunk->width() == sizeof(int32_t)) {
+      int32_t value{0};
+      std::memcpy(&value, domain_chunk->data_fast(row), sizeof(value));
+      key = value;
+    } else {
+      std::memcpy(&key, domain_chunk->data_fast(row), sizeof(key));
+    }
+    if (m_key_domain->Contains(key)) m_key_domain_selection.push_back(static_cast<uint32_t>(row));
+  }
+
+  m_hash_batch_selection.clear();
+  if (m_key_domain_selection.empty()) {
+    m_key_domain_discarded_batch = true;
+    rows = 0;
+    note("filtered_all");
+    return;
+  }
+  if (m_key_domain_selection.size() == rows && !has_input_selection) {
+    note("kept_all");
+    return;
+  }
+  for (uint32_t row : m_key_domain_selection) m_hash_batch_selection.push_back(row);
+  rows = m_key_domain_selection.size();
+  note("filtered");
 }
 
 bool VectorizedAggregateIterator::BuildExpressionChunksFromBatch(size_t rows) {

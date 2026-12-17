@@ -1216,6 +1216,15 @@ double PredicateAnalyzer::analyze_function(const Item_func *func, bool *can_prun
   // rather than letting it fall through to the default guess.
   if (func->functype() == Item_func::LIKE_FUNC) {
     *can_prune = false;
+    const Field *field = nullptr;
+    std::string prefix;
+    if (THD *thd = current_thd;
+        thd != nullptr && PlanningStatistics::ExtractLikePrefix(mutable_func, &field, &prefix)) {
+      double selectivity{0.0};
+      if (PlanningStatistics::LikeSelectivity(thd, field, prefix, &selectivity) && selectivity > 0.0 &&
+          selectivity <= 1.0)
+        return selectivity;
+    }
     return Utils::like_pattern_selectivity(func);
   }
 
@@ -1518,37 +1527,40 @@ double RpdCostEstimator::cost(const Plan &plan) {
 // Use resolved keys, including fields introduced by subquery decorrelation.
 // An ART index alone does not imply records-per-key statistics.
 static void RefineGroupRows(THD *thd, const JoinHypergraph &graph, AccessPath *path) {
-  Item *key{nullptr};
+  if (!thd || !path) return;
+
+  std::vector<Item *> keys;
   AccessPath *child{nullptr};
   if (path->type == AccessPath::AGGREGATE) {
-    const auto &keys = graph.join()->group_fields;
-    if (path->aggregate().olap != UNSPECIFIED_OLAP_TYPE || keys.size() != 1) return;
-
-    key = keys.cbegin()->get_item();
+    if (graph.join() == nullptr || path->aggregate().olap != UNSPECIFIED_OLAP_TYPE) return;
+    for (const Cached_item &cached : graph.join()->group_fields) {
+      if (Item *item = cached.get_item()) keys.push_back(item);
+    }
     child = path->aggregate().child;
   } else if (path->type == AccessPath::SORT && path->sort().remove_duplicates) {
     const auto &sort = path->sort();
-    if (!sort.order || sort.order->next || !sort.order->item || sort.limit != HA_POS_ERROR) return;
-
-    key = *sort.order->item;
+    if (!sort.order || sort.limit != HA_POS_ERROR) return;
+    for (ORDER *order = sort.order; order != nullptr; order = order->next) {
+      if (order->item == nullptr || *order->item == nullptr) return;
+      keys.push_back(*order->item);
+    }
     child = sort.child;
-  } else if (path->type == AccessPath::REMOVE_DUPLICATES && graph.join()->select_distinct) {
+  } else if (path->type == AccessPath::REMOVE_DUPLICATES && graph.join() != nullptr && graph.join()->select_distinct) {
     const auto &dedup = path->remove_duplicates();
-    if (dedup.group_items_size != 1) return;
-
-    key = dedup.group_items[0];
+    for (int i = 0; i < dedup.group_items_size; ++i) {
+      if (dedup.group_items[i] == nullptr) return;
+      keys.push_back(dedup.group_items[i]);
+    }
     child = dedup.child;
   }
 
-  if (!key || !child || child->num_output_rows() <= 0 || key->real_item()->type() != Item::FIELD_ITEM) return;
+  if (keys.empty() || !child || child->num_output_rows() <= 0) return;
 
-  Field *field = down_cast<Item_field *>(key->real_item())->field;
-  ColumnEstimate column;
-  if (!field->table->file || !field->table->file->ha_get_primary_handler() ||
-      field->table->find_histogram(field->field_index()) || !PlanningStatistics::Column(thd, field, &column))
-    return;
+  double groups{0.0};
+  if (!PlanningStatistics::Groups(thd, keys, child->num_output_rows(), &groups)) return;
+  if (!std::isfinite(groups)) return;
 
-  const double groups = std::min(child->num_output_rows(), column.distinct_groups(field->table->is_nullable()));
+  groups = std::min(groups, child->num_output_rows());
   path->set_num_output_rows(groups);
   if (thd->opt_trace.is_started()) {
     Opt_trace_object trace(&thd->opt_trace);
@@ -1556,13 +1568,136 @@ static void RefineGroupRows(THD *thd, const JoinHypergraph &graph, AccessPath *p
   }
 }
 
-// Refine only residual field/literal equalities on base accesses. The server
-// has already multiplied their selectivities into the path, including REF
-// accesses parameterized by another table. Preserve all other factors.
+namespace {
+double RapidTableRowCount(const TABLE *table) {
+  if (table == nullptr || table->s == nullptr) return 0.0;
+  auto *rpd = Utils::rpd_lookup_func()(const_cast<TABLE *>(table));
+  if (rpd != nullptr && rpd->count_total_rows() > 0) return static_cast<double>(rpd->count_total_rows());
+  if (table->file != nullptr && table->file->stats.records != HA_POS_ERROR && table->file->stats.records > 0)
+    return static_cast<double>(table->file->stats.records);
+  return 0.0;
+}
+
+bool AddJoinField(TABLE *table, Field *field, std::unordered_map<TABLE *, std::vector<Field *>> *fields) {
+  if (table == nullptr || field == nullptr || field->table != table) return false;
+  auto &list = (*fields)[table];
+  if (std::find(list.begin(), list.end(), field) == list.end()) list.push_back(field);
+  return true;
+}
+}  // namespace
+
+// Refine inner-join rows when the equijoin binds all parts of a composite unique key.
+static double RefineCompositeJoinRows(THD *thd, const RelationalExpression *expr, double left_rows, double right_rows,
+                                      double current_rows) {
+  if (thd == nullptr || expr == nullptr || !std::isfinite(current_rows) || current_rows <= 0.0 ||
+      !std::isfinite(left_rows) || !std::isfinite(right_rows) || left_rows <= 0.0 || right_rows <= 0.0)
+    return current_rows;
+
+  if (expr->type != RelationalExpression::INNER_JOIN && expr->type != RelationalExpression::STRAIGHT_INNER_JOIN &&
+      expr->type != RelationalExpression::MULTI_INNER_JOIN)
+    return current_rows;
+
+  std::unordered_map<TABLE *, std::vector<Field *>> table_fields;
+  for (Item_eq_base *condition : expr->equijoin_conditions) {
+    if (condition == nullptr) continue;
+    Item *left = condition->get_arg(0) ? condition->get_arg(0)->real_item() : nullptr;
+    Item *right = condition->get_arg(1) ? condition->get_arg(1)->real_item() : nullptr;
+    if (left == nullptr || right == nullptr || left->type() != Item::FIELD_ITEM || right->type() != Item::FIELD_ITEM)
+      continue;
+    Field *left_field = down_cast<Item_field *>(left)->field;
+    Field *right_field = down_cast<Item_field *>(right)->field;
+    if (left_field == nullptr || right_field == nullptr || left_field->table == right_field->table) continue;
+    AddJoinField(left_field->table, left_field, &table_fields);
+    AddJoinField(right_field->table, right_field, &table_fields);
+  }
+
+  double best_ratio{1.0};
+  const char *best_key{nullptr};
+  for (auto &entry : table_fields) {
+    TABLE *table = entry.first;
+    auto &matched_fields = entry.second;
+    if (table == nullptr || table->s == nullptr || matched_fields.size() < 2) continue;
+    for (uint key_idx = 0; key_idx < table->s->keys; ++key_idx) {
+      const KEY &key = table->key_info[key_idx];
+      if (!(key.flags & HA_NOSAME) || key.actual_key_parts < 2) continue;
+      const double table_rows = RapidTableRowCount(table);
+      if (table_rows <= 0.0) continue;
+
+      bool all_parts_matched = true;
+      uint matched_parts = 0;
+      double old_selectivity = 1.0;
+      for (uint part = 0; part < key.actual_key_parts; ++part) {
+        Field *field = key.key_part[part].field;
+        if (field == nullptr || field->is_nullable() ||
+            std::find(matched_fields.begin(), matched_fields.end(), field) == matched_fields.end()) {
+          all_parts_matched = false;
+          continue;
+        }
+        ++matched_parts;
+        ColumnEstimate column;
+        if (!PlanningStatistics::Column(thd, field, &column) || column.non_null_distinct_values < 1.0) {
+          all_parts_matched = false;
+          continue;
+        }
+        old_selectivity *= 1.0 / std::max(1.0, column.distinct_groups(field->table->is_nullable()));
+      }
+      if (!all_parts_matched && matched_parts > 0 && thd->opt_trace.is_started()) {
+        Opt_trace_object trace(&thd->opt_trace);
+        trace.add_alnum("decision", "rapid_composite_partial")
+            .add_utf8("table", table->s->table_name.str)
+            .add_alnum("key", key.name)
+            .add("matched_parts", matched_parts)
+            .add("key_parts", key.actual_key_parts)
+            .add("left_rows", left_rows)
+            .add("right_rows", right_rows)
+            .add("current_rows", current_rows);
+      }
+      if (!all_parts_matched || old_selectivity <= 0.0) continue;
+
+      // A fully matched unique key yields at most one match per outer row.
+      const double new_selectivity = 1.0 / table_rows;
+      if (new_selectivity <= old_selectivity) continue;
+      const double ratio = new_selectivity / old_selectivity;
+      if (ratio > best_ratio) {
+        best_ratio = ratio;
+        best_key = key.name;
+      }
+    }
+  }
+
+  if (best_ratio <= 1.0) return current_rows;
+  double refined = current_rows * best_ratio;
+  const double product = left_rows * right_rows;
+  if (std::isfinite(product)) refined = std::min(refined, product);
+  if (!std::isfinite(refined) || refined <= current_rows) return current_rows;
+
+  if (thd->opt_trace.is_started()) {
+    Opt_trace_object trace(&thd->opt_trace);
+    trace.add_alnum("decision", "rapid_composite_key_join")
+        .add("rows_before", current_rows)
+        .add("rows_after", refined)
+        .add_alnum("key", best_key != nullptr ? best_key : "");
+  }
+  return refined;
+}
+
+// Composite-key join refinement is applied to cost estimates by the callers
+// below. It must not rewrite AccessPath::num_output_rows during hypergraph
+// enumeration: candidate paths for the same subgraph may have different join
+// splits (and therefore different predicate subsets), and the optimizer asserts
+// that all of them report the same row count.
+
+// Refine residual equality estimates on base accesses.
 void RefinePathRows(THD *thd, const JoinHypergraph &graph, AccessPath *path) {
   if (path->type == AccessPath::AGGREGATE || path->type == AccessPath::SORT ||
       path->type == AccessPath::REMOVE_DUPLICATES)
     return RefineGroupRows(thd, graph, path);
+
+  // Join cardinality refinement is applied to the cost estimate inside
+  // ModifyHashJoinCost()/ModifyNestedLoopJoinCost() instead of mutating the
+  // AccessPath here: the hypergraph optimizer asserts that every candidate
+  // path for the same subgraph reports the same row count, and a per-split
+  // refinement of the stored cardinality breaks that invariant.
 
   if (IsEmpty(path->filter_predicates) || !GetBasicTable(path)) return;
 
@@ -2097,9 +2232,11 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
 
   // The server owns logical cardinality. Cost the actual build/probe roles
   // and its output estimate; many-to-many output is not bounded by either input.
-  const double output_rows = path->num_output_rows();
-  if (!std::isfinite(output_rows) || output_rows < 0) return false;
+  // Composite unique-key refinement is applied to the costing copy only so the
+  // stored AccessPath cardinality stays consistent across candidate paths.
   const RelationalExpression *hj_expr = hj.join_predicate ? hj.join_predicate->expr : nullptr;
+  const double output_rows = RefineCompositeJoinRows(thd, hj_expr, outer_rows, inner_rows, path->num_output_rows());
+  if (!std::isfinite(output_rows) || output_rows < 0) return false;
   const bool build_side_is_a_choice = hj_expr != nullptr && (hj_expr->type == RelationalExpression::INNER_JOIN ||
                                                              hj_expr->type == RelationalExpression::MULTI_INNER_JOIN);
   const auto *estimator = ShannonBase::shannon_rpd_cost_est_instances;
@@ -2158,7 +2295,7 @@ static double VectorizedHashJoinCost(double build_rows, double probe_rows) {
                                                                               static_cast<ha_rows>(probe_rows));
 }
 
-bool WideningLookupPays(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer) {
+bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer) {
   if (lookup == nullptr || outer_rows < 0.0) return false;
   TABLE *table = nullptr;
   const Index_lookup *ref = nullptr;
@@ -2191,7 +2328,19 @@ bool WideningLookupPays(THD *thd, const AccessPath *lookup, double outer_rows, b
   const double widened =
       cost + (build_outer ? VectorizedHashJoinCost(outer_rows, rows) : VectorizedHashJoinCost(rows, outer_rows));
   const double probed = outer_rows * (lookup->cost() + RapidCostConstants::kIndexLookupFixedOverhead);
-  return widened <= probed;
+  const bool widen = widened <= probed;
+  if (thd != nullptr && thd->opt_trace.is_started()) {
+    Opt_trace_object trace(&thd->opt_trace);
+    trace.add_alnum("decision", "rapid_widen_lookup")
+        .add_utf8("table", table->s->table_name.str)
+        .add("outer_rows", outer_rows)
+        .add("table_rows", rows)
+        .add("lookup_cost", lookup->cost())
+        .add("widened", widened)
+        .add("probed", probed)
+        .add("do_widen", widen);
+  }
+  return widen;
 }
 
 bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
@@ -2208,9 +2357,12 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
   // its island is vectorized, and as this nested loop when the island is left
   // native. The plan must survive either, so it is charged the dearer of the
   // two below. A REF/EQ_REF inner is charged as its lookup loop: widening it
-  // (WideningLookupPays) is the translator's to take, and the hash join it
+  // (WideningLookupCost) is the translator's to take, and the hash join it
   // would become is proposed and priced by MySQL on its own.
   const bool inner_is_lookup = nlj.inner->type == AccessPath::REF || nlj.inner->type == AccessPath::EQ_REF;
+  const AccessPath *inner_lookup = nlj.inner;
+  while (inner_lookup != nullptr && inner_lookup->type == AccessPath::FILTER)
+    inner_lookup = inner_lookup->filter().child;
   const bool convertible = Utils::can_convert_to_hash_join(path, graph);
 
   table_map outer_tables = Utils::get_tablescovered(nlj.outer);
@@ -2219,6 +2371,55 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
   // into an inner index lookup referring to a table not joined here. Such an inner cannot be built once.
   const bool inner_parameterized = (nlj.inner->parameter_tables != 0) || (path->parameter_tables != 0);
 
+  const bool inner_lookup_is_ref =
+      inner_lookup != nullptr && (inner_lookup->type == AccessPath::REF || inner_lookup->type == AccessPath::EQ_REF);
+  // Compare the lookup loop with the build+probe cost of a hash join using the
+  // actual table size and outer row estimate instead of a fixed cutoff.
+  const bool hash_build_wins = inner_lookup_is_ref &&
+                               Utils::can_convert_to_hash_join(path, graph, /*allow_filtered_lookup=*/true) &&
+                               WideningLookupCost(thd, inner_lookup, outer_rows, /*build_outer=*/false);
+  const bool outer_is_hash_join = nlj.outer != nullptr && nlj.outer->type == AccessPath::HASH_JOIN;
+  const bool direct_lookup = nlj.inner == inner_lookup;
+  TABLE *lookup_table = nullptr;
+  if (inner_lookup != nullptr) {
+    if (inner_lookup->type == AccessPath::REF)
+      lookup_table = inner_lookup->ref().table;
+    else if (inner_lookup->type == AccessPath::EQ_REF)
+      lookup_table = inner_lookup->eq_ref().table;
+  }
+  const double lookup_table_rows = RapidTableRowCount(lookup_table);
+  const bool inner_table_is_small = lookup_table_rows > 0.0 && lookup_table_rows <= outer_rows * 0.25;
+  bool query_has_semi_or_anti = false;
+  for (const auto &edge : graph.edges) {
+    if (edge.expr != nullptr &&
+        (edge.expr->type == RelationalExpression::SEMIJOIN || edge.expr->type == RelationalExpression::ANTIJOIN)) {
+      query_has_semi_or_anti = true;
+      break;
+    }
+  }
+  const bool build_dominated = lookup_table_rows > 0.0 && outer_rows > 0.0 && lookup_table_rows > outer_rows * 16.0;
+  const bool anti_semi_hash_wins = hash_build_wins || build_dominated;
+  const bool reject_anti_semi =
+      inner_lookup_is_ref && Utils::can_convert_to_hash_join(path, graph, /*allow_filtered_lookup=*/true) &&
+      anti_semi_hash_wins &&
+      ((nlj.join_type == JoinType::ANTI && outer_rows > RapidCostConstants::kMaxAntiJoinIndexLookups) ||
+       (nlj.join_type == JoinType::SEMI && outer_is_hash_join &&
+        outer_rows > RapidCostConstants::kMaxNestedLoopIndexLookups));
+  const bool reject_inner = hash_build_wins && nlj.join_type == JoinType::INNER && !query_has_semi_or_anti &&
+                            direct_lookup && inner_table_is_small &&
+                            outer_rows > RapidCostConstants::kMaxNestedLoopIndexLookups;
+  const bool reject_indexed_join = reject_anti_semi || reject_inner;
+  if (reject_indexed_join) {
+    if (thd != nullptr && thd->opt_trace.is_started()) {
+      Opt_trace_object trace(&thd->opt_trace);
+      trace.add_alnum("decision", "rapid_reject_indexed_nested_loop")
+          .add_utf8("join_type",
+                    nlj.join_type == JoinType::ANTI ? "anti" : (nlj.join_type == JoinType::SEMI ? "semi" : "inner"))
+          .add("outer_rows", outer_rows);
+    }
+    return true;
+  }
+
   const auto outer_profile = PathCost(nlj.outer);
   auto inner_profile = PathCost(nlj.inner);
   if (!outer_profile || !inner_profile) return false;
@@ -2226,8 +2427,11 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
   const auto native = NestedLoopCost(*outer_profile, *inner_profile, outer_rows);
   if (!native) return false;
 
+  const RelationalExpression *nlj_expr = nlj.join_predicate ? nlj.join_predicate->expr : nullptr;
+  const double refined_output_rows =
+      RefineCompositeJoinRows(thd, nlj_expr, outer_rows, inner_rows, path->num_output_rows());
   const auto spill = (convertible && !inner_is_lookup && !is_lateral && !inner_parameterized)
-                         ? EstimateHashSpill(thd, nlj.inner, nlj.outer, path->num_output_rows())
+                         ? EstimateHashSpill(thd, nlj.inner, nlj.outer, refined_output_rows)
                          : HashSpillEstimate{};
   double nlj_cost = native->total();
   if (convertible && !inner_is_lookup && !is_lateral && !inner_parameterized)
@@ -2256,29 +2460,8 @@ bool ModifyAggregateCost(THD *thd, const JoinHypergraph &graph, AccessPath *path
     ::SetSecondaryEngineOffloadFailedReason(thd, "GROUP BY CUBE is not supported in the secondary engine", false);
     return true;
   }
-  // Single-key grouping uses resolved IMCS NDV; an ART index alone implies no key statistics.
-  if (thd != nullptr && graph.join() != nullptr && agg.olap == UNSPECIFIED_OLAP_TYPE) {
-    const auto &keys = graph.join()->group_fields;
-    if (keys.size() == 1) {
-      Item *key = keys.cbegin()->get_item();
-      AccessPath *child = agg.child;
-      if (key != nullptr && child != nullptr && child->num_output_rows() > 0 &&
-          key->real_item()->type() == Item::FIELD_ITEM) {
-        Field *field = down_cast<Item_field *>(key->real_item())->field;
-        ColumnEstimate column;
-        if (field != nullptr && field->table != nullptr && field->table->file != nullptr &&
-            field->table->file->ha_get_primary_handler() && !field->table->find_histogram(field->field_index()) &&
-            PlanningStatistics::Column(thd, field, &column)) {
-          const double groups = std::min(child->num_output_rows(), column.distinct_groups(field->table->is_nullable()));
-          path->set_num_output_rows(groups);
-          if (thd->opt_trace.is_started()) {
-            Opt_trace_object trace(&thd->opt_trace);
-            trace.add_alnum("decision", "rapid_group").add("ndv_groups", groups);
-          }
-        }
-      }
-    }
-  }
+  // Group cardinality comes from resolved IMCS NDVs, for single and composite keys.
+  if (thd != nullptr && graph.join() != nullptr && agg.olap == UNSPECIFIED_OLAP_TYPE) RefineGroupRows(thd, graph, path);
   if (thd != nullptr && thd->is_error()) return true;
   // The sort the optimizer adds for grouping skips the cost hook and keeps
   // MySQL's row-store price, which pushed plans onto ordered index lookups.
@@ -2296,23 +2479,8 @@ bool ModifySortCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
                     ShannonBase::Rapid_execution_context *rapid_ctx) {
   auto &s = path->sort();
   if (thd != nullptr && s.remove_duplicates && s.child != nullptr && s.child->num_output_rows() > 0 &&
-      s.order != nullptr && s.order->next == nullptr && s.order->item != nullptr && *s.order->item != nullptr &&
-      s.limit == HA_POS_ERROR) {
-    Item *key = *s.order->item;
-    if (key->real_item()->type() == Item::FIELD_ITEM) {
-      Field *field = down_cast<Item_field *>(key->real_item())->field;
-      ColumnEstimate column;
-      if (field != nullptr && field->table != nullptr && field->table->file != nullptr &&
-          field->table->file->ha_get_primary_handler() && !field->table->find_histogram(field->field_index()) &&
-          PlanningStatistics::Column(thd, field, &column)) {
-        const double groups = std::min(s.child->num_output_rows(), column.distinct_groups(field->table->is_nullable()));
-        path->set_num_output_rows(groups);
-        if (thd->opt_trace.is_started()) {
-          Opt_trace_object trace(&thd->opt_trace);
-          trace.add_alnum("decision", "rapid_group").add("ndv_groups", groups);
-        }
-      }
-    }
+      s.order != nullptr && s.limit == HA_POS_ERROR) {
+    RefineGroupRows(thd, graph, path);
   }
 
   if (thd != nullptr && thd->is_error()) return true;
@@ -2332,24 +2500,9 @@ bool ModifySortCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
 bool ModifyRemoveDuplicatesCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
                                 ShannonBase::Rapid_execution_context *rapid_ctx) {
   auto &dedup = path->remove_duplicates();
-  if (thd != nullptr && graph.join() != nullptr && graph.join()->select_distinct && dedup.group_items_size == 1 &&
+  if (thd != nullptr && graph.join() != nullptr && graph.join()->select_distinct && dedup.group_items_size > 0 &&
       dedup.child != nullptr && dedup.child->num_output_rows() > 0) {
-    Item *key = dedup.group_items[0];
-    if (key != nullptr && key->real_item()->type() == Item::FIELD_ITEM) {
-      Field *field = down_cast<Item_field *>(key->real_item())->field;
-      ColumnEstimate column;
-      if (field != nullptr && field->table != nullptr && field->table->file != nullptr &&
-          field->table->file->ha_get_primary_handler() && !field->table->find_histogram(field->field_index()) &&
-          PlanningStatistics::Column(thd, field, &column)) {
-        const double groups =
-            std::min(dedup.child->num_output_rows(), column.distinct_groups(field->table->is_nullable()));
-        path->set_num_output_rows(groups);
-        if (thd->opt_trace.is_started()) {
-          Opt_trace_object trace(&thd->opt_trace);
-          trace.add_alnum("decision", "rapid_group").add("ndv_groups", groups);
-        }
-      }
-    }
+    RefineGroupRows(thd, graph, path);
   }
   if (thd != nullptr && thd->is_error()) return true;
   return false;
