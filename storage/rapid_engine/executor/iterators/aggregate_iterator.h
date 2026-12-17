@@ -488,7 +488,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // Larger collation keys refer to stable storage owned by the arena.
   struct HashGroupKey {
     union {
-      char bytes[16]{};
+      char bytes[24]{};
       const char *external;
     };
 
@@ -505,7 +505,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     static constexpr uint8_t kExternal = 255;
 
     union {
-      uchar bytes[16]{};
+      uchar bytes[48]{};
       std::pmr::vector<uchar> *external;
     };
 

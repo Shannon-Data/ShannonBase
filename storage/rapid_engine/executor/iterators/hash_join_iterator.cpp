@@ -3958,6 +3958,7 @@ int VectorizedHashJoinIterator::ReadProbeBatch() {
 
     m_curr_probe_size = rows;
     ++m_stats.probe_batches;
+    PrepareProbeDirectKeys();
     return 0;
   }
 
@@ -3975,11 +3976,77 @@ int VectorizedHashJoinIterator::ReadProbeBatch() {
   if (m_curr_probe_size > 0) {
     m_probe_resume_row = m_curr_probe_size - 1;
     ++m_stats.probe_batches;
+    PrepareProbeDirectKeys();
   }
   return m_curr_probe_size > 0 ? 0 : -1;
 }
 
+void VectorizedHashJoinIterator::PrepareProbeDirectKeys() {
+  m_probe_direct_prepared = false;
+  if (!m_direct_key || m_parallel_build != nullptr || m_direct_key_parts_count == 0) return;
+
+  const size_t rows = m_curr_probe_size;
+  for (size_t i = 0; i < m_direct_key_parts_count; ++i) {
+    const DirectKeyPart &part = m_direct_key_parts[i];
+    if (part.probe_chunk == nullptr || !part.probe_chunk->valid() || part.probe_chunk->width() != part.width ||
+        part.probe_chunk->size() < rows)
+      return;
+  }
+  if (!ShannonBase::Utils::Allocation([&] {
+        m_probe_direct_keys.resize(rows);
+        m_probe_direct_hashes.resize(rows);
+        m_probe_direct_states.resize(rows);
+      }))
+    return;
+
+  const DirectKeyPart &first = m_direct_key_parts[0];
+  if (m_direct_key_parts_count == 1 &&
+      (first.field_type == MYSQL_TYPE_LONG || first.field_type == MYSQL_TYPE_LONGLONG)) {
+    const ColumnChunk &chunk = *first.probe_chunk;
+    for (size_t row = 0; row < rows; ++row) {
+      if (chunk.nullable_fast(row)) {
+        m_probe_direct_states[row] = 1;
+        continue;
+      }
+      int64_t value = 0;
+      if (first.field_type == MYSQL_TYPE_LONG) {
+        int32_t narrow = 0;
+        std::memcpy(&narrow, chunk.data_fast(row), sizeof(narrow));
+        value = narrow;
+      } else {
+        std::memcpy(&value, chunk.data_fast(row), sizeof(value));
+      }
+      uint8_t canonical[kDirectJoinKeyCanonicalBytes];
+      canonical[0] = first.type;
+      std::memcpy(canonical + 1, &value, sizeof(value));
+      m_probe_direct_keys[row] = DirectJoinKeyBits(first, static_cast<uint64_t>(value));
+      m_probe_direct_hashes[row] = XXH64(canonical, sizeof(canonical), 0);
+      m_probe_direct_states[row] = 0;
+    }
+    m_probe_direct_prepared = true;
+    return;
+  }
+
+  for (size_t row = 0; row < rows; ++row) {
+    uint64_t key = 0, hash = 0;
+    const DirectKeyResult result = ReadDirectKey(false, row, &key, &hash);
+    if (result == DirectKeyResult::ERROR) {
+      m_probe_direct_states[row] = 2;
+      continue;
+    }
+    if (result == DirectKeyResult::NULL_KEY) {
+      m_probe_direct_states[row] = 1;
+      continue;
+    }
+    m_probe_direct_keys[row] = key;
+    m_probe_direct_hashes[row] = hash;
+    m_probe_direct_states[row] = 0;
+  }
+  m_probe_direct_prepared = true;
+}
+
 void VectorizedHashJoinIterator::ResetProbeCursor() {
+  m_probe_direct_prepared = false;
   m_probe_cursor_row = 0;
   m_probe_cursor_slot = kInvalidHashSlot;
   m_probe_cursor_mask = 0;
@@ -3999,7 +4066,7 @@ void VectorizedHashJoinIterator::AdvanceProbeRow() {
 
 int VectorizedHashJoinIterator::NextProbeOutput(OutputRow *out) {
   ut_a(out != nullptr);
-  if (CheckCancelled()) return 1;
+  if ((m_stats.probe_rows & kCancellationCheckMask) == 0 && CheckCancelled()) return 1;
 
   // Probe-major order: emit one match at a time and keep the next slot in state.
   while (m_probe_cursor_row < m_curr_probe_size) {
@@ -4038,7 +4105,16 @@ int VectorizedHashJoinIterator::NextProbeOutput(OutputRow *out) {
       JoinKeyResult key_result = JoinKeyResult::OK;
       uint64_t direct_key = 0, direct_hash = 0;
       const bool direct_key_path = m_direct_key && m_parallel_build == nullptr;
-      if (direct_key_path) {
+      if (direct_key_path && m_probe_direct_prepared && probe_idx < m_probe_direct_states.size()) {
+        const uint8_t state = m_probe_direct_states[probe_idx];
+        if (state == 2) return 1;
+        if (state == 1) {
+          key_result = JoinKeyResult::NULL_KEY;
+        } else {
+          direct_key = m_probe_direct_keys[probe_idx];
+          direct_hash = m_probe_direct_hashes[probe_idx];
+        }
+      } else if (direct_key_path) {
         const DirectKeyResult direct = ReadDirectKey(/*build=*/false, probe_idx, &direct_key, &direct_hash);
         if (direct == DirectKeyResult::ERROR) return 1;
         if (direct == DirectKeyResult::NULL_KEY) key_result = JoinKeyResult::NULL_KEY;
@@ -4459,10 +4535,15 @@ int VectorizedHashJoinIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &col
           m_lookahead_start + to_copy > src.size()) {
         return 1;
       }
-      for (size_t r = 0; r < to_copy; ++r) {
-        const size_t source_row = m_lookahead_start + r;
-        if (!col_chunks[ci].append_from(src, source_row)) return 1;
-        if (!src.nullable_fast(source_row)) m_stats.bytes_copied += src.width();
+      if (src.table() == col_chunks[ci].table() && src.field_index() == col_chunks[ci].field_index() &&
+          col_chunks[ci].append_range_from(src, m_lookahead_start, to_copy)) {
+        m_stats.bytes_copied += src.width() * to_copy;
+      } else {
+        for (size_t r = 0; r < to_copy; ++r) {
+          const size_t source_row = m_lookahead_start + r;
+          if (!col_chunks[ci].append_from(src, source_row)) return 1;
+          if (!src.nullable_fast(source_row)) m_stats.bytes_copied += src.width();
+        }
       }
     }
     m_lookahead_start += to_copy;
@@ -4533,14 +4614,86 @@ int VectorizedHashJoinIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &col
   }
 
   size_t produced = 0;
-  while (produced < capacity) {
+  constexpr size_t kGatherRows = 256;
+  std::array<OutputRow, kGatherRows> pending{};
+  size_t pending_count = 0;
+
+  auto flush_pending = [&]() -> bool {
+    if (pending_count == 0) return true;
+    const size_t count = pending_count;
+    bool any_null = false;
+    for (size_t i = 0; i < count; ++i) any_null |= pending[i].is_null_complemented;
+
+    for (size_t ci = 0; ci < col_chunks.size(); ++ci) {
+      if (!col_chunks[ci].valid()) continue;
+      const auto &mapping = m_chunk_map[ci];
+      if (mapping.source_columns == nullptr || mapping.source_col_idx >= mapping.source_columns->size()) return false;
+      const size_t src_idx = mapping.source_col_idx;
+
+      if (mapping.source_columns == &m_build_columns) {
+        const bool fallback = m_spilled || m_parallel_build != nullptr || any_null;
+        if (fallback) {
+          for (size_t i = 0; i < count; ++i) {
+            const OutputRow &out = pending[i];
+            if (out.is_null_complemented) {
+              if (!col_chunks[ci].add(nullptr, 0, true)) return false;
+              continue;
+            }
+            const std::pmr::vector<ColumnChunk> *src_cols = m_spilled ? &m_merge_build_row : nullptr;
+            size_t src_row = out.build_row_idx;
+            if (!m_spilled)
+              src_cols = &BuildColumns(&src_row);
+            else
+              src_row = 0;
+            if (src_idx >= src_cols->size()) return false;
+            const ColumnChunk &src = (*src_cols)[src_idx];
+            if (src_row >= src.size() || !col_chunks[ci].append_from(src, src_row)) return false;
+            if (!src.nullable_fast(src_row)) m_stats.bytes_copied += src.width();
+          }
+          continue;
+        }
+
+        if (src_idx >= m_build_columns.size()) return false;
+        const ColumnChunk &src = m_build_columns[src_idx];
+        uint32_t rows[kGatherRows];
+        for (size_t i = 0; i < count; ++i) {
+          const size_t row = pending[i].build_row_idx;
+          if (row >= src.size() || row > UINT32_MAX) return false;
+          rows[i] = static_cast<uint32_t>(row);
+        }
+        if (!col_chunks[ci].append_rows_from(src, rows, count)) return false;
+        m_stats.bytes_copied += src.width() * count;
+      } else {
+        const std::pmr::vector<ColumnChunk> *src_cols = m_spilled ? &m_merge_probe_row : &m_probe_columns;
+        if (src_idx >= src_cols->size()) return false;
+        const ColumnChunk &src = (*src_cols)[src_idx];
+        if (m_spilled) {
+          for (size_t i = 0; i < count; ++i) {
+            if (!col_chunks[ci].append_from(src, 0)) return false;
+            if (!src.nullable_fast(0)) m_stats.bytes_copied += src.width();
+          }
+        } else {
+          uint32_t rows[kGatherRows];
+          for (size_t i = 0; i < count; ++i) {
+            const size_t row = pending[i].probe_row_idx;
+            if (row >= src.size() || row > UINT32_MAX) return false;
+            rows[i] = static_cast<uint32_t>(row);
+          }
+          if (!col_chunks[ci].append_rows_from(src, rows, count)) return false;
+          m_stats.bytes_copied += src.width() * count;
+        }
+      }
+    }
+
+    produced += count;
+    pending_count = 0;
+    return true;
+  };
+
+  while (produced + pending_count < capacity) {
     if (m_state == State::END_OF_ROWS) break;
 
     OutputRow out;
-    // Spilled rows are rehydrated into scratch chunks with the same layout.
-    const std::pmr::vector<ColumnChunk> *build_source = &m_build_columns;
-    const std::pmr::vector<ColumnChunk> *probe_source = &m_probe_columns;
-
     if (m_spilled) {
       bool have_row = false;
       bool null_complemented = false;
@@ -4550,60 +4703,32 @@ int VectorizedHashJoinIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &col
         break;
       }
       out = {0, 0, null_complemented};
-      build_source = &m_merge_build_row;
-      probe_source = &m_merge_probe_row;
-    } else {
-      if (m_probe_cursor_row >= m_curr_probe_size) {
-        const int result = ReadProbeBatch();
-        if (result != 0) {
-          if (result != -1) return result;
-          m_state = State::END_OF_ROWS;
-          break;
-        }
-      }
-
-      const int result = NextProbeOutput(&out);
-      if (result == -1) {
-        m_curr_probe_size = 0;
-        continue;
-      }
-      if (result != 0) return result;
+      pending[pending_count++] = out;
+      if (!flush_pending()) return 1;
+      continue;
     }
 
-    for (size_t ci = 0; ci < col_chunks.size(); ++ci) {
-      if (!col_chunks[ci].valid()) continue;
-
-      const auto &mapping = m_chunk_map[ci];
-      if (mapping.source_columns == nullptr || mapping.source_col_idx >= mapping.source_columns->size()) {
-        // A valid requested output column must map to exactly one input column.
-        // Returning NULL here would silently turn a layout bug into wrong data.
-        return 1;
+    if (m_probe_cursor_row >= m_curr_probe_size) {
+      if (!flush_pending()) return 1;
+      if (produced + pending_count >= capacity) break;
+      const int result = ReadProbeBatch();
+      if (result != 0) {
+        if (result != -1) return result;
+        m_state = State::END_OF_ROWS;
+        break;
       }
-
-      const size_t src_idx = mapping.source_col_idx;
-      const std::pmr::vector<ColumnChunk> *src_cols;
-      size_t src_row;
-
-      if (mapping.source_columns == &m_build_columns) {
-        if (out.is_null_complemented) {
-          if (!col_chunks[ci].add(nullptr, 0, true)) return 1;
-          continue;
-        }
-        src_cols = build_source;
-        src_row = out.build_row_idx;
-        if (!m_spilled) src_cols = &BuildColumns(&src_row);
-      } else {
-        src_cols = probe_source;
-        src_row = out.probe_row_idx;
-      }
-      if (src_idx >= src_cols->size()) return 1;
-
-      const ColumnChunk &src = (*src_cols)[src_idx];
-      if (src_row >= src.size() || !col_chunks[ci].append_from(src, src_row)) return 1;
-      if (!src.nullable_fast(src_row)) m_stats.bytes_copied += src.width();
     }
-    ++produced;
+
+    const int result = NextProbeOutput(&out);
+    if (result == -1) {
+      m_curr_probe_size = 0;
+      continue;
+    }
+    if (result != 0) return result;
+    pending[pending_count++] = out;
+    if (pending_count == kGatherRows && !flush_pending()) return 1;
   }
+  if (!flush_pending()) return 1;
 
   rows_read = produced;
   if (produced == 0 && m_state == State::END_OF_ROWS) {

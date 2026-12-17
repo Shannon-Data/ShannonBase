@@ -301,6 +301,11 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   size_t m_direct_key_parts_count{0};
   std::array<DirectKeyPart, kMaxDirectJoinKeyParts> m_direct_key_parts{};
   uint64_t m_probe_cursor_direct_key{0};
+  void PrepareProbeDirectKeys();
+  std::pmr::vector<uint64_t> m_probe_direct_keys{&m_aux_memory};
+  std::pmr::vector<uint64_t> m_probe_direct_hashes{&m_aux_memory};
+  std::pmr::vector<uint8_t> m_probe_direct_states{&m_aux_memory};
+  bool m_probe_direct_prepared{false};
 
   bool ResolveBufferedKey();
   JoinKeyResult BuildBufferedKey(bool build, const std::pmr::vector<ColumnChunk> &columns, size_t row_idx);

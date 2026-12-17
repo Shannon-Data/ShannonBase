@@ -1743,9 +1743,17 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
 
   // Dense integer dimensions can address the group directly. Keep the hash
   // table authoritative for first occurrences, NULLs, sparse keys and spill.
-  // The optional directory uses at most a quarter of free auxiliary memory.
+  // The directory is bounded by a quarter of the hash budget, but lives in
+  // auxiliary memory: a spill resets and destroys the hash arena, and a
+  // stack-local pmr vector must not keep an allocator pointing into it.
   std::pmr::vector<uint32_t> dense_groups(&m_aux_memory);
-  const size_t max_slots = (m_aux_memory.limit() - m_aux_memory.used()) / (4 * sizeof(uint32_t));
+  const size_t max_slots = m_hash_memory_limit / (4 * sizeof(uint32_t));
+  struct DenseDecimalAccum {
+    int128_t sum{0};
+    uint64_t count{0};
+  };
+  std::pmr::vector<DenseDecimalAccum> dense_accum(&m_aux_memory);
+  bool dense_compact = false;
   if (m_group_key_fields.size() == 1 && m_group_key_fields.front().encoding == GroupKeyField::Encoding::kInt32 &&
       m_expected_hash_groups >= 1 && m_expected_hash_groups < max_slots) {
     // Include both zero-based and one-based domains.
@@ -1773,6 +1781,25 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
       fast_layout = info.decimal_layout;
     }
   }
+  if (fast_single_decimal && !dense_groups.empty()) {
+    dense_compact = ShannonBase::Utils::Allocation([&] { dense_accum.resize(dense_groups.size()); });
+  }
+  auto sync_dense_accum = [&]() -> int {
+    if (!dense_compact || m_hash_arena == nullptr) return SHANNON_SUCCESS;
+    for (size_t key = 0; key < dense_groups.size(); ++key) {
+      const uint32_t group = dense_groups[key];
+      if (group == UINT32_MAX) continue;
+      const DenseDecimalAccum &accum = dense_accum[key];
+      HashAggregateState &state = m_hash_arena->aggregate_data[group];
+      state.decimal_sum = Utils::DecimalSum();
+      state.count = accum.count;
+      state.has_value = accum.count != 0;
+      state.decimal_value = accum.count != 0;
+      if (accum.count != 0 && state.decimal_sum.AddScaled(accum.sum, fast_scale)) return kFatalError;
+    }
+    dense_compact = false;
+    return SHANNON_SUCCESS;
+  };
 
   // Small dictionary-coded composite keys (e.g. CHAR(1) flags) can also use a
   // direct directory, avoiding a hash-map lookup for every input row.
@@ -1804,6 +1831,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
       return kFatalError;
     }
 
+    if (m_evict_requested && dense_compact && sync_dense_accum() != SHANNON_SUCCESS) return kFatalError;
     if (HandleHashMemoryPressure(packed_row_capacity) != 0) return kFatalError;
     GrowHashBudget();
 
@@ -1987,13 +2015,37 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
       }
     }
 
+    const size_t access_rows =
+        m_hash_batch_selection.empty() ? rows : static_cast<size_t>(m_hash_batch_selection.back()) + 1;
+    const ColumnChunk *dense_key_column =
+        dense_groups.empty() ? nullptr : &m_batch_col_chunks[m_group_key_fields.front().chunk_idx];
+    const bool dense_key_ready = dense_key_column != nullptr && dense_key_column->valid() &&
+                                 dense_key_column->width() == sizeof(uint32_t) &&
+                                 dense_key_column->size() >= access_rows;
+    if (dense_key_column != nullptr && !dense_key_ready) return kFatalError;
+    bool dense_active = dense_key_ready;
+    const uchar *dense_key_data = dense_key_ready ? dense_key_column->data_fast(0) : nullptr;
+    const uint8_t *dense_key_nulls = dense_key_ready ? dense_key_column->null_mask_data() : nullptr;
+
+    const ColumnChunk *fast_decimal_column = fast_single_decimal ? &m_batch_col_chunks[fast_chunk_idx] : nullptr;
+    if (fast_single_decimal &&
+        (fast_decimal_column == nullptr || !fast_decimal_column->valid() || fast_decimal_column->size() < access_rows))
+      return kFatalError;
+    const uchar *fast_decimal_data = fast_decimal_column != nullptr ? fast_decimal_column->data_fast(0) : nullptr;
+    const uint8_t *fast_decimal_nulls =
+        fast_decimal_column != nullptr ? fast_decimal_column->null_mask_data() : nullptr;
+    const size_t fast_decimal_width = fast_decimal_column != nullptr ? fast_decimal_column->width() : 0;
+    const bool fast_decimal_15_2 = fast_layout.kind == 1;
+
     for (size_t logical = 0; logical < rows; ++logical) {
       const size_t row = m_hash_batch_selection.empty() ? logical : m_hash_batch_selection[logical];
       const uint64_t ordinal = m_hash_next_ordinal++;
 
       // Spill format stays row-compatible so a recursive rebuild sees exact semantics.
       if (m_hash_spilled) {
+        dense_active = false;
         if (!dense_groups.empty()) std::pmr::vector<uint32_t>(&m_aux_memory).swap(dense_groups);
+        if (!dense_accum.empty()) std::pmr::vector<DenseDecimalAccum>(&m_aux_memory).swap(dense_accum);
         if (!dict_dense_groups.empty()) std::pmr::vector<uint32_t>(&m_aux_memory).swap(dict_dense_groups);
         if (RestoreHashBatchRow(row)) return kFatalError;
         ++m_stats.hash_row_materializations;
@@ -2022,12 +2074,10 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
           index = index * dict_sizes[i] + code;
         }
         if (valid) entry = &dict_dense_groups[index];
-      } else if (!dense_groups.empty()) {
-        const auto &column = m_batch_col_chunks[m_group_key_fields.front().chunk_idx];
-        if (!column.valid() || row >= column.size()) return kFatalError;
-        if (!column.nullable_fast(row)) {
+      } else if (dense_active) {
+        if (!((dense_key_nulls[row >> 3] >> (row & 7)) & 1)) {
           uint32_t key;
-          std::memcpy(&key, column.data_fast(row), sizeof(key));
+          std::memcpy(&key, dense_key_data + row * sizeof(uint32_t), sizeof(key));
           if (key < dense_groups.size()) entry = &dense_groups[key];
         }
       }
@@ -2036,11 +2086,26 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
       int consume_result;
       if (entry && *entry != UINT32_MAX) {
         // Input ordinals increase monotonically in the serial batch reader.
-        if (fast_single_decimal) {
-          const ColumnChunk &chunk = m_batch_col_chunks[fast_chunk_idx];
-          if (!chunk.nullable_fast(row)) {
+        if (fast_single_decimal && dense_compact) {
+          if (!((fast_decimal_nulls[row >> 3] >> (row & 7)) & 1)) {
             int64_t value;
-            if (!Utils::DecodePackedDecimal64(chunk.data_fast(row), fast_layout, &value)) return kFatalError;
+            const uchar *data = fast_decimal_data + row * fast_decimal_width;
+            if (fast_decimal_15_2 ? !Utils::DecodePackedDecimal64_15_2(data, &value)
+                                  : !Utils::DecodePackedDecimal64(data, fast_layout, &value))
+              return kFatalError;
+            const size_t slot = static_cast<size_t>(entry - dense_groups.data());
+            dense_accum[slot].sum += value;
+            ++dense_accum[slot].count;
+            ++m_stats.hash_scaled_values;
+          }
+          consume_result = SHANNON_SUCCESS;
+        } else if (fast_single_decimal) {
+          if (!((fast_decimal_nulls[row >> 3] >> (row & 7)) & 1)) {
+            int64_t value;
+            const uchar *data = fast_decimal_data + row * fast_decimal_width;
+            if (fast_decimal_15_2 ? !Utils::DecodePackedDecimal64_15_2(data, &value)
+                                  : !Utils::DecodePackedDecimal64(data, fast_layout, &value))
+              return kFatalError;
             HashAggregateState &state = m_hash_arena->aggregate_data[*entry];
             if (state.decimal_sum.AddScaled(value, fast_scale)) return kFatalError;
             state.decimal_value = true;
@@ -2067,12 +2132,25 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
           if (!GrowHashBudget(/*force=*/true)) break;
           consume_result = ConsumeHashBatchRow(row, packed_row_capacity, ordinal);
         }
-        if (entry && consume_result == SHANNON_SUCCESS && m_hash_arena->groups.size() > before)
+        if (entry && consume_result == SHANNON_SUCCESS && m_hash_arena->groups.size() > before) {
           *entry = static_cast<uint32_t>(before);
+          if (dense_compact && !((fast_decimal_nulls[row >> 3] >> (row & 7)) & 1)) {
+            int64_t value;
+            const uchar *data = fast_decimal_data + row * fast_decimal_width;
+            if (fast_decimal_15_2 ? !Utils::DecodePackedDecimal64_15_2(data, &value)
+                                  : !Utils::DecodePackedDecimal64(data, fast_layout, &value))
+              return kFatalError;
+            const size_t slot = static_cast<size_t>(entry - dense_groups.data());
+            dense_accum[slot].sum = value;
+            dense_accum[slot].count = 1;
+          }
+        }
       }
       m_in_hash_update = false;
 
       if (consume_result == kHashNeedSpill) {
+        if (sync_dense_accum() != SHANNON_SUCCESS) return kFatalError;
+        dense_active = false;
         // The failed update may not have materialized the row; restore it once so
         // the spill serializer sees the complete input row.
         if (RestoreHashBatchRow(row)) return kFatalError;
@@ -2099,6 +2177,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
     }
   }
 
+  if (sync_dense_accum() != SHANNON_SUCCESS) return kFatalError;
   return SHANNON_SUCCESS;
 }
 
@@ -2266,7 +2345,7 @@ int VectorizedAggregateIterator::FindHashGroup(uint64_t hash, std::string_view k
 
 int VectorizedAggregateIterator::CaptureRepresentativeRow(HashGroupState *group, size_t packed_row_capacity) {
   String &representative = m_hash_representative_scratch;
-  const size_t capacity = std::max(packed_row_capacity, ComputeRowSizeUpperBound(m_tables));
+  const size_t capacity = packed_row_capacity != 0 ? packed_row_capacity : ComputeRowSizeUpperBound(m_tables);
   if (!PrepareBudgetedString(&representative, &m_hash_representative_storage, capacity))
     return HashMemoryLimitExceeded();
 
@@ -2425,11 +2504,56 @@ int VectorizedAggregateIterator::ConsumeHashBatchRow(size_t row_idx, size_t pack
   }
 
   std::pmr::string &key = m_hash_key_scratch;
-  if (BuildHashGroupKeyFromBatch(row_idx, &key)) return kFatalError;
+  std::string_view key_view;
+  uint64_t hash = 0;
+  char inline_key[32];
+  size_t inline_key_len = 0;
+  bool inline_ready = false;
+  if (!m_group_key_fields.empty() && m_group_key_fields.size() <= 2) {
+    inline_ready = true;
+    for (const GroupKeyField &gk : m_group_key_fields) {
+      if (gk.encoding != GroupKeyField::Encoding::kInt32 && gk.encoding != GroupKeyField::Encoding::kInt64) {
+        inline_ready = false;
+        break;
+      }
+      const ColumnChunk &chunk = m_batch_col_chunks[gk.chunk_idx];
+      if (!chunk.valid() || row_idx >= chunk.size() || chunk.nullable_fast(row_idx)) {
+        inline_ready = false;
+        break;
+      }
+      if (inline_key_len + 2 + sizeof(int64_t) > sizeof(inline_key)) {
+        inline_ready = false;
+        break;
+      }
+      const char marker = 0;
+      const uint8_t tag = static_cast<uint8_t>(gk.type);
+      int64_t value = 0;
+      if (gk.encoding == GroupKeyField::Encoding::kInt32) {
+        int32_t raw = 0;
+        std::memcpy(&raw, chunk.data_fast(row_idx), sizeof(raw));
+        value = raw;
+      } else {
+        std::memcpy(&value, chunk.data_fast(row_idx), sizeof(value));
+      }
+      std::memcpy(inline_key + inline_key_len, &marker, sizeof(marker));
+      inline_key_len += sizeof(marker);
+      std::memcpy(inline_key + inline_key_len, &tag, sizeof(tag));
+      inline_key_len += sizeof(tag);
+      std::memcpy(inline_key + inline_key_len, &value, sizeof(value));
+      inline_key_len += sizeof(value);
+    }
+  }
 
-  const uint64_t hash = XXH64(key.data(), key.size(), 0);
+  if (inline_ready) {
+    key_view = std::string_view(inline_key, inline_key_len);
+    hash = XXH64(key_view.data(), key_view.size(), 0);
+  } else {
+    if (BuildHashGroupKeyFromBatch(row_idx, &key)) return kFatalError;
+    key_view = std::string_view(key.data(), key.size());
+    hash = XXH64(key_view.data(), key_view.size(), 0);
+  }
   size_t group_index = kInvalidGroupIndex;
-  if (const int found = FindHashGroup(hash, key, &group_index); found != SHANNON_SUCCESS) return found;
+  if (const int found = FindHashGroup(hash, key_view, &group_index); found != SHANNON_SUCCESS) return found;
 
   const uint64_t *code_slot = have_code && !m_dict_code_cache_disabled ? &code : nullptr;
 
@@ -2444,11 +2568,11 @@ int VectorizedAggregateIterator::ConsumeHashBatchRow(size_t row_idx, size_t pack
       // The batch and row encoders must produce identical keys.
       std::pmr::string row_built_key(&m_aux_memory);
       assert(!BuildHashGroupKey(&row_built_key));
-      assert(row_built_key == key);
+      assert(std::string_view(row_built_key) == key_view);
     }
 #endif
 
-    const int inserted = InsertHashGroup(key, hash, packed_row_capacity, input_ordinal, &group_index);
+    const int inserted = InsertHashGroup(key_view, hash, packed_row_capacity, input_ordinal, &group_index);
     if (inserted != SHANNON_SUCCESS) return inserted;
 
     const int updated =
