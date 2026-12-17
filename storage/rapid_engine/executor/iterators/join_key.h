@@ -217,10 +217,21 @@ class DictionaryJoinKeyCache {
     m_arena.clear();
     m_decode.clear();
     m_encoded.clear();
+    m_max_length = 0;
   }
 
   bool Resolve(uint32_t code, const Compress::Dictionary &dictionary, const CHARSET_INFO *collation,
                size_t max_character_length, bool use_padding, uint32_t *offset, uint32_t *length);
+
+  bool Lookup(uint32_t code, uint32_t *offset, uint32_t *length) const {
+    if (offset == nullptr || length == nullptr || code >= m_offsets.size() || m_offsets[code] == UINT32_MAX)
+      return false;
+    *offset = m_offsets[code];
+    *length = m_lengths[code];
+    return true;
+  }
+
+  size_t max_length() const { return m_max_length; }
 
   const uint8_t *bytes(uint32_t offset) const { return m_arena.data() + offset; }
 
@@ -230,6 +241,7 @@ class DictionaryJoinKeyCache {
   std::pmr::vector<uchar> m_arena;
   std::pmr::vector<uchar> m_decode;
   std::pmr::vector<uchar> m_encoded;
+  size_t m_max_length{0};
 };
 }  // namespace Executor
 }  // namespace ShannonBase

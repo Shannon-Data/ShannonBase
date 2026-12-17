@@ -286,6 +286,15 @@ class ColumnChunk {
   // only the element width has to agree, so append_range_from() cannot be used.
   bool append_rows_from(const ColumnChunk &source, const uint32_t *rows, size_t count);
 
+  // Off-page columns store their payload in the chunk arena and a slot descriptor in the data buffer.
+  bool has_varlen_payloads() const noexcept { return m_varlen_payloads; }
+  bool varlen_capable() const noexcept { return m_varlen_capable; }
+  size_t varlen_payload_bytes() const noexcept { return m_payload_size; }
+
+  bool add_varlen(const uchar *data, size_t length, bool null);
+  bool set_varlen(size_t index, const uchar *data, size_t length, bool null);
+  bool varlen_value(size_t row, const uchar **data, size_t *length) const noexcept;
+
   // Non-NULL rows in [from, from + count). Null bits are not counted by width.
   size_t count_non_null(size_t from, size_t count) const;
 
@@ -352,6 +361,8 @@ class ColumnChunk {
   // Logical reset only: every append rewrites the bytes and null bit it touches.
   inline void clear() noexcept {
     m_current_size = 0;
+    m_payload_size = 0;
+    m_varlen_payloads = false;
     m_reduction.reset();
     m_deferred = false;
   }
@@ -479,6 +490,32 @@ class ColumnChunk {
 
   // Set while the batch deliberately leaves this column to complete_projection().
   bool m_deferred{false};
+
+  bool m_varlen_capable{false};
+  bool m_varlen_payloads{false};
+
+  // Per-chunk arena holding materialized off-page payloads for this batch.
+  struct PayloadDeleter {
+    ResMgmt::BoundedMemoryResource *memory{nullptr};
+    ResMgmt::PoolMemoryResource pool;
+    size_t bytes{0};
+
+    void operator()(uchar *pointer) const {
+      if (!pointer) return;
+      if (memory)
+        memory->deallocate(pointer, bytes, alignof(uchar));
+      else
+        const_cast<ResMgmt::PoolMemoryResource &>(pool).deallocate(pointer, bytes, alignof(uchar));
+    }
+  };
+
+  using PayloadBuffer = std::unique_ptr<uchar[], PayloadDeleter>;
+  PayloadBuffer allocate_payload(size_t capacity);
+  bool ensure_payload(size_t additional);
+  bool write_varlen_slot(size_t index, const uchar *data, size_t length, bool null);
+  PayloadBuffer m_payload{nullptr, PayloadDeleter{}};
+  size_t m_payload_size{0};
+  size_t m_payload_capacity{0};
 };
 
 // ColumnChunkOper works on one ColumnChunk at a time: Sum/CountNonNull/Min/Max

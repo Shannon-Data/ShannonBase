@@ -42,6 +42,7 @@
 
 #include "storage/rapid_engine/cost/operator_cost.h"
 #include "storage/rapid_engine/cost/planning_statistics.h"
+#include "storage/rapid_engine/executor/executor.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
 #include "storage/rapid_engine/imcs/col0stats.h"
 #include "storage/rapid_engine/imcs/imcs.h"
@@ -2133,6 +2134,13 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
     build_work_cost += copy_cost + inner_rows * key_width * hash_byte_cost;
   }
   const auto spill = EstimateHashSpill(thd, hj.inner, hj.outer, output_rows, key_width);
+  const unsigned parallel_workers = Executor::Morsel::ParallelWorkers(thd);
+  if (parallel_workers > 1) {
+    // Parallel build/probe reduces join work; keep a conservative efficiency cap.
+    const double worker_factor = 1.0 + (std::min<unsigned>(parallel_workers, 4) - 1) * 0.5;
+    join_cost /= worker_factor;
+    build_work_cost /= worker_factor;
+  }
   double total_cost = outer_cost + inner_cost + join_cost + spill.io_cost;
   path->set_cost(total_cost);
   path->set_cost_before_filter(total_cost);

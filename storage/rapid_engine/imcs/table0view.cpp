@@ -472,6 +472,13 @@ int RapidCursor::populate_row_from_chunks(size_t row_idx) {
 
 std::pair<const uchar *, size_t> RapidCursor::resolve_blob_from_chunk(uint32_t col_idx, size_t row_in_batch) {
   const auto &chunk = m_col_chunks[col_idx];
+  if (chunk.has_varlen_payloads()) {
+    const uchar *payload = nullptr;
+    size_t length = 0;
+    if (!chunk.varlen_value(row_in_batch, &payload, &length)) return {nullptr, 0};
+    return {payload, length};
+  }
+
   VarlenDataPool::VarlenReference ref{};
   std::memcpy(&ref, chunk.data(row_in_batch), std::min(sizeof(ref), chunk.width()));
 
@@ -706,9 +713,7 @@ std::unique_ptr<Executor::Morsel::ParallelSource> RapidCursor::create_parallel_s
     ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields, bool index_reverse) {
   if (!m_scan_context || m_scan_limit != HA_POS_ERROR || m_scan_offset != 0 || m_data_source->part_info) return {};
   for (Field *field : fields) {
-    if (!field || field->table != m_data_source || Utils::Util::is_off_page(field) ||
-        field->is_flag_set(NOT_SECONDARY_FLAG))
-      return {};
+    if (!field || field->table != m_data_source || field->is_flag_set(NOT_SECONDARY_FLAG)) return {};
   }
 
   // Index-driven scan. The ART cursor cannot be shared, so the candidate walk
@@ -808,11 +813,23 @@ int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &ch
       }
 
       const uint32_t physical = selection[received++];
+      std::string varlen_scratch;
       for (size_t j = 0; j < projection.size(); ++j) {
         auto &chunk = chunks[projection[j]];
         // Preserve physical selection indexes. Rejected positions carry only
         // NULL placeholders; no CU reads or payload copies are made for them.
         if (values[j]) {
+          if (chunk.varlen_capable()) {
+            CU *cu = m_scan_imcus[imcu_index]->get_cu(projection[j]);
+            const uchar *payload = nullptr;
+            size_t payload_len = 0;
+            if (cu == nullptr || !cu->copy_varlen_cell(values[j], varlen_scratch, &payload, &payload_len) ||
+                !chunk.set_varlen(physical, payload, payload_len, false)) {
+              failed = true;
+              return;
+            }
+            continue;
+          }
           std::memcpy(chunk.mutable_data(physical), values[j], chunk.width());
           chunk.mutable_null_mask_data()[physical >> 3] &= ~(uint8_t{1} << (physical & 7));
         }
@@ -1493,10 +1510,40 @@ void ColumnChunkRecv::on_row(row_id_t rowid, const std::vector<const uchar *> &r
       return;
     }
   }
+  std::string varlen_scratch;
   for (size_t idx = 0; idx < effective_proj.size(); ++idx) {
     const auto col_idx = effective_proj[idx];
     if (col_idx >= chunks.size()) continue;
-    if (!chunks[col_idx].add(row_data[idx], effective_lengths[idx], row_data[idx] == nullptr)) {
+    auto &chunk = chunks[col_idx];
+    const uchar *value = row_data[idx];
+    if (chunk.varlen_capable()) {
+      if (value == nullptr) {
+        if (!chunk.add_varlen(nullptr, 0, true)) {
+          append_failed = true;
+          return;
+        }
+        continue;
+      }
+      CU *cu = nullptr;
+      if (cursor != nullptr) {
+        for (const auto &imcu : cursor->m_scan_imcus) {
+          if (!imcu) continue;
+          const auto start = imcu->get_start_row();
+          if (rowid < start || rowid >= start + imcu->get_capacity()) continue;
+          cu = imcu->get_cu(col_idx);
+          break;
+        }
+      }
+      const uchar *payload = nullptr;
+      size_t payload_len = 0;
+      if (cu == nullptr || !cu->copy_varlen_cell(value, varlen_scratch, &payload, &payload_len) ||
+          !chunk.add_varlen(payload, payload_len, false)) {
+        append_failed = true;
+        return;
+      }
+      continue;
+    }
+    if (!chunk.add(value, effective_lengths[idx], value == nullptr)) {
       append_failed = true;
       return;
     }

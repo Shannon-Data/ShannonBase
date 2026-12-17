@@ -126,7 +126,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
                              const std::vector<HashJoinCondition> &join_conditions, bool allow_spill_to_disk,
                              JoinType join_type, const Mem_root_array<Item *> &extra_conditions,
                              HashJoinInput first_input, bool probe_input_batch_mode, uint64_t *hash_table_generation,
-                             double estimated_probe_rows, double estimated_output_rows = -1.0);
+                             double estimated_probe_rows, double estimated_output_rows = -1.0,
+                             bool preserve_probe_order = false);
 
   ~VectorizedHashJoinIterator() override;
   bool Init() override;
@@ -223,6 +224,9 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
     std::unique_ptr<Morsel::ParallelSource> child;
     uint64_t ordinal_stride{1};
     std::pmr::vector<Field *> output_fields, probe_fields, key_fields;
+    std::pmr::vector<DirectJoinKeyPart> key_parts;
+    std::pmr::vector<BufferedJoinKeyPart> buffered_key_parts;
+    bool buffered_key{false};
     std::mutex stats_mutex;
     PerformanceStats pending_stats;
   };
@@ -244,6 +248,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   bool BuildHashTable();
   // -1: untouched input, use the serial/spilling builder; 0: published; 1: error.
   int TryBuildParallelHashTable();
+  int TryBuildParallelSpill();
   int TryBuildAntiSummary();
   struct ParallelBuildState;
   std::unique_ptr<ParallelBuildState> m_parallel_build;
@@ -296,8 +301,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   bool m_buffered_key{false};
   size_t m_buffered_key_parts_count{0};
   std::array<BufferedJoinKeyPart, kMaxBufferedJoinKeyParts> m_buffered_key_parts{};
-  DictionaryJoinKeyCache m_build_string_key_cache{&m_aux_memory};
-  DictionaryJoinKeyCache m_probe_string_key_cache{&m_aux_memory};
+  std::array<std::unique_ptr<DictionaryJoinKeyCache>, kMaxBufferedJoinKeyParts> m_build_string_key_caches;
+  std::array<std::unique_ptr<DictionaryJoinKeyCache>, kMaxBufferedJoinKeyParts> m_probe_string_key_caches;
 
   // Extra condition evaluation
   bool EvaluateExtraConditions();
@@ -398,6 +403,10 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // one null byte followed by chunk.width() payload bytes. No length prefix is
   // needed and the layout is recovered from the chunk vector itself.
   static size_t SerializedRowBytes(const std::pmr::vector<ColumnChunk> &chunks);
+  bool AppendSerializedRow(const std::pmr::vector<ColumnChunk> &chunks, size_t row_idx, size_t *offset,
+                           bool force_null = false);
+  bool BuildSpillZeroBuildRow();
+  bool EnsureSpillBuffer(size_t needed);
 
   void ClearExtraConditionExpression();
   bool CheckCancelled();
@@ -409,6 +418,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   bool PrepareInputWorkspace();
   bool WriteSpillRaw(SpillFile *file, const void *data, size_t length);
   bool WriteSpillRow(SpillFile *file, const std::pmr::vector<ColumnChunk> &chunks, size_t row_idx);
+  bool WriteSpillProbeRecord(SpillFile *file, uint64_t ordinal, bool null_complemented,
+                             const std::pmr::vector<ColumnChunk> &chunks, size_t row_idx);
   bool ReadSpillRaw(SpillFile *file, void *data, size_t length, size_t *read);
   bool ReadSpillRow(SpillFile *file, std::pmr::vector<ColumnChunk> &chunks, bool *eof);
 
@@ -458,6 +469,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // straight out of the merge scratch chunks, exactly as the non-spilled batch path copies out of
   // m_build_columns/m_probe_columns without touching a record buffer.
   int NextMergedOutput(bool *have_row, bool *null_complemented = nullptr, bool materialize = true);
+  int NextUnorderedOutput(bool *have_row, bool *null_complemented, bool materialize);
 
   bool m_spilled{false};
   size_t m_spill_rows{0};
@@ -509,6 +521,10 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   size_t m_max_memory_available{0};
   size_t m_batch_size{0};
   bool m_allow_spill_to_disk{false};
+  bool m_preserve_probe_order{false};
+  bool m_unordered_spill{false};
+  size_t m_unordered_run_index{0};
+  SpillFile *m_unordered_run{nullptr};
   bool m_probe_input_batch_mode{false};
   table_map m_tables_to_get_rowid_for;
   HashJoinInput m_first_input;
@@ -571,10 +587,10 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   size_t m_hash_table_size{0};      // Number of buckets, power-of-two.
   size_t m_build_row_footprint{0};  // Bytes per indexed build row, fixed at Init().
 
-  // Half a bucket used keeps the tag compare selective; a tighter build budget
-  // buys fuller buckets instead of spilling. BucketCountFor() resolves that from
-  // the rows actually indexed and the current grant.
-  static constexpr size_t kPreferredLoadFactor = kBucketSlots / 2;
+  // Three quarters full cuts bucket memory by a third while the SIMD tag mask
+  // still keeps probe compares selective; a tighter build budget degrades
+  // further instead of spilling.
+  static constexpr size_t kPreferredLoadFactor = (kBucketSlots * 3) / 4;
   static constexpr size_t kMaxLoadFactor = kBucketSlots;
   static constexpr size_t kMinHashBuckets = 1024;
 

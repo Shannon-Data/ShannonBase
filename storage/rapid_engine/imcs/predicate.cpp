@@ -115,6 +115,7 @@ bool Simple_Predicate::LikeOper::matches(std::string_view text, std::string_view
 std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
     const std::shared_ptr<Compress::Dictionary> &dictionary) const {
   if (!dictionary || value.is_null()) return {};
+
   // Keep the kernel's own admission no wider than the production callers'
   // safety checks. String range comparisons remain on the scalar Item path.
   switch (m_oper) {
@@ -133,6 +134,7 @@ std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
   constexpr size_t kMaxMaskedEntries = 1u << 16;
   const size_t entries = dictionary->publish_next_id();
   if (entries == 0 || entries > kMaxMaskedEntries) return {};
+
   std::lock_guard lock(m_dictionary_mutex);
   const uint64_t generation = dictionary->generation();
   if (m_dictionary == dictionary && m_dictionary_mask && m_dictionary_mask->size() == entries &&
@@ -178,8 +180,8 @@ void NormalizeEnumPredicateValue(const Field *field, PredicateValue *predicate_v
     // a single ordinal, so it needs find_set() rather than find_type2() --
     // the same primitive Field_set::store() itself uses.
     const char *err_pos = nullptr;
-    uint err_len = 0;
-    bool set_warning = false;
+    uint err_len{0};
+    bool set_warning{false};
     const ulonglong bitmask =
         find_set(enum_field->typelib, predicate_value->string_value.data(), predicate_value->string_value.size(),
                  field->charset(), &err_pos, &err_len, &set_warning);
@@ -197,7 +199,6 @@ void NormalizeEnumPredicateValue(const Field *field, PredicateValue *predicate_v
                                   predicate_value->string_value.size(), field->charset());
   if (ordinal != 0) *predicate_value = PredicateValue(static_cast<int64>(ordinal));
 }
-
 }  // namespace
 
 namespace {
@@ -428,14 +429,17 @@ bool Simple_Predicate::EvaluateOrderedBatch(const std::vector<const uchar *> &ce
   const auto evaluate = [&](auto matches) {
     for (size_t first = 0; first < rows; first += 8) {
       const size_t count = std::min<size_t>(8, rows - first);
-      uint8_t mask = 0;
-      for (size_t lane = 0; lane < count; ++lane)
+      uint8_t mask{0};
+      for (size_t lane = 0; lane < count; ++lane) {
         if (matches(cells[first + lane])) mask |= static_cast<uint8_t>(1u << lane);
+      }
+
       const auto valid = static_cast<uint8_t>((1u << count) - 1);
       auto &byte = result.data[first / 8];
       byte = static_cast<uint8_t>((byte & ~valid) | mask);
     }
   };
+
   if (m_oper == PredicateOperator::IS_NULL) {
     evaluate([](const uchar *cell) { return cell == nullptr; });
     return true;
@@ -498,6 +502,7 @@ bool Simple_Predicate::PackDateBound(const PredicateValue &value, int64_t &packe
   if (value.type != PredicateValueType::INT64 || value.unsigned_int64 || value.int_value < 0 ||
       value.int_value > 99991231)
     return false;
+
   const auto date = static_cast<uint32_t>(value.int_value);
   const uint32_t day = date % 100;
   const uint32_t month = (date / 100) % 100;
@@ -722,6 +727,7 @@ bool IntegerSimdBoundFits(const PredicateValue &bound, bool unsigned_column, siz
   if (unsigned_column)
     return bound.int_value >= 0 &&
            (bytes == 8 || static_cast<uint64_t>(bound.int_value) <= std::numeric_limits<uint32_t>::max());
+
   return bytes == 8 || (bound.int_value >= std::numeric_limits<int32_t>::min() &&
                         bound.int_value <= std::numeric_limits<int32_t>::max());
 }
@@ -758,6 +764,7 @@ void Simple_Predicate::evaluate_int32_vectorized(const std::vector<const uchar *
     default:
       break;
   }
+
   Utils::SIMD::CompareOp cmp_op;
   if (!ToCompareOp(m_oper, &cmp_op)) {
     EvaluateScalarPrefix(*this, col_data, num_rows, result);
@@ -820,6 +827,7 @@ void Simple_Predicate::evaluate_double_vectorized(const std::vector<const uchar 
     memcpy(&wide, cell, sizeof(wide));
     return wide;
   };
+
   if (m_oper == PredicateOperator::IS_NULL || m_oper == PredicateOperator::IS_NOT_NULL) {
     Utils::SIMD::filter_null_bitmap(cells, rows, m_oper == PredicateOperator::IS_NOT_NULL, result.data);
     return;
@@ -925,14 +933,18 @@ bool InsideBounds(PredicateOperator op, int lower_order, int upper_order) {
 size_t Simple_Predicate::packed_decimal_bounds(const Field *field) const {
   std::call_once(m_packed_flag, [&]() {
     if (field == nullptr || field->type() != MYSQL_TYPE_NEWDECIMAL) return;
+
     const auto *dec_field = down_cast<const Field_new_decimal *>(field);
     const int precision = dec_field->precision;
     const int scale = dec_field->decimals();
     const int bin_size = my_decimal_get_binary_size(static_cast<uint>(precision), static_cast<uint>(scale));
     if (bin_size <= 0 || static_cast<size_t>(bin_size) > kMaxDecimalBinarySize) return;
+
     if (!PackDecimalBound(value, precision, scale, m_packed_lower_bound)) return;
+
     const bool two_bounds = (m_oper == PredicateOperator::BETWEEN || m_oper == PredicateOperator::NOT_BETWEEN);
     if (two_bounds && !PackDecimalBound(value2, precision, scale, m_packed_upper_bound)) return;
+
     m_packed_bin_size = static_cast<size_t>(bin_size);
   });
   return m_packed_bin_size;
@@ -956,6 +968,7 @@ void Simple_Predicate::evaluate_decimal_packed(const std::vector<const uchar *> 
     } else {
       row_matches = OrderingMatches(m_oper, memcmp(cell, m_packed_lower_bound, bin_size));
     }
+
     if (row_matches) {
       Utils::Util::bit_array_set(&result, i);
     } else {
@@ -1005,11 +1018,13 @@ void Simple_Predicate::evaluate_decimal_vectorized(const std::vector<const uchar
   const auto decode = [fm, lo](const uchar *cell) -> double {
     return Utils::Util::get_field_numeric<double>(fm, cell, nullptr, lo);
   };
+
   if (m_oper == PredicateOperator::BETWEEN || m_oper == PredicateOperator::NOT_BETWEEN) {
     Utils::SIMD::filter_range_double_bitmap(cells, rows, value.as_double(), value2.as_double(),
                                             m_oper == PredicateOperator::NOT_BETWEEN, decode, result.data);
     return;
   }
+
   Utils::SIMD::CompareOp cmp_op;
   if (!ToCompareOp(m_oper, &cmp_op)) {
     EvaluateScalarPrefix(*this, col_data, num_rows, result);
@@ -1020,7 +1035,7 @@ void Simple_Predicate::evaluate_decimal_vectorized(const std::vector<const uchar
 
 void Simple_Predicate::evaluate(const std::vector<const uchar *> &input_values, bit_array_t &result,
                                 size_t batch_num) const {
-  size_t i = 0;
+  size_t i{0};
   auto values_sz = input_values.size();
   // Process with loop unrolling
   for (; i + batch_num <= values_sz; i += batch_num) {
@@ -1057,6 +1072,7 @@ TruthValue Simple_Predicate::evaluate_impl(const uchar *input_value, size_t inpu
         return TruthValue::UNKNOWN;  // NULL compared with any value is UNKNOWN
     }
   }
+
   if (value.is_null()) {
     switch (m_oper) {
       case PredicateOperator::IS_NULL:
@@ -1156,14 +1172,19 @@ bool Simple_Predicate::equals(const Predicate &other) const {
 
   const auto &rhs = static_cast<const Simple_Predicate &>(other);
   if (column_id != rhs.column_id) return false;
+
   if (m_like_oper.has_value() != rhs.m_like_oper.has_value()) return false;
+
   if (m_like_oper &&
       (m_like_oper->charset != rhs.m_like_oper->charset || m_like_oper->escape != rhs.m_like_oper->escape ||
        m_like_oper->trim_char_padding != rhs.m_like_oper->trim_char_padding ||
        value.string_value != rhs.value.string_value))
     return false;
+
   if (!same_operand(value, rhs.value) || !same_operand(value2, rhs.value2)) return false;
+
   if (value_list.size() != rhs.value_list.size()) return false;
+
   for (size_t i = 0; i < value_list.size(); i++) {
     if (!same_operand(value_list[i], rhs.value_list[i])) return false;
   }
@@ -1325,7 +1346,7 @@ double Simple_Predicate::estimate_selectivity(const StorageIndex *storage_index)
   const double non_null_rows =
       estimated_total_rows > null_count ? estimated_total_rows - null_count : estimated_total_rows;
 
-  double pred_value = 0.0;
+  double pred_value{0.0};
   double range = max_val - min_val;
 
   switch (m_oper) {
