@@ -128,13 +128,13 @@ ORDER BY total_orders DESC;
 EXPLAIN
 -> Sort: total_orders DESC
     -> Stream results
-        -> Group aggregate: count(distinct customers.customer_id), count(orders.order_id), sum(customers.customer_id), sum(orders.order_id), sum(orders.total_amount)
+        -> Group vectorized aggregate: count(distinct customers.customer_id), count(orders.order_id), sum(customers.customer_id), sum(orders.order_id), sum(orders.total_amount)
             -> Sort: c.country
-                -> Stream results  (...)
-                    -> Nested loop inner join  (...)
+                -> Vectorized stream results  (...)
+                    -> Vectorized nested loop inner join  (...)
                         -> Filter: (o.customer_id is not null)  (...)
-                            -> Table scan on o in secondary engine Rapid  (...)
-                        -> Single-row index lookup on c using PRIMARY (customer_id=o.customer_id) in secondary engine Rapid  (...)
+                            -> Vectorized table scan on o in secondary engine Rapid [filter: o.customer_id IS NOT NULL]  (...)
+                        -> Vectorized single-row index lookup on c using PRIMARY (customer_id=o.customer_id) in secondary engine Rapid  (...)
 
 SELECT 
 c.country,
@@ -182,12 +182,12 @@ ORDER BY total_orders DESC;
 EXPLAIN
 -> Sort: total_orders DESC  (...)
     -> Stream results  (...)
-        -> Group aggregate: count(distinct c.customer_id), count(o.order_id), sum(c.customer_id), sum(o.order_id), sum(o.total_amount)  (...)
+        -> Group vectorized aggregate: count(distinct c.customer_id), count(o.order_id), sum(c.customer_id), sum(o.order_id), sum(o.total_amount)  (...)
             -> Sort: c.country  (...)
-                -> Inner hash join (c.customer_id = o.customer_id)  (...)
-                    -> Table scan on o in secondary engine Rapid  (...)
+                -> Vectorized inner hash join (c.customer_id = o.customer_id)  (...)
+                    -> Vectorized table scan on c in secondary engine Rapid  (...)
                     -> Hash
-                        -> Table scan on c in secondary engine Rapid  (...)
+                        -> Vectorized table scan on o in secondary engine Rapid  (...)
 
 SELECT 
 c.country,

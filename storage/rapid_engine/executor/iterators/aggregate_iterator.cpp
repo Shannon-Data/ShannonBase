@@ -1800,6 +1800,11 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
     dense_compact = false;
     return SHANNON_SUCCESS;
   };
+  auto release_dense_state = [&] {
+    dense_compact = false;
+    if (!dense_groups.empty()) std::pmr::vector<uint32_t>(&m_aux_memory).swap(dense_groups);
+    if (!dense_accum.empty()) std::pmr::vector<DenseDecimalAccum>(&m_aux_memory).swap(dense_accum);
+  };
 
   // Small dictionary-coded composite keys (e.g. CHAR(1) flags) can also use a
   // direct directory, avoiding a hash-map lookup for every input row.
@@ -1831,7 +1836,10 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
       return kFatalError;
     }
 
-    if (m_evict_requested && dense_compact && sync_dense_accum() != SHANNON_SUCCESS) return kFatalError;
+    if (m_evict_requested) {
+      if (dense_compact && sync_dense_accum() != SHANNON_SUCCESS) return kFatalError;
+      release_dense_state();
+    }
     if (HandleHashMemoryPressure(packed_row_capacity) != 0) return kFatalError;
     GrowHashBudget();
 
@@ -2018,7 +2026,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
     const size_t access_rows =
         m_hash_batch_selection.empty() ? rows : static_cast<size_t>(m_hash_batch_selection.back()) + 1;
     const ColumnChunk *dense_key_column =
-        dense_groups.empty() ? nullptr : &m_batch_col_chunks[m_group_key_fields.front().chunk_idx];
+        !dense_groups.empty() ? &m_batch_col_chunks[m_group_key_fields.front().chunk_idx] : nullptr;
     const bool dense_key_ready = dense_key_column != nullptr && dense_key_column->valid() &&
                                  dense_key_column->width() == sizeof(uint32_t) &&
                                  dense_key_column->size() >= access_rows;
@@ -2044,9 +2052,8 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
       // Spill format stays row-compatible so a recursive rebuild sees exact semantics.
       if (m_hash_spilled) {
         dense_active = false;
-        if (!dense_groups.empty()) std::pmr::vector<uint32_t>(&m_aux_memory).swap(dense_groups);
-        if (!dense_accum.empty()) std::pmr::vector<DenseDecimalAccum>(&m_aux_memory).swap(dense_accum);
-        if (!dict_dense_groups.empty()) std::pmr::vector<uint32_t>(&m_aux_memory).swap(dict_dense_groups);
+        release_dense_state();
+        if (!dict_dense_groups.empty()) dict_dense_groups.clear();
         if (RestoreHashBatchRow(row)) return kFatalError;
         ++m_stats.hash_row_materializations;
 
@@ -2150,6 +2157,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
 
       if (consume_result == kHashNeedSpill) {
         if (sync_dense_accum() != SHANNON_SUCCESS) return kFatalError;
+        release_dense_state();
         dense_active = false;
         // The failed update may not have materialized the row; restore it once so
         // the spill serializer sees the complete input row.
@@ -4889,28 +4897,29 @@ Item *VectorizableAggregateValueExpr(Item_sum *item) {
   if (item->arg_count != 1) return nullptr;
   Item *arg = item->get_arg(0);
   if (arg == nullptr) return nullptr;
-  if (arg->real_item() != nullptr && arg->real_item()->type() == Item::FIELD_ITEM) return nullptr;
+  Item *expr = arg->real_item();
+  if (expr == nullptr || expr->type() == Item::FIELD_ITEM) return nullptr;
   if (arg->const_item()) return nullptr;
-  if (!IsStorableArithmeticTree(arg)) return nullptr;
+  if (!IsStorableArithmeticTree(expr)) return nullptr;
 
   // The exact result scale must equal the declared one, or store_decimal()
   // would round a value MySQL accumulates unrounded.
-  if (arg->result_type() == DECIMAL_RESULT) {
-    const int exact_scale = ExactDecimalScale(arg);
-    if (exact_scale < 0 || exact_scale != static_cast<int>(arg->decimals)) return nullptr;
+  if (expr->result_type() == DECIMAL_RESULT) {
+    const int exact_scale = ExactDecimalScale(expr);
+    if (exact_scale < 0 || exact_scale != static_cast<int>(expr->decimals)) return nullptr;
   }
 
   // Exact result types only: a REAL expression would fall back to the scalar
   // row path, which re-evaluates args[0] from whatever row is loaded.
-  switch (arg->result_type()) {
+  switch (expr->result_type()) {
     case DECIMAL_RESULT:
     case INT_RESULT:
       break;
     default:
       return nullptr;
   }
-  if (arg->unsigned_flag) return nullptr;  // matches the bare-column restriction
-  return arg;
+  if (expr->unsigned_flag) return nullptr;  // matches the bare-column restriction
+  return expr;
 }
 
 Field *VectorizedAggregateIterator::CreateExpressionField(Item *expr) const {
@@ -5053,39 +5062,49 @@ void VectorizedAggregateIterator::FilterBatchByRuntimeKeyDomain(size_t &rows) {
 
   const bool has_input_selection = !m_hash_batch_selection.empty();
   const uint32_t *input_selection = has_input_selection ? m_hash_batch_selection.data() : nullptr;
+  const size_t domain_rows = domain_chunk->size();
+  const size_t width = domain_chunk->width();
+  const uchar *domain_data = domain_rows != 0 ? domain_chunk->data_fast(0) : nullptr;
+  const uint8_t *domain_nulls = domain_rows != 0 ? domain_chunk->null_mask_data() : nullptr;
   for (size_t logical = 0; logical < rows; ++logical) {
     const size_t row = input_selection != nullptr ? input_selection[logical] : logical;
-    if (row >= domain_chunk->size()) {
+    if (row >= domain_rows) {
       m_key_domain->Disable();
       note("row_overflow");
       return;
     }
-    if (domain_chunk->nullable_fast(row)) continue;
+    if (domain_nulls != nullptr && ((domain_nulls[row >> 3] >> (row & 7)) & 1)) continue;
 
     int64_t key{0};
-    if (domain_chunk->width() == sizeof(int32_t)) {
+    if (width == sizeof(int32_t)) {
       int32_t value{0};
-      std::memcpy(&value, domain_chunk->data_fast(row), sizeof(value));
+      std::memcpy(&value, domain_data + row * width, sizeof(value));
       key = value;
     } else {
-      std::memcpy(&key, domain_chunk->data_fast(row), sizeof(key));
+      std::memcpy(&key, domain_data + row * width, sizeof(key));
     }
-    if (m_key_domain->Contains(key)) m_key_domain_selection.push_back(static_cast<uint32_t>(row));
+    if (m_key_domain->Contains(key)) m_key_domain_selection.push_back(static_cast<uint32_t>(logical));
   }
 
-  m_hash_batch_selection.clear();
   if (m_key_domain_selection.empty()) {
+    m_hash_batch_selection.clear();
     m_key_domain_discarded_batch = true;
     rows = 0;
     note("filtered_all");
     return;
   }
   if (m_key_domain_selection.size() == rows && !has_input_selection) {
+    m_key_domain_selection.clear();
     note("kept_all");
     return;
   }
-  for (uint32_t row : m_key_domain_selection) m_hash_batch_selection.push_back(row);
-  rows = m_key_domain_selection.size();
+  // Store physical row ids. input_selection already holds physical row ids.
+  if (input_selection != nullptr) {
+    for (uint32_t &logical_row : m_key_domain_selection) logical_row = input_selection[logical_row];
+  }
+  m_hash_batch_selection.clear();
+  m_hash_batch_selection.swap(m_key_domain_selection);
+  rows = m_hash_batch_selection.size();
   note("filtered");
 }
 

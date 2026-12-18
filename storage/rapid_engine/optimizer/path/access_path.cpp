@@ -1302,8 +1302,15 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
           if (param->unit && input.copy_items && input.join && input.temp_table_param && input.subquery_path &&
               input.subquery_path->type == AccessPath::AGGREGATE && input.subquery_path->vectorized &&
               param->ref_slice == -1 && !input.join->query_expression()->uncacheable) {
-            iterator = NewIterator<StreamingIterator>(thd, mem_root, std::move(job.children[1]), input.temp_table_param,
-                                                      param->table, false, input.join, -1);
+            if (ShannonBase::Executor::VectorizedStreamIterator::CanVectorize(input.temp_table_param, param->table,
+                                                                              false)) {
+              iterator = NewIterator<ShannonBase::Executor::VectorizedStreamIterator>(
+                  thd, mem_root, std::move(job.children[1]), input.temp_table_param, param->table, false, input.join,
+                  -1, GetUsedTables(input.subquery_path, true), ShannonBase::Utils::Util::hash_join_memory_budget(thd));
+            } else {
+              iterator = NewIterator<StreamingIterator>(thd, mem_root, std::move(job.children[1]),
+                                                        input.temp_table_param, param->table, false, input.join, -1);
+            }
             iterator = NewIterator<ShannonBase::Executor::VectorizedMaterializeIterator>(
                 thd, mem_root, std::move(iterator), param->table,
                 ShannonBase::Utils::Util::hash_join_memory_budget(thd), param->limit_rows);

@@ -80,7 +80,6 @@ VectorizedMaterializeIterator::VectorizedMaterializeIterator(THD *thd, unique_pt
       m_columns(&m_memory),
       m_tail(&m_memory),
       m_input(&m_memory),
-      m_encoded(&m_memory),
       m_limit(limit) {}
 
 bool VectorizedMaterializeIterator::WriteBlock() {
@@ -115,19 +114,16 @@ bool VectorizedMaterializeIterator::WriteBlock() {
   const uint32_t count = static_cast<uint32_t>(m_rows);
   if (!m_file->append(&count, sizeof(count))) return Error("Rapid materialization spool write failed");
 
+  const size_t null_bytes = (m_rows + 7) / 8;
   for (auto &column : m_columns) {
     if (!column.valid()) continue;
 
     const size_t width = column.width();
-    m_encoded.resize(m_rows * (width + 1));
-    uchar *to = m_encoded.data();
-    for (size_t row = 0; row < m_rows; ++row, to += width + 1) {
-      const bool is_null = column.nullable_fast(row);
-      to[0] = is_null ? 1 : 0;
-      if (!is_null) std::memcpy(to + 1, column.data_fast(row), width);
-    }
-
-    if (!m_file->append(m_encoded.data(), m_encoded.size())) return Error("Rapid materialization column write failed");
+    const uint8_t *nulls = column.null_mask_data();
+    if (null_bytes != 0 && !m_file->append(nulls, null_bytes))
+      return Error("Rapid materialization column null write failed");
+    if (width != 0 && !m_file->append(column.data_fast(0), m_rows * width))
+      return Error("Rapid materialization column write failed");
 
     column.clear();
   }
@@ -154,7 +150,6 @@ bool VectorizedMaterializeIterator::InitImpl() {
   m_tail.clear();
   m_input.clear();
   m_input_selection.clear();
-  m_encoded.clear();
   m_rows = m_position = m_total = m_emitted = m_tail_start = m_tail_count = 0;
 
   if (!m_reservation) return Error("Rapid materialization memory reservation exhausted");
@@ -162,18 +157,15 @@ bool VectorizedMaterializeIterator::InitImpl() {
 
   // Row width decides both the batch size and the retained block bound.
   size_t width{0};
-  size_t max_width{0};
   for (uint i = 0; i < m_table->s->fields; ++i) {
     if (!bitmap_is_set(m_table->read_set, i)) continue;
-    const size_t field_width = m_table->field[i]->pack_length() + 1;
-    width += field_width;
-    max_width = std::max(max_width, field_width);
+    width += m_table->field[i]->pack_length() + 1;
   }
 
   if (width == 0 || width > m_reservation.bytes() / 8)
     return Error("Rapid materialization row exceeds its memory budget");
 
-  // Leave room for growth overlap, input chunks, encoded IO and lookahead.
+  // Leave room for growth overlap, input chunks and lookahead.
   m_max_rows = std::min<size_t>(UINT32_MAX, m_reservation.bytes() / (8 * width));
   DBUG_EXECUTE_IF("rapid_materialize_tiny_cache", { m_max_rows = std::min<size_t>(m_max_rows, 8); });
   m_batch_capacity = std::min(m_max_rows, SelectBatchRows(width, m_reservation.bytes(), 8));
@@ -181,13 +173,6 @@ bool VectorizedMaterializeIterator::InitImpl() {
   if (m_batch_capacity == 0) return Error("Rapid materialization batch exceeds its memory budget");
 
   size_t capacity = m_batch_capacity;
-  // Spool IO reuses this buffer, so replay never has to allocate.
-  const auto ensure_encoded = [&](size_t rows) {
-    const size_t bytes = rows * max_width;
-    if (!ShannonBase::Utils::Reserve(m_encoded, bytes)) return false;
-    return true;
-  };
-  if (!ensure_encoded(capacity)) return Error("Rapid materialization spool buffer allocation failed");
   if (!ShannonBase::Utils::Reserve(m_columns, m_table->s->fields))
     return Error("Rapid materialization column descriptors allocation failed");
 
@@ -225,14 +210,12 @@ bool VectorizedMaterializeIterator::InitImpl() {
           if (column.valid() && !column.grow(next)) return Error("Rapid materialization column growth failed");
         }
         capacity = next;
-        if (!ensure_encoded(capacity)) return Error("Rapid materialization spool buffer growth failed");
       } else if (WriteBlock())
         return true;
     }
 
     if (batch != nullptr) {
       for (auto &column : m_input) column.clear();
-
       size_t rows{0};
       const size_t requested = std::min<size_t>({m_batch_capacity, capacity - m_rows, m_limit - m_total});
       const int result = batch->ReadSelectedBatch(m_input, requested, rows, m_input_selection);
@@ -293,17 +276,21 @@ int VectorizedMaterializeIterator::EnsureBlock() {
   if (!m_file->read(&rows, sizeof(rows)) || rows == 0 || rows > m_max_rows)
     return Error("Rapid materialization spool header is invalid");
 
+  const size_t null_bytes = (rows + 7) / 8;
   for (auto &column : m_columns) {
     if (!column.valid()) continue;
     column.clear();
+    if (column.capacity() < rows && !column.grow(rows))
+      return Error("Rapid materialization spool column growth failed");
     const size_t width = column.width();
-    m_encoded.resize(rows * (width + 1));
-    if (!m_file->read(m_encoded.data(), m_encoded.size()))
+    uint8_t *nulls = column.mutable_null_mask_data();
+    if (null_bytes != 0 && nulls == nullptr) return Error("Rapid materialization spool null mask missing");
+    if (null_bytes != 0 && !m_file->read(nulls, null_bytes))
       return Error("Rapid materialization spool column is truncated");
-    for (size_t row = 0; row < rows; ++row) {
-      const uchar *value = m_encoded.data() + row * (width + 1);
-      if (!column.add(value + 1, width, value[0] != 0)) return Error("Rapid materialization column replay failed");
-    }
+    if (null_bytes != 0 && (rows & 7) != 0) nulls[null_bytes - 1] &= static_cast<uint8_t>((1u << (rows & 7)) - 1);
+    if (width != 0 && !m_file->read(column.mutable_data_base(), rows * width))
+      return Error("Rapid materialization spool column is truncated");
+    column.resize(rows);
   }
   m_rows = rows;
   m_position = 0;

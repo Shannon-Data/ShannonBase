@@ -509,9 +509,11 @@ AccessPath *LocalAgg::ToAccessPath(THD *thd) {
        input->type() == PlanNode::Type::LIMIT || input->type() == PlanNode::Type::REF_LOOKUP ||
        input->type() == PlanNode::Type::NESTED_LOOP_JOIN);
   bool consumes_batches = true;
+  bool count_distinct_streaming = false;
+  bool has_expression_group_key = false;
   if (expanded_transport && strategy == AggregateStrategy::STREAMING) {
-    // Use the same expression admission as the aggregate executor. Unsupported
-    // functions and DISTINCT still require row transport at this boundary.
+    // Use the same expression admission as the aggregate executor. Only
+    // COUNT(DISTINCT) streams; other DISTINCT aggregates need row transport.
     for (Item_func *function : aggregates) {
       auto *sum = down_cast<Item_sum *>(function);
       if (Executor::VectorizableAggregateValueExpr(sum) != nullptr || Executor::VectorizableStringExtremum(sum))
@@ -520,8 +522,13 @@ AccessPath *LocalAgg::ToAccessPath(THD *thd) {
       Field *field = argument != nullptr && argument->type() == Item::FIELD_ITEM
                          ? down_cast<Item_field *>(argument)->field
                          : nullptr;
-      if (sum->has_with_distinct()) consumes_batches = false;
-      if (sum->sum_func() == Item_sum::COUNT_FUNC) {
+      if (sum->has_with_distinct()) {
+        if (sum->sum_func() == Item_sum::COUNT_DISTINCT_FUNC)
+          count_distinct_streaming = true;
+        else
+          consumes_batches = false;
+      }
+      if (sum->sum_func() == Item_sum::COUNT_FUNC || sum->sum_func() == Item_sum::COUNT_DISTINCT_FUNC) {
         if (field == nullptr && sum->arg_count != 0 &&
             (argument == nullptr || !argument->const_item() || argument->is_null()))
           consumes_batches = false;
@@ -539,21 +546,49 @@ AccessPath *LocalAgg::ToAccessPath(THD *thd) {
         Item *item = key->real_item();
         Field *field = item->type() == Item::FIELD_ITEM ? down_cast<Item_field *>(item)->field : nullptr;
         bool found = false;
-        WalkTablesUnderAccessPath(
-            input->original_path,
-            [&](TABLE *table) {
-              found = found || (field != nullptr && table == field->table &&
-                                bitmap_is_set(table->read_set, field->field_index()));
-              return false;
-            },
-            true);
+        if (field != nullptr) {
+          WalkTablesUnderAccessPath(
+              input->original_path,
+              [&](TABLE *table) {
+                found = found || (table == field->table && bitmap_is_set(table->read_set, field->field_index()));
+                return false;
+              },
+              true);
+        } else {
+          // Expression keys need only their referenced input columns available
+          // in the table buffers when the streaming aggregate rebuilds the row.
+          has_expression_group_key = true;
+          bool all_found = true;
+          bool has_field = false;
+          WalkItem(item, enum_walk::POSTFIX, [&](Item *node) {
+            if (node->type() != Item::FIELD_ITEM) return false;
+
+            Field *ref = down_cast<Item_field *>(node)->field;
+            bool table_found = false;
+            WalkTablesUnderAccessPath(
+                input->original_path,
+                [&](TABLE *table) {
+                  table_found = table_found || (ref != nullptr && table == ref->table &&
+                                                bitmap_is_set(table->read_set, ref->field_index()));
+                  return false;
+                },
+                true);
+            has_field = true;
+            all_found = all_found && table_found;
+            return !all_found;
+          });
+          found = has_field && all_found;
+        }
         consumes_batches = consumes_batches && found;
       }
     }
   }
   // Only the edge feeding this aggregate changes transport; a row-mode child
   // propagates the request further itself (see Filter::ToAccessPath).
-  const bool vectorize = temptable || !native_fallback_safe || (plan_batches && fits_budget && consumes_batches);
+  const bool streaming_row_input = (count_distinct_streaming || has_expression_group_key) &&
+                                   strategy == AggregateStrategy::STREAMING && consumes_batches && fits_budget;
+  const bool vectorize =
+      temptable || !native_fallback_safe || streaming_row_input || (plan_batches && fits_budget && consumes_batches);
   if (!vectorize && !children.empty() && children[0] != nullptr) children[0]->row_mode = true;
 
   // Build the child before committing JOIN grouping metadata. If child

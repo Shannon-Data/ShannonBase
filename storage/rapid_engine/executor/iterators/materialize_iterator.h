@@ -77,7 +77,6 @@ class VectorizedMaterializeIterator final : public RowIterator, public BatchRead
   std::pmr::vector<ColumnChunk> m_columns, m_tail;
   std::pmr::vector<ColumnChunk> m_input;
   std::pmr::vector<uint32_t> m_input_selection{&m_memory};
-  std::pmr::vector<uchar> m_encoded;
   std::shared_ptr<ResMgmt::TempFile> m_file;
 
   size_t m_rows{0}, m_position{0}, m_total{0}, m_emitted{0}, m_max_rows{0};

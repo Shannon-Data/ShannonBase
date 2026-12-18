@@ -113,7 +113,7 @@ bool Simple_Predicate::LikeOper::matches(std::string_view text, std::string_view
 }
 
 std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
-    const std::shared_ptr<Compress::Dictionary> &dictionary) const {
+    const std::shared_ptr<Compress::Dictionary> &dictionary, size_t max_entries) const {
   if (!dictionary || value.is_null()) return {};
 
   // Keep the kernel's own admission no wider than the production callers'
@@ -131,9 +131,8 @@ std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
     default:
       return {};
   }
-  constexpr size_t kMaxMaskedEntries = 1u << 16;
   const size_t entries = dictionary->publish_next_id();
-  if (entries == 0 || entries > kMaxMaskedEntries) return {};
+  if (entries == 0 || entries > max_entries) return {};
 
   std::lock_guard lock(m_dictionary_mutex);
   const uint64_t generation = dictionary->generation();
