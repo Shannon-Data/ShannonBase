@@ -950,6 +950,10 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   std::unique_ptr<Imcs::Predicate> m_dictionary_predicate{nullptr};
   Field *m_dictionary_field{nullptr};
   std::shared_ptr<Compress::Dictionary> m_dictionary_cache;
+  std::shared_ptr<const std::vector<uint8_t>> m_dictionary_mask;
+  std::shared_ptr<Compress::Dictionary> m_dictionary_mask_source;
+  uint64_t m_dictionary_mask_generation{0};
+  uint8_t m_filter_invocations{0};
   bool m_dictionary_residual{false};
   VectorizedExpression m_expression{&m_memory};
 

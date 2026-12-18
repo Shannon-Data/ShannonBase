@@ -581,8 +581,8 @@ class Simple_Predicate : public Predicate {
 
   bool has_mysql_like() const { return m_like_oper.has_value(); }
 
-  std::shared_ptr<const std::vector<uint8_t>> dictionary_mask(
-      const std::shared_ptr<Compress::Dictionary> &dictionary) const;
+  std::shared_ptr<const std::vector<uint8_t>> dictionary_mask(const std::shared_ptr<Compress::Dictionary> &dictionary,
+                                                              size_t max_entries = size_t{1} << 16) const;
 
  private:
   TruthValue evaluate_impl(const uchar *input_value, size_t input_length, bool has_input_length) const;

@@ -1361,8 +1361,17 @@ bool VectorizedFilterIterator::EvaluateDictionaryPredicateBatch(const std::pmr::
   const auto &dictionary = m_dictionary_cache;
   if (!dictionary) return false;
   auto *predicate = static_cast<Imcs::Simple_Predicate *>(m_dictionary_predicate.get());
-  const auto mask = dictionary->size() > (size_t{1} << 16) ? std::shared_ptr<const std::vector<uint8_t>>{}
-                                                           : predicate->dictionary_mask(dictionary);
+  std::shared_ptr<const std::vector<uint8_t>> mask;
+  const size_t max_mask_entries = m_filter_invocations > 1 ? (size_t{1} << 20) : (size_t{1} << 16);
+  if (dictionary->size() <= max_mask_entries) {
+    const uint64_t generation = dictionary->generation();
+    if (m_dictionary_mask_source != dictionary || m_dictionary_mask_generation != generation) {
+      m_dictionary_mask = predicate->dictionary_mask(dictionary, max_mask_entries);
+      m_dictionary_mask_source = dictionary;
+      m_dictionary_mask_generation = generation;
+    }
+    mask = m_dictionary_mask;
+  }
   m_selection.clear();
   if (!ShannonBase::Utils::Reserve(m_selection, rows)) {
     AllocationError("Rapid dictionary predicate selection allocation failed");
@@ -1666,6 +1675,7 @@ std::unique_ptr<Morsel::ParallelSource> VectorizedFilterIterator::CreateParallel
 }
 
 bool VectorizedFilterIterator::Init() {
+  if (m_filter_invocations < 2) ++m_filter_invocations;
   m_cardinality.Reset();
   m_replayed_row = false;
   DBUG_EXECUTE_IF("rapid_iterator_bad_alloc", {
@@ -1711,6 +1721,9 @@ bool VectorizedFilterIterator::Init() {
     // Pick the cheapest predicate evaluator this condition allows.
     m_dictionary_predicate.reset();
     m_dictionary_field = nullptr;
+    m_dictionary_mask.reset();
+    m_dictionary_mask_source.reset();
+    m_dictionary_mask_generation = 0;
     m_dictionary_residual = false;
     if (m_condition && !m_condition->is_non_deterministic()) {
       CompileDictionaryPredicate(m_condition, true);
