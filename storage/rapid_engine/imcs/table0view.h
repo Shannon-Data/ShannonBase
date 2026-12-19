@@ -69,6 +69,10 @@ struct RecieverBase {
   inline bool accept_more() const { return true; }
 };
 
+// A null projection means chunks are already in projection order (parallel scan).
+bool AppendScanColumns(Rapid_scan_context &context, size_t start, const uint16_t *offsets, size_t count,
+                       std::pmr::vector<Executor::ColumnChunk> &chunks, const std::vector<uint32_t> *projection);
+
 struct ColumnChunkRecv : RecieverBase {
   // Defined in table0view.cpp: the constructor resolves each projected
   // column's storage width once, which needs a complete RapidCursor.
@@ -130,6 +134,7 @@ struct ColumnChunkRecv : RecieverBase {
     cache_valid = false;
   }
 
+  bool on_batch(row_id_t base, size_t start, const uint16_t *offsets, size_t count);
   void on_row(row_id_t rowid, const std::vector<const uchar *> &row_data);
 };
 

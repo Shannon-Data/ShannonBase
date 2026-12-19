@@ -434,6 +434,8 @@ bool VectorizedHashJoinIterator::Init() {
   // Similar to original HashJoinIterator::Init()
   m_build_input->SetNullRowFlag(false);
   const bool defer_probe_init = m_key_domain != nullptr;
+  // A parallel spill can bypass capture on a subsequent initialization.
+  if (defer_probe_init) m_key_domain->Reset();
 
   // Check for hash table reuse optimization
   if (!defer_probe_init && m_hash_table_gen != nullptr && *m_hash_table_gen == m_last_hash_table_gen &&
@@ -2298,6 +2300,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
   RAPID_COUNT(query_parallel_join_finalize_partitions_total, partitions);
 
   source->CommitStats();
+  CaptureRuntimeKeyDomain(rows);
   BuildRuntimeFilter();
   return 0;
 }
@@ -2887,7 +2890,6 @@ void VectorizedHashJoinIterator::CaptureRuntimeKeyDomain(size_t build_rows) {
       trace.add_alnum("decision", "rapid_key_domain_capture").add_alnum("outcome", outcome).add("keys", keys);
     }
   };
-  m_key_domain->Reset();
   if (m_spilled) {
     m_key_domain->Disable();
     note("spilled", 0);
@@ -2941,6 +2943,7 @@ void VectorizedHashJoinIterator::CaptureRuntimeKeyDomain(size_t build_rows) {
 
   if (m_parallel_build != nullptr) {
     for (const auto &partition : m_parallel_build->partitions) {
+      if (partition.count == 0) continue;
       if (!capture_columns(partition.columns, partition.count)) {
         note(failure != nullptr ? failure : "capture_failed", 0);
         return;

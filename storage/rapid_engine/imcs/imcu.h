@@ -31,6 +31,7 @@
 #include <memory>  //std::unique_ptr<T>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -362,14 +363,16 @@ class Imcu : public MemoryObject {
    * @param projection: list of projected columns
    * @param callback: row callback (arbitrary callable; NOT type-erased via std::function)
    * @param max_emitted: stop once this many rows passed the filter
+   * @param batch: optional sink for a range or selection under the mutation lock.
+   * Return false without consuming anything to use the row callback.
    * @return physical rows examined; the next scan resumes at offset + return
    */
-  template <typename CallBack>
+  template <typename CallBack, typename Batch = std::nullptr_t>
   inline size_t scan(Rapid_scan_context *context, size_t offset, size_t limit,
                      const std::vector<std::unique_ptr<Predicate>> &predicates, const std::vector<uint32> &projection,
-                     CallBack &&callback, size_t max_emitted = SIZE_MAX) {
+                     CallBack &&callback, size_t max_emitted = SIZE_MAX, Batch batch = nullptr) {
     return scan_range_vectorized(context, offset, limit, predicates, projection, std::forward<CallBack>(callback),
-                                 max_emitted);
+                                 max_emitted, batch);
   }
 
   /**
@@ -989,10 +992,11 @@ class Imcu : public MemoryObject {
   (which have inherently non-contiguous row offsets) go through the
   per-row scan_rows_vectorized path.
   */
-  template <typename CallBack>
+  template <typename CallBack, typename Batch>
   size_t scan_range_vectorized(Rapid_scan_context *context, size_t start_offset, size_t limit,
                                const std::vector<std::unique_ptr<Predicate>> &predicates,
-                               const std::vector<uint32> &projection, CallBack &&callback, size_t max_emitted) {
+                               const std::vector<uint32> &projection, CallBack &&callback, size_t max_emitted,
+                               Batch &batch) {
     size_t num_rows = get_row_count();
     if (start_offset >= num_rows) return 0;
 
@@ -1061,6 +1065,35 @@ class Imcu : public MemoryObject {
             packed_widths[j] = 0;  // out of the stream: fall back per row
           else
             RAPID_COUNT(query_bitpacked_unpack_rows_total, batch_size);
+        }
+      }
+
+      if constexpr (!std::is_same_v<Batch, std::nullptr_t>) {
+        // Stop at the last emitted row when the output fills mid-chunk. The
+        // next read must resume at the following physical row, even with holes.
+        size_t quota = max_emitted - emitted;
+        if (context->limit > 0) {
+          if (context->rows_returned >= context->limit) return scanned;
+          quota = std::min(quota, context->limit - context->rows_returned);
+        }
+        uint16_t offsets[SHANNON_BATCH_NUM];
+        static_assert(SHANNON_BATCH_NUM <= UINT16_MAX);
+        size_t count = std::min(batch_size, quota);
+        size_t consumed = count;
+        if (!all_pass) {
+          count = consumed = 0;
+          while (consumed < batch_size && count < quota) {
+            if (Utils::Util::bit_array_get_fast(predicate_mask.data, consumed))
+              offsets[count++] = static_cast<uint16_t>(consumed);
+            ++consumed;
+          }
+        }
+        if (batch(chunk_start, all_pass ? nullptr : offsets, count)) {
+          emitted += count;
+          context->rows_returned += count;
+          scanned += consumed;
+          if (count == quota) return scanned;
+          continue;
         }
       }
 

@@ -18,6 +18,10 @@ INSERT INTO t1 VALUES (1,10),(2,20),(101,1010),(102,1020),(201,2010),(202,2020);
 # debug keyword is set globally: a session-scoped keyword is not visible
 # to them.
 #
+SET GLOBAL DEBUG = '+d,secondary_engine_rapid_part_lock_error';
+ALTER TABLE t1 SECONDARY_LOAD;
+ERROR HY000: Secondary engine operation failed. load sh_pload_fail.t1 failed; see the error log.
+SET GLOBAL DEBUG = '-d,secondary_engine_rapid_part_lock_error';
 SET GLOBAL DEBUG = '+d,secondary_engine_rapid_part_table_load_error';
 ALTER TABLE t1 SECONDARY_LOAD;
 ERROR HY000: Secondary engine operation failed. Secondary engine part table loaded error.

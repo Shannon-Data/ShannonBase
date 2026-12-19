@@ -584,7 +584,7 @@ bool rapid_column_live_stats(uint table_id, uint column_id, rpd_column_live_stat
 
   if (auto *col_stats = rpd_table->get_column_stats(column_id)) {
     const auto &basic = col_stats->get_basic_stats();
-    stats.ndv = basic.distinct_count.load(std::memory_order_acquire);
+    stats.ndv = col_stats->planning_snapshot(*rpd_table).ndv;
 
     // DICT_SIZE_BYTES / AVG_BYTE_WIDTH_INC_NULL are documented per column
     // across the whole table, and the average width explicitly includes NULL

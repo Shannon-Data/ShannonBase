@@ -349,6 +349,9 @@ bool ModifyRemoveDuplicatesCost(THD *thd, const JoinHypergraph &graph, AccessPat
 bool ModifyLimitCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
 bool ModifyMaterializeCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
 
+// Correct the probe count after the hypergraph has chosen its plan.
+double RefineUniqueLookupRows(THD *thd, const AccessPath *lookup, double input_rows, double current_rows);
+
 /**
  * Whether a nested loop's REF/EQ_REF inner is cheaper widened into a full scan
  * hash-joined against the outer than probed once per outer row, priced from the

@@ -443,35 +443,50 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
   if (top_path == nullptr) return nullptr;
 
   size_t memory_operators = 0;
-  WalkAccessPaths(top_path, top_join, WalkAccessPathPolicy::ENTIRE_TREE,
-                  [&memory_operators](const AccessPath *path, const JOIN *) {
-                    if (!path->vectorized) return false;
-                    switch (path->type) {
-                      case AccessPath::REMOVE_DUPLICATES:
-                      case AccessPath::SORT:
-                      case AccessPath::HASH_JOIN:
-                      case AccessPath::AGGREGATE:
-                      case AccessPath::TEMPTABLE_AGGREGATE:
-                      case AccessPath::WINDOW:
-                      case AccessPath::NESTED_LOOP_JOIN:
-                      case AccessPath::REF:
-                      case AccessPath::REF_OR_NULL:
-                      case AccessPath::EQ_REF:
-                      case AccessPath::STREAM:
-                      case AccessPath::LIMIT_OFFSET:
-                        ++memory_operators;
-                        break;
-                      case AccessPath::MATERIALIZE:
-                        // The direct path also owns a projection iterator, which has no
-                        // AccessPath node but must share the same construction allowance.
-                        memory_operators += CanUseDirectBatchMaterialize(path) ? 2 : 1;
-                        break;
-                      default:
-                        break;
-                    }
-                    return false;
-                  });
+  WalkAccessPaths(
+      top_path, top_join, WalkAccessPathPolicy::ENTIRE_TREE, [&memory_operators](const AccessPath *path, const JOIN *) {
+        if (!path->vectorized) return false;
+        switch (path->type) {
+          case AccessPath::FILTER:
+          case AccessPath::SORT:
+          case AccessPath::HASH_JOIN:
+          case AccessPath::AGGREGATE:
+          case AccessPath::TEMPTABLE_AGGREGATE:
+          case AccessPath::WINDOW:
+          case AccessPath::REF:
+          case AccessPath::REF_OR_NULL:
+          case AccessPath::REMOVE_DUPLICATES:
+          case AccessPath::NESTED_LOOP_JOIN:
+          case AccessPath::STREAM:
+          case AccessPath::LIMIT_OFFSET:
+            ++memory_operators;
+            break;
+          case AccessPath::EQ_REF:
+            // A unique lookup can own a cache in addition to the record adapter.
+            memory_operators += 2;
+            break;
+          case AccessPath::MATERIALIZE: {
+            // A private aggregate can also use a stream and its
+            // record adapter before the materialization cache.
+            const auto *param = path->materialize().param;
+            const auto *child = param->m_operands.size() == 1 ? param->m_operands[0].subquery_path : nullptr;
+            const bool aggregate = child && child->type == AccessPath::AGGREGATE && child->vectorized;
+            memory_operators += CanUseDirectBatchMaterialize(path) || aggregate ? 2 : 1;
+            break;
+          }
+          default:
+            break;
+        }
+        return false;
+      });
   ResMgmt::PlanningMemoryScope memory_scope(thd, ResMgmt::system_memory_limits().query, memory_operators);
+  // Cap the combined request before an iterator divides it between the
+  // batch source and its record adapter. Capping the halves independently
+  // can consume two shares and leave the root without a grant.
+  const auto shared_budget = [thd](size_t bytes) { return ResMgmt::PlanningMemoryScope::limit_request(thd, bytes); };
+  const auto transport_budget = [&]() {
+    return shared_budget(std::min<size_t>(ShannonBase::Utils::Util::hash_join_memory_budget(thd), 2 * 1024 * 1024));
+  };
 
   unique_ptr_destroy_only<RowIterator> ret;
   Mem_root_array<IteratorToBeCreated> todo(mem_root);
@@ -872,7 +887,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
           iterator = NewIterator<ShannonBase::Executor::VectorizedNestedLoopIterator>(
               thd, mem_root, std::move(job.children[0]), std::move(job.children[1]), param.join_type,
               param.pfs_batch_mode, GetUsedTables(path, true), GetUsedTables(param.outer, true),
-              GetUsedTables(param.inner, true), params->memory_budget, path->num_output_rows(),
+              GetUsedTables(param.inner, true), shared_budget(params->memory_budget), path->num_output_rows(),
               params->inner_single_row);
           path->secondary_engine_data = nullptr;
         } else {
@@ -1203,7 +1218,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
             ShannonBase::Executor::VectorizedLimitIterator::CanVectorize(input_tables)) {
           iterator = NewIterator<ShannonBase::Executor::VectorizedLimitIterator>(
               thd, mem_root, std::move(job.children[0]), param.limit, param.offset, send_records, input_tables,
-              std::min<size_t>(ShannonBase::Utils::Util::hash_join_memory_budget(thd), 2 * 1024 * 1024));
+              transport_budget());
           break;
         }
         iterator =
@@ -1221,8 +1236,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
                                     param.temp_table_param, param.table, param.provide_rowid)) {
           iterator = NewIterator<ShannonBase::Executor::VectorizedStreamIterator>(
               thd, mem_root, std::move(job.children[0]), param.temp_table_param, param.table, param.provide_rowid,
-              param.join, param.ref_slice, GetUsedTables(param.child, true),
-              std::min<size_t>(ShannonBase::Utils::Util::hash_join_memory_budget(thd), 2 * 1024 * 1024));
+              param.join, param.ref_slice, GetUsedTables(param.child, true), transport_budget());
           break;
         }
         iterator = NewIterator<StreamingIterator>(thd, mem_root, std::move(job.children[0]), param.temp_table_param,
@@ -1257,8 +1271,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
                                                                             false))
             iterator = NewIterator<ShannonBase::Executor::VectorizedStreamIterator>(
                 thd, mem_root, std::move(job.children[0]), input.temp_table_param, param->table, false, input.join,
-                param->ref_slice, GetUsedTables(source, true),
-                std::min<size_t>(ShannonBase::Utils::Util::hash_join_memory_budget(thd), 2 * 1024 * 1024));
+                param->ref_slice, GetUsedTables(source, true), transport_budget());
           else
             iterator = NewIterator<StreamingIterator>(thd, mem_root, std::move(job.children[0]), input.temp_table_param,
                                                       param->table, false, input.join, param->ref_slice);
@@ -1284,8 +1297,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
           // SQL row copy or temporary-table handler is needed on this path.
           iterator = NewIterator<ShannonBase::Executor::VectorizedStreamIterator>(
               thd, mem_root, std::move(job.children[1]), input.temp_table_param, param->table, false, input.join,
-              param->ref_slice, GetUsedTables(input.subquery_path, true),
-              std::min<size_t>(ShannonBase::Utils::Util::hash_join_memory_budget(thd), 2 * 1024 * 1024));
+              param->ref_slice, GetUsedTables(input.subquery_path, true), transport_budget());
           iterator = NewIterator<ShannonBase::Executor::VectorizedMaterializeIterator>(
               thd, mem_root, std::move(iterator), param->table, ShannonBase::Utils::Util::hash_join_memory_budget(thd),
               param->limit_rows);
@@ -1306,7 +1318,8 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
                                                                               false)) {
               iterator = NewIterator<ShannonBase::Executor::VectorizedStreamIterator>(
                   thd, mem_root, std::move(job.children[1]), input.temp_table_param, param->table, false, input.join,
-                  -1, GetUsedTables(input.subquery_path, true), ShannonBase::Utils::Util::hash_join_memory_budget(thd));
+                  -1, GetUsedTables(input.subquery_path, true),
+                  shared_budget(ShannonBase::Utils::Util::hash_join_memory_budget(thd)));
             } else {
               iterator = NewIterator<StreamingIterator>(thd, mem_root, std::move(job.children[1]),
                                                         input.temp_table_param, param->table, false, input.join, -1);
@@ -1437,7 +1450,8 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
         }
         if (path->vectorized) {
           const auto tables = GetUsedTables(param.child, true);
-          const size_t budget = std::min<size_t>(ShannonBase::Utils::Util::sort_memory_budget(thd), 2 * 1024 * 1024);
+          const size_t budget =
+              shared_budget(std::min<size_t>(ShannonBase::Utils::Util::sort_memory_budget(thd), 2 * 1024 * 1024));
           auto input = NewIterator<ShannonBase::Executor::VectorizedRemoveDuplicatesIterator>(
               thd, mem_root, std::move(job.children[0]), tables,
               down_cast<Item_field *>(param.group_items[0]->real_item())->field, budget / 2,

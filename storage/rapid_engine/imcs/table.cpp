@@ -1407,6 +1407,15 @@ void Table::update_statistics(bool force) {
     imcu->update_statistics();
   }
   for (const auto &col_stat : m_metadata.fields) col_stat.statistics->finalize();
+  // The refresh takes its own IMCU snapshot and only holds read locks for
+  // one batch at a time. Never hold the table lock while scanning columns.
+  lock.unlock();
+  if (!force) {
+    for (const auto &field : m_metadata.fields) {
+      if (field.statistics->get_basic_stats().row_count.load() != count_total_rows())
+        field.statistics->planning_snapshot(*this, true);
+    }
+  }
 }
 
 size_t Table::garbage_collect(uint64 min_active_scn) {

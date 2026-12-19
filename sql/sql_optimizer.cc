@@ -8399,6 +8399,18 @@ static void add_loose_index_scan_and_skip_scan_keys(JOIN *join,
   assert(join_tab->const_keys.is_subset(join_tab->keys()));
 }
 
+// Keep the legacy LEFT JOIN shortcut and explicit antijoin nests subject
+// to the same secondary engine capability as subquery flattening.
+static bool supports_antijoin(const THD *thd) {
+  if (thd->secondary_engine_optimization() !=
+      Secondary_engine_optimization::SECONDARY)
+    return true;
+  const handlerton *engine = SecondaryEngineHandlerton(thd);
+  return engine != nullptr &&
+         IsBitSet(static_cast<int>(SecondaryEngineFlag::SUPPORTS_ANTI_JOIN),
+                  engine->secondary_engine_flags);
+}
+
 /**
   Update keyuse array with all possible keys we can use to fetch rows.
 
@@ -8471,10 +8483,7 @@ static bool update_ref_and_keys(THD *thd, Key_use_array *keyuse,
                        sargables))
       return true;
 
-    // The relevant secondary engines don't support antijoin, so don't enable
-    // this optimization for them.
-    if (thd->secondary_engine_optimization() !=
-        Secondary_engine_optimization::SECONDARY) {
+    if (supports_antijoin(thd)) {
       for (Key_field *fld = field; fld != end; fld++) {
         /* Mark that we can optimize LEFT JOIN */
         if (fld->val->type() == Item::NULL_ITEM &&
@@ -9029,16 +9038,7 @@ bool JOIN::attach_join_conditions(plan_idx last_tab) {
     if (lt->and_with_condition(cond)) return true;
     lt->table()->reginfo.not_exists_optimize = true;
 
-    // The relevant secondary engines don't support antijoin, so don't enable
-    // this optimization for them -- unless the engine declares antijoin support.
-    const handlerton *secondary_engine = SecondaryEngineHandlerton(thd);
-    const bool supports_antijoin =
-        secondary_engine != nullptr &&
-        IsBitSet(static_cast<int>(SecondaryEngineFlag::SUPPORTS_ANTI_JOIN),
-                 secondary_engine->secondary_engine_flags);
-    assert(thd->secondary_engine_optimization() !=
-               Secondary_engine_optimization::SECONDARY ||
-           supports_antijoin);
+    assert(supports_antijoin(thd));
   }
 
   return false;

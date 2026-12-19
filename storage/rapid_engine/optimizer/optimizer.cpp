@@ -584,12 +584,11 @@ bool BuildExceedsMemoryBudget(const THD *thd, const AccessPath *build_side) {
 
 // Compare projected build footprints; keep a 2x margin so small sampling
 // differences do not flip join orientation.
-bool OuterIsCheaperBuild(const AccessPath *outer, const AccessPath *inner) {
+bool OuterIsCheaperBuild(const AccessPath *outer, const AccessPath *inner, double outer_rows) {
   if (outer == nullptr || inner == nullptr) return false;
   if (outer->type == AccessPath::STREAM || inner->type == AccessPath::STREAM) return false;
   if (outer->parameter_tables != 0 || inner->parameter_tables != 0) return false;
 
-  const double outer_rows = outer->num_output_rows();
   const double inner_rows = inner->num_output_rows();
   if (!(outer_rows > 0.0) || !(inner_rows > 0.0)) return false;
 
@@ -611,11 +610,10 @@ double TableRowsForJoin(const TABLE *table) {
   return 0.0;
 }
 
-bool OuterIsCheaperBuildThanTable(const AccessPath *outer, const TABLE *table) {
+bool OuterIsCheaperBuildThanTable(const AccessPath *outer, const TABLE *table, double outer_rows) {
   if (outer == nullptr || table == nullptr) return false;
   if (outer->type == AccessPath::STREAM || outer->parameter_tables != 0) return false;
 
-  const double outer_rows = outer->num_output_rows();
   const double inner_rows = TableRowsForJoin(table);
   const double outer_width = Utils::projected_input_layout(outer).row_width;
   const double inner_width = ShannonBase::Utils::Util::projected_column_layout(table).row_bytes;
@@ -707,18 +705,13 @@ inline ha_rows SafeRowEstimate(double rows) { return rows > 0.0 ? static_cast<ha
 LocalAgg *FindPlanLocalAgg(PlanNode *node) {
   if (node == nullptr) return nullptr;
   if (node->type() == PlanNode::Type::LOCAL_AGGREGATE) return static_cast<LocalAgg *>(node);
-  for (auto &child : node->children) {
-    if (LocalAgg *found = FindPlanLocalAgg(child.get())) return found;
-  }
-  if (node->type() == PlanNode::Type::MATERIALIZE_DERIVED) {
-    for (auto &inner : static_cast<MaterializeDerived *>(node)->inner_plans) {
-      if (LocalAgg *found = FindPlanLocalAgg(inner.get())) return found;
-    }
-  } else if (node->type() == PlanNode::Type::MATERIALIZE_CTE) {
-    for (auto &inner : static_cast<MaterializeCTE *>(node)->inner_plans) {
-      if (LocalAgg *found = FindPlanLocalAgg(inner.get())) return found;
-    }
-  }
+  // Filtering before LIMIT, top-N or a window can change which rows survive.
+  // Only cross unary operators that preserve the selected groups.
+  if (node->children.size() != 1) return nullptr;
+  if (node->type() == PlanNode::Type::FILTER || node->type() == PlanNode::Type::STREAM)
+    return FindPlanLocalAgg(node->children[0].get());
+  if (node->type() == PlanNode::Type::SORT && static_cast<Sort *>(node)->limit == HA_POS_ERROR)
+    return FindPlanLocalAgg(node->children[0].get());
   return nullptr;
 }
 
@@ -727,7 +720,9 @@ Field *FindDerivedGroupField(const MaterializeDerived *derived, const LocalAgg *
   const AccessPath *original = derived->original_path;
   if (original == nullptr || original->type != AccessPath::MATERIALIZE) return nullptr;
   const MaterializePathParameters *param = original->materialize().param;
-  if (param == nullptr) return nullptr;
+  if (param == nullptr || param->limit_rows != HA_POS_ERROR || param->reject_multiple_rows ||
+      param->m_operands.size() != 1)
+    return nullptr;
 
   for (const MaterializePathParameters::Operand &operand : param->m_operands) {
     Temp_table_param *ttp = operand.temp_table_param;
@@ -800,26 +795,7 @@ bool AttachKeyDomainPushdown(THD *thd, HashJoin *join) {
   LocalAgg *aggregate = FindPlanLocalAgg(derived->inner_plans[0].get());
   if (aggregate == nullptr)
     return miss("no_local_agg", derived->inner_plans[0]->type() == PlanNode::Type::SCAN ? "scan_root" : "other_root");
-  if (aggregate->strategy != AggregateStrategy::HASH) {
-    if (aggregate->strategy == AggregateStrategy::STREAMING && aggregate->children.size() == 1 &&
-        aggregate->children[0] != nullptr && aggregate->children[0]->type() == PlanNode::Type::SORT) {
-      auto *grouping_sort = static_cast<Sort *>(aggregate->children[0].get());
-      if (grouping_sort->remove_duplicates || grouping_sort->limit != HA_POS_ERROR || grouping_sort->order == nullptr ||
-          grouping_sort->children.empty() || !grouping_sort->children[0] ||
-          !SortCoversGroupBy(grouping_sort, aggregate)) {
-        return miss("aggregate_not_hash");
-      }
-      aggregate->hash_output_order = grouping_sort->order;
-      aggregate->children[0] = std::move(grouping_sort->children[0]);
-      aggregate->strategy = AggregateStrategy::HASH;
-      if (thd->opt_trace.is_started()) {
-        Opt_trace_object trace(&thd->opt_trace);
-        trace.add_alnum("decision", "rapid_key_domain_force_hash");
-      }
-    } else {
-      return miss("aggregate_not_hash");
-    }
-  }
+  if (aggregate->olap == ROLLUP_TYPE) return miss("rollup");
 
   const AccessPath *original = join->original_path;
   if (original == nullptr || original->type != AccessPath::HASH_JOIN) return miss("no_hash_join_path");
@@ -839,14 +815,8 @@ bool AttachKeyDomainPushdown(THD *thd, HashJoin *join) {
 
   const char *unmapped_detail = nullptr;
   for (Item_eq_base *condition : expr->equijoin_conditions) {
-    if (condition == nullptr) continue;
-    Item *left = condition->get_arg(0) ? condition->get_arg(0)->real_item() : nullptr;
-    Item *right = condition->get_arg(1) ? condition->get_arg(1)->real_item() : nullptr;
-    if (left == nullptr || right == nullptr || left->type() != Item::FIELD_ITEM || right->type() != Item::FIELD_ITEM)
-      continue;
-    Field *left_field = down_cast<Item_field *>(left)->field;
-    Field *right_field = down_cast<Item_field *>(right)->field;
-    if (left_field == nullptr || right_field == nullptr) continue;
+    Field *left_field, *right_field;
+    if (!EquijoinFields(condition, &left_field, &right_field)) continue;
 
     Field *derived_field = nullptr;
     Field *capture_field = nullptr;
@@ -865,8 +835,36 @@ bool AttachKeyDomainPushdown(THD *thd, HashJoin *join) {
       continue;
     }
 
+    // Both readers interpret raw 4/8-byte values as signed integers. In
+    // particular, dictionary codes from different columns are not comparable.
+    const auto supported = [](const Field *field) {
+      return !field->is_unsigned() && (field->type() == MYSQL_TYPE_LONG || field->type() == MYSQL_TYPE_LONGLONG);
+    };
+    if (!supported(group_field) || !supported(derived_field) || !supported(capture_field)) continue;
+
     auto *context = down_cast<Rapid_execution_context *>(thd->lex->secondary_engine_execution_context());
     if (context == nullptr) return miss("no_rapid_context");
+    if (aggregate->strategy != AggregateStrategy::HASH) {
+      if (aggregate->strategy == AggregateStrategy::STREAMING && aggregate->children.size() == 1 &&
+          aggregate->children[0] != nullptr && aggregate->children[0]->type() == PlanNode::Type::SORT) {
+        auto *grouping_sort = static_cast<Sort *>(aggregate->children[0].get());
+        if (grouping_sort->remove_duplicates || grouping_sort->limit != HA_POS_ERROR ||
+            grouping_sort->order == nullptr || grouping_sort->children.empty() || !grouping_sort->children[0] ||
+            !SortCoversGroupBy(grouping_sort, aggregate)) {
+          return miss("aggregate_not_hash");
+        }
+        aggregate->hash_output_order = grouping_sort->order;
+        aggregate->children[0] = std::move(grouping_sort->children[0]);
+        aggregate->strategy = AggregateStrategy::HASH;
+        if (thd->opt_trace.is_started()) {
+          Opt_trace_object trace(&thd->opt_trace);
+          trace.add_alnum("decision", "rapid_key_domain_force_hash");
+        }
+      } else {
+        return miss("aggregate_not_hash");
+      }
+    }
+
     auto domain_holder = std::make_shared<Executor::RuntimeKeyDomain>();
     auto *domain = domain_holder.get();
     context->RegisterRuntimeKeyDomain(std::move(domain_holder));
@@ -1456,12 +1454,14 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         lookup_table = lookup_path->eq_ref().table;
       }
       // Transport pricing cannot preempt an already cheaper hash-join candidate.
-      const double raw_outer_rows = (nlj.outer != nullptr) ? nlj.outer->num_output_rows() : -1.0;
+      const double raw_outer_rows = nlj.outer && lookup && thd->lex->using_hypergraph_optimizer()
+                                        ? JoinReOrder::LookupProbeRows(thd, nlj.outer)
+                                        : (nlj.outer ? nlj.outer->num_output_rows() : -1.0);
       const double nlj_outer_rows = PathHasAggregateFilter(nlj.outer) && raw_outer_rows > 0
                                         ? std::max(1.0, raw_outer_rows * 0.01)
                                         : raw_outer_rows;
       const bool build_outer_lookup = nlj.join_type == JoinType::INNER && lookup_table != nullptr &&
-                                      OuterIsCheaperBuildThanTable(nlj.outer, lookup_table);
+                                      OuterIsCheaperBuildThanTable(nlj.outer, lookup_table, raw_outer_rows);
       bool prefer_hash = thd->lex->using_hypergraph_optimizer() && lookup != nullptr &&
                          ref_keys_supplied_by_outer(lookup) &&
                          WideningLookupCost(thd, lookup_path, nlj_outer_rows, build_outer_lookup);
@@ -1577,9 +1577,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         case AccessPath::REF: {
           if (!ref_keys_supplied_by_outer(lookup_child->ref().ref)) break;  // keep the lookup
           TABLE *ref_table = lookup_child->ref().table;
-          const bool build_outer =
-              nlj.join_type == JoinType::INNER && OuterIsCheaperBuildThanTable(nlj.outer, ref_table);
-          if (!WideningLookupCost(thd, lookup_child, nlj_outer_rows, build_outer)) {
+          if (!prefer_hash) {
             // Keep the lookup, but not at the price of the island: the outer
             // side is often a filtered full scan, which stays vectorized under
             // a nested loop. make_native_plan() would drain it row at a time.
@@ -1599,9 +1597,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         case AccessPath::EQ_REF: {
           if (!ref_keys_supplied_by_outer(lookup_child->eq_ref().ref)) break;  // keep the lookup
           TABLE *ref_table = lookup_child->eq_ref().table;
-          const bool build_outer =
-              nlj.join_type == JoinType::INNER && OuterIsCheaperBuildThanTable(nlj.outer, ref_table);
-          if (!WideningLookupCost(thd, lookup_child, nlj_outer_rows, build_outer)) {
+          if (!prefer_hash) {
             // As in the REF case: keep the lookup, keep the island.
             keep_point_lookup = true;
             break;
@@ -1640,7 +1636,8 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       }
 
       // Once the outer side is the cheaper build, build there instead of keeping the point lookup.
-      const bool swap_build = nlj.join_type == JoinType::INNER && OuterIsCheaperBuild(nlj.outer, inner_child);
+      const bool swap_build =
+          nlj.join_type == JoinType::INNER && OuterIsCheaperBuild(nlj.outer, inner_child, raw_outer_rows);
       const bool widened_is_ref = lookup_child != nullptr && lookup_child->type == AccessPath::REF;
       const bool oversized_widened_build = nlj.outer != nullptr && inner_child != nullptr &&
                                            inner_child->num_output_rows() > nlj.outer->num_output_rows() * 2.0;
@@ -1699,8 +1696,13 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       node->original_path = path;
 
       const bool using_hypergraph = thd->lex->using_hypergraph_optimizer();
-      node->preserves_probe_order = !swap_build && (IsGroupingSortOfJoin(nlj.outer, join, nlj.join_predicate) ||
-                                                    IsGroupOrderedIndexScan(nlj.outer, join));
+      // An interesting index order can be discarded when translating the
+      // probe to a rowid scan. Streaming groups require the actual order.
+      const bool ordered_probe = outer_state.plan_node->type() == PlanNode::Type::SCAN &&
+                                 static_cast<const ScanTable *>(outer_state.plan_node.get())->has_required_order &&
+                                 IsGroupOrderedIndexScan(nlj.outer, join);
+      node->preserves_probe_order =
+          !swap_build && (IsGroupingSortOfJoin(nlj.outer, join, nlj.join_predicate) || ordered_probe);
       node->allow_spill = BuildExceedsMemoryBudget(thd, swap_build ? nlj.outer : inner_child);
       if (using_hypergraph) {
         if (nlj.join_predicate && nlj.join_predicate->expr)
@@ -1836,8 +1838,8 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       const bool group_side_is_inner = can_swap_join_inputs && grouping_tables != 0 &&
                                        (grouping_tables & inner_state.state_map) != 0 &&
                                        (grouping_tables & outer_state.state_map) == 0 && IsGroupingSort(hj.inner, join);
-      const bool build_outer_for_cost =
-          can_swap_join_inputs && !group_side_is_inner && OuterIsCheaperBuild(hj.outer, hj.inner);
+      const bool build_outer_for_cost = can_swap_join_inputs && !group_side_is_inner &&
+                                        OuterIsCheaperBuild(hj.outer, hj.inner, hj.outer->num_output_rows());
       const bool swap_build = group_side_is_inner || build_outer_for_cost;
       node->preserves_probe_order = group_side_is_inner || (!swap_build && IsGroupingSort(hj.outer, join));
       node->allow_spill = BuildExceedsMemoryBudget(thd, swap_build ? hj.outer : hj.inner);
