@@ -1,0 +1,29 @@
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF,cte_max_recursion_depth=10000;
+CREATE TABLE fact_key(id INT PRIMARY KEY,a INT NOT NULL,b INT NOT NULL) SECONDARY_ENGINE=rapid;
+CREATE TABLE pairs(a INT NOT NULL,b INT NOT NULL,PRIMARY KEY(a,b)) SECONDARY_ENGINE=rapid;
+INSERT INTO fact_key WITH RECURSIVE seq(n) AS
+ (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<10000)
+ SELECT n,(n-1) DIV 4+1,(n*37)%1000+1 FROM seq;
+INSERT INTO pairs SELECT a,b FROM fact_key;
+ALTER TABLE fact_key SECONDARY_LOAD;
+ALTER TABLE pairs SECONDARY_LOAD;
+SET secondary_engine_cost_threshold=0,optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED;
+SET optimizer_trace='enabled=on',optimizer_trace_max_mem_size=4194304;
+# The product of the two NDVs overstates the number of distinct pairs.
+# A matched primary key produces at most one row per probe.
+SELECT COUNT(*) AS matched FROM fact_key f JOIN pairs p ON p.a=f.a AND p.b=f.b WHERE f.id<=1000;
+SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_composite_key_join"[^}]*"rows_after":[[:space:]]*1000[[:space:],}]') AS bounded,
+       MISSING_BYTES_BEYOND_MAX_MEM_SIZE AS missing
+FROM information_schema.OPTIMIZER_TRACE;
+# Binding only the first key part produces four rows per probe.
+SELECT COUNT(*) AS matched FROM fact_key f JOIN pairs p ON p.a=f.a WHERE f.id<=1000;
+SELECT NOT REGEXP_LIKE(TRACE,'rapid_composite_key_join') AS preserved_fanout,
+       MISSING_BYTES_BEYOND_MAX_MEM_SIZE AS missing
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off',use_secondary_engine=OFF;
+DROP TABLE fact_key,pairs;
+--enable_warnings
+--enable_query_log

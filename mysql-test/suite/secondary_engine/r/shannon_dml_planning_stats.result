@@ -1,0 +1,26 @@
+column_name	ndv
+probe_text	2
+probe_value	2
+propagated_values
+4
+groups_including_null	input_rows
+4	5
+used_insert_ndv
+1
+column_name	ndv
+probe_text	3
+probe_value	3
+propagated_values
+3
+groups_including_null	input_rows
+2	4
+used_surviving_ndv
+1
+column_name	ndv
+probe_text	1
+probe_value	1
+non_null_numbers	non_null_strings
+0	0
+column_name	ndv
+probe_text	0
+probe_value	0

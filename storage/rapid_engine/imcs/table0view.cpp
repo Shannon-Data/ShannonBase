@@ -35,6 +35,7 @@
 #include <map>
 #include <sstream>
 #include <thread>
+#include <type_traits>
 #include <utility>  // std::pair
 
 #include "include/my_base.h"  //key_range
@@ -1333,7 +1334,10 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
           }) == run_offsets.end();
       if (contiguous) {
         run_imcu_ptr->scan(m_scan_context.get(), run_offsets.front(), run_offsets.size(), m_scan_predicates, scan_proj,
-                           collector);
+                           collector, SIZE_MAX, [&](size_t start, const uint16_t *offsets, size_t count) {
+                             return !need_keys &&
+                                    receiver.on_batch(run_imcu_ptr->get_start_row(), start, offsets, count);
+                           });
       } else {
         run_imcu_ptr->scan_rows_vectorized(m_scan_context.get(), run_offsets, m_scan_predicates, scan_proj, collector);
       }
@@ -1386,6 +1390,50 @@ row_id_t RapidCursor::find(uchar *buf) {
   return INVALID_ROW_ID;
 }
 
+bool AppendScanColumns(Rapid_scan_context &context, size_t start, const uint16_t *offsets, size_t count,
+                       std::pmr::vector<Executor::ColumnChunk> &chunks, const std::vector<uint32_t> *projection) {
+  // Validate the entire projection before writing. Versions need snapshot
+  // resolution, and a pooled slot is a reference rather than its payload.
+  if (count == 0) return true;
+  if (context.proj_cus.size() != (projection ? projection->size() : chunks.size())) return false;
+  const size_t span = offsets ? offsets[count - 1] + 1 : count;
+  auto target = [&](size_t i) -> Executor::ColumnChunk & { return chunks[projection ? (*projection)[i] : i]; };
+  for (size_t i = 0; i < context.proj_cus.size(); ++i) {
+    if (projection && (*projection)[i] >= chunks.size()) return false;
+    const CU *cu = context.proj_cus[i];
+    const auto &chunk = target(i);
+    if (!cu || !chunk.valid() || chunk.varlen_capable() || chunk.remaining() < count ||
+        chunk.width() != cu->get_normalized_length() || context.proj_null_masks[i] ||
+        cu->has_version_in_range(start, span) || (!context.packed_widths[i] && cu->is_bitpacked()))
+      return false;
+    context.row_buffer[i] = context.packed_widths[i] ? context.packed_scratch[i].data() : cu->get_data_address(start);
+    if (!context.row_buffer[i]) return false;
+  }
+
+  for (size_t i = 0; i < context.proj_cus.size(); ++i) {
+    auto &chunk = target(i);
+    const size_t width = chunk.width();
+    const uchar *src = context.row_buffer[i];
+    uchar *dst = chunk.mutable_data_base() + chunk.size() * width;
+    if (!offsets) {
+      std::memcpy(dst, src, count * width);
+    } else if (width == sizeof(uint32_t)) {
+      for (size_t j = 0; j < count; ++j)
+        std::memcpy(dst + j * sizeof(uint32_t), src + offsets[j] * sizeof(uint32_t), sizeof(uint32_t));
+    } else {
+      for (size_t j = 0; j < count; ++j) std::memcpy(dst + j * width, src + offsets[j] * width, width);
+    }
+    // clear() reuses the bitmap. Preserve earlier rows in the first byte.
+    auto *bits = chunk.mutable_null_mask_data();
+    const size_t first = chunk.size();
+    const size_t end = first + count;
+    if (first & 7) bits[first >> 3] &= static_cast<uint8_t>((1u << (first & 7)) - 1);
+    std::memset(bits + (first + 7) / 8, 0, (end + 7) / 8 - (first + 7) / 8);
+    chunk.resize(end);
+  }
+  return true;
+}
+
 template <typename Reciever>
 size_t RapidCursor::scan_batch_internal(size_t batch_size, const std::vector<uint32_t> &projection_cols, Reciever &recv,
                                         const std::vector<std::unique_ptr<Predicate>> *join_range) {
@@ -1425,8 +1473,14 @@ size_t RapidCursor::scan_batch_internal(size_t batch_size, const std::vector<uin
     // scan()'s limit is a physical range; the output quota travels as max_emitted.
     const size_t physical_range = imcu_rows - std::min(st.curr_imcu_offset, imcu_rows);
     size_t rows_before = recv.rows_received();
+    auto collect_batch = [&](size_t start, const uint16_t *offsets, size_t count) {
+      if constexpr (std::is_same_v<Reciever, ColumnChunkRecv>) {
+        return recv.on_batch(imcu->get_start_row(), start, offsets, count);
+      }
+      return false;
+    };
     size_t rows_examined = imcu->scan(m_scan_context.get(), st.curr_imcu_offset, physical_range, m_scan_predicates,
-                                      projection_cols, collector_func, remaining);
+                                      projection_cols, collector_func, remaining, collect_batch);
     size_t rows_returned = recv.rows_received() - rows_before;
 
     // Quota tracking uses rows actually returned (callback → on_row).
@@ -1495,6 +1549,15 @@ void ColumnChunkRecv::finalize_projection() {
     effective_proj.push_back(col);
     effective_lengths.push_back(projection_lengths[idx]);
   }
+}
+
+bool ColumnChunkRecv::on_batch(row_id_t base, size_t start, const uint16_t *offsets, size_t count) {
+  if (can_reduction() || append_failed ||
+      !AppendScanColumns(*cursor->m_scan_context, start, offsets, count, chunks, &effective_proj))
+    return false;
+  for (size_t i = 0; i < count; ++i) row_ids.push_back(base + start + (offsets ? offsets[i] : i));
+  read_cnt += count;
+  return true;
 }
 
 void ColumnChunkRecv::on_row(row_id_t rowid, const std::vector<const uchar *> &row_data) {

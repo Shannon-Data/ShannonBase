@@ -65,7 +65,7 @@ const Imcs::ColumnStatistics::PlanningSnapshot *PlanningStatistics::Find(const F
   auto found = m_columns.find(stats);
   if (found == m_columns.end()) {
     try {
-      found = m_columns.emplace(stats, stats->snapshot_for_costing()).first;
+      found = m_columns.emplace(stats, stats->planning_snapshot(*table)).first;
     } catch (const std::bad_alloc &) {
       my_error(ER_OUT_OF_RESOURCES, MYF(0));
       return nullptr;

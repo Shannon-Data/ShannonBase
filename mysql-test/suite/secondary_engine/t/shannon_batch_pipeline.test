@@ -15,6 +15,20 @@ ALTER TABLE t SECONDARY_LOAD;
 SET use_secondary_engine=FORCED;
 SET optimizer_switch='hypergraph_optimizer=on';
 
+# Fixed-width and dictionary slots with holes in the predicate mask. The
+# output spans multiple scan chunks and ends in a partial bitmap byte.
+--let $assert_query = SELECT id,s FROM t WHERE v BETWEEN -1901 AND 1837
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT id,s FROM t WHERE id BETWEEN 11 AND 4037 ORDER BY id LIMIT 2051 OFFSET 1019
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+# A grouped derived table adds a stream and record adapter below the cache.
+# Leave room for the parent sort and both LIMIT iterators.
+--let $assert_query = SELECT a.id,d.mv FROM t a JOIN (SELECT b.k,MIN(c.v) mv FROM t b JOIN t c ON c.id=b.id GROUP BY b.k) d ON d.k=a.k JOIN t e ON e.id=a.id WHERE e.v>0 ORDER BY d.mv,a.id LIMIT 37
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
 --echo # A multi-row REF feeds aggregate chunks without widening its range.
 --replace_regex $elide_costs_and_rows
 EXPLAIN FORMAT=TREE SELECT SUM(v),COUNT(v) FROM t FORCE INDEX(k) WHERE k=1;

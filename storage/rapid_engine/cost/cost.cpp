@@ -194,10 +194,10 @@ double SelectivityEstimator::estimate_join_selectivity(const Item_field *left_fi
   size_t left_ndv = 0;
   size_t right_ndv = 0;
   if (auto *left_stats = left_rpd->get_column_stats(left_col_idx))
-    left_ndv = static_cast<size_t>(left_stats->get_basic_stats().distinct_count.load(std::memory_order_acquire));
+    left_ndv = static_cast<size_t>(left_stats->planning_snapshot(*left_rpd).ndv);
 
   if (auto *right_stats = right_rpd->get_column_stats(right_col_idx))
-    right_ndv = static_cast<size_t>(right_stats->get_basic_stats().distinct_count.load(std::memory_order_acquire));
+    right_ndv = static_cast<size_t>(right_stats->planning_snapshot(*right_rpd).ndv);
 
   if (left_ndv == 0 || right_ndv == 0) return SelectivityEstimator::kDefaultJoinSelectivity;
 
@@ -1584,39 +1584,20 @@ bool AddJoinField(TABLE *table, Field *field, std::unordered_map<TABLE *, std::v
   if (std::find(list.begin(), list.end(), field) == list.end()) list.push_back(field);
   return true;
 }
-}  // namespace
 
-// Refine inner-join rows when the equijoin binds all parts of a composite unique key.
-static double RefineCompositeJoinRows(THD *thd, const RelationalExpression *expr, double left_rows, double right_rows,
-                                      double current_rows) {
-  if (thd == nullptr || expr == nullptr || !std::isfinite(current_rows) || current_rows <= 0.0 ||
-      !std::isfinite(left_rows) || !std::isfinite(right_rows) || left_rows <= 0.0 || right_rows <= 0.0)
-    return current_rows;
-
-  if (expr->type != RelationalExpression::INNER_JOIN && expr->type != RelationalExpression::STRAIGHT_INNER_JOIN &&
-      expr->type != RelationalExpression::MULTI_INNER_JOIN)
-    return current_rows;
-
-  std::unordered_map<TABLE *, std::vector<Field *>> table_fields;
-  for (Item_eq_base *condition : expr->equijoin_conditions) {
-    if (condition == nullptr) continue;
-    Item *left = condition->get_arg(0) ? condition->get_arg(0)->real_item() : nullptr;
-    Item *right = condition->get_arg(1) ? condition->get_arg(1)->real_item() : nullptr;
-    if (left == nullptr || right == nullptr || left->type() != Item::FIELD_ITEM || right->type() != Item::FIELD_ITEM)
-      continue;
-    Field *left_field = down_cast<Item_field *>(left)->field;
-    Field *right_field = down_cast<Item_field *>(right)->field;
-    if (left_field == nullptr || right_field == nullptr || left_field->table == right_field->table) continue;
-    AddJoinField(left_field->table, left_field, &table_fields);
-    AddJoinField(right_field->table, right_field, &table_fields);
-  }
-
+double CorrectUniqueKeySelectivity(THD *thd, const std::unordered_map<TABLE *, std::vector<Field *>> &table_fields,
+                                   double current_rows, double left_rows, double right_rows, const TABLE *left_table,
+                                   const TABLE *right_table) {
   double best_ratio{1.0};
+  double upper_bound = std::numeric_limits<double>::infinity();
   const char *best_key{nullptr};
   for (auto &entry : table_fields) {
     TABLE *table = entry.first;
     auto &matched_fields = entry.second;
     if (table == nullptr || table->s == nullptr || matched_fields.size() < 2) continue;
+    // A unique base key can be duplicated by a join below this edge.
+    // Only a direct scan (possibly filtered) proves uniqueness here.
+    if (table != left_table && table != right_table) continue;
     for (uint key_idx = 0; key_idx < table->s->keys; ++key_idx) {
       const KEY &key = table->key_info[key_idx];
       if (!(key.flags & HA_NOSAME) || key.actual_key_parts < 2) continue;
@@ -1655,6 +1636,8 @@ static double RefineCompositeJoinRows(THD *thd, const RelationalExpression *expr
       if (!all_parts_matched || old_selectivity <= 0.0) continue;
 
       // A fully matched unique key yields at most one match per outer row.
+      upper_bound = std::min(upper_bound, table == left_table ? right_rows : left_rows);
+      if (!best_key) best_key = key.name;
       const double new_selectivity = 1.0 / table_rows;
       if (new_selectivity <= old_selectivity) continue;
       const double ratio = new_selectivity / old_selectivity;
@@ -1665,20 +1648,76 @@ static double RefineCompositeJoinRows(THD *thd, const RelationalExpression *expr
     }
   }
 
-  if (best_ratio <= 1.0) return current_rows;
-  double refined = current_rows * best_ratio;
-  const double product = left_rows * right_rows;
-  if (std::isfinite(product)) refined = std::min(refined, product);
-  if (!std::isfinite(refined) || refined <= current_rows) return current_rows;
+  if (!best_key) return current_rows;
+  const double refined = std::min(current_rows * best_ratio, upper_bound);
+  if (!std::isfinite(refined) || refined == current_rows) return current_rows;
 
   if (thd->opt_trace.is_started()) {
     Opt_trace_object trace(&thd->opt_trace);
     trace.add_alnum("decision", "rapid_composite_key_join")
         .add("rows_before", current_rows)
         .add("rows_after", refined)
-        .add_alnum("key", best_key != nullptr ? best_key : "");
+        .add_alnum("key", best_key);
   }
   return refined;
+}
+
+}  // namespace
+
+// Refine inner-join rows when the equijoin binds all parts of a composite unique key.
+static double RefineCompositeJoinRows(THD *thd, const RelationalExpression *expr, const AccessPath *outer,
+                                      const AccessPath *inner, double current_rows) {
+  const double left_rows = outer->num_output_rows();
+  const double right_rows = inner->num_output_rows();
+  if (thd == nullptr || expr == nullptr || !std::isfinite(current_rows) || current_rows <= 0.0 ||
+      !std::isfinite(left_rows) || !std::isfinite(right_rows) || left_rows <= 0.0 || right_rows <= 0.0)
+    return current_rows;
+
+  if (expr->type != RelationalExpression::INNER_JOIN && expr->type != RelationalExpression::STRAIGHT_INNER_JOIN &&
+      expr->type != RelationalExpression::MULTI_INNER_JOIN)
+    return current_rows;
+
+  std::unordered_map<TABLE *, std::vector<Field *>> table_fields;
+  for (Item_eq_base *condition : expr->equijoin_conditions) {
+    if (condition == nullptr) continue;
+    Item *left = condition->get_arg(0) ? condition->get_arg(0)->real_item() : nullptr;
+    Item *right = condition->get_arg(1) ? condition->get_arg(1)->real_item() : nullptr;
+    if (left == nullptr || right == nullptr || left->type() != Item::FIELD_ITEM || right->type() != Item::FIELD_ITEM)
+      continue;
+    Field *left_field = down_cast<Item_field *>(left)->field;
+    Field *right_field = down_cast<Item_field *>(right)->field;
+    if (left_field == nullptr || right_field == nullptr || left_field->table == right_field->table) continue;
+    // A coercion can make distinct key values compare equal.
+    if (!left_field->eq_def(right_field)) continue;
+    AddJoinField(left_field->table, left_field, &table_fields);
+    AddJoinField(right_field->table, right_field, &table_fields);
+  }
+
+  if (table_fields.empty()) return current_rows;
+  while (outer->type == AccessPath::FILTER) outer = outer->filter().child;
+  while (inner->type == AccessPath::FILTER) inner = inner->filter().child;
+  return CorrectUniqueKeySelectivity(thd, table_fields, current_rows, left_rows, right_rows, GetBasicTable(outer),
+                                     GetBasicTable(inner));
+}
+
+double RefineUniqueLookupRows(THD *thd, const AccessPath *lookup, double input_rows, double current_rows) {
+  if (!lookup || lookup->type != AccessPath::EQ_REF || !(current_rows > 0 && input_rows > current_rows))
+    return current_rows;
+  const auto &eq = lookup->eq_ref();
+  if (!eq.table || !eq.ref || eq.ref->key_parts < 2 || eq.ref->key < 0 ||
+      static_cast<uint>(eq.ref->key) >= eq.table->s->keys)
+    return current_rows;
+  const KEY &key = eq.table->key_info[eq.ref->key];
+  if (!(key.flags & HA_NOSAME) || eq.ref->key_parts != key.user_defined_key_parts) return current_rows;
+
+  // Finalization may have removed the equalities already consumed by
+  // EQ_REF. The lookup descriptor still identifies every bound key part.
+  std::unordered_map<TABLE *, std::vector<Field *>> fields;
+  for (uint i = 0; i < eq.ref->key_parts; ++i) {
+    if (!eq.ref->items[i] || eq.ref->items[i]->real_item()->type() != Item::FIELD_ITEM) return current_rows;
+    AddJoinField(eq.table, key.key_part[i].field, &fields);
+  }
+  return CorrectUniqueKeySelectivity(thd, fields, current_rows, input_rows, 1.0, nullptr, eq.table);
 }
 
 // Composite-key join refinement is applied to cost estimates by the callers
@@ -2235,7 +2274,7 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
   // Composite unique-key refinement is applied to the costing copy only so the
   // stored AccessPath cardinality stays consistent across candidate paths.
   const RelationalExpression *hj_expr = hj.join_predicate ? hj.join_predicate->expr : nullptr;
-  const double output_rows = RefineCompositeJoinRows(thd, hj_expr, outer_rows, inner_rows, path->num_output_rows());
+  const double output_rows = RefineCompositeJoinRows(thd, hj_expr, hj.outer, hj.inner, path->num_output_rows());
   if (!std::isfinite(output_rows) || output_rows < 0) return false;
   const bool build_side_is_a_choice = hj_expr != nullptr && (hj_expr->type == RelationalExpression::INNER_JOIN ||
                                                              hj_expr->type == RelationalExpression::MULTI_INNER_JOIN);
@@ -2429,7 +2468,7 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
 
   const RelationalExpression *nlj_expr = nlj.join_predicate ? nlj.join_predicate->expr : nullptr;
   const double refined_output_rows =
-      RefineCompositeJoinRows(thd, nlj_expr, outer_rows, inner_rows, path->num_output_rows());
+      RefineCompositeJoinRows(thd, nlj_expr, nlj.outer, nlj.inner, path->num_output_rows());
   const auto spill = (convertible && !inner_is_lookup && !is_lateral && !inner_parameterized)
                          ? EstimateHashSpill(thd, nlj.inner, nlj.outer, refined_output_rows)
                          : HashSpillEstimate{};

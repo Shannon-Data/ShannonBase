@@ -269,6 +269,7 @@ class ColumnStatistics : public MemoryObject {
   };
 
   PlanningSnapshot snapshot_for_costing() const;
+  PlanningSnapshot planning_snapshot(RpdTable &table, bool background = false) const;
 
   void finalize();
 
@@ -338,6 +339,11 @@ class ColumnStatistics : public MemoryObject {
   // run on the statistics thread while readers snapshot BasicStats, into which
   // it is published.
   std::atomic<uint64> m_version{0};
+  std::atomic<uint64> m_finalized_rows{0};
+  // Protected by m_stats_mutex. Keep the append-only load sketches intact
+  // while readers share the rebuilt distribution of surviving rows.
+  mutable uint64 m_live_writes{0};
+  mutable std::shared_ptr<const PlanningSnapshot> m_live_snapshot;
 
   void compute_variance(const std::vector<double> &samples);
   uint64_t non_null_count() const;

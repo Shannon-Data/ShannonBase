@@ -5016,6 +5016,31 @@ int VectorizedAggregateIterator::ReadSourceBatch(size_t &rows, bool selected) {
   return result;
 }
 
+// Compose the source selection with the join domain. Keep physical row IDs
+// so expression inputs, group keys and first-appearance ordinals stay aligned.
+static bool SelectDomainRows(const RuntimeKeyDomain &domain, const ColumnChunk &chunk, size_t rows,
+                             const std::pmr::vector<uint32_t> &input, std::pmr::vector<uint32_t> &output) {
+  output.clear();
+  if (!chunk.valid() || (chunk.width() != sizeof(int32_t) && chunk.width() != sizeof(int64_t)) ||
+      (!input.empty() && input.size() != rows) || rows > output.capacity())
+    return false;
+  for (size_t logical = 0; logical < rows; ++logical) {
+    const size_t row = input.empty() ? logical : input[logical];
+    if (row >= chunk.size()) return false;
+    if (chunk.nullable_fast(row)) continue;
+    int64_t key;
+    if (chunk.width() == sizeof(int32_t)) {
+      int32_t value;
+      std::memcpy(&value, chunk.data_fast(row), sizeof(value));
+      key = value;
+    } else {
+      std::memcpy(&key, chunk.data_fast(row), sizeof(key));
+    }
+    if (domain.Contains(key)) output.push_back(static_cast<uint32_t>(row));
+  }
+  return true;
+}
+
 void VectorizedAggregateIterator::FilterBatchByRuntimeKeyDomain(size_t &rows) {
   m_key_domain_discarded_batch = false;
   if (m_key_domain == nullptr || m_key_domain_field == nullptr || rows == 0) return;
@@ -5046,14 +5071,12 @@ void VectorizedAggregateIterator::FilterBatchByRuntimeKeyDomain(size_t &rows) {
       break;
     }
   }
-  if (domain_chunk == nullptr ||
-      (domain_chunk->width() != sizeof(int32_t) && domain_chunk->width() != sizeof(int64_t))) {
+  if (domain_chunk == nullptr) {
     m_key_domain->Disable();
     note("chunk_missing");
     return;
   }
 
-  m_key_domain_selection.clear();
   if (!ShannonBase::Utils::Reserve(m_key_domain_selection, rows)) {
     m_key_domain->Disable();
     note("selection_alloc_failed");
@@ -5061,29 +5084,10 @@ void VectorizedAggregateIterator::FilterBatchByRuntimeKeyDomain(size_t &rows) {
   }
 
   const bool has_input_selection = !m_hash_batch_selection.empty();
-  const uint32_t *input_selection = has_input_selection ? m_hash_batch_selection.data() : nullptr;
-  const size_t domain_rows = domain_chunk->size();
-  const size_t width = domain_chunk->width();
-  const uchar *domain_data = domain_rows != 0 ? domain_chunk->data_fast(0) : nullptr;
-  const uint8_t *domain_nulls = domain_rows != 0 ? domain_chunk->null_mask_data() : nullptr;
-  for (size_t logical = 0; logical < rows; ++logical) {
-    const size_t row = input_selection != nullptr ? input_selection[logical] : logical;
-    if (row >= domain_rows) {
-      m_key_domain->Disable();
-      note("row_overflow");
-      return;
-    }
-    if (domain_nulls != nullptr && ((domain_nulls[row >> 3] >> (row & 7)) & 1)) continue;
-
-    int64_t key{0};
-    if (width == sizeof(int32_t)) {
-      int32_t value{0};
-      std::memcpy(&value, domain_data + row * width, sizeof(value));
-      key = value;
-    } else {
-      std::memcpy(&key, domain_data + row * width, sizeof(key));
-    }
-    if (m_key_domain->Contains(key)) m_key_domain_selection.push_back(static_cast<uint32_t>(logical));
+  if (!SelectDomainRows(*m_key_domain, *domain_chunk, rows, m_hash_batch_selection, m_key_domain_selection)) {
+    m_key_domain->Disable();
+    note("invalid_batch");
+    return;
   }
 
   if (m_key_domain_selection.empty()) {
@@ -5097,10 +5101,6 @@ void VectorizedAggregateIterator::FilterBatchByRuntimeKeyDomain(size_t &rows) {
     m_key_domain_selection.clear();
     note("kept_all");
     return;
-  }
-  // Store physical row ids. input_selection already holds physical row ids.
-  if (input_selection != nullptr) {
-    for (uint32_t &logical_row : m_key_domain_selection) logical_row = input_selection[logical_row];
   }
   m_hash_batch_selection.clear();
   m_hash_batch_selection.swap(m_key_domain_selection);
@@ -5500,6 +5500,16 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
     scratch_bytes += 2048 * (width + 1);
   }
 
+  // The join finishes publishing the domain before it initializes this
+  // aggregate. Workers only read it and keep their own selection buffers.
+  size_t domain_column = SIZE_MAX;
+  if (m_strategy == AggregateStrategy::HASH && m_key_domain && m_key_domain->IsReady() && !m_key_domain->IsDisabled()) {
+    auto it = std::find(fields.begin(), fields.end(), m_key_domain_field);
+    if (it == fields.end()) return -1;
+    domain_column = it - fields.begin();
+    scratch_bytes += Morsel::ParallelSource::kBatchRows * sizeof(uint32_t);
+  }
+
   // Check the source's claim count before compiling expression programs.
   std::unique_ptr<Morsel::ParallelSource> source;
   if (!Utils::Allocation([&] { source = m_batch_source->CreateParallelSource(&m_aux_memory, fields); }))
@@ -5726,15 +5736,31 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
           for (auto &encoded : keys) encoded.reserve(group_key_bytes);
         }
 
+        std::pmr::vector<uint32_t> domain_rows(&scratch);
+        if (domain_column != SIZE_MAX && !Utils::Reserve(domain_rows, Morsel::ParallelSource::kBatchRows)) {
+          retry.store(true, std::memory_order_relaxed);
+          return nullptr;
+        }
+
         bool io_error = false;
         const bool scan_error = source->Execute(
             worker, &scratch, cancelled,
-            [&](const std::pmr::vector<ColumnChunk> &chunks, size_t rows, const std::pmr::vector<uint32_t> &selection,
+            [&](const std::pmr::vector<ColumnChunk> &chunks, size_t rows, const std::pmr::vector<uint32_t> &input,
                 const std::pmr::vector<uint64_t> &ordinals) {
               if (cancelled.load(std::memory_order_acquire)) return false;
               if (inject_retry) retry.store(true, std::memory_order_relaxed);
               if (retry.load(std::memory_order_relaxed)) return true;
 
+              if (domain_column != SIZE_MAX) {
+                if (domain_column >= chunks.size() || chunks[domain_column].source_field() != m_key_domain_field ||
+                    !SelectDomainRows(*m_key_domain, chunks[domain_column], input.empty() ? rows : input.size(), input,
+                                      domain_rows)) {
+                  retry.store(true, std::memory_order_relaxed);
+                  return true;
+                }
+                if (domain_rows.empty()) return false;
+              }
+              const auto &selection = domain_column != SIZE_MAX ? domain_rows : input;
               for (size_t a = 0; a < expressions.size(); ++a)
                 if (count_columns[a] == SIZE_MAX &&
                     !expressions[a].Evaluate(chunks, selection.empty() ? rows : selection.size(), &selection)) {
@@ -5927,6 +5953,13 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
     m_hash_arena->memory.set_limit_bytes(m_hash_memory_limit);
   }
 
+  if (domain_column != SIZE_MAX && thd()->opt_trace.is_started()) {
+    Opt_trace_object trace(&thd()->opt_trace);
+    trace.add_alnum("decision", "rapid_key_domain_filter")
+        .add_alnum("outcome", "parallel")
+        .add("domain_keys", m_key_domain->size())
+        .add("rows_after", input_rows.load());
+  }
   RAPID_COUNT(query_parallel_rows_total, input_rows.load());
   RAPID_COUNT(query_parallel_spills_total, local_spills.load());
 

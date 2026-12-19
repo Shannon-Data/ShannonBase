@@ -28,6 +28,8 @@
 #ifndef __SHANNONBASE_STREAM_ITERATOR_H__
 #define __SHANNONBASE_STREAM_ITERATOR_H__
 
+#include <atomic>
+
 #include "sql/iterators/composite_iterators.h"
 #include "storage/rapid_engine/executor/iterators/record_iterator.h"
 
@@ -44,42 +46,64 @@ class VectorizedStreamIterator final : public RowIterator, public BatchReadable 
   bool Init() override;
   int Read() override;
   int ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) override;
-  bool SupportsBatchRead() const override;
+  bool SupportsBatchRead() const override { return m_batch != nullptr; }
   std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
                                                                const std::pmr::vector<Field *> &fields) override;
   bool PreservesBatchNullRows() const override;
   bool BatchNullRow(TABLE *table, size_t row) const override;
   std::shared_ptr<Compress::Dictionary> Dictionary(const Field *field) const override;
   bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &chunks, size_t from, size_t total) override;
-  void SetNullRowFlag(bool value) override;
-  void UnlockRow() override;
-  void EndPSIBatchModeIfStarted() override;
+  void SetNullRowFlag(bool value) override { m_native.SetNullRowFlag(value); }
+  void UnlockRow() override { m_source->UnlockRow(); }
+  void EndPSIBatchModeIfStarted() override { m_source->EndPSIBatchModeIfStarted(); }
 
  private:
   struct Binding {
-    Field *source;
-    Field *target;
-    size_t index;
+    Field *source{nullptr};
+    Field *target{nullptr};
+
+    size_t index{0};
     std::shared_ptr<Compress::Dictionary> dictionary;
     Item *literal{nullptr};
   };
 
   int Error();
+
   ResMgmt::MemoryBudget::Reservation m_reservation;
   ResMgmt::BoundedMemoryResource m_memory;
+
   unique_ptr_destroy_only<RowIterator> m_source;
   StreamingIterator m_native;
-  Temp_table_param *m_param;
-  TABLE *m_table;
-  JOIN *m_join;
-  int m_output_slice, m_input_slice{-1};
-  bool m_provide_rowid;
+  Temp_table_param *m_param{nullptr};
+  TABLE *m_table{nullptr};
+  JOIN *m_join{nullptr};
+
+  int m_output_slice{0}, m_input_slice{-1};
+  bool m_provide_rowid{false};
   BatchReadable *m_batch{nullptr};
   std::pmr::vector<Field *> m_input_fields;
   std::pmr::vector<ColumnChunk> m_input;
   std::pmr::vector<uint32_t> m_input_selection{&m_memory};
   std::pmr::vector<Binding> m_bindings;
   size_t m_batch_capacity{0};
+};
+
+class ProjectionParallelSource final : public Morsel::ParallelSource {
+ public:
+  explicit ProjectionParallelSource(ResMgmt::BoundedMemoryResource *memory);
+
+  std::pmr::vector<Field *> targets, inputs;
+  std::unique_ptr<Morsel::ParallelSource> child;
+
+  size_t tasks() const override;
+  uint64_t max_ordinal() const override;
+  bool needs_serial_retry() const override;
+  void CommitStats() override;
+  size_t extra_scratch_bytes() const override;
+
+ private:
+  bool ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
+                   const Morsel::ParallelSource::Consumer &consume) override;
 };
 }  // namespace detail
 

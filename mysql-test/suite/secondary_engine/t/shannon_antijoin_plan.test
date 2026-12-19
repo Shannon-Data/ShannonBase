@@ -1,0 +1,57 @@
+--source include/no_ps_protocol.inc
+--source include/elide_costs.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF;
+CREATE TABLE probe_aj(id INT PRIMARY KEY,k INT) SECONDARY_ENGINE=rapid;
+CREATE TABLE build_aj(id INT PRIMARY KEY,k INT NOT NULL,v INT) SECONDARY_ENGINE=rapid;
+INSERT INTO probe_aj VALUES(1,1),(2,2),(3,3),(4,NULL),(5,1);
+INSERT INTO build_aj VALUES(1,1,NULL),(2,1,2),(3,3,4),(4,4,1);
+ALTER TABLE probe_aj SECONDARY_LOAD;
+ALTER TABLE build_aj SECONDARY_LOAD;
+SET secondary_engine_cost_threshold=0,use_secondary_engine=FORCED;
+SET optimizer_switch='hypergraph_optimizer=off';
+# Only the NOT NULL marker can use the legacy antijoin shortcut. A real
+# matching NULL in b.v must still return probe rows 1 and 5.
+--replace_regex $elide_costs_and_rows
+EXPLAIN FORMAT=TREE SELECT p.id FROM probe_aj p LEFT JOIN build_aj b ON b.k=p.k WHERE b.id IS NULL;
+--replace_regex $elide_costs_and_rows
+EXPLAIN FORMAT=TREE SELECT p.id FROM probe_aj p LEFT JOIN build_aj b ON b.k=p.k WHERE b.v IS NULL;
+--let $assert_queries_off = 1
+--let $assert_query = SELECT p.id FROM probe_aj p LEFT JOIN build_aj b ON b.k=p.k WHERE b.id IS NULL
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_queries_off = 1
+--let $assert_query = SELECT p.id FROM probe_aj p LEFT JOIN build_aj b ON b.k=p.k WHERE b.v IS NULL
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_warnings
+SET use_secondary_engine=FORCED,optimizer_trace='enabled=on',optimizer_trace_max_mem_size=1048576;
+--let $chosen = SELECT REGEXP_LIKE(TRACE,'"to":[[:space:]]*"antijoin",[[:space:]]*"chosen":[[:space:]]*true') AS antijoin, REGEXP_LIKE(TRACE,'"rapid_anti_summary":[[:space:]]*[{][[:space:]]*"batch_input":[[:space:]]*true') AS batch_anti, MISSING_BYTES_BEYOND_MAX_MEM_SIZE AS missing FROM information_schema.OPTIMIZER_TRACE
+--let $mode = 0
+while ($mode < 2)
+{
+  if ($mode == 0)
+  {
+    SET optimizer_switch='hypergraph_optimizer=off';
+  }
+  if ($mode == 1)
+  {
+    SET optimizer_switch='hypergraph_optimizer=on';
+  }
+  --sorted_result
+  SELECT p.id FROM probe_aj p WHERE NOT EXISTS (SELECT 1 FROM build_aj b WHERE p.k=b.k);
+  --eval $chosen
+  --sorted_result
+  SELECT p.id FROM probe_aj p WHERE p.id NOT IN (SELECT b.k FROM build_aj b);
+  --eval $chosen
+  # UNKNOWN must not turn into a successful anti match on either side.
+  --sorted_result
+  SELECT p.id FROM probe_aj p WHERE p.k NOT IN (SELECT b.k FROM build_aj b);
+  --eval $chosen
+  SELECT p.id FROM probe_aj p WHERE p.id NOT IN (SELECT b.v FROM build_aj b);
+  --eval $chosen
+  --inc $mode
+}
+SET optimizer_trace='enabled=off',use_secondary_engine=OFF;
+DROP TABLE probe_aj,build_aj;
+--enable_warnings
+--enable_query_log

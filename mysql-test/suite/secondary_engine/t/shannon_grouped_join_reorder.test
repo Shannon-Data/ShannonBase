@@ -1,0 +1,52 @@
+--source include/no_ps_protocol.inc
+--disable_query_log
+SET use_secondary_engine=OFF,cte_max_recursion_depth=15000;
+CREATE TABLE fact_j(id INT PRIMARY KEY,a INT NOT NULL,b INT NOT NULL,c INT NOT NULL) SECONDARY_ENGINE=rapid;
+CREATE TABLE dim_j(id INT PRIMARY KEY,v INT NOT NULL) SECONDARY_ENGINE=rapid;
+CREATE TABLE tiny_j LIKE dim_j;
+INSERT INTO dim_j WITH RECURSIVE n AS
+  (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i<1000) SELECT i,i%7 FROM n;
+INSERT INTO tiny_j SELECT * FROM dim_j WHERE id<=100;
+INSERT INTO fact_j WITH RECURSIVE n AS
+  (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i<10000)
+  SELECT i,i%1000+1,(i%1000+1)*2,(i*37)%1000+1 FROM n;
+ALTER TABLE fact_j SECONDARY_LOAD;
+ALTER TABLE tiny_j SECONDARY_LOAD;
+ALTER TABLE dim_j SECONDARY_LOAD;
+# A single inequality on each dimension gives the hypergraph optimizer
+# equal selectivities and a platform-dependent join order. Two bounds on d
+# make the initial plan join d first. Rapid sees
+# that d keeps 72 of 100 rows while e keeps only 149 of 1000.
+--let $assert_query = SELECT SUM(d.v+e.v) FROM fact_j f JOIN tiny_j d IGNORE INDEX (PRIMARY) ON d.id=f.a JOIN dim_j e IGNORE INDEX (PRIMARY) ON e.id=f.c WHERE d.v BETWEEN 1 AND 5 AND e.id<150 GROUP BY f.a
+SET optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED;
+SET optimizer_trace='enabled=on',optimizer_trace_max_mem_size=16777216;
+--disable_result_log
+--eval $assert_query
+--enable_result_log
+SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_join_reorder",[[:space:]]*"applied":[[:space:]]*true,[[:space:]]*"first_dimension":[[:space:]]*"e"') AS reordered
+FROM information_schema.OPTIMIZER_TRACE;
+# The optimizer must not override an explicit order for the same joins.
+--disable_result_log
+SELECT STRAIGHT_JOIN SUM(d.v+e.v) FROM fact_j f
+  JOIN tiny_j d IGNORE INDEX (PRIMARY) ON d.id=f.a
+  JOIN dim_j e IGNORE INDEX (PRIMARY) ON e.id=f.c
+  WHERE d.v BETWEEN 1 AND 5 AND e.id<150 GROUP BY f.a;
+--enable_result_log
+SELECT REGEXP_LIKE(TRACE,'join_order_fixed_by_hint_or_straight_join') AS kept_order
+FROM information_schema.OPTIMIZER_TRACE;
+# The same key and projection should favor probes for nine rows and
+# a hash join for thousands. Check both costing and the executed operator.
+SELECT SUM(e.v) AS small_sum FROM fact_j f JOIN dim_j e ON e.id=f.c WHERE f.id<10;
+SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_widen_lookup"[^}]*"do_widen":[[:space:]]*false') AS kept_lookup,
+       REGEXP_LIKE(TRACE,'"operator":[[:space:]]*"nested_loop_join"') AS used_loop
+FROM information_schema.OPTIMIZER_TRACE;
+SELECT SUM(e.v) AS large_sum FROM fact_j f JOIN dim_j e ON e.id=f.c WHERE f.id<2500;
+SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_widen_lookup"[^}]*"do_widen":[[:space:]]*true') AS preferred_hash,
+       REGEXP_LIKE(TRACE,'"operator":[[:space:]]*"hash_join"') AS used_hash
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off',use_secondary_engine=OFF,optimizer_switch='hypergraph_optimizer=off';
+--enable_query_log
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+DROP TABLE fact_j,tiny_j,dim_j;
+--enable_query_log

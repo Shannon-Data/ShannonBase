@@ -1,0 +1,48 @@
+EXPLAIN
+-> Filter: (b.id is null)
+    -> Vectorized hash antijoin (b.k = p.k)  (...)
+        -> Vectorized table scan on p in secondary engine Rapid  (...)
+        -> Hash
+            -> Vectorized table scan on b in secondary engine Rapid  (...)
+
+EXPLAIN
+-> Filter: (b.v is null)
+    -> Vectorized left hash join (b.k = p.k)  (...)
+        -> Vectorized table scan on p in secondary engine Rapid  (...)
+        -> Hash
+            -> Vectorized table scan on b in secondary engine Rapid  (...)
+
+id
+2
+4
+antijoin	batch_anti	missing
+1	1	0
+id
+2
+5
+antijoin	batch_anti	missing
+1	1	0
+id
+2
+antijoin	batch_anti	missing
+0	0	0
+id
+antijoin	batch_anti	missing
+0	0	0
+id
+2
+4
+antijoin	batch_anti	missing
+1	1	0
+id
+2
+5
+antijoin	batch_anti	missing
+1	1	0
+id
+2
+antijoin	batch_anti	missing
+0	0	0
+id
+antijoin	batch_anti	missing
+0	0	0

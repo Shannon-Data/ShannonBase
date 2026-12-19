@@ -1,0 +1,42 @@
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF;
+CREATE TABLE dml_stats (id INT PRIMARY KEY, probe_value INT, probe_text VARCHAR(20)) SECONDARY_ENGINE=rapid;
+INSERT INTO dml_stats VALUES (1,1,'a'),(2,1,'a'),(3,NULL,NULL),(4,2,'b');
+ALTER TABLE dml_stats SECONDARY_LOAD;
+SET secondary_engine_cost_threshold=0,optimizer_trace_max_mem_size=1048576;
+--let $distribution = SELECT i.column_name,c.ndv FROM performance_schema.rpd_columns c JOIN performance_schema.rpd_column_id i ON c.table_id=i.table_id AND c.column_id=i.id WHERE i.column_name IN ('probe_value','probe_text') ORDER BY 1
+--eval $distribution
+INSERT INTO dml_stats VALUES (5,3,'c');
+SET optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED;
+# The scan waits for the propagation watermark before the next plan is built.
+SELECT COUNT(probe_value) AS propagated_values FROM dml_stats;
+SET optimizer_trace='enabled=on';
+SELECT COUNT(*) AS groups_including_null, SUM(n) AS input_rows
+FROM (SELECT probe_value,COUNT(*) n FROM dml_stats GROUP BY probe_value) d;
+SELECT REGEXP_LIKE(TRACE,'"ndv_groups":[[:space:]]*4[[:space:],}]') AS used_insert_ndv
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off',use_secondary_engine=OFF,optimizer_switch='hypergraph_optimizer=off';
+--eval $distribution
+# Both old values disappear. A sketch that only accepts additions retains them.
+UPDATE dml_stats SET probe_value=1,probe_text='a' WHERE id=4;
+DELETE FROM dml_stats WHERE id=5;
+SET optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED;
+# The scan waits for the propagation watermark before the next plan is built.
+SELECT COUNT(probe_value) AS propagated_values FROM dml_stats;
+SET optimizer_trace='enabled=on';
+SELECT COUNT(*) AS groups_including_null, SUM(n) AS input_rows
+FROM (SELECT probe_value,COUNT(*) n FROM dml_stats GROUP BY probe_value) d;
+SELECT REGEXP_LIKE(TRACE,'"ndv_groups":[[:space:]]*2[[:space:],}]') AS used_surviving_ndv
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off',use_secondary_engine=OFF,optimizer_switch='hypergraph_optimizer=off';
+--eval $distribution
+UPDATE dml_stats SET probe_value=NULL,probe_text=NULL;
+SET optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED;
+SELECT COUNT(probe_value) AS non_null_numbers, COUNT(probe_text) AS non_null_strings FROM dml_stats;
+SET use_secondary_engine=OFF,optimizer_switch='hypergraph_optimizer=off';
+--eval $distribution
+DROP TABLE dml_stats;
+--enable_warnings
+--enable_query_log

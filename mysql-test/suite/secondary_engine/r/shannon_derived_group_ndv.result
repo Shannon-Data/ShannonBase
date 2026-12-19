@@ -10,3 +10,11 @@ distinct_keys
 500
 used_distinct_ndv
 1
+limited_group
+preserved_limit
+1
+matched_group
+42
+43
+pushed	filtered
+1	1
