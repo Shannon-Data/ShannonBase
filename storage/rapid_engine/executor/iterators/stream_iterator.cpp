@@ -46,95 +46,95 @@ namespace Executor {
 namespace {
 // Non-null integer markers are introduced by NOT EXISTS decorrelation.
 bool IsIntegerLiteral(Item *item, Field *target) {
-  return item->type() == Item::INT_ITEM && !item->is_nullable() &&
-         (target->type() == MYSQL_TYPE_LONG || target->type() == MYSQL_TYPE_LONGLONG) &&
+  return item->type() == Item::INT_ITEM && !item->is_nullable() && Utils::Util::is_integer(target->type()) &&
          Utils::Util::normalized_length(target) == target->pack_length();
 }
 
-bool SameRepresentation(Field *source, Field *target) {
-  return source != nullptr && target != nullptr && source != target && source->real_type() == target->real_type() &&
-         source->pack_length() == target->pack_length() && source->decimals() == target->decimals() &&
-         source->field_length == target->field_length &&
-         source->is_flag_set(UNSIGNED_FLAG) == target->is_flag_set(UNSIGNED_FLAG) &&
-         source->charset() == target->charset() && !Utils::Util::is_off_page(source);
+bool fields_eq(Field *source, Field *target) {
+  return source != nullptr && target != nullptr && source != target && source->eq_def(target) &&
+         source->decimals() == target->decimals() && source->field_length == target->field_length &&
+         source->is_flag_set(UNSIGNED_FLAG) == target->is_flag_set(UNSIGNED_FLAG) && !Utils::Util::is_off_page(source);
 }
 
-class ProjectionParallelSource final : public Morsel::ParallelSource {
- public:
-  explicit ProjectionParallelSource(ResMgmt::BoundedMemoryResource *memory) : targets(memory), inputs(memory) {}
-
-  std::pmr::vector<Field *> targets, inputs;
-  std::unique_ptr<Morsel::ParallelSource> child;
-
-  size_t tasks() const override { return child->tasks(); }
-
-  uint64_t max_ordinal() const override { return child->max_ordinal(); }
-
-  bool needs_serial_retry() const override {
-    return ParallelSource::needs_serial_retry() || child->needs_serial_retry();
-  }
-
-  void CommitStats() override { child->CommitStats(); }
-
-  size_t extra_scratch_bytes() const override {
-    size_t bytes = child->extra_scratch_bytes();
-    for (Field *field : targets)
-      bytes += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(field) + 1);
-    for (size_t i = targets.size(); i < inputs.size(); ++i)
-      bytes += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(inputs[i]) + 1);
-    return bytes;
-  }
-
- private:
-  bool ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
-                   const Consumer &consume) override {
-    std::pmr::vector<ColumnChunk> output(memory);
-    output.reserve(targets.size());
-    for (Field *field : targets) {
-      output.emplace_back(field, kBatchRows, memory);
-      if (output.back().failed()) return true;
-    }
-    // Preserve physical positions so both selection indices and scan ordinals
-    // reach the consumer unchanged. Workers never touch the JOIN's ref slice.
-    return child->Execute(worker, memory, cancelled,
-                          [&](const auto &columns, size_t rows, const auto &selection, const auto &ordinals) {
-                            if (columns.size() != inputs.size()) return true;
-                            for (size_t i = 0; i < output.size(); ++i) {
-                              output[i].clear();
-                              if (!output[i].append_rows_from(columns[i], nullptr, columns[i].size())) return true;
-                            }
-                            return consume(output, rows, selection, ordinals);
-                          });
-  }
-};
 }  // namespace
 
 namespace detail {
+ProjectionParallelSource::ProjectionParallelSource(ResMgmt::BoundedMemoryResource *memory)
+    : targets(memory), inputs(memory) {}
+
+size_t ProjectionParallelSource::tasks() const { return child->tasks(); }
+
+uint64_t ProjectionParallelSource::max_ordinal() const { return child->max_ordinal(); }
+
+bool ProjectionParallelSource::needs_serial_retry() const {
+  return Morsel::ParallelSource::needs_serial_retry() || child->needs_serial_retry();
+}
+
+void ProjectionParallelSource::CommitStats() { child->CommitStats(); }
+
+size_t ProjectionParallelSource::extra_scratch_bytes() const {
+  size_t bytes = child->extra_scratch_bytes();
+  for (Field *field : targets) bytes += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(field) + 1);
+  for (size_t i = targets.size(); i < inputs.size(); ++i)
+    bytes += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(inputs[i]) + 1);
+  return bytes;
+}
+
+bool ProjectionParallelSource::ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory,
+                                           const std::atomic<bool> &cancelled,
+                                           const Morsel::ParallelSource::Consumer &consume) {
+  std::pmr::vector<ColumnChunk> output(memory);
+  output.reserve(targets.size());
+  for (Field *field : targets) {
+    output.emplace_back(field, kBatchRows, memory);
+    if (output.back().failed()) return true;
+  }
+  // Preserve physical positions so both selection indices and scan ordinals
+  // reach the consumer unchanged. Workers never touch the JOIN's ref slice.
+  return child->Execute(worker, memory, cancelled,
+                        [&](const auto &columns, size_t rows, const auto &selection, const auto &ordinals) {
+                          if (columns.size() != inputs.size()) return true;
+                          for (size_t i = 0; i < output.size(); ++i) {
+                            output[i].clear();
+                            if (!output[i].append_rows_from(columns[i], nullptr, columns[i].size())) return true;
+                          }
+                          return consume(output, rows, selection, ordinals);
+                        });
+}
+
 bool VectorizedStreamIterator::CanVectorize(const Temp_table_param *param, TABLE *table, bool provide_rowid) {
   if (param == nullptr || table == nullptr || provide_rowid || !param->copy_fields.empty() ||
       param->items_to_copy == nullptr)
     return false;
+
   DBUG_EXECUTE_IF("rapid_disable_vectorized_stream", { return false; });
+
   for (const Func_ptr &copy : *param->items_to_copy) {
     if (copy.func() == nullptr || copy.result_field() == nullptr) return false;
+
     Item *item = copy.func()->real_item();
     if (IsIntegerLiteral(item, copy.result_field())) continue;
     if (item->type() != Item::FIELD_ITEM) return false;
+
     Field *source = down_cast<Item_field *>(item)->field;
-    if (!SameRepresentation(source, copy.result_field()) || source->is_flag_set(NOT_SECONDARY_FLAG)) return false;
+    if (!fields_eq(source, copy.result_field()) || source->is_flag_set(NOT_SECONDARY_FLAG)) return false;
     if ((source->is_nullable() || source->table->is_nullable()) && !copy.result_field()->is_nullable()) return false;
+
     if (Utils::Util::is_string(source->type())) {
       if (!RecordDictionary(source)) return false;
     } else if (Utils::Util::normalized_length(source) != source->pack_length())
       return false;
   }
+
   for (uint i = 0; i < table->s->fields; ++i) {
     if (!bitmap_is_set(table->read_set, i)) continue;
-    bool mapped = false;
+
+    bool mapped{false};
     for (const Func_ptr &copy : *param->items_to_copy) {
       if (copy.result_field() != table->field[i]) continue;
       mapped = true;
     }
+
     if (!mapped) return false;
   }
   return true;
@@ -160,23 +160,17 @@ VectorizedStreamIterator::VectorizedStreamIterator(THD *thd, unique_ptr_destroy_
       m_input_fields(&m_memory),
       m_input(&m_memory),
       m_bindings(&m_memory) {
-  for (TABLE *input : input_tables)
-    for (uint i = 0; i < input->s->fields; ++i)
+  for (TABLE *input : input_tables) {
+    for (uint i = 0; i < input->s->fields; ++i) {
       m_input_fields.push_back(bitmap_is_set(input->read_set, i) ? input->field[i] : nullptr);
+    }
+  }
 }
 
 int VectorizedStreamIterator::Error() {
   my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid stream could not preserve its columnar projection");
   return 1;
 }
-
-bool VectorizedStreamIterator::SupportsBatchRead() const { return m_batch != nullptr; }
-
-void VectorizedStreamIterator::SetNullRowFlag(bool value) { m_native.SetNullRowFlag(value); }
-
-void VectorizedStreamIterator::UnlockRow() { m_source->UnlockRow(); }
-
-void VectorizedStreamIterator::EndPSIBatchModeIfStarted() { m_source->EndPSIBatchModeIfStarted(); }
 
 bool VectorizedStreamIterator::Init() {
   m_input.clear();
@@ -201,6 +195,7 @@ bool VectorizedStreamIterator::Init() {
   };
 
   if (!ShannonBase::Utils::Reserve(m_input, m_input_fields.size())) return Error();
+
   for (Field *field : m_input_fields) {
     m_input.emplace_back(field, field ? 1 : 0, &m_memory);
     if (m_input.back().failed()) return Error();
@@ -208,9 +203,11 @@ bool VectorizedStreamIterator::Init() {
 
   // One binding per copied output field: source chunk, output field, dictionary.
   if (!ShannonBase::Utils::Reserve(m_bindings, m_param->items_to_copy->size())) return Error();
+
   for (const Func_ptr &copy : *m_param->items_to_copy) {
     Field *target = copy.result_field();
     if (target == nullptr || !bitmap_is_set(m_table->read_set, target->field_index())) continue;
+
     Item *item = copy.func()->real_item();
     if (IsIntegerLiteral(item, target)) {
       m_bindings.push_back({nullptr, target, SIZE_MAX, nullptr, item});
@@ -219,16 +216,23 @@ bool VectorizedStreamIterator::Init() {
     Field *source = down_cast<Item_field *>(item)->field;
     const auto found = std::find(m_input_fields.begin(), m_input_fields.end(), source);
     if (found == m_input_fields.end()) return fall_back();
+
     auto dictionary = batch->Dictionary(source);
     if (Utils::Util::is_string(source->type()) && dictionary == nullptr) return fall_back();
     if (!dictionary && Utils::Util::normalized_length(source) != source->pack_length()) return fall_back();
+
     m_bindings.push_back({source, target, static_cast<size_t>(found - m_input_fields.begin()), std::move(dictionary)});
   }
+
   size_t row_bytes = sizeof(uint32_t);
-  for (const auto &column : m_input)
+  for (const auto &column : m_input) {
     if (column.valid()) row_bytes += column.width() + 1;
+  }
+
   m_batch_capacity = SelectBatchRows(row_bytes, m_memory.limit() - m_memory.used(), 3);
+
   if (m_batch_capacity == 0) return Error();
+
   m_batch = batch;
   return false;
 }
@@ -236,11 +240,13 @@ bool VectorizedStreamIterator::Init() {
 std::unique_ptr<Morsel::ParallelSource> VectorizedStreamIterator::CreateParallelSource(
     ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields) {
   if (!m_batch) return {};
+
   auto source = std::make_unique<ProjectionParallelSource>(memory);
   for (Field *field : fields) {
     const auto binding = std::find_if(m_bindings.begin(), m_bindings.end(),
                                       [field](const Binding &entry) { return entry.target == field; });
     if (binding == m_bindings.end() || binding->literal) return {};
+
     source->targets.push_back(field);
     source->inputs.push_back(binding->source);
   }
@@ -252,6 +258,7 @@ std::unique_ptr<Morsel::ParallelSource> VectorizedStreamIterator::CreateParallel
         source->inputs.push_back(field);
     }
   }
+
   source->child = m_batch->CreateParallelSource(memory, source->inputs);
   if (!source->child) return {};
   return source;

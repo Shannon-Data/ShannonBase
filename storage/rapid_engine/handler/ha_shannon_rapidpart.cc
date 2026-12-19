@@ -36,6 +36,7 @@ Copyright (c) 2023, Shannon Data AI and/or its affiliates.
 #include <new>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -800,6 +801,7 @@ class PartitionLoadThreadContext {
 class PartitionLoadHandlerLock {
  public:
   PartitionLoadHandlerLock(handler *h, THD *thd, int lock_type) : m_handler(h), m_thd(thd) {
+    DBUG_EXECUTE_IF("secondary_engine_rapid_part_lock_error", return;);
     if (m_handler && m_handler->ha_external_lock(m_thd, lock_type) == 0) m_locked = true;
   }
 
@@ -807,6 +809,8 @@ class PartitionLoadHandlerLock {
   PartitionLoadHandlerLock &operator=(const PartitionLoadHandlerLock &) = delete;
 
   ~PartitionLoadHandlerLock() { unlock(); }
+
+  bool locked() const { return m_locked; }
 
   void unlock() {
     if (m_locked && m_handler) {
@@ -1079,13 +1083,17 @@ int ha_rapidpart::scan_partitions_parallel(const Rapid_load_context *context, ha
     PartitionLoadThreadContext ctx;
     ctx.allocate_buffer(context->m_table->s->rec_buff_length);
 
-    std::unique_ptr<PartitionLoadHandlerLock> handler_lock{nullptr};
     if (ctx.initialize(context) || ctx.clone_handler(file, context, clone_mutex)) {
       has_error.store(true);
       ctx.set_error();
       return;
     }
-    handler_lock = std::make_unique<PartitionLoadHandlerLock>(ctx.handler(), ctx.thd(), F_RDLCK);
+    PartitionLoadHandlerLock handler_lock(ctx.handler(), ctx.thd(), F_RDLCK);
+    if (!handler_lock.locked()) {
+      has_error.store(true);
+      ctx.set_error();
+      return;
+    }
 
     ha_innopart *const scan = ctx.handler();
     while (true) {
@@ -1109,8 +1117,8 @@ int ha_rapidpart::scan_partitions_parallel(const Rapid_load_context *context, ha
       total_rows.fetch_add(task.rows_loaded);
     }
 
-    handler_lock.reset();    // Release the handler lock first.
-    ctx.end_transactions();  // Then end the transactions.
+    handler_lock.unlock();  // Release the handler lock first.
+    if (ctx.end_transactions()) has_error.store(true);
   };
 
   auto worker_func = [&]() {
@@ -1125,7 +1133,16 @@ int ha_rapidpart::scan_partitions_parallel(const Rapid_load_context *context, ha
     }
   };
 
-  for (unsigned int i = 0; i < num_threads; ++i) workers_pool.emplace_back(worker_func);
+  // Join already started workers even if a later thread cannot be created.
+  try {
+    workers_pool.reserve(num_threads);
+    for (unsigned int i = 0; i < num_threads; ++i) workers_pool.emplace_back(worker_func);
+  } catch (const std::system_error &e) {
+    has_error.store(true);
+    sql_print_error("Rapid partition load worker creation failed: %s", e.what());
+  } catch (const std::bad_alloc &) {
+    has_error.store(true);
+  }
 
   for (auto &worker : workers_pool) {
     if (worker.joinable()) worker.join();

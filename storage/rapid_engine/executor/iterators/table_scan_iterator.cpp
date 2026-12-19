@@ -39,6 +39,7 @@
 #include "storage/innobase/include/dict0dd.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
 #include "storage/rapid_engine/imcs/imcs.h"
+#include "storage/rapid_engine/imcs/table0view.h"
 #include "storage/rapid_engine/imcs/varlen0data.h"
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/include/rapid_const.h"
@@ -855,36 +856,44 @@ bool ParallelScan::ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memo
       std::string varlen_scratch;
       // scan() takes a physical range length, so selective filters cannot run
       // into a neighbouring parallel. Its mutation lock encloses all slot copies.
-      imcu->scan(&context, parallel.begin + offset, count, m_predicates, m_projection,
-                 [&](row_id_t id, const std::vector<const uchar *> &values) {
-                   if (failed) return;
-                   for (size_t col = 0; col < chunks.size(); ++col) {
-                     const uchar *value = values[col];
-                     if (!chunks[col].varlen_capable()) {
-                       if (!chunks[col].add(value, value ? chunks[col].width() : 0, value == nullptr)) {
-                         failed = true;
-                         return;
-                       }
-                       continue;
-                     }
-                     if (value == nullptr) {
-                       if (!chunks[col].add_varlen(nullptr, 0, true)) {
-                         failed = true;
-                         return;
-                       }
-                       continue;
-                     }
-                     Imcs::CU *cu = imcu->get_cu(m_fields[col]->field_index());
-                     const uchar *payload = nullptr;
-                     size_t payload_len = 0;
-                     if (cu == nullptr || !cu->copy_varlen_cell(value, varlen_scratch, &payload, &payload_len) ||
-                         !chunks[col].add_varlen(payload, payload_len, false)) {
-                       failed = true;
-                       return;
-                     }
-                   }
-                   ordinals.push_back(m_ordinal_bases[parallel.partition] + id - imcu->get_start_row());
-                 });
+      imcu->scan(
+          &context, parallel.begin + offset, count, m_predicates, m_projection,
+          [&](row_id_t id, const std::vector<const uchar *> &values) {
+            if (failed) return;
+            for (size_t col = 0; col < chunks.size(); ++col) {
+              const uchar *value = values[col];
+              if (!chunks[col].varlen_capable()) {
+                if (!chunks[col].add(value, value ? chunks[col].width() : 0, value == nullptr)) {
+                  failed = true;
+                  return;
+                }
+                continue;
+              }
+              if (value == nullptr) {
+                if (!chunks[col].add_varlen(nullptr, 0, true)) {
+                  failed = true;
+                  return;
+                }
+                continue;
+              }
+              Imcs::CU *cu = imcu->get_cu(m_fields[col]->field_index());
+              const uchar *payload = nullptr;
+              size_t payload_len = 0;
+              if (cu == nullptr || !cu->copy_varlen_cell(value, varlen_scratch, &payload, &payload_len) ||
+                  !chunks[col].add_varlen(payload, payload_len, false)) {
+                failed = true;
+                return;
+              }
+            }
+            ordinals.push_back(m_ordinal_bases[parallel.partition] + id - imcu->get_start_row());
+          },
+          SIZE_MAX,
+          [&](size_t start, const uint16_t *offsets, size_t rows) {
+            if (failed || !Imcs::AppendScanColumns(context, start, offsets, rows, chunks, nullptr)) return false;
+            const uint64_t base = m_ordinal_bases[parallel.partition] + start;
+            for (size_t i = 0; i < rows; ++i) ordinals.push_back(base + (offsets ? offsets[i] : i));
+            return true;
+          });
       // scan() has returned: the shared mutation lock is no longer held.
       // Hashing, joins, expression evaluation and spill I/O run only here.
       if (failed) return true;

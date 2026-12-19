@@ -1,0 +1,14 @@
+Warnings:
+Warning	1287	The hypergraph optimizer is highly experimental and is meant for testing only. Do not enable it unless you are a MySQL developer.
+reordered
+1
+kept_order
+1
+small_sum
+29
+kept_lookup	used_loop
+1	1
+large_sum
+7502
+preferred_hash	used_hash
+1	1

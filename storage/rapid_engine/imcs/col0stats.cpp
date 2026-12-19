@@ -34,11 +34,14 @@
 #include <random>
 #include <thread>
 
+#include "scope_guard.h"
 #include "sql/field.h"                    //Field
 #include "sql/field_common_properties.h"  // is_numeric_type
 
 #include "storage/innobase/include/ut0dbg.h"
 
+#include "storage/rapid_engine/imcs/table.h"
+#include "storage/rapid_engine/imcs/worker.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
@@ -421,6 +424,97 @@ ColumnStatistics::PlanningSnapshot ColumnStatistics::snapshot_for_costing() cons
   return result;
 }
 
+ColumnStatistics::PlanningSnapshot ColumnStatistics::planning_snapshot(RpdTable &table, bool background) const {
+  // A partition wrapper does not own the per-partition write counters.
+  if (dynamic_cast<PartTable *>(&table)) return snapshot_for_costing();
+  const auto writes = m_basic_stats.row_count.load(std::memory_order_acquire);
+  const auto rows = table.count_total_rows();
+  if (rows == writes && writes == m_finalized_rows.load(std::memory_order_acquire)) return snapshot_for_costing();
+  {
+    std::shared_lock lock(m_stats_mutex);
+    if (m_live_snapshot && m_live_writes == writes && m_live_snapshot->counters.row_count == rows)
+      return *m_live_snapshot;
+  }
+  auto publish = [&](PlanningSnapshot result) -> PlanningSnapshot {
+    if (result.counters.row_count != rows || table.count_total_rows() != rows) return {};
+    std::unique_lock lock(m_stats_mutex);
+    if (writes != m_basic_stats.row_count.load(std::memory_order_acquire)) return {};
+    result.version = m_basic_stats.version.load(std::memory_order_acquire);
+    m_live_snapshot = std::make_shared<PlanningSnapshot>(result);
+    m_live_writes = writes;
+    return result;
+  };
+  // INSERT feeds the HLL and the sample incrementally. UPDATE also feeds
+  // them, but neither sketch can subtract an old value or a deleted row.
+  if (rows == writes) {
+    if (!m_hll) return {};
+    auto result = snapshot_for_costing();
+    result.ndv = std::min<uint64_t>(m_hll->estimate(), writes - std::min(writes, result.counters.null_count));
+    result.histogram.reset();
+    const auto samples = m_sampler->snapshot_samples();
+    if (samples.size() >= 100) {
+      auto histogram = std::make_shared<EquiHeightHistogram>();
+      histogram->build(samples);
+      result.histogram = std::move(histogram);
+    }
+    return publish(std::move(result));
+  }
+
+  if (m_column_id >= table.meta().fields.size()) return {};
+  const auto &field = table.meta().fields[m_column_id];
+  if (!field.source_fld || (!is_string_type() && !is_numeric_type(m_column_type) && !is_temporal_type(m_column_type)))
+    return {};
+
+  // Never turn optimization into an unbounded table scan. Large dirty
+  // columns are rebuilt by the deduplicated maintenance task. Until then,
+  // an empty snapshot tells the estimator to use its unknown-statistics path.
+  if (!background && table.meta().total_rows.load() > SHANNON_ROWS_IN_CHUNK) {
+    if (auto *pool = BkgWorkerPool::try_instance()) pool->schedule_stats_update(&table);
+    return {};
+  }
+
+  ColumnStatistics fresh(m_column_id, m_column_name, m_column_type);
+  std::string scratch;
+  std::vector<uchar> unpacked;
+  for (const auto &imcu : table.get_imcus()) {
+    if (!imcu || !imcu->try_acquire_reader()) return {};
+    auto unpin = create_scope_guard([&] { imcu->release_reader(); });
+    const auto count = imcu->get_row_count();
+    for (size_t start = 0; start < count; start += SHANNON_BATCH_NUM) {
+      std::shared_lock lock(imcu->mutation_mutex());
+      const CU *cu = imcu->get_cu(m_column_id);
+      if (!cu) return {};
+      const size_t batch = std::min<size_t>(SHANNON_BATCH_NUM, count - start);
+      const size_t width = cu->get_normalized_length();
+      const bool packed = cu->is_bitpacked();
+      if (packed) {
+        unpacked.resize(batch * width);
+        if (!cu->decode_packed_range(start, batch, unpacked.data(), width)) return {};
+      }
+      for (size_t i = 0; i < batch; ++i) {
+        const size_t row = start + i;
+        if (imcu->is_physically_deleted(row)) continue;
+        if (imcu->is_null(m_column_id, row)) {
+          fresh.update_null();
+          continue;
+        }
+        const uchar *slot = packed ? unpacked.data() + i * width : cu->get_data_address(row);
+        if (!slot) return {};
+        if (is_string_type()) {
+          const uchar *value = nullptr;
+          size_t length = 0;
+          if (!cu->copy_varlen_cell(slot, scratch, &value, &length)) return {};
+          fresh.update(std::string(reinterpret_cast<const char *>(value), length));
+        } else {
+          fresh.update(Utils::Util::get_field_numeric<double>(field.source_fld, slot, nullptr));
+        }
+      }
+    }
+  }
+  fresh.finalize();
+  return publish(fresh.snapshot_for_costing());
+}
+
 uint64_t ColumnStatistics::non_null_count() const {
   const BasicStatsSnapshot s = snapshot_basic();
   assert(s.null_count <= s.row_count);
@@ -499,6 +593,7 @@ void ColumnStatistics::finalize() {
   }
 
   m_last_update = std::chrono::system_clock::now();
+  m_finalized_rows.store(row_count, std::memory_order_release);
   m_basic_stats.version.store(m_version.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_release);
 }
 
@@ -848,6 +943,7 @@ bool ColumnStatistics::deserialize(std::istream &in) {
   }
 
   m_last_update = std::chrono::system_clock::now();
+  m_finalized_rows.store(row_count, std::memory_order_release);
   return in.good();
 }
 

@@ -36,6 +36,7 @@
 #include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/optimizer/optimizer.h"
 #include "storage/rapid_engine/optimizer/query_plan.h"
+#include "storage/rapid_engine/optimizer/utils.h"
 
 namespace ShannonBase {
 namespace Optimizer {
@@ -80,12 +81,39 @@ ScanTable *StarScan(PlanNode *node) {
 }
 }  // namespace
 
+double JoinReOrder::LookupProbeRows(THD *thd, const AccessPath *outer) {
+  const double rows = outer->num_output_rows();
+  if (!(rows > 0.0)) return rows;
+
+  // A composite EQ_REF can be priced as independent equalities by MySQL.
+  // Carry the correction through subsequent unique lookups only. A filter,
+  // fan-out or outer join breaks that relationship.
+  const AccessPath *path = outer;
+  while (path->type == AccessPath::NESTED_LOOP_JOIN) {
+    const auto &edge = path->nested_loop_join();
+    if (edge.join_type != JoinType::INNER || !edge.inner || !edge.outer || edge.inner->type != AccessPath::EQ_REF ||
+        !edge.inner->eq_ref().ref)
+      break;
+    if (edge.inner->eq_ref().ref->key_parts > 1) {
+      const double before = path->num_output_rows();
+      const double input = edge.outer->num_output_rows();
+      if (!(before > 0.0 && input > before)) break;
+      const double corrected = RefineUniqueLookupRows(thd, edge.inner, input, before);
+      if (corrected > before) return rows * (corrected / before);
+      break;
+    }
+    path = edge.outer;
+  }
+  return rows;
+}
+
 void JoinReOrder::apply(Plan &root) {
   if (!root) return DeclineReorder("no_plan");
   if (root->type() != PlanNode::Type::LOCAL_AGGREGATE || root->children.size() != 1)
     return DeclineReorder("plan_shape_not_eligible");
   auto *agg = static_cast<LocalAgg *>(root.get());
-  if (!agg->join || !agg->join->query_block || !agg->group_by.empty() || agg->temptable_src)
+  if (!agg->join || !agg->join->query_block || (!agg->group_by.empty() && agg->strategy != AggregateStrategy::HASH) ||
+      agg->temptable_src)
     return DeclineReorder("aggregate_not_eligible");
   auto *block = agg->join->query_block;
   const auto *hints = block->opt_hints_qb;
@@ -112,11 +140,22 @@ void JoinReOrder::apply(Plan &root) {
     return DeclineReorder("join_condition_not_bound_to_fact_and_dimension");
 
   const auto fraction = [](ScanTable *scan) {
-    const auto base = scan->rpd_table->meta().total_rows.load();
+    const auto base = scan->rpd_table->meta().active_rows();
     return base ? std::min(1.0, static_cast<double>(scan->estimated_rows) / base) : 0.0;
   };
   const double before = fraction(first), after = fraction(second);
-  if (after <= 0 || after >= before * (1.0 - REORDER_BENEFIT_THRESHOLD))
+  // Scans, dimension builds and final output are common to both orders.
+  // Charge the first join's projected intermediate and the next probe.
+  const double fact_width = Utils::projected_input_layout(fact->original_path).row_width;
+  const auto intermediate_cost = [&](ScanTable *dimension, double fraction) {
+    const double width = fact_width + Utils::projected_input_layout(dimension->original_path).row_width;
+    return fact->estimated_rows * fraction *
+           (RapidCostConstants::kHashProbePerRow + RapidCostConstants::kHashJoinOutputPerRow +
+            width * RapidCostConstants::kHashBuildCopyPerByte);
+  };
+  const double original_cost = intermediate_cost(first, before);
+  const double reordered_cost = intermediate_cost(second, after);
+  if (after <= 0 || reordered_cost >= original_cost * (1.0 - REORDER_BENEFIT_THRESHOLD))
     return DeclineReorder("insufficient_cost_benefit");
 
   // Each original path remains valid for fallback and for other candidates.
@@ -140,6 +179,8 @@ void JoinReOrder::apply(Plan &root) {
     trace.add_alnum("decision", "rapid_join_reorder")
         .add("applied", true)
         .add_utf8("first_dimension", second->source_table->alias)
+        .add("original_intermediate_cost", original_cost)
+        .add("reordered_intermediate_cost", reordered_cost)
         .add("previous_fraction", before)
         .add("first_fraction", after);
   }
@@ -220,7 +261,7 @@ JoinReOrder::JoinGraph JoinReOrder::build_join_graph(const std::vector<JoinNode>
     if (scan->rpd_table) {
       // IMCS re-estimation: Use actual IMCS statistics
       total_imcus = scan->rpd_table->meta().total_imcus.load();
-      info.cardinality = scan->rpd_table->meta().total_rows.load();
+      info.cardinality = scan->rpd_table->meta().active_rows();
       info.selectivity = 1.0;
 
       // Apply Storage Index filtering if predicates exist

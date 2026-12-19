@@ -52,6 +52,9 @@ class JoinReOrder : public Rule {
 
   void apply(Plan &root) override;
 
+  // Called during hypergraph translation, before the lookup is lowered.
+  static double LookupProbeRows(THD *thd, const AccessPath *outer);
+
   /**
    * Join node representation
    */
