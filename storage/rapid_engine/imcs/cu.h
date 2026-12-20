@@ -759,17 +759,20 @@ class CU : public MemoryObject {
     bool all_reclaimable(uint64_t scn_limit, uint64_t source_limit) const {
       if (!has_any_version()) return true;
       std::shared_lock lock(m_mutex);
-      for (const auto &[row, head] : m_versions)
-        for (auto *version = head.get(); version; version = version->prev.get())
+      for (const auto &[row, head] : m_versions) {
+        for (auto *version = head.get(); version; version = version->prev.get()) {
           if (!version->reclaimable(scn_limit, source_limit)) return false;
+        }
+      }
       return true;
     }
 
     size_t get_version_count() const {
       std::shared_lock lock(m_mutex);
       size_t count{0};
-      for (const auto &[row, head] : m_versions)
+      for (const auto &[row, head] : m_versions) {
         for (auto *version = head.get(); version; version = version->prev.get()) ++count;
+      }
       return count;
     }
 

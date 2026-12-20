@@ -448,7 +448,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
 
     void do_deallocate(void *ptr, size_t bytes, size_t alignment) override {
       m_upstream->deallocate(ptr, bytes, alignment);
-      assert(bytes <= m_used_bytes);
+      ut_a(bytes <= m_used_bytes);
       // Clamp in release too: an accounting drift must not wrap m_used_bytes to
       // ~SIZE_MAX, which would make every later do_allocate() reject and turn a
       // bookkeeping slip into a permanent spill.
@@ -724,7 +724,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   void SetRollupLevel(int level);
 
   int ProcessCurrentGroupTraditional();
-  int ProcessGroupVectorized();
+  int ProcessGroupVectorized(bool include_first = false);
   // Fills the next chunk of input rows for the current group.
   int ReadGroupChunk(bool use_batch, bool do_group_by, size_t *rows_read, bool *is_eof, bool *next_group_row);
   // Number of rows of the chunk that belong to the current group.
@@ -769,6 +769,10 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   std::unique_ptr<ParallelOutput> m_resident_partitions;
   int ReadPartitionGroup();
   bool m_parallel_output{false};
+  struct OrderedGroups;
+  std::unique_ptr<OrderedGroups> m_ordered_groups;
+  int TryOrderedGroups();
+  int ReadOrderedGroup();
   bool m_parallel_attempted{false};
   int BuildHashGroupsBatch();
   int BuildHashGroupsRow();

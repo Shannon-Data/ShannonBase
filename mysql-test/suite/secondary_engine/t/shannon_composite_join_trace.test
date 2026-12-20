@@ -8,6 +8,9 @@ INSERT INTO fact_key WITH RECURSIVE seq(n) AS
  (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<10000)
  SELECT n,(n-1) DIV 4+1,(n*37)%1000+1 FROM seq;
 INSERT INTO pairs SELECT a,b FROM fact_key;
+CREATE TABLE small_pairs(a INT NOT NULL,b INT NOT NULL,PRIMARY KEY(a,b)) SECONDARY_ENGINE=rapid;
+INSERT INTO small_pairs SELECT a,b FROM fact_key WHERE id<=10;
+ALTER TABLE small_pairs SECONDARY_LOAD;
 ALTER TABLE fact_key SECONDARY_LOAD;
 ALTER TABLE pairs SECONDARY_LOAD;
 SET secondary_engine_cost_threshold=0,optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED;
@@ -23,7 +26,17 @@ SELECT COUNT(*) AS matched FROM fact_key f JOIN pairs p ON p.a=f.a WHERE f.id<=1
 SELECT NOT REGEXP_LIKE(TRACE,'rapid_composite_key_join') AS preserved_fanout,
        MISSING_BYTES_BEYOND_MAX_MEM_SIZE AS missing
 FROM information_schema.OPTIMIZER_TRACE;
+# With no usable index, the hash join estimates 100 * 10 * 0.1^2 rows.
+# The ten pairs have three distinct a and ten distinct b values. The
+# downstream lookup must use the composite correction (10 * 3), too.
+SET rapid_parallel_workers=12;
+SELECT STRAIGHT_JOIN SUM(d.a) AS lookup_sum FROM fact_key f
+ JOIN small_pairs p IGNORE INDEX(PRIMARY) ON p.a=f.a AND p.b=f.b
+ JOIN fact_key d ON d.id=f.id+p.b WHERE f.id<=100;
+SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_widen_lookup"[^}]*"outer_rows":[[:space:]]*30[[:space:],}]') AS corrected_probes,
+       MISSING_BYTES_BEYOND_MAX_MEM_SIZE AS missing
+FROM information_schema.OPTIMIZER_TRACE;
 SET optimizer_trace='enabled=off',use_secondary_engine=OFF;
-DROP TABLE fact_key,pairs;
+DROP TABLE fact_key,pairs,small_pairs;
 --enable_warnings
 --enable_query_log

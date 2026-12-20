@@ -67,7 +67,7 @@ constexpr size_t kGrowthHeadroomDivisor{4};
 constexpr size_t kMaxGrowthSteps{4};
 constexpr size_t kMinimumJoinGrant = 4 * SHANNON_MB;
 constexpr size_t kBucketBudgetDivisor{4};
-constexpr size_t kFinalizeCacheDivisor = 4;  // leave L2 for source tuples and other operators
+constexpr size_t kFinalizeCacheDivisor{4};  // leave L2 for source tuples and other operators
 constexpr size_t kMinimumParallelWorkers{2};
 constexpr size_t kBloomMinimumBuildRows{128};
 constexpr double kBloomMinimumProbeRatio{2.0};
@@ -373,6 +373,9 @@ void VectorizedHashJoinIterator::PublishBloomStats() {
 }
 
 bool VectorizedHashJoinIterator::Init() {
+  m_probe_team.reset();
+  m_probe_lease.reset();
+  m_probe_fanout = false;
   m_evict_requested = false;
   m_build_growth_exhausted = false;
   m_cardinality.Reset();
@@ -677,12 +680,12 @@ bool VectorizedHashJoinIterator::InitializeColumnChunks(const pack_rows::TableCo
   return false;
 }
 
-bool VectorizedHashJoinIterator::CopyBatchColumns(const std::pmr::vector<ColumnChunk> &source, size_t rows,
+bool VectorizedHashJoinIterator::CopyBatchColumns(std::pmr::vector<ColumnChunk> &source, size_t rows,
                                                   std::pmr::vector<ColumnChunk> &destination,
                                                   const std::pmr::vector<uint32_t> &selection) {
   for (ColumnChunk &target : destination) {
-    const ColumnChunk *input{nullptr};
-    for (const ColumnChunk &candidate : source) {
+    ColumnChunk *input{nullptr};
+    for (ColumnChunk &candidate : source) {
       if (candidate.valid() && candidate.table() == target.table() && candidate.field_index() == target.field_index()) {
         input = &candidate;
         break;
@@ -691,6 +694,14 @@ bool VectorizedHashJoinIterator::CopyBatchColumns(const std::pmr::vector<ColumnC
     if (input == nullptr || input->size() < rows) return true;
 
     if (selection.empty()) {
+      // Both probe layouts own one batch in m_aux_memory. Keep descriptor
+      // addresses stable for direct keys and hand the child an empty buffer.
+      // Build columns accumulate across batches and cannot be exchanged.
+      if (&destination == &m_probe_columns && target.size() == 0 && input->size() == rows &&
+          input->capacity() == target.capacity() && input->source_field() == target.source_field()) {
+        std::swap(target, *input);
+        continue;
+      }
       if (!target.append_rows_from(*input, nullptr, rows)) return true;
 
       m_stats.bytes_copied += input->count_non_null(0, rows) * input->width();
@@ -4195,13 +4206,17 @@ int VectorizedHashJoinIterator::ReadProbeBatch() {
     m_probe_batch_filtered = pushdown;
 
     if (result != 0 && result != HA_ERR_END_OF_FILE) return result;
-    if (rows == 0) return -1;
+    if (rows == 0) {
+      m_probe_team.reset();
+      m_probe_lease.reset();
+      return -1;
+    }
     if (CopyBatchColumns(m_probe_batch_columns, rows, m_probe_columns, m_probe_selection)) return 1;
 
     m_curr_probe_size = rows;
     ++m_stats.probe_batches;
-    PrepareProbeDirectKeys();
-    return 0;
+    if (m_anti_summary.empty()) PrepareProbeDirectKeys();
+    return m_probe_fanout ? 0 : ProbeDirectBatch();
   }
 
   for (size_t i = 0; i < m_batch_size; ++i) {
@@ -4221,6 +4236,118 @@ int VectorizedHashJoinIterator::ReadProbeBatch() {
     PrepareProbeDirectKeys();
   }
   return m_curr_probe_size > 0 ? 0 : -1;
+}
+
+// The published summary is immutable. A NULL operand cannot satisfy <>.
+static bool AntiSummaryMatches(const std::pmr::vector<uint64_t> &summary, const ColumnChunk &keys,
+                               const ColumnChunk &values, size_t row) {
+  if (keys.nullable_fast(row) || values.nullable_fast(row)) return false;
+  uint32_t key, value;
+  std::memcpy(&key, keys.data_fast(row), sizeof(key));
+  std::memcpy(&value, values.data_fast(row), sizeof(value));
+  const size_t mask = summary.size() - 1;
+  size_t slot = XXH64(&key, sizeof(key), 0) & mask;
+  for (size_t step = 0; step < kAntiProbeLimit; ++step, slot = (slot + 1) & mask) {
+    const uint64_t cell = summary[slot];
+    if (!cell) break;
+    if ((cell >> 32) == key) return uint32_t(cell) == UINT32_MAX || uint32_t(cell) - 1 != value;
+  }
+  return false;
+}
+
+// A dependent lookup can supply a dense batch but cannot be split into
+// independent scans. Partition only the immutable probe batch here. Each
+// worker writes the output row id at its probe ordinal; the normal gather
+// can then consume any prefix, including after a Read/ReadBatch switch.
+int VectorizedHashJoinIterator::ProbeDirectBatch() {
+  constexpr size_t window = Parallel::ParallelSource::kBatchRows;
+  const bool existence = m_join_type == JoinType::SEMI || m_join_type == JoinType::ANTI;
+  const bool summary = !m_anti_summary.empty();
+  if (m_spilled || m_curr_probe_size < window || m_stats.probe_rows < Parallel::ParallelScanState::kClaimRows) return 0;
+  if (!summary && (!m_probe_direct_prepared || m_extra_condition || (!existence && m_join_type != JoinType::INNER) ||
+                   m_hash_slots.size() < Parallel::ParallelScanState::kClaimRows || m_hash_table_size == 0))
+    return 0;
+
+  if (!m_probe_team) {
+    const auto isolation = ResMgmt::work_governor().mode();
+    if (Parallel::MaxThreads(thd()) < 2 || isolation == ResMgmt::IsolationMode::AUTO ||
+        isolation == ResMgmt::IsolationMode::STRICT_CPU)
+      return 0;
+
+    // Two half-windows amortize the barrier without reserving the whole
+    // query's worker allowance for a single join in a left-deep tree.
+    auto lease = ResMgmt::work_governor().try_acquire_parallel_workers(2);
+    if (!lease || !Utils::Reserve(m_probe_matches, window)) return 0;
+    m_probe_lease.emplace(std::move(lease));
+    m_probe_team.emplace(thd(), *m_probe_lease);
+  }
+
+  m_probe_matches.resize(m_curr_probe_size);
+  struct Counts {
+    size_t visited{0}, mismatches{0};
+    bool multiple{false};
+  } counts[2];
+  const auto result = m_probe_team->Run([&](size_t worker, THD *, const std::atomic<bool> &cancelled) -> const char * {
+    auto &stats = counts[worker];
+    const size_t end = (worker + 1) * m_curr_probe_size / 2;
+    for (size_t row = worker * m_curr_probe_size / 2; row < end && !cancelled.load(std::memory_order_relaxed); ++row) {
+      size_t &match = m_probe_matches[row];
+      match = kInvalidHashSlot;
+      if (summary) {
+        if (AntiSummaryMatches(m_anti_summary, m_probe_columns[m_anti_key], m_probe_columns[m_anti_value], row))
+          match = 0;  // Existence only. No build row is retained.
+        continue;
+      }
+      if (m_probe_direct_states[row]) continue;
+
+      const uint64_t hash = m_probe_direct_hashes[row];
+      const Bucket &bucket = m_hash_buckets[hash & (m_hash_table_size - 1)];
+      uint64_t mask = BucketTagMask(bucket, BucketTag(hash));
+      size_t next = bucket.overflow ? bucket.overflow - 1 : kInvalidHashSlot;
+      while (mask || next != kInvalidHashSlot) {
+        const size_t index = mask ? bucket.slot[std::countr_zero(mask)] - 1 : next;
+        const HashSlot &slot = m_hash_slots[index];
+        if (mask)
+          mask &= mask - 1;
+        else
+          next = slot.next;
+        ++stats.visited;
+        if (slot.hash != hash || slot.key_length || slot.key_offset != static_cast<size_t>(m_probe_direct_keys[row])) {
+          ++stats.mismatches;
+          continue;
+        }
+        if (match != kInvalidHashSlot) {
+          stats.multiple = true;
+          return nullptr;
+        }
+        match = slot.build_row_idx;
+        if (existence) break;
+      }
+    }
+    return nullptr;
+  });
+  if (result != Parallel::ScheduleResult::kSuccess) return 1;
+  // Nothing has been published. Replay a fan-out batch with the normal
+  // resumable slot cursor and avoid speculative work on subsequent batches.
+  if (counts[0].multiple || counts[1].multiple) {
+    m_probe_team.reset();
+    m_probe_lease.reset();
+    m_probe_fanout = true;
+    return 0;
+  }
+  for (const auto &stats : counts) {
+    m_stats.hash_slots_visited += stats.visited;
+    m_stats.hash_key_mismatches += stats.mismatches;
+  }
+  if (++m_stats.parallel_probe_batches == 1 && thd()->opt_trace.is_started()) {
+    Opt_trace_object wrapper(&thd()->opt_trace);
+    Opt_trace_object trace(&thd()->opt_trace, "rapid_direct_probe");
+    trace.add("workers", static_cast<ulonglong>(m_probe_lease->size()))
+        .add("batch_rows", static_cast<ulonglong>(m_curr_probe_size))
+        .add("anti_summary", summary);
+  }
+  m_probe_matches_ready = true;
+  return 0;
 }
 
 void VectorizedHashJoinIterator::PrepareProbeDirectKeys() {
@@ -4288,6 +4415,7 @@ void VectorizedHashJoinIterator::PrepareProbeDirectKeys() {
 }
 
 void VectorizedHashJoinIterator::ResetProbeCursor() {
+  m_probe_matches_ready = false;
   m_probe_direct_prepared = false;
   m_probe_cursor_row = 0;
   m_probe_cursor_slot = kInvalidHashSlot;
@@ -4313,26 +4441,27 @@ int VectorizedHashJoinIterator::NextProbeOutput(OutputRow *out) {
   // Probe-major order: emit one match at a time and keep the next slot in state.
   while (m_probe_cursor_row < m_curr_probe_size) {
     const size_t probe_idx = m_probe_cursor_row;
+    if (m_probe_matches_ready) {
+      ++m_stats.probe_rows;
+      if (m_anti_summary.empty()) {
+        if (m_probe_direct_states[probe_idx] == 2) return 1;
+        if (!m_probe_direct_states[probe_idx] && !m_probe_batch_filtered)
+          RejectRuntimeHash(m_probe_direct_hashes[probe_idx]);
+      }
+      const size_t match = m_probe_matches[probe_idx];
+      AdvanceProbeRow();
+      const bool missing = match == kInvalidHashSlot;
+      if (missing != (m_join_type == JoinType::ANTI)) continue;
+
+      *out = {missing ? 0 : match, probe_idx, missing};
+      ++m_stats.output_rows;
+      return 0;
+    }
 
     if (!m_anti_summary.empty()) {
       ++m_stats.probe_rows;
-      const auto &keys = m_probe_columns[m_anti_key];
-      const auto &values = m_probe_columns[m_anti_value];
-      bool matched{false};
-      if (!keys.nullable_fast(probe_idx) && !values.nullable_fast(probe_idx)) {
-        uint32_t key, value;
-        std::memcpy(&key, keys.data_fast(probe_idx), sizeof(key));
-        std::memcpy(&value, values.data_fast(probe_idx), sizeof(value));
-        const size_t mask = m_anti_summary.size() - 1;
-        size_t slot = XXH64(&key, sizeof(key), 0) & mask;
-        for (size_t step = 0; step < kAntiProbeLimit; ++step, slot = (slot + 1) & mask) {
-          const uint64_t cell = m_anti_summary[slot];
-          if (!cell) break;
-          if ((cell >> 32) != key) continue;
-          matched = uint32_t(cell) == UINT32_MAX || uint32_t(cell) - 1 != value;
-          break;
-        }
-      }
+      const bool matched =
+          AntiSummaryMatches(m_anti_summary, m_probe_columns[m_anti_key], m_probe_columns[m_anti_value], probe_idx);
       AdvanceProbeRow();
       if (matched) continue;
 
@@ -4871,7 +5000,22 @@ int VectorizedHashJoinIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &col
 
     const size_t count = pending_count;
     bool any_null{false};
-    for (size_t i = 0; i < count; ++i) any_null |= pending[i].is_null_complemented;
+    // All projected columns share the same gather indices.
+    uint32_t probe_rows[kGatherRows], build_rows[kGatherRows];
+    size_t max_probe{0}, max_build{0};
+    bool dense_probe{true};
+    for (size_t i = 0; i < count; ++i) {
+      const auto &row = pending[i];
+      any_null |= row.is_null_complemented;
+      if (m_spilled) continue;
+      max_probe = std::max(max_probe, row.probe_row_idx);
+      probe_rows[i] = static_cast<uint32_t>(row.probe_row_idx);
+      dense_probe &= row.probe_row_idx == pending[0].probe_row_idx + i;
+      if (!m_parallel_build) {
+        max_build = std::max(max_build, row.build_row_idx);
+        build_rows[i] = static_cast<uint32_t>(row.build_row_idx);
+      }
+    }
 
     for (size_t ci = 0; ci < col_chunks.size(); ++ci) {
       if (!col_chunks[ci].valid()) continue;
@@ -4908,14 +5052,9 @@ int VectorizedHashJoinIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &col
 
         if (src_idx >= m_build_columns.size()) return false;
         const ColumnChunk &src = m_build_columns[src_idx];
-        uint32_t rows[kGatherRows];
-        for (size_t i = 0; i < count; ++i) {
-          const size_t row = pending[i].build_row_idx;
-          if (row >= src.size() || row > UINT32_MAX) return false;
-          rows[i] = static_cast<uint32_t>(row);
-        }
-
-        if (!col_chunks[ci].append_rows_from(src, rows, count)) return false;
+        if (max_build >= src.size() || max_build > UINT32_MAX ||
+            !col_chunks[ci].append_rows_from(src, build_rows, count))
+          return false;
 
         m_stats.bytes_copied += src.width() * count;
       } else {
@@ -4929,14 +5068,12 @@ int VectorizedHashJoinIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &col
             if (!src.nullable_fast(0)) m_stats.bytes_copied += src.width();
           }
         } else {
-          uint32_t rows[kGatherRows];
-          for (size_t i = 0; i < count; ++i) {
-            const size_t row = pending[i].probe_row_idx;
-            if (row >= src.size() || row > UINT32_MAX) return false;
-            rows[i] = static_cast<uint32_t>(row);
+          if (max_probe >= src.size() || max_probe > UINT32_MAX) return false;
+          if (dense_probe && src.source_field() == col_chunks[ci].source_field()) {
+            if (!col_chunks[ci].append_range_from(src, probe_rows[0], count)) return false;
+          } else if (!col_chunks[ci].append_rows_from(src, probe_rows, count)) {
+            return false;
           }
-
-          if (!col_chunks[ci].append_rows_from(src, rows, count)) return false;
 
           m_stats.bytes_copied += src.width() * count;
         }

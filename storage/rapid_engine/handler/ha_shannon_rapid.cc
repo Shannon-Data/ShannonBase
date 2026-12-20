@@ -709,6 +709,16 @@ int ha_rapid::rnd_next(std::pmr::vector<ShannonBase::Executor::ColumnChunk> &chu
   return HA_ERR_WRONG_COMMAND;
 }
 
+int ha_rapid::append_index_range(std::pmr::vector<Executor::ColumnChunk> &chunks, size_t capacity, size_t &rows,
+                                 bool &done) {
+  if (inited != handler::INDEX || !capacity) return HA_ERR_WRONG_COMMAND;
+  const int error = m_cursor->index_next_batch(capacity, chunks, rows, m_vector_reverse, /*append=*/true);
+  done = m_cursor->index_exhausted();
+
+  if (!error) count_batch_rows(table, &System_status_var::ha_read_next_count, rows);
+  return error;
+}
+
 int ha_rapid::rnd_pos(const uchar *key, uint length, bool reverse) {
   if (inited != handler::INDEX) return HA_ERR_WRONG_COMMAND;
 

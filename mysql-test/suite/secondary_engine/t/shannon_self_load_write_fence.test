@@ -19,6 +19,9 @@ SET DEBUG_SYNC='now SIGNAL rapid_self_load_continue';
 --connection writer
 --reap
 --connection default
+# The last in-flight job must retire the disabled worker after publishing.
+--let $wait_condition = SELECT COUNT(*)=0 FROM performance_schema.threads WHERE NAME='thread/innodb/rapid_self_load_thread'
+--source include/wait_condition.inc
 --let $wait_condition = SELECT COUNT(*)=1 FROM performance_schema.rpd_table_id WHERE SCHEMA_NAME='test' AND TABLE_NAME='self_fence'
 --source include/wait_condition.inc
 SET use_secondary_engine=FORCED;

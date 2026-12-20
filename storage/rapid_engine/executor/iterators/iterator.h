@@ -48,6 +48,7 @@
 #include "sql/iterators/basic_row_iterators.h"
 #include "sql/iterators/row_iterator.h"
 #include "sql_string.h"
+#include "storage/innobase/include/ut0dbg.h"  // ut_a
 #include "storage/rapid_engine/executor/executor.h"
 #include "storage/rapid_engine/executor/iterators/expression_iterator.h"
 #include "storage/rapid_engine/imcs/predicate.h"
@@ -248,15 +249,15 @@ class ColumnChunk {
 
   // set the row-indexth is null.
   inline void set_null(size_t index) {
-    assert(m_null_mask.get());
-    assert(index < m_chunk_size);
+    ut_a(m_null_mask.get());
+    ut_a(index < m_chunk_size);
     ShannonBase::Utils::Util::bit_array_set(m_null_mask.get(), index);
   }
 
   // to tell indexth is null or not.
   inline bool nullable(size_t index) const {
-    assert(m_null_mask.get());
-    assert(index < m_chunk_size);
+    ut_a(m_null_mask.get());
+    ut_a(index < m_chunk_size);
     return ShannonBase::Utils::Util::bit_array_get(m_null_mask.get(), index);
   }
 
@@ -307,12 +308,12 @@ class ColumnChunk {
   inline const uint8_t *null_mask_data() const noexcept { return m_null_mask_data; }
 
   inline const uchar *data(size_t index) const {
-    assert(index < m_current_size);
+    ut_a(index < m_current_size);
     return m_cols_buffer.get() + (index * m_field_width);
   }
 
   inline uchar *mutable_data(size_t index) {
-    assert(index < m_current_size);
+    ut_a(index < m_current_size);
     return m_cols_buffer.get() + (index * m_field_width);
   }
 
@@ -361,7 +362,7 @@ class ColumnChunk {
   inline const PackedReduction &reduction() const noexcept { return m_reduction; }
 
   void resize(size_t new_size) {
-    assert(new_size <= m_chunk_size);
+    ut_a(new_size <= m_chunk_size);
     m_current_size = new_size;
   }
 
@@ -744,6 +745,10 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
 
   std::unique_ptr<Parallel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
                                                                  const std::pmr::vector<Field *> &fields) override;
+
+  // A local dictionary predicate preserves physical row positions in
+  // ReadSelectedBatch. Correlated/residual filters must rebind each probe.
+  BatchReadable *LocalLookupInput(TABLE *table) const;
 
   const VectorizedOperatorStats &stats() const { return m_stats; }
 

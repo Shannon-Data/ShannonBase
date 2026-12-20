@@ -28,6 +28,7 @@
 #include <cmath>
 #include <limits>
 #include "sql/item_cmpfunc.h"
+#include "sql/item_sum.h"
 #include "sql/sql_class.h"
 #include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/include/rapid_context.h"
@@ -158,6 +159,53 @@ bool PlanningStatistics::LikeSelectivity(THD *thd, const Field *field, const std
   if (stats == nullptr) return false;
 
   return stats->estimate_like_prefix_selectivity(prefix, true, selectivity);
+}
+
+// Estimate a high-tail SUM predicate over a single base table. Use only
+// frozen planning statistics and never infer that the result is empty.
+double PlanningStatistics::HavingRows(THD *thd, const TABLE *table, Item *condition, double groups) {
+  if (!(groups > 1) || !std::isfinite(groups)) return -1;
+  if (!condition || condition->type() != Item::FUNC_ITEM) return -1;
+  auto *cmp = down_cast<Item_func *>(condition);
+  if (cmp->argument_count() != 2) return -1;
+  Item *aggregate = cmp->arguments()[0]->real_item();
+  Item *literal = cmp->arguments()[1]->real_item();
+  const auto op = cmp->functype();
+  if (op == Item_func::LT_FUNC || op == Item_func::LE_FUNC)
+    std::swap(aggregate, literal);
+  else if (op != Item_func::GT_FUNC && op != Item_func::GE_FUNC)
+    return -1;
+  if (aggregate->type() != Item::SUM_FUNC_ITEM ||
+      (literal->type() != Item::INT_ITEM && literal->type() != Item::DECIMAL_ITEM &&
+       literal->type() != Item::REAL_ITEM))
+    return -1;
+  auto *sum = down_cast<Item_sum *>(aggregate);
+  if (sum->sum_func() != Item_sum::SUM_FUNC || sum->arg_count != 1 || sum->m_is_window_function) return -1;
+  Item *arg = sum->get_arg(0)->real_item();
+  if (arg->type() != Item::FIELD_ITEM) return -1;
+  const Field *field = down_cast<Item_field *>(arg)->field;
+  if (!field || field->table != table || is_temporal_type(field->type()) ||
+      (field->result_type() != INT_RESULT && field->result_type() != DECIMAL_RESULT &&
+       field->result_type() != REAL_RESULT))
+    return -1;
+  const double threshold = literal->val_real();
+  if (!(threshold > 0) || !std::isfinite(threshold)) return -1;
+  auto *planning = For(thd);
+  const auto *stats = planning ? planning->Find(field) : nullptr;
+  if (!stats || !stats->ndv || !(stats->minimum >= 0) || !(stats->maximum >= stats->minimum) ||
+      !std::isfinite(stats->counters.sum) || stats->counters.sum < 0)
+    return -1;
+
+  // Model group sizes as Poisson and values as independent of the key.
+  // For a compound Poisson sum, variance = E[group size] * E[value^2].
+  // With nonnegative inputs, E[value^2] <= max * E[value]. Use that
+  // conservative variance in a normal tail approximation. Avoid fitting
+  // the tail when even a single value could meet the threshold.
+  const double mean = stats->counters.sum / groups;
+  const double variance = mean * stats->maximum;
+  if (threshold <= mean || threshold <= stats->maximum || !(variance > 0) || !std::isfinite(variance)) return -1;
+  const double tail = 0.5 * std::erfc((threshold - mean) / std::sqrt(2.0 * variance));
+  return std::max(1.0, groups * tail);
 }
 
 bool PlanningStatistics::Predicate(THD *thd, Item *condition, double *selectivity) {

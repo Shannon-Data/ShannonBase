@@ -351,13 +351,15 @@ bool ModifyMaterializeCost(THD *thd, const JoinHypergraph &graph, AccessPath *pa
 
 // Correct the probe count after the hypergraph has chosen its plan.
 double RefineUniqueLookupRows(THD *thd, const AccessPath *lookup, double input_rows, double current_rows);
+double RefineHashJoinRows(THD *thd, const AccessPath *path);
 
 /**
  * Whether a nested loop's REF/EQ_REF inner is cheaper widened into a full scan
  * hash-joined against the outer than probed once per outer row, priced from the
  * current row estimates. The translator's call; the plan is charged the lookup loop.
  */
-bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer = false);
+bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer = false,
+                        AccessPath *outer = nullptr);
 
 /**
  * Cost Estimator Base Class

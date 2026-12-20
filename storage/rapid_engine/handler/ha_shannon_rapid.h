@@ -252,6 +252,9 @@ class ha_rapid : public handler {
   // Positions an equality prefix without reading a TABLE record.
   int rnd_pos(const uchar *key, uint length, bool reverse);
 
+  // Append one equality range to a lookup window, preserving earlier keys.
+  int append_index_range(std::pmr::vector<Executor::ColumnChunk> &chunks, size_t capacity, size_t &rows, bool &done);
+
   // Pulls the next chunk. A non-null `selection` materializes deferred columns instead.
   int rnd_next(std::pmr::vector<Executor::ColumnChunk> &chunks, size_t max_rows, size_t &rows,
                const std::pmr::vector<uint32_t> *selection = nullptr,

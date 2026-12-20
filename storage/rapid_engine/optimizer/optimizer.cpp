@@ -930,13 +930,14 @@ JoinType ToJoinType(RelationalExpression::Type type) {
 
 // MySQL leaves HAVING-on-aggregate filters at selectivity 1. Detect such a
 // filter so callers do not base a lookup-widening decision on that estimate.
-bool PathHasAggregateFilter(const AccessPath *path) {
+bool PathHasUnestimatedAggregateFilter(const AccessPath *path) {
   if (path == nullptr) return false;
   bool found{false};
   WalkAccessPaths(path, static_cast<const JOIN *>(nullptr), WalkAccessPathPolicy::ENTIRE_TREE,
                   [&found](const AccessPath *candidate, const JOIN *) {
                     if (found || candidate == nullptr) return found;
                     if (candidate->type != AccessPath::FILTER || candidate->filter().condition == nullptr) return false;
+                    if (candidate->num_output_rows() < candidate->filter().child->num_output_rows()) return false;
                     WalkItem(candidate->filter().condition, enum_walk::PREFIX, [&found](Item *item) {
                       if (item != nullptr && item->type() == Item::SUM_FUNC_ITEM) found = true;
                       return found;
@@ -1516,14 +1517,14 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       const double raw_outer_rows = nlj.outer && lookup && thd->lex->using_hypergraph_optimizer()
                                         ? JoinReOrder::LookupProbeRows(thd, nlj.outer)
                                         : (nlj.outer ? nlj.outer->num_output_rows() : -1.0);
-      const double nlj_outer_rows = PathHasAggregateFilter(nlj.outer) && raw_outer_rows > 0
+      const double nlj_outer_rows = PathHasUnestimatedAggregateFilter(nlj.outer) && raw_outer_rows > 0
                                         ? std::max(1.0, raw_outer_rows * 0.01)
                                         : raw_outer_rows;
       const bool build_outer_lookup = nlj.join_type == JoinType::INNER && lookup_table != nullptr &&
                                       OuterIsCheaperBuildThanTable(nlj.outer, lookup_table, raw_outer_rows);
       bool prefer_hash = thd->lex->using_hypergraph_optimizer() && lookup != nullptr &&
                          ref_keys_supplied_by_outer(lookup) &&
-                         WideningLookupCost(thd, lookup_path, nlj_outer_rows, build_outer_lookup);
+                         WideningLookupCost(thd, lookup_path, nlj_outer_rows, build_outer_lookup, nlj.outer);
 
       DBUG_EXECUTE_IF("rapid_force_vectorized_nlj", { prefer_hash = false; });
 

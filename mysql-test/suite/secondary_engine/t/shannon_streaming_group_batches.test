@@ -43,6 +43,9 @@ SET use_secondary_engine=FORCED;
 --let $assert_query = SELECT g,SUM(v) FROM stream_groups GROUP BY g
 --let $assert_queries_off = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT g,COUNT(v) FROM stream_groups GROUP BY g
+--let $assert_queries_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 SET use_secondary_engine=OFF;
 CREATE TABLE stream_detail (
  id INT PRIMARY KEY, part INT, supp INT, v DECIMAL(15,2), KEY by_part(part,supp)

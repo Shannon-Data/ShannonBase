@@ -1,0 +1,50 @@
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF,cte_max_recursion_depth=65536;
+CREATE TABLE detail(g INT NOT NULL,id INT NOT NULL,v DECIMAL(15,2) NOT NULL,
+  PRIMARY KEY(g,id)) SECONDARY_ENGINE=rapid;
+# First group spans multiple claims. Follow it with small groups and a singleton.
+INSERT INTO detail WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<65536)
+ SELECT IF(n<=9000,-1,(n-9000) DIV 2),n,(n%19-9)*1.25 FROM seq;
+CREATE TABLE dimension(id INT PRIMARY KEY, v INT NOT NULL) SECONDARY_ENGINE=rapid;
+INSERT INTO dimension SELECT id, id%31 FROM detail;
+ALTER TABLE detail SECONDARY_LOAD;
+ALTER TABLE dimension SECONDARY_LOAD;
+SET secondary_engine_cost_threshold=0,optimizer_switch='hypergraph_optimizer=on',rapid_parallel_workers=4;
+--let $ordered = SELECT g,SUM(v) FROM detail FORCE INDEX(PRIMARY) GROUP BY g ORDER BY g
+--output $MYSQLTEST_VARDIR/tmp/ordered_reference.out
+--eval $ordered
+SET use_secondary_engine=FORCED,optimizer_trace='enabled=on',optimizer_trace_max_mem_size=4194304;
+--output $MYSQLTEST_VARDIR/tmp/ordered_rapid.out
+--eval $ordered
+SET optimizer_trace='enabled=off';
+--diff_files $MYSQLTEST_VARDIR/tmp/ordered_reference.out $MYSQLTEST_VARDIR/tmp/ordered_rapid.out
+--remove_file $MYSQLTEST_VARDIR/tmp/ordered_reference.out
+--remove_file $MYSQLTEST_VARDIR/tmp/ordered_rapid.out
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
+       (JSON_VALUE(TRACE,'$**.rapid_ordered_groups.workers') >= 2 AND
+        JSON_VALUE(TRACE,'$**.rapid_ordered_groups.rows') = 65536) AS ordered_merge
+ FROM information_schema.OPTIMIZER_TRACE;
+# Probe duplicate keys. Each positive g matches one dimension row, even
+# when there are two detail rows. The final positive g is a singleton.
+SET optimizer_trace='enabled=on';
+SELECT COUNT(*) AS anti_rows FROM dimension d WHERE NOT EXISTS
+ (SELECT 1 FROM detail f IGNORE INDEX(PRIMARY) WHERE f.g=d.id AND f.id<>d.v);
+SET optimizer_trace='enabled=off';
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
+       JSON_VALUE(TRACE,'$**.rapid_direct_probe.anti_summary') = 'true' AS parallel_anti
+ FROM information_schema.OPTIMIZER_TRACE;
+SELECT COUNT(*) AS semi_rows FROM dimension d WHERE EXISTS
+ (SELECT 1 FROM detail f IGNORE INDEX(PRIMARY) WHERE f.g=d.id);
+SELECT COUNT(*) AS absent_rows FROM dimension d WHERE NOT EXISTS
+ (SELECT 1 FROM detail f IGNORE INDEX(PRIMARY) WHERE f.g=d.id);
+# The join feeds ordered output, with enough probe batches to start a worker team.
+--let $assert_query = SELECT d.id, f.v FROM detail f JOIN dimension d IGNORE INDEX(PRIMARY) ON d.id=f.id ORDER BY f.v,d.id
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET use_secondary_engine=OFF;
+DROP TABLE dimension,detail;
+--enable_warnings
+--enable_query_log

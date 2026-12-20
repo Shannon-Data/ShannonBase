@@ -72,9 +72,10 @@ inline bool GetNullBit(const bit_array_t &bits, size_t index) {
 // Whether the bits for [from, to) are all clear. A segment is one peer group, so
 // testing just that range keeps NULL-free segments on the SIMD path.
 bool SegmentHasNoNulls(const bit_array_t &bits, size_t from, size_t to) {
-  assert(from < to);
+  ut_a(from < to);
   const size_t first = from >> 3;
   if (first >= bits.size) return true;  // nothing recorded this far out
+
   const size_t last = (to - 1) >> 3;
 
   // Bits at or after `from` within its byte, and at or before `to - 1` within
@@ -83,17 +84,21 @@ bool SegmentHasNoNulls(const bit_array_t &bits, size_t from, size_t to) {
   const uint8_t tail = static_cast<uint8_t>(0xFFu >> (7u - ((to - 1) & 7u)));
 
   if (first == last) return (bits.data[first] & head & tail) == 0;
+
   if ((bits.data[first] & head) != 0) return false;
+
   const size_t stop = std::min(last, bits.size);
   for (size_t b = first + 1; b < stop; ++b) {
     if (bits.data[b] != 0) return false;
   }
+
   return last >= bits.size || (bits.data[last] & tail) == 0;
 }
 
 /// Append one bit at index `rows` (growing the array to cover it).
 inline bool AppendBit(bit_array_t *bits, size_t rows, bool value) {
   if (!bits->grow(rows + 1)) return false;
+
   if (value)
     Utils::Util::bit_array_set(bits, rows);
   else
@@ -104,6 +109,7 @@ inline bool AppendBit(bit_array_t *bits, size_t rows, bool value) {
 /// Drop the first `count` bits of a bit array, shifting the rest down.
 void EraseNullBitPrefix(bit_array_t *bits, size_t count, size_t rows) {
   if (count == 0) return;
+
   const size_t remaining = rows - count;
   for (size_t i = 0; i < remaining; ++i) {
     if (Utils::Util::bit_array_get(bits, i + count))
@@ -155,8 +161,11 @@ bool IsNumericArgumentType(enum_field_types type, Item_result result_type) {
 // or at the partition end.
 bool IsSupportedFrame(const PT_frame *frame) {
   if (frame == nullptr || frame->m_from == nullptr || frame->m_to == nullptr) return false;
+
   if (frame->m_exclusion != nullptr) return false;
+
   if (frame->m_query_expression != WFU_ROWS && frame->m_query_expression != WFU_RANGE) return false;
+
   if (frame->m_from->m_border_type != WBT_UNBOUNDED_PRECEDING) return false;
 
   return frame->m_to->m_border_type == WBT_CURRENT_ROW || frame->m_to->m_border_type == WBT_UNBOUNDED_FOLLOWING;
@@ -181,6 +190,7 @@ bool IsSupportedWindowSum(const Item_sum *item) {
     case Item_sum::SUM_FUNC:
     case Item_sum::AVG_FUNC: {
       if (item->argument_count() != 1) return false;
+
       if (item->result_type() != DECIMAL_RESULT && item->result_type() != REAL_RESULT) return false;
 
       const Item *arg = item->get_arg(0);
@@ -214,7 +224,9 @@ void VectorizedWindowIterator::ArgColumn::Clear() {
 
 bool VectorizedWindowIterator::ArgColumn::Reserve(size_t n) {
   if (!null_bits.grow(n)) return false;
+
   if (null_only) return true;
+
   switch (kind) {
     case ValueKind::kInt:
     case ValueKind::kUint:
@@ -251,6 +263,7 @@ void VectorizedWindowIterator::IntSumAccumulator::FoldIntoCarry() {
     my_decimal_add(E_DEC_FATAL_ERROR, &sum, &carry, &part);
     carry = sum;
   }
+
   acc = 0;
 }
 
@@ -279,8 +292,10 @@ void VectorizedWindowIterator::IntSumAccumulator::AddUnsigned(uint64_t value) {
       my_decimal_add(E_DEC_FATAL_ERROR, &sum, &carry, &part);
       carry = sum;
     }
+
     return;
   }
+
   Add(static_cast<int64_t>(value));
 }
 
@@ -291,6 +306,7 @@ void VectorizedWindowIterator::IntSumAccumulator::Value(my_decimal *out) const {
     *out = part;
     return;
   }
+
   my_decimal_add(E_DEC_FATAL_ERROR, out, &carry, &part);
 }
 
@@ -315,8 +331,10 @@ void VectorizedWindowIterator::WindowFn::ClearResults() {
 
 void VectorizedWindowIterator::WindowFn::EraseResultPrefix(size_t n) {
   if (n == 0) return;
+
   auto trim = [n](auto &vec) {
     if (vec.empty()) return;
+
     const size_t drop = std::min(n, vec.size());
     vec.erase(vec.begin(), vec.begin() + drop);
   };
@@ -345,7 +363,7 @@ VectorizedWindowIterator::VectorizedWindowIterator(THD *thd, unique_ptr_destroy_
       m_new_peer(m_memory),
       m_carry_record(&m_memory),
       m_buffer_memory_limit(m_memory_reservation.bytes() / 2) {
-  assert(m_window != nullptr && m_window->needs_buffering());
+  ut_a(m_window != nullptr && m_window->needs_buffering());
 }
 
 VectorizedWindowIterator::~VectorizedWindowIterator() {
@@ -380,6 +398,7 @@ bool VectorizedWindowIterator::CanVectorize(const Temp_table_param *param) {
 
   for (const Func_ptr &func : *param->items_to_copy) {
     if (!func.should_copy(CFT_WF)) continue;
+
     saw_window_function = true;
 
     if (!IsSupportedWindowSum(down_cast<Item_sum *>(func.func()))) return false;
@@ -398,6 +417,7 @@ bool VectorizedWindowIterator::CanVectorize(const Temp_table_param *param) {
 
   // Buffered rows are raw record images, so BLOB/TEXT/JSON/GEOMETRY are excluded.
   if (out_table->s == nullptr || out_table->s->blob_fields != 0) return false;
+
   if (out_table->record[0] == nullptr) return false;
 
   // Every non-window expression must write into the same record.
@@ -418,6 +438,7 @@ size_t VectorizedWindowIterator::AddArgColumn(Item *item, ValueKind kind, bool n
       return i;
     }
   }
+
   ArgColumn col(&m_memory);
   col.item = item;
   col.kind = kind;
@@ -483,9 +504,11 @@ bool VectorizedWindowIterator::SetupPlan() {
             fn.arg_col = AddArgColumn(arg, ValueKind::kDecimal, false);
           }
         }
+
         if (fn.kind == WfKind::kAvg) {
           fn.prec_increment = down_cast<Item_sum_avg *>(fn.item)->prec_increment;
         }
+
         break;
       }
       case Item_sum::MIN_FUNC:
@@ -503,12 +526,13 @@ bool VectorizedWindowIterator::SetupPlan() {
             fn.result_kind = ValueKind::kDecimal;
             break;
         }
+
         fn.arg_col = AddArgColumn(arg, fn.result_kind, false);
         break;
       }
       default:
         // CanVectorize() rejected everything else.
-        assert(false);
+        ut_a(false);
         return true;
     }
 
@@ -517,6 +541,7 @@ bool VectorizedWindowIterator::SetupPlan() {
   }
 
   if (m_functions.empty() || m_out_table == nullptr) return true;
+
   m_record_length = m_out_table->s->reclength;
   if (m_record_length == 0) return true;
 
@@ -528,6 +553,7 @@ bool VectorizedWindowIterator::SetupPlan() {
   } else {
     m_granularity = Granularity::kPerPeerGroup;
   }
+
   return false;
 }
 
@@ -538,6 +564,7 @@ bool VectorizedWindowIterator::InitImpl() {
     my_error(ER_OUT_OF_RESOURCES, MYF(0));
     return true;
   }
+
   DBUG_EXECUTE_IF("rapid_iterator_bad_alloc", {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid iterator allocation failure");
     return true;
@@ -569,6 +596,7 @@ bool VectorizedWindowIterator::InitImpl() {
   m_carry_valid = false;
   if (!ShannonBase::Utils::Reserve(m_carry_record, m_record_length))
     return WindowAllocationError("Rapid window carry record allocation failed");
+
   m_carry_record.assign(m_record_length, 0);
   m_new_peer.reset();
   for (ArgColumn &col : m_arg_columns) col.Clear();
@@ -576,6 +604,7 @@ bool VectorizedWindowIterator::InitImpl() {
     fn.ResetPartition();
     fn.ClearResults();
   }
+
   ResetRecordBuffer();
   // A re-Init means a rescan; publish what the previous pass did instead of
   // dropping it, since PublishStats() also zeroes the counters.
@@ -602,19 +631,24 @@ bool VectorizedWindowIterator::SpillRecord(const uchar *record) {
       return true;
     }
   }
+
   if (m_spill_reading) {
     if (m_spill_file->begin_append(static_cast<uint64_t>(m_spill_rows) * m_record_length)) {
       my_error(ER_OUT_OF_RESOURCES, MYF(0));
       return true;
     }
+
     m_spill_reading = false;
   }
+
   ResMgmt::SpillIoScope io(thd(), m_spill_file->fd());
   if (!io) return true;
+
   if (!m_spill_file->append(record, m_record_length)) {
     my_error(ER_OUT_OF_RESOURCES, MYF(0));
     return true;
   }
+
   ++m_spill_rows;
   m_stats.spill_rows++;
   m_stats.spill_bytes += m_record_length;
@@ -628,6 +662,7 @@ bool VectorizedWindowIterator::AppendRecord() {
 
   if (!ShannonBase::Utils::Grow(m_records, m_records.size() + m_record_length))
     return WindowAllocationError("Rapid window record buffer allocation failed");
+
   m_records.insert(m_records.end(), record, record + m_record_length);
   ++m_mem_rows;
   m_stats.bytes_copied += m_record_length;
@@ -641,20 +676,24 @@ bool VectorizedWindowIterator::LoadRecord(size_t row) {
   }
   // Only the debug assertion below reads it, so release builds must not warn.
   [[maybe_unused]] const size_t file_row = row - m_mem_rows;
-  assert(file_row == m_spill_read);
+  ut_a(file_row == m_spill_read);
   if (!m_spill_reading) {
     if (m_spill_file->rewind()) {
       my_error(ER_OUT_OF_RESOURCES, MYF(0));
       return true;
     }
+
     m_spill_reading = true;
   }
+
   ResMgmt::SpillIoScope io(thd(), m_spill_file->fd());
   if (!io) return true;
+
   if (!m_spill_file->read(m_out_table->record[0], m_record_length)) {
     my_error(ER_OUT_OF_RESOURCES, MYF(0));
     return true;
   }
+
   ++m_spill_read;
   return false;
 }
@@ -663,9 +702,11 @@ bool VectorizedWindowIterator::LoadRecord(size_t row) {
 bool VectorizedWindowIterator::EvaluateArguments() {
   for (ArgColumn &col : m_arg_columns) {
     if (!col.Reserve(col.rows + 1)) return WindowAllocationError("Rapid window argument buffers allocation failed");
+
     bool is_null;
     if (col.null_only) {
       if (col.item->update_null_value()) return true;
+
       is_null = col.item->null_value;
     } else {
       switch (col.kind) {
@@ -690,25 +731,30 @@ bool VectorizedWindowIterator::EvaluateArguments() {
           break;
         }
         default:
-          assert(false);
+          ut_a(false);
           return true;
       }
     }
+
     if (thd()->is_error()) return true;
+
     if (is_null) col.AppendNull();
     ++col.rows;
   }
+
   return false;
 }
 
 void VectorizedWindowIterator::EraseArgPrefix(size_t count) {
   if (count == 0) return;
+
   for (ArgColumn &col : m_arg_columns) {
-    assert(count <= col.rows);
+    ut_a(count <= col.rows);
     size_t removed_nulls{0};
     for (size_t i = 0; i < count; ++i) {
       if (GetNullBit(col.null_bits, i)) ++removed_nulls;
     }
+
     EraseNullBitPrefix(&col.null_bits, count, col.rows);
     col.null_count -= removed_nulls;
     if (!col.ints.empty()) col.ints.erase(col.ints.begin(), col.ints.begin() + count);
@@ -727,6 +773,7 @@ int VectorizedWindowIterator::IngestBatch() {
       err = m_source->Read();
     }
     if (err == 1) return 1;
+
     if (err == -1) {
       m_eof = true;
       m_partition_closed = true;
@@ -751,6 +798,7 @@ int VectorizedWindowIterator::IngestBatch() {
     const bool new_peer = m_window->in_new_order_by_peer_set() || new_partition;
 
     if (EvaluateArguments()) return 1;
+
     m_stats.rows_in++;
 
     /*
@@ -779,9 +827,11 @@ int VectorizedWindowIterator::IngestBatch() {
       WindowAllocationError("Rapid window peer bitmap allocation failed");
       return 1;
     }
+
     ++m_rows;
     ++m_part_rows;
   }
+
   m_stats.batches++;
   return 0;
 }
@@ -789,6 +839,7 @@ int VectorizedWindowIterator::IngestBatch() {
 // Kernels
 void VectorizedWindowIterator::AccumulateSegment(WindowFn *fn, size_t from, size_t to) {
   if (from >= to) return;
+
   const ArgColumn &col = m_arg_columns[fn->arg_col];
   const size_t n = to - from;
   /*
@@ -810,8 +861,10 @@ void VectorizedWindowIterator::AccumulateSegment(WindowFn *fn, size_t from, size
         for (size_t i = from; i < to; ++i) {
           if (!GetNullBit(col.null_bits, i)) ++fn->count;
         }
+
         m_stats.scalar_fallback_rows += n;
       }
+
       return;
     }
     case WfKind::kSum:
@@ -833,21 +886,26 @@ void VectorizedWindowIterator::AccumulateSegment(WindowFn *fn, size_t from, size
         } else {
           for (size_t i = from; i < to; ++i) {
             if (GetNullBit(col.null_bits, i)) continue;
+
             fn->real_sum += col.reals[i];
             ++fn->count;
           }
         }
+
         m_stats.scalar_fallback_rows += n;
         return;
       }
+
       if (col.kind == ValueKind::kDecimal) {
         for (size_t i = from; i < to; ++i) {
           if (GetNullBit(col.null_bits, i)) continue;
+
           my_decimal sum;
           my_decimal_add(E_DEC_FATAL_ERROR, &sum, &fn->dec_sum, &col.decimals[i]);
           fn->dec_sum = sum;
           ++fn->count;
         }
+
         m_stats.scalar_fallback_rows += n;
         return;
       }
@@ -860,16 +918,20 @@ void VectorizedWindowIterator::AccumulateSegment(WindowFn *fn, size_t from, size
         m_stats.simd_rows += n;
         return;
       }
+
       const bool is_unsigned = (col.kind == ValueKind::kUint);
       for (size_t i = from; i < to; ++i) {
         if (!no_nulls && GetNullBit(col.null_bits, i)) continue;
+
         if (is_unsigned) {
           fn->int_sum.AddUnsigned(static_cast<uint64_t>(col.ints[i]));
         } else {
           fn->int_sum.Add(col.ints[i]);
         }
+
         ++fn->count;
       }
+
       m_stats.scalar_fallback_rows += n;
       return;
     }
@@ -887,27 +949,33 @@ void VectorizedWindowIterator::AccumulateSegment(WindowFn *fn, size_t from, size
             m_stats.simd_rows += n;
             return;
           }
+
           for (size_t i = from; i < to; ++i) {
             if (GetNullBit(col.null_bits, i)) continue;
+
             const int64_t value = col.ints[i];
             if (!fn->has_extreme || (want_min ? value < fn->ext_int : value > fn->ext_int)) fn->ext_int = value;
             fn->has_extreme = true;
             ++fn->count;
           }
+
           m_stats.scalar_fallback_rows += n;
           return;
         }
         case ValueKind::kUint: {
           for (size_t i = from; i < to; ++i) {
             if (!no_nulls && GetNullBit(col.null_bits, i)) continue;
+
             const uint64_t value = static_cast<uint64_t>(col.ints[i]);
             const uint64_t current = static_cast<uint64_t>(fn->ext_int);
             if (!fn->has_extreme || (want_min ? value < current : value > current)) {
               fn->ext_int = static_cast<int64_t>(value);
             }
+
             fn->has_extreme = true;
             ++fn->count;
           }
+
           m_stats.scalar_fallback_rows += n;
           return;
         }
@@ -921,25 +989,30 @@ void VectorizedWindowIterator::AccumulateSegment(WindowFn *fn, size_t from, size
             m_stats.simd_rows += n;
             return;
           }
+
           for (size_t i = from; i < to; ++i) {
             if (GetNullBit(col.null_bits, i)) continue;
+
             const double value = col.reals[i];
             if (!fn->has_extreme || (want_min ? value < fn->ext_real : value > fn->ext_real)) fn->ext_real = value;
             fn->has_extreme = true;
             ++fn->count;
           }
+
           m_stats.scalar_fallback_rows += n;
           return;
         }
         default: {
           for (size_t i = from; i < to; ++i) {
             if (!no_nulls && GetNullBit(col.null_bits, i)) continue;
+
             const my_decimal &value = col.decimals[i];
             const int cmp = fn->has_extreme ? my_decimal_cmp(&value, &fn->ext_dec) : 0;
             if (!fn->has_extreme || (want_min ? cmp < 0 : cmp > 0)) fn->ext_dec = value;
             fn->has_extreme = true;
             ++fn->count;
           }
+
           m_stats.scalar_fallback_rows += n;
           return;
         }
@@ -968,6 +1041,7 @@ void VectorizedWindowIterator::AppendResult(WindowFn *fn) {
         fn->int_sum.Value(&value);
         fn->res_dec.push_back(value);
       }
+
       return;
     }
     case WfKind::kAvg: {
@@ -977,12 +1051,14 @@ void VectorizedWindowIterator::AppendResult(WindowFn *fn) {
         fn->res_real.push_back(is_null ? 0.0 : fn->real_sum / static_cast<double>(fn->count));
         return;
       }
+
       my_decimal sum;
       if (m_arg_columns[fn->arg_col].kind == ValueKind::kDecimal) {
         sum = fn->dec_sum;
       } else {
         fn->int_sum.Value(&sum);
       }
+
       if (is_null) {
         fn->res_dec.push_back(sum);
         return;
@@ -1011,6 +1087,7 @@ void VectorizedWindowIterator::AppendResult(WindowFn *fn) {
           fn->res_dec.push_back(fn->ext_dec);
           break;
       }
+
       return;
     }
     default:
@@ -1027,12 +1104,16 @@ bool VectorizedWindowIterator::Compute() {
     results = m_partition_closed && m_emit_end < m_rows ? 1 : 0;
   } else if (m_granularity == Granularity::kPerPeerGroup) {
     results = base > 0 && pending > 0 && GetNullBit(m_new_peer, base) && m_emit_end < base ? 1 : 0;
-    for (size_t i = base + 1; i < m_rows; ++i)
+    for (size_t i = base + 1; i < m_rows; ++i) {
       if (GetNullBit(m_new_peer, i)) ++results;
+    }
+
     if (m_partition_closed && m_emit_end < m_rows) ++results;
   }
+
   for (WindowFn &fn : m_functions) {
     if (!fn.framing) continue;
+
     const size_t required = fn.res_null.size() + results;
     if (!ShannonBase::Utils::Grow(fn.res_null, required) ||
         ((fn.result_kind == ValueKind::kInt || fn.result_kind == ValueKind::kUint) &&
@@ -1045,12 +1126,14 @@ bool VectorizedWindowIterator::Compute() {
   auto accumulate_all = [this, base](size_t from, size_t to) {
     for (WindowFn &fn : m_functions) {
       if (!fn.framing) continue;
+
       AccumulateSegment(&fn, from - base, to - base);
     }
   };
   auto append_all = [this]() {
     for (WindowFn &fn : m_functions) {
       if (!fn.framing) continue;
+
       AppendResult(&fn);
     }
   };
@@ -1060,11 +1143,13 @@ bool VectorizedWindowIterator::Compute() {
       // A running value per row: one column-at-a-time prefix scan per function.
       for (WindowFn &fn : m_functions) {
         if (!fn.framing) continue;
+
         for (size_t j = 0; j < pending; ++j) {
           AccumulateSegment(&fn, j, j + 1);
           AppendResult(&fn);
         }
       }
+
       m_emit_end = m_rows;
       break;
     }
@@ -1075,19 +1160,23 @@ bool VectorizedWindowIterator::Compute() {
         append_all();
         m_emit_end = base;
       }
+
       size_t seg_start = base;
       for (size_t i = base + 1; i < m_rows; ++i) {
         if (!GetNullBit(m_new_peer, i)) continue;
+
         accumulate_all(seg_start, i);
         append_all();
         m_emit_end = i;
         seg_start = i;
       }
+
       if (seg_start < m_rows) accumulate_all(seg_start, m_rows);
       if (m_partition_closed && m_emit_end < m_rows) {
         append_all();
         m_emit_end = m_rows;
       }
+
       break;
     }
     case Granularity::kPerPartition: {
@@ -1096,6 +1185,7 @@ bool VectorizedWindowIterator::Compute() {
         append_all();
         m_emit_end = m_rows;
       }
+
       break;
     }
   }
@@ -1134,8 +1224,10 @@ bool VectorizedWindowIterator::StoreResult(const WindowFn &fn, size_t index, int
         } else {
           field->reset();
         }
+
         break;
       }
+
       field->set_notnull();
       switch (fn.result_kind) {
         case ValueKind::kInt:
@@ -1149,6 +1241,7 @@ bool VectorizedWindowIterator::StoreResult(const WindowFn &fn, size_t index, int
           (void)field->store_decimal(&fn.res_dec[index]);
           break;
       }
+
       break;
     }
   }
@@ -1195,7 +1288,8 @@ int VectorizedWindowIterator::EmitRow() {
 
 void VectorizedWindowIterator::ErasePrefix(size_t rows) {
   if (rows == 0) return;
-  assert(rows <= m_rows);
+
+  ut_a(rows <= m_rows);
 
   size_t results_consumed{0};
   switch (m_granularity) {
@@ -1209,8 +1303,10 @@ void VectorizedWindowIterator::ErasePrefix(size_t rows) {
       results_consumed = (rows == m_rows) ? 1 : 0;
       break;
   }
+
   for (WindowFn &fn : m_functions) {
     if (!fn.framing) continue;
+
     fn.EraseResultPrefix(results_consumed);
   }
 
@@ -1219,7 +1315,7 @@ void VectorizedWindowIterator::ErasePrefix(size_t rows) {
     m_new_peer.reset();
   } else {
     // Partial drains only happen before anything has spilled.
-    assert(m_spill_rows == 0 && rows <= m_mem_rows);
+    ut_a(m_spill_rows == 0 && rows <= m_mem_rows);
     m_records.erase(m_records.begin(), m_records.begin() + rows * m_record_length);
     m_mem_rows -= rows;
     EraseNullBitPrefix(&m_new_peer, rows, m_rows);
@@ -1235,6 +1331,7 @@ void VectorizedWindowIterator::StartNewPartition() {
     fn.ResetPartition();
     fn.ClearResults();
   }
+
   ResetRecordBuffer();
   m_new_peer.reset();
   m_rows = 0;
@@ -1260,6 +1357,7 @@ int VectorizedWindowIterator::ReadImpl() {
         thd()->send_kill_message();
         return 1;
       }
+
       return EmitRow();
     }
 
@@ -1272,7 +1370,7 @@ int VectorizedWindowIterator::ReadImpl() {
     if (m_done) return -1;
 
     if (m_partition_closed) {
-      assert(m_rows == 0);
+      ut_a(m_rows == 0);
       if (!m_carry_valid) {
         m_done = true;
         return -1;
@@ -1282,14 +1380,17 @@ int VectorizedWindowIterator::ReadImpl() {
       StartNewPartition();
       std::memcpy(m_out_table->record[0], m_carry_record.data(), m_record_length);
       if (AppendRecord()) return 1;
+
       if (!m_new_peer.grow(1)) {
         WindowAllocationError("Rapid window peer bitmap allocation failed");
         return 1;
       }
+
       if (!AppendBit(&m_new_peer, 0, true)) {
         WindowAllocationError("Rapid window peer bitmap allocation failed");
         return 1;
       }
+
       m_rows = 1;
       m_part_rows = 1;
       m_carry_valid = false;
@@ -1304,6 +1405,7 @@ int VectorizedWindowIterator::ReadImpl() {
         return 1;
       }
     }
+
     if (Compute()) return 1;
 
     if (m_emit_end == 0 && m_rows == 0 && m_partition_closed && !m_carry_valid) {

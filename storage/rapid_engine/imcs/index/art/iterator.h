@@ -377,11 +377,12 @@ class ARTIterator {
     const int64_t cnt = static_cast<int64_t>(m_leaf->value_count());
     int64_t pos{-1};
     if (m_leaf->value_length() == sizeof(value_t)) {
-      for (int64_t i = 0; i < cnt; ++i)
+      for (int64_t i = 0; i < cnt; ++i) {
         if (std::memcmp(m_leaf->value_at(static_cast<uint32_t>(i)), &val, sizeof(value_t)) == 0) {
           pos = i;
           break;
         }
+      }
     }
     if (pos >= 0) {
       m_value_idx = pos;
@@ -479,14 +480,16 @@ class ARTIterator {
     switch (node->type()) {
       case ART::NODE4: {
         auto *n = static_cast<const ART::Art_node4 *>(node);
-        for (int i = 0; i < n->num_children; ++i)
+        for (int i = 0; i < n->num_children; ++i) {
           if (n->keys[i] >= begin) return {&n->children[i], static_cast<int>(n->keys[i])};
+        }
         break;
       }
       case ART::NODE16: {
         auto *n = static_cast<const ART::Art_node16 *>(node);
-        for (int i = 0; i < n->num_children; ++i)
+        for (int i = 0; i < n->num_children; ++i) {
           if (n->keys[i] >= begin) return {&n->children[i], static_cast<int>(n->keys[i])};
+        }
         break;
       }
       case ART::NODE48: {
@@ -499,8 +502,9 @@ class ARTIterator {
       }
       case ART::NODE256: {
         auto *n = static_cast<const ART::Art_node256 *>(node);
-        for (int label = begin; label < 256; ++label)
+        for (int label = begin; label < 256; ++label) {
           if (n->children[label]) return {&n->children[label], label};
+        }
         break;
       }
       default:
@@ -516,14 +520,16 @@ class ARTIterator {
     switch (node->type()) {
       case ART::NODE4: {
         auto *n = static_cast<const ART::Art_node4 *>(node);
-        for (int i = static_cast<int>(n->num_children) - 1; i >= 0; --i)
+        for (int i = static_cast<int>(n->num_children) - 1; i >= 0; --i) {
           if (n->keys[i] <= begin) return {&n->children[i], static_cast<int>(n->keys[i])};
+        }
         break;
       }
       case ART::NODE16: {
         auto *n = static_cast<const ART::Art_node16 *>(node);
-        for (int i = static_cast<int>(n->num_children) - 1; i >= 0; --i)
+        for (int i = static_cast<int>(n->num_children) - 1; i >= 0; --i) {
           if (n->keys[i] <= begin) return {&n->children[i], static_cast<int>(n->keys[i])};
+        }
         break;
       }
       case ART::NODE48: {
@@ -536,8 +542,9 @@ class ARTIterator {
       }
       case ART::NODE256: {
         auto *n = static_cast<const ART::Art_node256 *>(node);
-        for (int label = begin; label >= 0; --label)
+        for (int label = begin; label >= 0; --label) {
           if (n->children[label]) return {&n->children[label], label};
+        }
         break;
       }
       default:

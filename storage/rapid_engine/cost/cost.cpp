@@ -51,6 +51,7 @@
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/include/rapid_context.h"
 #include "storage/rapid_engine/optimizer/optimizer.h"
+#include "storage/rapid_engine/optimizer/rules/join_reorder.h"
 #include "storage/rapid_engine/optimizer/utils.h"
 #include "storage/rapid_engine/utils/utils.h"
 
@@ -1700,6 +1701,12 @@ static double RefineCompositeJoinRows(THD *thd, const RelationalExpression *expr
                                      GetBasicTable(inner));
 }
 
+double RefineHashJoinRows(THD *thd, const AccessPath *path) {
+  const auto &join = path->hash_join();
+  const auto *expr = join.join_predicate ? join.join_predicate->expr : nullptr;
+  return RefineCompositeJoinRows(thd, expr, join.outer, join.inner, path->num_output_rows());
+}
+
 double RefineUniqueLookupRows(THD *thd, const AccessPath *lookup, double input_rows, double current_rows) {
   if (!lookup || lookup->type != AccessPath::EQ_REF || !(current_rows > 0 && input_rows > current_rows))
     return current_rows;
@@ -1728,6 +1735,27 @@ double RefineUniqueLookupRows(THD *thd, const AccessPath *lookup, double input_r
 
 // Refine residual equality estimates on base accesses.
 void RefinePathRows(THD *thd, const JoinHypergraph &graph, AccessPath *path) {
+  // HAVING is proposed after grouping, before the outer query enumerates
+  // joins against the materialized result. Use the same estimate for
+  // every physical alternative. Joins and rollup can repeat input values.
+  if (path->type == AccessPath::FILTER && graph.nodes.size() == 1 && graph.join() &&
+      graph.join()->having_cond == path->filter().condition && graph.join()->group_fields.elements &&
+      graph.join()->rollup_state == JOIN::RollupState::NONE && path->num_output_rows() > 1) {
+    const double rows = PlanningStatistics::HavingRows(thd, graph.nodes[0].table(), path->filter().condition,
+                                                       path->filter().child->num_output_rows());
+    if (rows > 0 && rows < path->num_output_rows()) {
+      if (thd->opt_trace.is_started()) {
+        Opt_trace_object trace(&thd->opt_trace);
+        trace.add_alnum("decision", "rapid_having_sum")
+            .add("groups", path->filter().child->num_output_rows())
+            .add("rows", rows);
+      }
+      path->set_num_output_rows(rows);
+      path->num_output_rows_before_filter = rows;
+    }
+    return;
+  }
+
   if (path->type == AccessPath::AGGREGATE || path->type == AccessPath::SORT ||
       path->type == AccessPath::REMOVE_DUPLICATES)
     return RefineGroupRows(thd, graph, path);
@@ -2110,26 +2138,29 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
       index_cost = static_cast<double>(total_rows) * RapidCostConstants::kVectorCpuPerRow;
     }
   } else if (path->type == AccessPath::REF) {
-    double index_cardinality{1.0};
-    if (key_info && key_info->actual_key_parts > 0) {
-      // from the first key col gets NDV
-      uint col_idx = key_info->key_part[0].fieldnr - 1;
-      auto *col_stats =
-          table_meta && col_idx < table_meta->fields.size() ? table_meta->fields[col_idx].statistics.get() : nullptr;
-      if (col_stats) {
-        const auto &basic = col_stats->get_basic_stats();
-        if (basic.distinct_count > 0) {
-          index_cardinality = basic.distinct_count;
-        }
+    // An equality range binds a prefix, not necessarily the first column
+    // alone. Prefer a measured joint prefix over multiplying marginal NDVs.
+    const uint parts = path->ref().ref->key_parts;
+    estimated_rows = total_rows;
+    if (key_info && parts && parts <= key_info->actual_key_parts) {
+      ColumnEstimate column;
+      if (parts > 1 && key_info->has_records_per_key(parts - 1)) {
+        estimated_rows = key_info->records_per_key(parts - 1);
+      } else if (PlanningStatistics::Column(thd, key_info->key_part[0].field, &column) &&
+                 column.non_null_distinct_values > 0) {
+        estimated_rows = total_rows / column.non_null_distinct_values;
+      } else if (key_info->has_records_per_key(0)) {
+        estimated_rows = key_info->records_per_key(0);
       }
     }
-
-    estimated_rows = total_rows / index_cardinality;
     estimated_rows =
         std::max(1.0, std::min(estimated_rows, total_rows * RapidCostConstants::kIndexLookupMaxSelectivity));
     double art_range_cost =
         RapidCostConstants::kArtRangeSetupCost + estimated_rows * RapidCostConstants::kArtRangePerRow;
-    const double row_fetch_cost = estimated_rows * (RapidCostConstants::kVectorCpuPerRow +
+    // Secondary ART entries can scatter across IMCUs. A primary prefix
+    // generally retrieves a contiguous run in load order.
+    const double gather = key_idx == table->s->primary_key ? 1.0 : RapidCostConstants::kArtBatchFetchFactor;
+    const double row_fetch_cost = estimated_rows * (gather * RapidCostConstants::kVectorCpuPerRow +
                                                     projected_cols * RapidCostConstants::kVectorDecompCostPerCell);
     index_cost = index != nullptr
                      ? art_range_cost + row_fetch_cost
@@ -2204,7 +2235,7 @@ struct HashSpillEstimate {
 
 double ProjectedJoinWidth(AccessPath *input, bool *numeric = nullptr) {
   const auto layout = Utils::projected_input_layout(input);
-  if (numeric != nullptr) *numeric = layout.numeric_only;
+  if (numeric != nullptr) *numeric &= layout.numeric_only;
   return layout.row_width;
 }
 
@@ -2219,13 +2250,9 @@ double JoinKeyWidth(const RelationalExpression *expr) {
   return width;
 }
 
-HashSpillEstimate EstimateHashSpill(THD *thd, AccessPath *build, AccessPath *probe, double output_rows,
-                                    double key_width = -1) {
+HashSpillEstimate EstimateHashSpillBytes(THD *thd, double build_rows, double build_width, double probe_rows,
+                                         double probe_width, double output_rows, double key_width) {
   const bool columnar = key_width >= 0;
-  const double build_width = ProjectedJoinWidth(build);
-  const double probe_width = ProjectedJoinWidth(probe);
-  const double build_rows = std::max(0.0, build->num_output_rows());
-  const double probe_rows = std::max(0.0, probe->num_output_rows());
   // Include retained hash metadata, not just the record image. Price the build
   // against what execution can actually grant it: the build keeps three
   // quarters of the grant (hash_join_iterator) and the grant grows up to the
@@ -2255,6 +2282,13 @@ HashSpillEstimate EstimateHashSpill(THD *thd, AccessPath *build, AccessPath *pro
                          MySQLCostConstants::IO_BLOCK_READ;
   return {true, io_cost};
 }
+
+HashSpillEstimate EstimateHashSpill(THD *thd, AccessPath *build, AccessPath *probe, double output_rows,
+                                    double key_width = -1) {
+  return EstimateHashSpillBytes(thd, std::max(0.0, build->num_output_rows()), ProjectedJoinWidth(build),
+                                std::max(0.0, probe->num_output_rows()), ProjectedJoinWidth(probe), output_rows,
+                                key_width);
+}
 }  // namespace
 
 bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
@@ -2274,7 +2308,7 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
   // Composite unique-key refinement is applied to the costing copy only so the
   // stored AccessPath cardinality stays consistent across candidate paths.
   const RelationalExpression *hj_expr = hj.join_predicate ? hj.join_predicate->expr : nullptr;
-  const double output_rows = RefineCompositeJoinRows(thd, hj_expr, hj.outer, hj.inner, path->num_output_rows());
+  const double output_rows = RefineHashJoinRows(thd, path);
   if (!std::isfinite(output_rows) || output_rows < 0) return false;
   const bool build_side_is_a_choice = hj_expr != nullptr && (hj_expr->type == RelationalExpression::INNER_JOIN ||
                                                              hj_expr->type == RelationalExpression::MULTI_INNER_JOIN);
@@ -2334,7 +2368,7 @@ static double VectorizedHashJoinCost(double build_rows, double probe_rows) {
                                                                               static_cast<ha_rows>(probe_rows));
 }
 
-bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer) {
+bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer, AccessPath *outer) {
   if (lookup == nullptr || outer_rows < 0.0) return false;
   TABLE *table{nullptr};
   const Index_lookup *ref{nullptr};
@@ -2364,8 +2398,24 @@ bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, b
 
   const double rows = (table->file->stats.records != HA_POS_ERROR) ? static_cast<double>(table->file->stats.records)
                                                                    : lookup->num_output_rows();
+  // Price the widened scan, not the one-row lookup AccessPath. A large
+  // build pays the same spill and projected-column copy costs as HASH_JOIN.
+  const double build_rows = build_outer ? outer_rows : rows;
+  const double probe_rows = build_outer ? rows : outer_rows;
+  const double table_width = ShannonBase::Utils::Util::projected_column_layout(table).row_bytes;
+  const double outer_width = outer ? ProjectedJoinWidth(outer) : 0;
+  const double build_width = build_outer ? outer_width : table_width;
+  const double probe_width = build_outer ? table_width : outer_width;
+  const double key_width = ref->key_length;
+  const auto work =
+      RpdCostEstimator::ColumnarJoinCostEstimator::estimate(build_rows, probe_rows, build_width, key_width);
+  const double copy = work.build_copy_bytes * RapidCostConstants::kHashBuildCopyPerByte *
+                      ShannonBase::shannon_rpd_cost_est_instances->memory_factor();
+  const auto spill = EstimateHashSpillBytes(thd, build_rows, build_width, probe_rows, probe_width,
+                                            outer_rows * std::max(1.0, lookup->num_output_rows()), key_width);
   const double widened =
-      cost + (build_outer ? VectorizedHashJoinCost(outer_rows, rows) : VectorizedHashJoinCost(rows, outer_rows));
+      cost + copy + spill.io_cost +
+      (build_outer ? VectorizedHashJoinCost(outer_rows, rows) : VectorizedHashJoinCost(rows, outer_rows));
   const double probed = outer_rows * (lookup->cost() + RapidCostConstants::kIndexLookupFixedOverhead);
   const bool widen = widened <= probed;
   if (thd != nullptr && thd->opt_trace.is_started()) {
@@ -2375,6 +2425,8 @@ bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, b
         .add("outer_rows", outer_rows)
         .add("table_rows", rows)
         .add("lookup_cost", lookup->cost())
+        .add("retained_bytes", work.retained_bytes)
+        .add("spill_cost", spill.io_cost)
         .add("widened", widened)
         .add("probed", probed)
         .add("do_widen", widen);
@@ -2412,11 +2464,14 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
 
   const bool inner_lookup_is_ref =
       inner_lookup != nullptr && (inner_lookup->type == AccessPath::REF || inner_lookup->type == AccessPath::EQ_REF);
+  // Charge the same number of random probes during enumeration and lowering.
+  // Keep the correction local to costing, as required by the hypergraph.
+  if (inner_lookup_is_ref) outer_rows = JoinReOrder::LookupProbeRows(thd, nlj.outer);
   // Compare the lookup loop with the build+probe cost of a hash join using the
   // actual table size and outer row estimate instead of a fixed cutoff.
   const bool hash_build_wins = inner_lookup_is_ref &&
                                Utils::can_convert_to_hash_join(path, graph, /*allow_filtered_lookup=*/true) &&
-                               WideningLookupCost(thd, inner_lookup, outer_rows, /*build_outer=*/false);
+                               WideningLookupCost(thd, inner_lookup, outer_rows, /*build_outer=*/false, nlj.outer);
   const bool outer_is_hash_join = nlj.outer != nullptr && nlj.outer->type == AccessPath::HASH_JOIN;
   const bool direct_lookup = nlj.inner == inner_lookup;
   TABLE *lookup_table{nullptr};

@@ -59,6 +59,7 @@ bool VectorizedLimitIterator::Init() {
   m_discard.clear();
 
   if (!m_reservation) return Error();
+
   if (m_source->Init()) return true;
 
   m_skip_source_init = true;
@@ -71,8 +72,10 @@ bool VectorizedLimitIterator::Init() {
         m_batch = nullptr;
         break;
       }
+
       for (uint i = 0; i < entry.table->s->fields; ++i) {
         if (!bitmap_is_set(entry.table->read_set, i)) continue;
+
         Field *field = entry.table->field[i];
         if (Utils::Util::is_string(field->type()) && field->real_type() != MYSQL_TYPE_ENUM &&
             field->real_type() != MYSQL_TYPE_SET && !m_batch->Dictionary(field) && !RecordDictionary(field)) {
@@ -80,6 +83,7 @@ bool VectorizedLimitIterator::Init() {
           break;
         }
       }
+
       if (!m_batch) break;
     }
   }
@@ -102,6 +106,7 @@ bool VectorizedLimitIterator::Init() {
       }
     }
   }
+
   return false;
 }
 
@@ -128,6 +133,7 @@ void VectorizedLimitIterator::EndPSIBatchModeIfStarted() { m_source->EndPSIBatch
 int VectorizedLimitIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) {
   rows = 0;
   if (m_batch == nullptr) return Error();
+
   if (capacity == 0) return 0;
 
   while (!m_eof && m_seen < m_offset) {
@@ -136,6 +142,7 @@ int VectorizedLimitIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, si
     size_t skipped{0};
     const int result = m_batch->ReadBatch(m_discard, std::min<ha_rows>(kMaxBatchRows, m_offset - m_seen), skipped);
     if (result != 0 && result != HA_ERR_END_OF_FILE) return result;
+
     m_seen += skipped;
 
     if (m_skipped) *m_skipped += skipped;
@@ -144,11 +151,13 @@ int VectorizedLimitIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, si
   }
 
   if (m_eof || m_seen >= m_limit) return HA_ERR_END_OF_FILE;
+
   const int result = m_batch->ReadBatch(chunks, std::min<ha_rows>({kMaxBatchRows, capacity, m_limit - m_seen}), rows);
   m_seen += rows;
 
   if (result == HA_ERR_END_OF_FILE) m_eof = true;
   if (result != 0 && result != HA_ERR_END_OF_FILE) return result;
+
   return m_eof || m_seen >= m_limit ? HA_ERR_END_OF_FILE : 0;
 }
 
@@ -158,15 +167,20 @@ bool VectorizedLimitIterator::PushbackBatchTail(const std::pmr::vector<ColumnChu
 bool VectorizedLimitIterator::CanVectorize(const Prealloced_array<TABLE *, 4> &tables) {
   for (TABLE *table : tables) {
     if (!table || !table->s || !table->read_set) return false;
+
     if (!CanBatchRecords(table)) return false;
+
     for (uint i = 0; i < table->s->fields; ++i) {
       if (!bitmap_is_set(table->read_set, i)) continue;
+
       Field *field = table->field[i];
       if (Utils::Util::is_off_page(field)) return false;
+
       if (!Utils::Util::is_string(field->type()) && Utils::Util::normalized_length(field) != field->pack_length())
         return false;
     }
   }
+
   return true;
 }
 

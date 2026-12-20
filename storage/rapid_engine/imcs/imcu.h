@@ -551,8 +551,9 @@ class Imcu : public MemoryObject {
       scanned += batch_size;
 
       if (any_packed) {
-        for (size_t j = 0; j < proj_size; ++j)
+        for (size_t j = 0; j < proj_size; ++j) {
           if (packed_widths[j] != 0) packed_scratch[j].resize(batch_size * packed_widths[j]);
+        }
       }
       size_t unpacked_rows{0};
 

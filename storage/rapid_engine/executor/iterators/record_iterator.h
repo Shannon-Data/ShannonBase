@@ -77,7 +77,20 @@ class VectorizedLookup final : public RowIterator, public BatchReadable {
   bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &chunks, size_t from, size_t total) override;
   int ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) override;
 
+  // The owning join keeps these buffers stable until the next Init().
+  struct ProbeWindow {
+    const ColumnChunk *keys{nullptr};
+    const std::pmr::vector<uint32_t> *selection{nullptr};
+    std::pmr::vector<uint32_t> *positions{nullptr};
+    size_t count{0}, next{0};
+    bool positioned{false};
+  };
+  Field *DirectProbeField() const;
+  void StartWindow(ProbeWindow *window) { m_window = window; }
+
  private:
+  ProbeWindow *m_window{nullptr};
+  int ReadWindow(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows);
   int Start();
   int Error(int error);
   bool SaveCache(const std::pmr::vector<ColumnChunk> &chunks);
@@ -113,6 +126,8 @@ class VectorizedRecordIterator : public RowIterator, public BatchReadable {
   bool SupportsBatchRead() const override;
 
   bool PreservesBatchNullRows() const override { return true; }
+
+  detail::VectorizedLookup *LookupInput() const { return dynamic_cast<detail::VectorizedLookup *>(m_batch_source); }
 
   // This adapter is a transport shim, not an operator: a parallel pipeline can
   // read the operator underneath it directly, so forward instead of declining.

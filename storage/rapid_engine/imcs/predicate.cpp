@@ -37,7 +37,8 @@
 #include "sql/item.h"
 #include "sql/item_func.h"
 #include "sql/strfunc.h"
-#include "sql_string.h"  // StringBuffer
+#include "sql_string.h"                       // StringBuffer
+#include "storage/innobase/include/ut0dbg.h"  // ut_a
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/imcs/storage0index.h"
 #include "storage/rapid_engine/utils/SIMD.h"   // filter_compare_*_bitmap / filter_range_*_bitmap
@@ -54,62 +55,61 @@ Simple_Predicate::Simple_Predicate(uint32 col_id, PredicateOperator op_type, con
       column_type(type),
       m_like_oper(LikeOper{charset, escape, type == MYSQL_TYPE_STRING && charset != &my_charset_bin}) {}
 
+namespace {
+// Views borrow the predicate's pattern for one evaluation or dictionary pass.
+struct LiteralLikePattern {
+  std::string_view pattern;
+  std::string_view chunks[8];
+  size_t count{0};
+
+  bool prepare(const CHARSET_INFO *charset, int escape, std::string_view pat) {
+    if (!charset || charset->mbmaxlen != 1 || !(charset->state & (MY_CS_CSSORT | MY_CS_BINSORT)) ||
+        (escape > 0 && escape < 256 && pat.find(static_cast<char>(escape)) != std::string_view::npos) ||
+        pat.find('_') != std::string_view::npos || pat.find('*') != std::string_view::npos)
+      return false;
+
+    pattern = pat;
+    count = 0;
+    while (!pat.empty()) {
+      const auto wildcard = pat.find('%');
+      if (wildcard != 0) {
+        if (count == std::size(chunks)) return false;
+        chunks[count++] = pat.substr(0, wildcard);
+      }
+      if (wildcard == std::string_view::npos) break;
+      pat.remove_prefix(wildcard + 1);
+    }
+    return true;
+  }
+
+  bool matches(std::string_view text) const {
+    if (pattern.empty()) return text.empty();
+    size_t first = 0, last = count;
+    if (pattern.front() != '%') {
+      if (!text.starts_with(chunks[0])) return false;
+      text.remove_prefix(chunks[first++].size());
+      if (first == last && pattern.back() != '%') return text.empty();
+    }
+    if (pattern.back() != '%') {
+      if (!text.ends_with(chunks[--last])) return false;
+      text.remove_suffix(chunks[last].size());
+    }
+    for (size_t i = first; i < last; ++i) {
+      const size_t found = text.find(chunks[i]);
+      if (found == std::string_view::npos) return false;
+      text.remove_prefix(found + chunks[i].size());
+    }
+    return true;
+  }
+};
+}  // namespace
+
 bool Simple_Predicate::LikeOper::matches(std::string_view text, std::string_view pattern) const {
   const char *text_begin = text.empty() ? "" : text.data();
   if (trim_char_padding) text = std::string_view(text_begin, charset->cset->lengthsp(charset, text_begin, text.size()));
 
-  // Fast path: literal chunks separated by '%' on a case-sensitive single-byte collation.
-  const bool escape_in_pattern =
-      escape > 0 && escape < 256 && pattern.find(static_cast<char>(escape)) != std::string_view::npos;
-  // Single-character wildcards (and '*') must stay on the canonical matcher.
-  const bool has_single_char_wildcard =
-      pattern.find('_') != std::string_view::npos || pattern.find('*') != std::string_view::npos;
-  if (charset != nullptr && charset->mbmaxlen == 1 && (charset->state & (MY_CS_CSSORT | MY_CS_BINSORT)) &&
-      !escape_in_pattern && !has_single_char_wildcard) {
-    if (pattern.find('%') == std::string_view::npos) return text == pattern;
-    std::string_view chunks[8];
-    size_t count{0};
-    bool overflow{false};
-    size_t start{0};
-    while (start <= pattern.size()) {
-      const size_t wildcard = pattern.find('%', start);
-      const size_t end = wildcard == std::string_view::npos ? pattern.size() : wildcard;
-      if (end > start) {
-        if (count == 8) {
-          overflow = true;
-          break;
-        }
-        chunks[count++] = pattern.substr(start, end - start);
-      }
-      if (wildcard == std::string_view::npos) break;
-      start = wildcard + 1;
-    }
-    if (!overflow) {
-      size_t first{0};
-      if (pattern.empty() || pattern.front() != '%') {
-        if (count == 0 || text.size() < chunks[0].size() || text.compare(0, chunks[0].size(), chunks[0]) != 0)
-          return false;
-        first = 1;
-      }
-      size_t last{count};
-      size_t limit{text.size()};
-      if (!pattern.empty() && pattern.back() != '%') {
-        if (count == 0 || text.size() < chunks[count - 1].size() ||
-            text.compare(text.size() - chunks[count - 1].size(), chunks[count - 1].size(), chunks[count - 1]) != 0)
-          return false;
-        last = count - 1;
-        limit = text.size() - chunks[last].size();
-      }
-      size_t position = first == 0 ? 0 : chunks[0].size();
-      for (size_t i = first; i < last; ++i) {
-        if (position > limit) return false;
-        const size_t found = text.find(chunks[i], position);
-        if (found == std::string_view::npos || found + chunks[i].size() > limit) return false;
-        position = found + chunks[i].size();
-      }
-      return position <= limit;
-    }
-  }
+  LiteralLikePattern literal;
+  if (literal.prepare(charset, escape, pattern)) return literal.matches(text);
 
   const char *pattern_begin = pattern.empty() ? "" : pattern.data();
   return my_wildcmp(charset, text_begin, text_begin + text.size(), pattern_begin, pattern_begin + pattern.size(),
@@ -127,6 +127,7 @@ std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
     case PredicateOperator::NOT_EQUAL:
       if (m_like_oper || value.type != PredicateValueType::STRING || !field_meta.load(std::memory_order_acquire))
         return {};
+
       break;
     case PredicateOperator::LIKE:
     case PredicateOperator::NOT_LIKE:
@@ -135,6 +136,7 @@ std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
     default:
       return {};
   }
+
   const size_t entries = dictionary->publish_next_id();
   if (entries == 0 || entries > max_entries) return {};
 
@@ -146,6 +148,9 @@ std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
 
   try {
     auto mask = std::make_shared<std::vector<uint8_t>>(entries, 0);
+    LiteralLikePattern literal;
+    const bool prepared = m_like_oper && !m_like_oper->trim_char_padding &&
+                          literal.prepare(m_like_oper->charset, m_like_oper->escape, value.string_value);
     for (size_t id = 1; id < entries; ++id) {
       std::string decoded;
       std::string_view text = dictionary->get_view(id);
@@ -153,7 +158,11 @@ std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
         decoded = dictionary->get(id);
         text = decoded;
       }
-      (*mask)[id] = evaluate(reinterpret_cast<const uchar *>(text.data()), text.size()) == TruthValue::TRUE_VALUE;
+
+      if (prepared)
+        (*mask)[id] = literal.matches(text) != (m_oper == PredicateOperator::NOT_LIKE);
+      else
+        (*mask)[id] = evaluate(reinterpret_cast<const uchar *>(text.data()), text.size()) == TruthValue::TRUE_VALUE;
     }
     // A writer may publish an entry while the mask is built. Never cache a
     // mixed generation; the caller can safely evaluate the batch scalar-wise.
@@ -226,6 +235,7 @@ int PredicateValue::compare_decimal_strings(const std::string &lhs, const std::s
   my_decimal rhs_dec;
   const int lhs_rc = str2my_decimal(kAcceptRounding, lhs.data(), lhs.size(), &my_charset_numeric, &lhs_dec);
   if (lhs_rc != E_DEC_OK) return 0;
+
   const int rhs_rc = str2my_decimal(kAcceptRounding, rhs.data(), rhs.size(), &my_charset_numeric, &rhs_dec);
   if (rhs_rc != E_DEC_OK) return 0;
 
@@ -235,8 +245,10 @@ int PredicateValue::compare_decimal_strings(const std::string &lhs, const std::s
 
 PredicateValue PredicateValue::from_decimal(const my_decimal *dec) {
   if (dec == nullptr) return null_value();
+
   StringBuffer<DECIMAL_MAX_STR_LENGTH + 1> str_buf;
   if (my_decimal2string(E_DEC_FATAL_ERROR, dec, &str_buf) != E_DEC_OK) return null_value();
+
   return PredicateValue(std::string(str_buf.ptr(), str_buf.length()), PredicateValueType::DECIMAL);
 }
 
@@ -321,6 +333,7 @@ PredicateValue PredicateValue::build_from_item(const THD *thd, const Item *item,
           // Decline the conversion rather than aborting the server.
           return PredicateValue::null_value();
       }
+
       if (store_result == TYPE_OK && !mutable_target_field->is_null()) {
         if (target_result_type == INT_RESULT) {
           int64 int_value = mutable_target_field->val_int();
@@ -337,6 +350,7 @@ PredicateValue PredicateValue::build_from_item(const THD *thd, const Item *item,
           double real_value = mutable_target_field->val_real();
           return PredicateValue(real_value);
         }
+
         if (target_result_type == STRING_RESULT) {
           String str_buf;
           String *str = mutable_target_field->val_str(&str_buf);
@@ -365,6 +379,7 @@ PredicateValue PredicateValue::build_from_item(const THD *thd, const Item *item,
     } break;
     case Item::NULL_ITEM:
       return PredicateValue::null_value();
+
       break;
     case Item::FUNC_ITEM: {
       // Try to evaluate the function
@@ -382,6 +397,7 @@ PredicateValue PredicateValue::build_from_item(const THD *thd, const Item *item,
           return PredicateValue(std::string(str->ptr(), str->length()));
         }
       }
+
       return PredicateValue::null_value();
     } break;
     default:
@@ -401,6 +417,7 @@ PredicateValue PredicateValue::build_from_item(const THD *thd, const Item *item,
           return PredicateValue(std::string(str->ptr(), str->length()));
         }
       }
+
       return PredicateValue::null_value();
   }
 }
@@ -459,6 +476,7 @@ PatternType Simple_Predicate::analyze_pattern(const std::string &pattern) const 
       m_pattern_type = PatternType::EXACT;
       return;
     }
+
     if (pat.back() == '%') {  // Check for prefix pattern (starts with X, ends with %)
       size_t first_wildcard = pat.find('%');
       if (first_wildcard == pat.size() - 1) {
@@ -469,6 +487,7 @@ PatternType Simple_Predicate::analyze_pattern(const std::string &pattern) const 
         }
       }
     }
+
     if (pat.front() == '%') {  // Check for suffix pattern (starts with %, ends with X)
       size_t last_wildcard = pat.rfind('%');
       if (last_wildcard == 0) {
@@ -479,6 +498,7 @@ PatternType Simple_Predicate::analyze_pattern(const std::string &pattern) const 
         }
       }
     }
+
     if (pat.front() == '%' && pat.back() == '%') {  // Check for contains pattern (%X%)
       size_t first_wildcard = pat.find('%', 1);
       if (first_wildcard == pat.size() - 1) {
@@ -546,6 +566,7 @@ bool Simple_Predicate::evaluate_like_fast(const std::string &str, const std::str
       // pattern starts with '%'
       std::string suffix = pattern.substr(1);
       if (str.size() < suffix.size()) return false;
+
       return str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
     }
     case PatternType::CONTAINS: {
@@ -612,6 +633,7 @@ bool Simple_Predicate::EvaluateOrderedBatch(const std::vector<const uchar *> &ce
     evaluate([](const uchar *cell) { return cell == nullptr; });
     return true;
   }
+
   if (m_oper == PredicateOperator::IS_NOT_NULL) {
     evaluate([](const uchar *cell) { return cell != nullptr; });
     return true;
@@ -619,8 +641,10 @@ bool Simple_Predicate::EvaluateOrderedBatch(const std::vector<const uchar *> &ce
 
   int64_t lower{0}, upper{0};
   if (!pack(value, lower)) return false;
+
   if ((m_oper == PredicateOperator::BETWEEN || m_oper == PredicateOperator::NOT_BETWEEN) && !pack(value2, upper))
     return false;
+
   switch (m_oper) {
     case PredicateOperator::EQUAL:
       evaluate([=](const uchar *cell) { return cell && read(cell) == lower; });
@@ -643,6 +667,7 @@ bool Simple_Predicate::EvaluateOrderedBatch(const std::vector<const uchar *> &ce
     case PredicateOperator::BETWEEN:
       evaluate([=](const uchar *cell) {
         if (!cell) return false;
+
         const auto date = read(cell);
         return date >= lower && date <= upper;
       });
@@ -650,6 +675,7 @@ bool Simple_Predicate::EvaluateOrderedBatch(const std::vector<const uchar *> &ce
     case PredicateOperator::NOT_BETWEEN:
       evaluate([=](const uchar *cell) {
         if (!cell) return false;
+
         const auto date = read(cell);
         return date < lower || date > upper;
       });
@@ -657,11 +683,13 @@ bool Simple_Predicate::EvaluateOrderedBatch(const std::vector<const uchar *> &ce
     default:
       return false;
   }
+
   return true;
 }
 
 bool Simple_Predicate::IntegerBound(const PredicateValue &value, int64_t &bound) {
   if (value.type != PredicateValueType::INT64 || value.unsigned_int64) return false;
+
   bound = value.int_value;
   return true;
 }
@@ -678,14 +706,18 @@ bool Simple_Predicate::PackDateBound(const PredicateValue &value, int64_t &packe
   // A numeric bound in a gap (e.g. 19950899) cannot be packed losslessly.
   // Keep the generic comparator for it rather than rounding the boundary.
   if (month > 12 || day > 31) return false;
+
   packed = (year << 9) | (month << 5) | day;
   return true;
 }
 
 bool Simple_Predicate::PackYearBound(const PredicateValue &value, int64_t &packed) {
   if (!IntegerBound(value, packed)) return false;
+
   if (packed == 0) return true;
+
   if (packed < 1901 || packed > 2155) return false;
+
   packed -= 1900;
   return true;
 }
@@ -761,19 +793,23 @@ bool Simple_Predicate::EvaluateStorageBatch(enum_field_types type, const std::ve
                  cells, rows, result, [](const uchar *cell) -> int64_t { return cell[0]; }, PackYearBound);
     case MYSQL_TYPE_TINY:
       if (width != 1) return false;
+
       if (unsigned_column) return evaluate_integer([](const uchar *cell) -> int64_t { return cell[0]; });
       return evaluate_integer(
           [](const uchar *cell) -> int64_t { return reinterpret_cast<const signed char *>(cell)[0]; });
     case MYSQL_TYPE_SHORT:
       if (width != 2) return false;
+
       if (low_order.load(std::memory_order_acquire)) {
         if (unsigned_column) return evaluate_integer([](const uchar *cell) { return ReadShort<true, true>(cell); });
         return evaluate_integer([](const uchar *cell) { return ReadShort<false, true>(cell); });
       }
+
       if (unsigned_column) return evaluate_integer([](const uchar *cell) { return ReadShort<true, false>(cell); });
       return evaluate_integer([](const uchar *cell) { return ReadShort<false, false>(cell); });
     case MYSQL_TYPE_INT24:
       if (width != 3) return false;
+
       if (unsigned_column) return evaluate_integer([](const uchar *cell) -> int64_t { return uint3korr(cell); });
       return evaluate_integer([](const uchar *cell) -> int64_t { return sint3korr(cell); });
     default:
@@ -799,12 +835,15 @@ void EvaluateScalarPrefix(const Simple_Predicate &predicate, const std::vector<c
 void Simple_Predicate::evaluate(const std::vector<const uchar *> &col_data, size_t num_rows, bit_array_t &result) {
   num_rows = std::min({num_rows, col_data.size(), result.rows});
   if (num_rows == 0 || !result.data) return;
+
   if ((m_oper == PredicateOperator::BETWEEN || m_oper == PredicateOperator::NOT_BETWEEN) && value2.is_null()) {
     EvaluateScalarPrefix(*this, col_data, num_rows, result);
     return;
   }
+
   const auto type = column_type.load(std::memory_order_acquire);
   if (EvaluateStorageBatch(type, col_data, num_rows, result)) return;
+
   auto simd_eligible [[maybe_unused]] = [](PredicateOperator oper) -> bool {
     switch (oper) {
       case PredicateOperator::EQUAL:
@@ -834,6 +873,7 @@ void Simple_Predicate::evaluate(const std::vector<const uchar *> &col_data, size
       EvaluateScalarPrefix(*this, col_data, num_rows, result);
       return;
     }
+
     switch (type) {
       case MYSQL_TYPE_LONG:
         evaluate_int32_vectorized(col_data, num_rows, result);
@@ -891,7 +931,9 @@ bool ToCompareOp(PredicateOperator oper, Utils::SIMD::CompareOp *cmp_op) {
 // comparison, not just a sign-bit bias of both bit patterns.
 bool IntegerSimdBoundFits(const PredicateValue &bound, bool unsigned_column, size_t bytes) {
   if (bound.type != PredicateValueType::INT64) return false;
+
   if (bound.unsigned_int64 && bound.int_value < 0) return unsigned_column && bytes == 8;
+
   if (unsigned_column)
     return bound.int_value >= 0 &&
            (bytes == 8 || static_cast<uint64_t>(bound.int_value) <= std::numeric_limits<uint32_t>::max());
@@ -938,6 +980,7 @@ void Simple_Predicate::evaluate_int32_vectorized(const std::vector<const uchar *
     EvaluateScalarPrefix(*this, col_data, num_rows, result);
     return;
   }
+
   Utils::SIMD::filter_compare_int32_bitmap(cells, rows, static_cast<int32_t>(value.as_int()), cmp_op, col_unsigned,
                                            result.data);
 }
@@ -972,11 +1015,13 @@ void Simple_Predicate::evaluate_int64_vectorized(const std::vector<const uchar *
     default:
       break;
   }
+
   Utils::SIMD::CompareOp cmp_op;
   if (!ToCompareOp(m_oper, &cmp_op)) {
     EvaluateScalarPrefix(*this, col_data, num_rows, result);
     return;
   }
+
   Utils::SIMD::filter_compare_int64_bitmap(cells, rows, value.as_int(), cmp_op, col_unsigned, result.data);
 }
 
@@ -991,6 +1036,7 @@ void Simple_Predicate::evaluate_double_vectorized(const std::vector<const uchar 
       memcpy(&narrow, cell, sizeof(narrow));
       return static_cast<double>(narrow);
     }
+
     double wide;
     memcpy(&wide, cell, sizeof(wide));
     return wide;
@@ -1000,16 +1046,19 @@ void Simple_Predicate::evaluate_double_vectorized(const std::vector<const uchar 
     Utils::SIMD::filter_null_bitmap(cells, rows, m_oper == PredicateOperator::IS_NOT_NULL, result.data);
     return;
   }
+
   if (m_oper == PredicateOperator::BETWEEN || m_oper == PredicateOperator::NOT_BETWEEN) {
     Utils::SIMD::filter_range_double_bitmap(cells, rows, value.as_double(), value2.as_double(),
                                             m_oper == PredicateOperator::NOT_BETWEEN, decode, result.data);
     return;
   }
+
   Utils::SIMD::CompareOp cmp_op;
   if (!ToCompareOp(m_oper, &cmp_op)) {
     EvaluateScalarPrefix(*this, col_data, num_rows, result);
     return;
   }
+
   Utils::SIMD::filter_compare_double_bitmap(cells, rows, value.as_double(), cmp_op, decode, result.data);
 }
 
@@ -1023,7 +1072,9 @@ constexpr uint kMaxExactDecimalDigitsInDouble{15};
 
 bool DecimalFitsDoubleExactly(const Field *field) {
   if (field == nullptr) return false;
+
   if (field->type() != MYSQL_TYPE_NEWDECIMAL) return false;
+
   return down_cast<const Field_new_decimal *>(field)->precision <= kMaxExactDecimalDigitsInDouble;
 }
 }  // namespace
@@ -1055,18 +1106,22 @@ bool PackDecimalBound(const PredicateValue &bound, int precision, int scale, uch
     case PredicateValueType::DECIMAL:
     case PredicateValueType::STRING:
       if (bound.string_value.empty()) return false;
+
       if (str2my_decimal(kAcceptNothing, bound.string_value.data(), bound.string_value.size(), &my_charset_numeric,
                          &dec) != E_DEC_OK)
         return false;
+
       break;
     case PredicateValueType::INT64:
       if (int2my_decimal(kAcceptNothing, bound.int_value, bound.unsigned_int64, &dec) != E_DEC_OK) return false;
+
       break;
     default:
       // A DOUBLE bound is already approximate; comparing it exactly would move
       // the rounding rather than remove it.
       return false;
   }
+
   return my_decimal2binary(kAcceptNothing, &dec, out, precision, scale) == E_DEC_OK;
 }
 
@@ -1175,6 +1230,7 @@ void Simple_Predicate::evaluate_decimal_vectorized(const std::vector<const uchar
     evaluate_decimal_packed(col_data, num_rows, result);
     return;
   }
+
   if (!DecimalFitsDoubleExactly(fm)) {  // wider than double can hold -- compare exactly
     EvaluateScalarPrefix(*this, col_data, num_rows, result);
     return;
@@ -1198,6 +1254,7 @@ void Simple_Predicate::evaluate_decimal_vectorized(const std::vector<const uchar
     EvaluateScalarPrefix(*this, col_data, num_rows, result);
     return;
   }
+
   Utils::SIMD::filter_compare_double_bitmap(cells, rows, value.as_double(), cmp_op, decode, result.data);
 }
 
@@ -1270,6 +1327,7 @@ TruthValue Simple_Predicate::evaluate_impl(const uchar *input_value, size_t inpu
       // operand; without this guard an undecodable column value (BIT, JSON,
       // GEOMETRY) would make NOT_EQUAL match every row instead of UNKNOWN.
       if (col_value.is_null() || value.is_null()) return TruthValue::UNKNOWN;
+
       return col_value != value ? TruthValue::TRUE_VALUE : TruthValue::FALSE_VALUE;
     case PredicateOperator::LESS_THAN:
       return col_value < value ? TruthValue::TRUE_VALUE : TruthValue::FALSE_VALUE;
@@ -1281,15 +1339,18 @@ TruthValue Simple_Predicate::evaluate_impl(const uchar *input_value, size_t inpu
       return col_value >= value ? TruthValue::TRUE_VALUE : TruthValue::FALSE_VALUE;
     case PredicateOperator::BETWEEN:
       if (value2.is_null()) return TruthValue::UNKNOWN;
+
       return (col_value >= value && col_value <= value2) ? TruthValue::TRUE_VALUE : TruthValue::FALSE_VALUE;
     case PredicateOperator::NOT_BETWEEN:
       if (value2.is_null()) return TruthValue::UNKNOWN;
+
       return (col_value < value || col_value > value2) ? TruthValue::TRUE_VALUE : TruthValue::FALSE_VALUE;
     case PredicateOperator::IN: {
       const bool matched = std::any_of(value_list.begin(), value_list.end(), [&](const PredicateValue &candidate) {
         return !candidate.is_null() && col_value == candidate;
       });
       if (matched) return TruthValue::TRUE_VALUE;
+
       const bool list_has_null =
           std::any_of(value_list.begin(), value_list.end(), [](const PredicateValue &v) { return v.is_null(); });
       return list_has_null ? TruthValue::UNKNOWN : TruthValue::FALSE_VALUE;
@@ -1299,6 +1360,7 @@ TruthValue Simple_Predicate::evaluate_impl(const uchar *input_value, size_t inpu
         return !candidate.is_null() && col_value == candidate;
       });
       if (matched) return TruthValue::FALSE_VALUE;
+
       const bool list_has_null =
           std::any_of(value_list.begin(), value_list.end(), [](const PredicateValue &v) { return v.is_null(); });
       return list_has_null ? TruthValue::UNKNOWN : TruthValue::TRUE_VALUE;
@@ -1330,7 +1392,9 @@ namespace {
  */
 bool same_operand(const PredicateValue &lhs, const PredicateValue &rhs) {
   if (lhs.type != rhs.type) return false;
+
   if (lhs.type == PredicateValueType::NULL_VALUE) return true;
+
   return lhs == rhs;
 }
 }  // namespace
@@ -1356,6 +1420,7 @@ bool Simple_Predicate::equals(const Predicate &other) const {
   for (size_t i = 0; i < value_list.size(); i++) {
     if (!same_operand(value_list[i], rhs.value_list[i])) return false;
   }
+
   return true;
 }
 
@@ -1416,8 +1481,10 @@ std::string Simple_Predicate::to_string() const {
 std::optional<std::pair<int64_t, int64_t>> Simple_Predicate::integer_range(int64_t domain_min,
                                                                            int64_t domain_max) const {
   if (domain_max < domain_min) return std::nullopt;
+
   const auto as_int = [](const PredicateValue &v, int64_t &out) {
     if (v.type != PredicateValueType::INT64) return false;
+
     out = v.int_value;
     return true;
   };
@@ -1426,6 +1493,7 @@ std::optional<std::pair<int64_t, int64_t>> Simple_Predicate::integer_range(int64
   switch (m_oper) {
     case PredicateOperator::EQUAL:
       if (!as_int(value, bound)) return std::nullopt;
+
       low = high = bound;
       break;
     case PredicateOperator::LESS_THAN:
@@ -1437,23 +1505,27 @@ std::optional<std::pair<int64_t, int64_t>> Simple_Predicate::integer_range(int64
       break;
     case PredicateOperator::LESS_EQUAL:
       if (!as_int(value, bound)) return std::nullopt;
+
       low = domain_min;
       high = bound;
       break;
     case PredicateOperator::GREATER_THAN:
       if (!as_int(value, bound)) return std::nullopt;
+
       if (bound == std::numeric_limits<int64_t>::max()) return std::make_pair(int64_t{1}, int64_t{0});
       low = bound + 1;
       high = domain_max;
       break;
     case PredicateOperator::GREATER_EQUAL:
       if (!as_int(value, bound)) return std::nullopt;
+
       low = bound;
       high = domain_max;
       break;
     case PredicateOperator::BETWEEN: {
       int64_t upper{0};
       if (!as_int(value, bound) || !as_int(value2, upper)) return std::nullopt;
+
       low = bound;
       high = upper;  // an inverted BETWEEN is empty by construction
       break;
@@ -1531,12 +1603,14 @@ double Simple_Predicate::estimate_selectivity(const StorageIndex *storage_index)
 
       // Value out of range - all rows match
       if (pred_value < min_val || pred_value > max_val) return 1.0;
+
       return (distinct_count > 0) ? (distinct_count - 1.0) / distinct_count : 0.9;
     } break;
     case PredicateOperator::LESS_THAN: {
       pred_value = value.as_double();
 
       if (pred_value <= min_val) return 0.0;
+
       if (pred_value >= max_val) return 1.0;
 
       return (range > 0) ? (pred_value - min_val) / range : 0.5;
@@ -1545,6 +1619,7 @@ double Simple_Predicate::estimate_selectivity(const StorageIndex *storage_index)
       pred_value = value.as_double();
 
       if (pred_value < min_val) return 0.0;
+
       if (pred_value >= max_val) return 1.0;
 
       if (range > 0) {
@@ -1553,20 +1628,25 @@ double Simple_Predicate::estimate_selectivity(const StorageIndex *storage_index)
         if (distinct_count > 0) {
           sel += 0.5 / distinct_count;
         }
+
         return std::min(1.0, sel);
       }
+
       return 1.0;  // Single value
     } break;
     case PredicateOperator::GREATER_THAN: {
       pred_value = value.as_double();
 
       if (pred_value >= max_val) return 0.0;
+
       if (pred_value <= min_val) return 1.0;
+
       return (range > 0) ? (max_val - pred_value) / range : 0.5;
     } break;
     case PredicateOperator::GREATER_EQUAL: {
       pred_value = value.as_double();
       if (pred_value > max_val) return 0.0;
+
       if (pred_value <= min_val) return 1.0;
 
       if (range > 0) {
@@ -1574,8 +1654,10 @@ double Simple_Predicate::estimate_selectivity(const StorageIndex *storage_index)
         if (distinct_count > 0) {
           sel += 0.5 / distinct_count;
         }
+
         return std::min(1.0, sel);
       }
+
       return 1.0;
     } break;
     case PredicateOperator::BETWEEN: {
@@ -1594,6 +1676,7 @@ double Simple_Predicate::estimate_selectivity(const StorageIndex *storage_index)
         double overlap_range = overlap_max - overlap_min;
         return overlap_range / range;
       }
+
       return 0.5;
     } break;
     case PredicateOperator::NOT_BETWEEN: {
@@ -1615,6 +1698,7 @@ double Simple_Predicate::estimate_selectivity(const StorageIndex *storage_index)
       } else {
         between_sel = 0.5;
       }
+
       return 1.0 - between_sel;
     } break;
     case PredicateOperator::IN: {
@@ -1632,26 +1716,29 @@ double Simple_Predicate::estimate_selectivity(const StorageIndex *storage_index)
         double in_sel = std::min(1.0, static_cast<double>(value_list.size()) / distinct_count);
         return 1.0 - in_sel;
       }
+
       return std::max(0.0, 1.0 - 0.1 * value_list.size());
     } break;
     case PredicateOperator::IS_NULL: {
       if (!has_null) return 0.0;
+
       return (estimated_total_rows > 0) ? static_cast<double>(null_count) / estimated_total_rows : 0.05;
     }
     case PredicateOperator::IS_NOT_NULL: {
       if (!has_null) return 1.0;
+
       return (estimated_total_rows > 0) ? non_null_rows / estimated_total_rows : 0.95;
     } break;
     case PredicateOperator::LIKE:
     case PredicateOperator::NOT_LIKE: {
       // Pattern analysis could be done here
       // For now, use rough estimate
-      double like_sel = 0.2;  // 20% for LIKE
+      double like_sel{0.2};  // 20% for LIKE
       return (m_oper == PredicateOperator::LIKE) ? like_sel : (1.0 - like_sel);
     } break;
     case PredicateOperator::REGEXP:
     case PredicateOperator::NOT_REGEXP: {
-      double regexp_sel = 0.15;  // 15% for REGEXP
+      double regexp_sel{0.15};  // 15% for REGEXP
       return (m_oper == PredicateOperator::REGEXP) ? regexp_sel : (1.0 - regexp_sel);
     } break;
     default:
@@ -1663,7 +1750,7 @@ PredicateValue Simple_Predicate::extract_value(const uchar *data, bool low_order
                                                bool has_data_length) const {
   Field *fm = field_meta.load(std::memory_order_acquire);
   const enum_field_types ctype = column_type.load(std::memory_order_acquire);
-  assert(fm && fm->field_index() == column_id && fm->type() == ctype);
+  ut_a(fm && fm->field_index() == column_id && fm->type() == ctype);
   switch (ctype) {
     case MYSQL_TYPE_TINY:
     case MYSQL_TYPE_SHORT:
@@ -1683,6 +1770,7 @@ PredicateValue Simple_Predicate::extract_value(const uchar *data, bool low_order
         pv.unsigned_int64 = true;
         return pv;
       }
+
       auto val = Utils::Util::get_field_numeric<int64_t>(fm, data, nullptr, low_order);
       return PredicateValue(val);
     } break;
@@ -1709,6 +1797,7 @@ PredicateValue Simple_Predicate::extract_value(const uchar *data, bool low_order
           if (!cell_value.is_null()) return cell_value;
         }
       }
+
       auto val = Utils::Util::get_field_numeric<double>(fm, data, nullptr, low_order);
       return PredicateValue(val);
     } break;
@@ -1733,6 +1822,7 @@ PredicateValue Simple_Predicate::extract_value(const uchar *data, bool low_order
         const CHARSET_INFO *cs = fm->charset();
         val.resize(cs->cset->lengthsp(cs, val.data(), val.size()));
       }
+
       PredicateValue pv(val);
       pv.collation = fm->charset();
       return pv;
@@ -1776,6 +1866,7 @@ PredicateValue Simple_Predicate::extract_value(const uchar *data, bool low_order
     default:
       return PredicateValue::null_value();
   }
+
   return PredicateValue::null_value();
 }
 
@@ -1786,8 +1877,10 @@ TruthValue Compound_Predicate::evaluate(const uchar *&input_value) const {
       for (const auto &child : children) {
         const TruthValue c = child->evaluate(input_value);
         if (c == TruthValue::FALSE_VALUE) return TruthValue::FALSE_VALUE;  // Short-circuit
+
         if (c == TruthValue::UNKNOWN) result = TruthValue::UNKNOWN;
       }
+
       return result;
     }
     case PredicateOperator::OR: {
@@ -1795,12 +1888,15 @@ TruthValue Compound_Predicate::evaluate(const uchar *&input_value) const {
       for (const auto &child : children) {
         const TruthValue c = child->evaluate(input_value);
         if (c == TruthValue::TRUE_VALUE) return TruthValue::TRUE_VALUE;  // Short-circuit
+
         if (c == TruthValue::UNKNOWN) result = TruthValue::UNKNOWN;
       }
+
       return result;
     }
     case PredicateOperator::NOT: {
       if (children.empty()) return TruthValue::FALSE_VALUE;
+
       const TruthValue c = children[0]->evaluate(input_value);
       switch (c) {
         case TruthValue::TRUE_VALUE:
@@ -1895,6 +1991,7 @@ std::unique_ptr<Predicate> Compound_Predicate::clone() const {
   for (const auto &child : children) {
     cloned->add_child(child->clone());
   }
+
   return cloned;
 }
 
@@ -1903,9 +2000,11 @@ bool Compound_Predicate::equals(const Predicate &other) const {
 
   const auto &rhs = static_cast<const Compound_Predicate &>(other);
   if (children.size() != rhs.children.size()) return false;
+
   for (size_t i = 0; i < children.size(); i++) {
     if (!children[i] || !rhs.children[i] || !children[i]->equals(*rhs.children[i])) return false;
   }
+
   return true;
 }
 
@@ -1920,6 +2019,7 @@ std::string Compound_Predicate::to_string() const {
         if (i > 0) oss << " AND ";
         oss << children[i]->to_string();
       }
+
       oss << ")";
       break;
     case PredicateOperator::OR:
@@ -1928,6 +2028,7 @@ std::string Compound_Predicate::to_string() const {
         if (i > 0) oss << " OR ";
         oss << children[i]->to_string();
       }
+
       oss << ")";
       break;
     case PredicateOperator::NOT:
@@ -1951,6 +2052,7 @@ double Compound_Predicate::estimate_selectivity(const StorageIndex *storage_inde
       for (const auto &child : children) {
         selectivity *= child->estimate_selectivity(storage_index);
       }
+
       return selectivity;
     } break;
     case PredicateOperator::OR: {
@@ -1960,6 +2062,7 @@ double Compound_Predicate::estimate_selectivity(const StorageIndex *storage_inde
         double s = child->estimate_selectivity(storage_index);
         prob_none *= (1.0 - s);
       }
+
       return 1.0 - prob_none;
     } break;
     case PredicateOperator::NOT: {

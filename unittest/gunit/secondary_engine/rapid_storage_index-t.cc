@@ -515,6 +515,30 @@ TEST(DictionaryOrder, CompressedEntriesUseDecodedCollationValues) {
   EXPECT_EQ(0, mask->at(z_id));
 }
 
+TEST(DictionaryOrder, LikeMaskMatchesMysqlForOrderedLiteralsAndFallbacks) {
+  using namespace ShannonBase::Imcs;
+  auto dictionary = std::make_shared<Dictionary>();
+  const std::vector<std::string> texts = {"abc", "abbc", "special requests", "requests special", "a%b", "abcdefghi"};
+  std::vector<size_t> ids;
+  for (const auto &text : texts)
+    ids.push_back(dictionary->store(reinterpret_cast<const uchar *>(text.data()), text.size()));
+
+  for (const std::string pattern : {"", "%%", "abc", "ab%bc", "%special%%requests%", "a_b", "a\\%b",
+                                    "a%b%c%d%e%f%g%h%i"}) {
+    for (auto op : {PredicateOperator::LIKE, PredicateOperator::NOT_LIKE}) {
+      Simple_Predicate pred(0, op, PredicateValue(pattern), MYSQL_TYPE_VARCHAR, &my_charset_bin, 92);
+      auto mask = pred.dictionary_mask(dictionary);
+      ASSERT_TRUE(mask);
+      for (size_t i = 0; i < texts.size(); ++i) {
+        const auto &text = texts[i];
+        const bool matched = my_wildcmp(&my_charset_bin, text.data(), text.data() + text.size(), pattern.data(),
+                                        pattern.data() + pattern.size(), 92, '_', '%') == 0;
+        EXPECT_EQ(matched != (op == PredicateOperator::NOT_LIKE), mask->at(ids[i])) << pattern << " / " << text;
+      }
+    }
+  }
+}
+
 TEST(DictionaryOrder, LikeMaskInvalidatesOnReplacementWithoutSizeChange) {
   using namespace ShannonBase::Imcs;
   auto dictionary = std::make_shared<Dictionary>();

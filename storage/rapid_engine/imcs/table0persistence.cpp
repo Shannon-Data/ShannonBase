@@ -79,6 +79,7 @@ struct ByteReader {
 
   bool read(void *dst, size_t len) {
     if (off + len > n) return false;
+
     if (dst) std::memcpy(dst, p + off, len);
     off += len;
     return true;
@@ -92,7 +93,9 @@ struct ByteReader {
   bool read_str(std::string &s) {
     uint32_t len{0};
     if (!read_pod(len)) return false;
+
     if (off + len > n) return false;
+
     s.assign(p + off, len);
     off += len;
     return true;
@@ -106,6 +109,7 @@ uint64_t fnv1a64(const void *data, size_t len, uint64_t h = 1469598103934665603u
     h ^= b[i];
     h *= 1099511628211ull;
   }
+
   return h;
 }
 
@@ -145,6 +149,7 @@ uint64_t compute_schema_fingerprint(const TableMetadata &meta) {
       feed_pod(kp.length);
     }
   }
+
   return h;
 }
 
@@ -166,12 +171,15 @@ bool TablePersistenceManager::open() {
     require_recovery();
     return true;
   }
+
   bool restored = m_store->restore(m_db_name, m_tbl_name, m_partition_dir);
   DBUG_EXECUTE_IF("rapid_checkpoint_store_restore_error", { restored = false; });
+
   if (!restored) {
     require_recovery();
     return mark_recovery_taint();
   }
+
   return true;
 }
 
@@ -180,11 +188,15 @@ bool TablePersistenceManager::reset_epoch() {
   std::lock_guard gate(m_notifications.mutex());
   require_recovery();
   if (!m_store->erase(m_db_name, m_tbl_name)) return false;
-  for (auto generation : list_manifest_generations())
+
+  for (auto generation : list_manifest_generations()) {
     if (!remove_generation(generation)) return false;
+  }
+
   std::error_code state_error;
   const bool removed = fs::remove(table_state_path(), state_error);
   if (state_error || (removed && !Recovery::DurableFileSystem::sync_directory(table_state_path()))) return false;
+
   m_notifications.reset();
   m_recovery_required.store(false);
   clear_recovery_taint();
@@ -200,6 +212,7 @@ bool valid_table_state(const RecoveryTableState &state) {
   if (state.persisted_scn < state.snapshot_scn ||
       state.stale_reason > static_cast<uint8_t>(stale_reason_t::UNIDENTIFIED_ERROR))
     return false;
+
   return (state.state == PersistedLoadState::AVAILABLE && state.stale_reason == 0) ||
          (state.state == PersistedLoadState::STALE && state.stale_reason != 0);
 }
@@ -212,12 +225,15 @@ bool TablePersistenceManager::persist_table_state(const RecoveryTableState &stat
 
 bool TablePersistenceManager::persist_table_state_locked(RecoveryTableState state) {
   if (!valid_table_state(state)) return false;
+
   if (state.state == PersistedLoadState::STALE) require_recovery();
   if (recovery_required() && state.state == PersistedLoadState::AVAILABLE) {
     state.state = PersistedLoadState::STALE;
     state.stale_reason = static_cast<uint8_t>(stale_reason_t::RELOAD_REQUIRED);
   }
+
   DBUG_EXECUTE_IF("rapid_table_state_write_error", { return false; });
+
   std::string bytes;
   append_pod(bytes, TABLE_STATE_MAGIC);
   append_pod(bytes, TABLE_STATE_VERSION);
@@ -229,6 +245,7 @@ bool TablePersistenceManager::persist_table_state_locked(RecoveryTableState stat
   append_pod(bytes, state.stale_reason);
   append_pod(bytes, Utils::crc32c_compute(bytes.data(), bytes.size(), 0));
   if (!Recovery::DurableFileSystem::create_directories(m_partition_dir)) return false;
+
   return Recovery::DurableFileSystem::persist_file(table_state_path(), bytes);
 }
 
@@ -236,11 +253,13 @@ bool TablePersistenceManager::checkpoint_table_state(uint64_t table_id) {
   std::lock_guard checkpoint(m_checkpoint_mutex);
   auto info = RpdMirror::Registry::find(m_db_name + "." + m_tbl_name);
   if (!info) return true;
+
   const auto meta = info->meta_copy();
   const bool stale = recovery_required() || meta.load_status == load_status_t::STALE_RPDGSTABSTATE;
   // Loading/recovery progress is volatile; only stable terminal states are
   // checkpointed. reset_epoch() removes old state before an explicit load.
   if (!stale && meta.load_status != load_status_t::AVAIL_RPDGSTABSTATE) return true;
+
   RecoveryTableState state;
   state.table_id = table_id;
   state.generation = latest_generation();
@@ -253,6 +272,7 @@ bool TablePersistenceManager::checkpoint_table_state(uint64_t table_id) {
     state.stale_reason = static_cast<uint8_t>(meta.stale_reason == stale_reason_t::OK ? stale_reason_t::RELOAD_REQUIRED
                                                                                       : meta.stale_reason);
   }
+
   return persist_table_state_locked(state);
 }
 
@@ -260,11 +280,14 @@ int TablePersistenceManager::load_table_state(RecoveryTableState *out) const {
   RecoveryTableState state;
   std::error_code ec;
   if (!fs::exists(table_state_path(), ec)) return (ec ? HA_ERR_CRASHED : HA_ERR_KEY_NOT_FOUND);
+
   std::ifstream input(table_state_path(), std::ios::binary);
   if (!input.is_open()) return HA_ERR_CRASHED;
+
   char bytes[TABLE_STATE_BYTES];
   if (!input.read(bytes, sizeof(bytes)) || input.peek() != std::char_traits<char>::eof() || input.bad())
     return HA_ERR_TABLE_CORRUPT;
+
   ByteReader reader{bytes, sizeof(bytes)};
   uint32_t magic{0}, crc{0};
   uint16_t version{0};
@@ -275,6 +298,7 @@ int TablePersistenceManager::load_table_state(RecoveryTableState *out) const {
       !reader.read_pod(state.stale_reason) || !reader.read_pod(crc) ||
       crc != Utils::crc32c_compute(bytes, sizeof(bytes) - sizeof(crc), 0))
     return HA_ERR_TABLE_CORRUPT;
+
   state.state = static_cast<PersistedLoadState>(status);
   if (!valid_table_state(state)) return HA_ERR_TABLE_CORRUPT;
 
@@ -295,6 +319,7 @@ bool persist_taint_marker(const fs::path &path) {
   std::error_code ec;
   fs::create_directories(path.parent_path(), ec);
   if (ec) return false;
+
   return Recovery::DurableFileSystem::persist_file(path, std::string());
 }
 
@@ -302,8 +327,11 @@ bool taint_marker_present(const fs::path &path) {
   std::error_code ec;
   const auto directory = fs::status(path.parent_path(), ec);
   if (ec) return ec != std::errc::no_such_file_or_directory;
+
   if (!fs::exists(directory)) return false;
+
   if (!fs::is_directory(directory)) return true;
+
   const bool present = fs::exists(path, ec);
   // An unreadable marker directory cannot certify an untainted image.
   return present || bool(ec);
@@ -313,10 +341,12 @@ bool taint_marker_present(const fs::path &path) {
 bool TablePersistenceManager::mark_recovery_taint() noexcept {
   const bool invalidated = [&] {
     DBUG_EXECUTE_IF("rapid_checkpoint_store_invalidate_error", { return false; });
+
     return m_store->invalidate(m_db_name, m_tbl_name);
   }();
   const bool primary = [&] {
     DBUG_EXECUTE_IF("rapid_taint_marker_primary_error", { return false; });
+
     return persist_taint_marker(recovery_taint_path());
   }();
   if (primary) return invalidated;
@@ -324,6 +354,7 @@ bool TablePersistenceManager::mark_recovery_taint() noexcept {
   // be able to, and one readable copy is all recovery needs.
   const bool alternate = [&] {
     DBUG_EXECUTE_IF("rapid_taint_marker_alternate_error", { return false; });
+
     return persist_taint_marker(recovery_taint_alt_path());
   }();
   return invalidated && alternate;
@@ -332,12 +363,14 @@ bool TablePersistenceManager::mark_recovery_taint() noexcept {
 bool TablePersistenceManager::recovery_tainted() const {
   bool tainted{true};
   DBUG_EXECUTE_IF("rapid_taint_marker_inspect_error", { return true; });
+
   tainted = taint_marker_present(recovery_taint_path()) || taint_marker_present(recovery_taint_alt_path());
   if (!tainted) {
     RecoveryTableState state;
     const int error = load_table_state(&state);
     tainted = error == 0 ? state.state == PersistedLoadState::STALE : error != HA_ERR_KEY_NOT_FOUND;
   }
+
   return tainted;
 }
 
@@ -370,37 +403,44 @@ std::vector<uint64_t> TablePersistenceManager::list_manifest_generations() const
   std::error_code ec;
   const fs::path dir = m_partition_dir / "checkpoints";
   if (!fs::is_directory(dir, ec)) return gens;
+
   for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
     const std::string stem = it->path().stem().string();  // "checkpoint-N"
     if (stem.rfind("checkpoint-", 0) != 0) continue;
+
     uint64_t generation{0};
     const char *first = stem.data() + 11;
     const char *last = stem.data() + stem.size();
     const auto parsed = std::from_chars(first, last, generation);
     if (parsed.ec == std::errc{} && parsed.ptr == last) gens.push_back(generation);
   }
+
   std::sort(gens.begin(), gens.end());
   return gens;
 }
 
 bool TablePersistenceManager::remove_generation(uint64_t generation) {
   DBUG_EXECUTE_IF("rapid_reset_epoch_remove_generation_fail", { return false; });
+
   const std::string gen_dir = "checkpoint-" + std::to_string(generation);
   bool ok{true};
   const auto snapshot_dir = m_partition_dir / "snapshots" / gen_dir;
   std::error_code ec;
   const bool snapshot_exists = fs::exists(snapshot_dir, ec);
   if (ec) return false;
+
   if (snapshot_exists && !Recovery::DurableFileSystem::remove_directory(snapshot_dir)) ok = false;
 
   const auto manifest = m_partition_dir / "checkpoints" / (gen_dir + ".manifest");
   ec.clear();
   const bool manifest_exists = fs::exists(manifest, ec);
   if (ec) return false;
+
   if (manifest_exists) {
     fs::remove(manifest, ec);
     if (ec || !Recovery::DurableFileSystem::sync_directory(manifest)) ok = false;
   }
+
   const auto capture_meta = m_partition_dir / "checkpoints" / ("capture-" + std::to_string(generation) + ".meta");
   ec.clear();
   const bool removed_capture = fs::remove(capture_meta, ec);
@@ -430,6 +470,7 @@ bool TablePersistenceManager::persist_manifest(const RecoveryManifest &manifest)
     append_pod(out, e.snapshot_crc);
     append_str(out, e.snapshot_file);
   }
+
   const uint32_t crc = Utils::crc32c_compute(out.data(), out.size(), 0);
   append_pod(out, crc);
   return Recovery::DurableFileSystem::persist_file(manifest_path(manifest.generation), out);
@@ -443,6 +484,7 @@ int TablePersistenceManager::load_manifest(uint64_t generation, RecoveryManifest
   in.seekg(0, std::ios::end);
   const std::streamoff file_size = in.tellg();
   if (file_size <= 0 || file_size > 64 * 1024 * 1024) return HA_ERR_TABLE_CORRUPT;
+
   in.seekg(0, std::ios::beg);
 
   std::string data(static_cast<size_t>(file_size), '\0');
@@ -452,46 +494,66 @@ int TablePersistenceManager::load_manifest(uint64_t generation, RecoveryManifest
   uint32_t magic{0};
   uint16_t ver{0};
   if (!r.read_pod(magic) || magic != MANIFEST_MAGIC) return HA_ERR_TABLE_CORRUPT;
+
   if (!r.read_pod(ver) || (ver != 2u && ver != MANIFEST_FORMAT_VER)) return HA_ERR_TABLE_CORRUPT;
+
   if (!r.read_pod(m.table_id)) return HA_ERR_TABLE_CORRUPT;
+
   if (!r.read_pod(m.generation)) return HA_ERR_TABLE_CORRUPT;
+
   if (m.generation != generation) return HA_ERR_TABLE_CORRUPT;
+
   if (!r.read_pod(m.schema_fingerprint)) return HA_ERR_TABLE_CORRUPT;
+
   if (ver >= 3u && (!r.read_pod(m.snapshot_scn) || !r.read_pod(m.persisted_scn) || m.persisted_scn < m.snapshot_scn))
     return HA_ERR_TABLE_CORRUPT;
+
   if (!r.read_str(m.binlog.file) || !r.read_pod(m.binlog.offset) || !r.read_str(m.binlog.prefix_digest) ||
       !m.binlog.valid())
     return HA_ERR_TABLE_CORRUPT;
 
   uint32_t count{0};
   if (!r.read_pod(count)) return HA_ERR_TABLE_CORRUPT;
+
   if (count > (1u << 20)) return HA_ERR_TABLE_CORRUPT;
+
   m.imcus.reserve(count);
   std::unordered_set<uint32_t> imcu_ids;
   for (uint32_t i = 0; i < count; ++i) {
     ManifestImcuEntry e;
     uint8_t st{0};
     if (!r.read_pod(e.imcu_id)) return HA_ERR_TABLE_CORRUPT;
+
     if (!r.read_pod(st)) return HA_ERR_TABLE_CORRUPT;
+
     e.state = static_cast<ManifestImcuState>(st);
     if (e.state != ManifestImcuState::NEVER_CHECKPOINTED && e.state != ManifestImcuState::CHECKPOINTED)
       return HA_ERR_TABLE_CORRUPT;
+
     if (!imcu_ids.insert(e.imcu_id).second) return HA_ERR_TABLE_CORRUPT;
+
     if (!r.read_pod(e.snapshot_sequence)) return HA_ERR_TABLE_CORRUPT;
+
     if (!r.read_pod(e.snapshot_size)) return HA_ERR_TABLE_CORRUPT;
+
     if (!r.read_pod(e.snapshot_crc)) return HA_ERR_TABLE_CORRUPT;
+
     if (!r.read_str(e.snapshot_file)) return HA_ERR_TABLE_CORRUPT;
+
     if (e.state == ManifestImcuState::CHECKPOINTED &&
         (e.snapshot_size < SNAP_FILE_HEADER_SIZE || e.snapshot_file != "checkpoint-" + std::to_string(generation) +
                                                                            "/imcu_" + std::to_string(e.imcu_id) +
                                                                            ".snap"))
       return HA_ERR_TABLE_CORRUPT;
+
     m.imcus.push_back(std::move(e));
   }
 
   if (r.off + sizeof(uint32_t) != data.size()) return HA_ERR_TABLE_CORRUPT;
+
   uint32_t stored_crc{0};
   if (!r.read_pod(stored_crc)) return HA_ERR_TABLE_CORRUPT;
+
   const uint32_t computed_crc = Utils::crc32c_compute(data.data(), r.off - sizeof(uint32_t), 0);
   if (stored_crc != computed_crc) return HA_ERR_TABLE_CORRUPT;
 
@@ -527,12 +589,18 @@ bool TablePersistenceManager::read_snap_header(std::istream &in, uint32_t &imcu_
   uint32_t magic{0};
   uint16_t version{0};
   if (!read_pod(in, magic) || magic != SNAP_MAGIC) return false;
+
   if (!read_pod(in, version) || version != SNAP_FORMAT_VER) return false;
+
   if (!read_pod(in, imcu_id)) return false;
+
   if (!read_pod(in, col_count)) return false;
+
   if (!read_pod(in, snap_lsn)) return false;
+
   uint64_t ts{0};
   if (!read_pod(in, ts)) return false;
+
   uint8_t reserved[6] = {};
   in.read(reinterpret_cast<char *>(reserved), 6);
   return in.good();
@@ -556,9 +624,13 @@ bool TablePersistenceManager::read_imcu_metadata(std::istream &in, Imcu *imcu) c
   uint64_t current_rows{0}, start_row{0}, end_row{0}, capacity{0};
   uint8_t status{0};
   if (!read_pod(in, current_rows)) return false;
+
   if (!read_pod(in, start_row)) return false;
+
   if (!read_pod(in, end_row)) return false;
+
   if (!read_pod(in, capacity)) return false;
+
   if (!read_pod(in, status)) return false;
 
   // A snapshot must match the live IMCU geometry.  Silently skipping masks on
@@ -574,18 +646,24 @@ bool TablePersistenceManager::read_imcu_metadata(std::istream &in, Imcu *imcu) c
   auto read_mask = [&](bool tracked, std::vector<uint8_t> &data) {
     uint64_t rows, bytes;
     if (!read_pod(in, rows) || !read_pod(in, bytes)) return false;
+
     if (rows == 0 && bytes == 0) return true;
+
     if (!tracked || rows != capacity || bytes != (capacity + 7) / 8) return false;
+
     std::vector<uint8_t> payload(bytes);
     if (!in.read(reinterpret_cast<char *>(payload.data()), bytes)) return false;
+
     if (std::any_of(payload.begin(), payload.end(), [](uint8_t byte) { return byte != 0; })) data = std::move(payload);
     return true;
   };
 
   std::vector<uint8_t> del_data;
   if (!read_mask(true, del_data)) return false;
+
   uint64_t null_mask_count{0};
   if (!read_pod(in, null_mask_count) || null_mask_count != imcu->get_null_masks().size()) return false;
+
   std::vector<std::vector<uint8_t>> images(null_mask_count);
   for (size_t i = 0; i < images.size(); ++i) {
     const CU *cu = imcu->get_cu(i);
@@ -613,6 +691,7 @@ bool TablePersistenceManager::read_imcu_metadata(std::istream &in, Imcu *imcu) c
 
     bit_array_t *null_mask = imcu->ensure_null_mask(i);
     if (null_mask == nullptr) return false;
+
     std::memcpy(null_mask->data, images[i].data(), images[i].size());
   }
 
@@ -626,6 +705,7 @@ bool TablePersistenceManager::serialize_imcu(Imcu *imcu, uint64_t snapshot_seque
   const uint32_t col_count = static_cast<uint32_t>(imcu->get_column_count());
 
   if (!write_snap_header(snap, imcu_id, col_count, snapshot_sequence)) return false;
+
   if (!write_imcu_metadata(snap, imcu)) return false;
 
   const size_t row_count = imcu->get_row_count();
@@ -647,6 +727,7 @@ bool TablePersistenceManager::serialize_imcu(Imcu *imcu, uint64_t snapshot_seque
       DBUG_PRINT("cu_recovery", ("serialize_imcu: CU %u serialize failed", c));
       return false;
     }
+
     auto data_end = snap.tellp();
 
     // Go back and write the actual CU size (data_end - data_start).
@@ -660,6 +741,7 @@ bool TablePersistenceManager::serialize_imcu(Imcu *imcu, uint64_t snapshot_seque
     DBUG_PRINT("cu_recovery", ("serialize_imcu: stream error"));
     return false;
   }
+
   return true;
 }
 
@@ -673,6 +755,7 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
     DBUG_PRINT("cu_recovery", ("checkpoint skipped: no trigger/owner"));
     return false;
   }
+
   if (m_recovery_required.load(std::memory_order_acquire)) {
     DBUG_PRINT("cu_recovery", ("checkpoint skipped: recovery required"));
     return false;
@@ -682,6 +765,7 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
   const fs::path snap_base = m_partition_dir / "snapshots";
   const fs::path ckpt_base = m_partition_dir / "checkpoints";
   if (!Recovery::DurableFileSystem::create_directories(snap_base)) return false;
+
   if (!Recovery::DurableFileSystem::create_directories(ckpt_base)) return false;
 
   uint64_t gen = latest_generation() + 1;
@@ -689,9 +773,12 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
     std::error_code ec;
     const bool snap_exists = fs::exists(snap_base / ("checkpoint-" + std::to_string(gen)), ec);
     if (ec) return false;
+
     const bool manifest_exists = fs::exists(manifest_path(gen), ec);
     if (ec) return false;
+
     if (!snap_exists && !manifest_exists) break;
+
     ++gen;
   }
 
@@ -702,12 +789,15 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
     fs::remove_all(tmp_dir, ec);
   }
   if (!Recovery::DurableFileSystem::create_directories(tmp_dir)) return false;
+
   auto cleanup_tmp = create_scope_guard([&] { Recovery::DurableFileSystem::remove_directory(tmp_dir); });
 
   // Directory durability and generation allocation never hold the TP gate.
   std::unique_lock notification_guard(m_notifications.mutex());
   if (!m_notifications.quiescent()) return defer();
+
   if (!m_notifications.position().valid()) return false;
+
   auto *owner = trigger->owner();
 
   std::shared_lock table_list_lock(owner->m_table_mutex);
@@ -721,8 +811,9 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
             [](const auto &a, const auto &b) { return a->get_imcu_id() < b->get_imcu_id(); });
   std::vector<std::unique_lock<std::shared_mutex>> freeze_locks;
   freeze_locks.reserve(imcus.size());
-  for (const auto &im : imcus)
+  for (const auto &im : imcus) {
     if (im) freeze_locks.emplace_back(im->mutation_mutex());
+  }
 
   // A snapshot is only safe at a quiescent point. An uncommitted row's image is
   // already in the CUs, and the journal marking it uncommitted is not
@@ -740,13 +831,15 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
   for (const auto &im : imcus) versions.push_back(im ? im->mutation_version() : 0);
   const uint64_t boundary = m_notifications.sequence();
   if (snapshot_sequence && snapshot_sequence != boundary) return false;
+
   auto position = m_notifications.position();
   auto mirror = RpdMirror::Registry::find(m_db_name + "." + m_tbl_name);
   const auto watermarks = mirror ? mirror->meta_copy() : rpd_table_meta_info_t{};
   const uint64_t snapshot_scn = watermarks.snapshot_scn;
   uint64_t persisted_scn = std::max(snapshot_scn, watermarks.persisted_scn);
-  for (const auto &im : imcus)
+  for (const auto &im : imcus) {
     if (im) persisted_scn = std::max(persisted_scn, im->get_max_scn());
+  }
   // Capture a tentative cut, then release mutation locks while streaming.
   // Validation below rejects any generation changed after this boundary.
   notification_guard.unlock();
@@ -767,21 +860,26 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
   for (size_t i = 0; i < imcus.size(); ++i) {
     const auto &im = imcus[i];
     if (!im) continue;
+
     const uint32_t imcu_id = im->get_imcu_id();
     const fs::path snap_file = tmp_dir / ("imcu_" + std::to_string(imcu_id) + ".snap");
     std::fstream output(snap_file, std::ios::binary | std::ios::out | std::ios::trunc);
     if (!output) return false;
+
     std::error_code permission_error;
     fs::permissions(snap_file, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace,
                     permission_error);
     if (permission_error) return false;
+
     {
       std::unique_lock lock(im->mutation_mutex());
       if (im->mutation_version() != versions[i] || im->has_uncommitted_changes()) return defer();
+
       if (!serialize_imcu(im.get(), boundary, output)) return false;
     }
     output.close();
     if (!output) return false;
+
     snap_files.push_back(snap_file);
     ManifestImcuEntry e;
     e.imcu_id = imcu_id;
@@ -798,7 +896,9 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
         crc = Utils::crc32c_compute(buffer, bytes, crc);
       }
     }
+
     if (!input.eof()) return false;
+
     e.snapshot_crc = crc;
     e.snapshot_file = "checkpoint-" + std::to_string(gen) + "/imcu_" + std::to_string(imcu_id) + ".snap";
     manifest.imcus.push_back(std::move(e));
@@ -807,6 +907,7 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
   // lock order. Hold every lock only for validation, with no serialization/I/O.
   notification_guard.lock();
   if (!m_notifications.quiescent() || m_notifications.sequence() != boundary) return defer();
+
   for (const auto &im : imcus) {
     if (im) freeze_locks.emplace_back(im->mutation_mutex());
   }
@@ -815,10 +916,12 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
     if (imcus[i] && (imcus[i]->mutation_version() != versions[i] || imcus[i]->has_uncommitted_changes()))
       return defer();
   }
+
   freeze_locks.clear();
   notification_guard.unlock();
   table_list_lock.unlock();
   if (!Utils::BinlogPositionReader::certify(position)) return false;
+
   manifest.binlog = position;
 
   for (const auto &snap_file : snap_files) {
@@ -834,6 +937,7 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
     Recovery::DurableFileSystem::remove_directory(tmp_dir);
     return false;
   }
+
   if (!Recovery::DurableFileSystem::rename(tmp_dir, final_dir)) {
     Recovery::DurableFileSystem::remove_directory(tmp_dir);
     return false;
@@ -841,6 +945,7 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
 
   bool publish_manifest{true};
   DBUG_EXECUTE_IF("rapid_checkpoint_publish_error", { publish_manifest = false; });
+
   if (!publish_manifest || !persist_manifest(manifest)) {
     DBUG_PRINT("cu_recovery", ("checkpoint: manifest persist failed"));
     Recovery::DurableFileSystem::remove_directory(final_dir);
@@ -849,12 +954,14 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
 
   const bool stored = [&] {
     DBUG_EXECUTE_IF("rapid_checkpoint_store_publish_error", { return false; });
+
     return m_store->publish(m_db_name, m_tbl_name, gen, m_partition_dir);
   }();
   if (!stored) {
     remove_generation(gen);
     return false;
   }
+
   {
     std::lock_guard gate(m_notifications.mutex());
     if (m_recovery_required.load() || m_notifications.disabled()) {
@@ -862,6 +969,7 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
       remove_generation(gen);
       return false;
     }
+
     m_notifications.checkpoint_published(boundary);
     // Publish monitoring progress only after the files, manifest and provider
     // have committed. Notification sequence and SCN are different clocks.
@@ -893,17 +1001,21 @@ void TablePersistenceManager::gc_old_generations() {
   for (fs::directory_iterator it(snap_base, ec), end; !ec && it != end; it.increment(ec)) {
     const std::string name = it->path().filename().string();
     if (name.compare(0, kPrefix.size(), kPrefix) != 0) continue;
+
     const bool is_tmp = name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0;
     const std::string digits = name.substr(kPrefix.size(), name.size() - kPrefix.size() - (is_tmp ? 4 : 0));
     if (digits.empty() || !std::all_of(digits.begin(), digits.end(), [](unsigned char c) { return std::isdigit(c); }))
       continue;
     if (is_tmp || live.count(std::strtoull(digits.c_str(), nullptr, 10)) == 0) orphans.push_back(it->path());
   }
+
   if (orphans.empty()) return;
+
   for (const auto &path : orphans) {
     std::error_code rm;
     fs::remove_all(path, rm);
   }
+
   (void)Recovery::DurableFileSystem::sync_directory(snap_base / "checkpoint-orphan");  // fsyncs snap_base
 }
 
@@ -928,9 +1040,11 @@ int TablePersistenceManager::load_snapshot_impl(CU::DictionaryRestoreContext *di
     // No snapshot file — cold start requiring primary reload.
     return HA_ERR_KEY_NOT_FOUND;
   }
+
   snap.seekg(0, std::ios::end);
   const auto snapshot_size = snap.tellg();
   if (snapshot_size < static_cast<std::streamoff>(SNAP_FILE_HEADER_SIZE)) return HA_ERR_TABLE_CORRUPT;
+
   snap.seekg(0, std::ios::beg);
 
   uint32_t snap_imcu_id{0}, col_count{0};
@@ -939,6 +1053,7 @@ int TablePersistenceManager::load_snapshot_impl(CU::DictionaryRestoreContext *di
     DBUG_PRINT("cu_recovery", ("snapshot header corrupt: %s", path.string().c_str()));
     return HA_ERR_TABLE_CORRUPT;
   }
+
   if (snap_imcu_id != imcu_id) {
     DBUG_PRINT("cu_recovery", ("snapshot IMCU id mismatch: file=%u expected=%u", snap_imcu_id, imcu_id));
     return HA_ERR_TABLE_CORRUPT;
@@ -967,6 +1082,7 @@ int TablePersistenceManager::load_snapshot_impl(CU::DictionaryRestoreContext *di
     if (cu_size == 0) {
       // Only NOT_SECONDARY columns may omit their native payload.
       if (cu) return HA_ERR_TABLE_CORRUPT;
+
       continue;
     }
 
@@ -1016,6 +1132,7 @@ int TablePersistenceManager::recover(const std::vector<Imcu *> &imcus, uint64_t 
     for (auto it = gens.rbegin(); it != gens.rend(); ++it) {
       RecoveryManifest candidate;
       if (load_manifest(*it, &candidate) != 0) continue;  // corrupt manifest → try older generation
+
       if (candidate.generation != *it) continue;
 
       bool generation_valid{true};
@@ -1024,11 +1141,13 @@ int TablePersistenceManager::recover(const std::vector<Imcu *> &imcus, uint64_t 
           generation_valid = false;
           break;
         }
+
         std::ifstream snap(snap_path(*it, e.imcu_id), std::ios::binary);
         if (!snap.is_open()) {
           generation_valid = false;
           break;
         }
+
         std::error_code size_ec;
         const uint64_t actual_size = fs::file_size(snap_path(*it, e.imcu_id), size_ec);
         if (size_ec || actual_size != e.snapshot_size) {
@@ -1043,6 +1162,7 @@ int TablePersistenceManager::recover(const std::vector<Imcu *> &imcus, uint64_t 
           const std::streamsize n = snap.gcount();
           if (n > 0) file_crc = Utils::crc32c_compute(crc_buf, static_cast<size_t>(n), file_crc);
         }
+
         if (!snap.eof() || file_crc != e.snapshot_crc) {
           generation_valid = false;
           break;
@@ -1058,6 +1178,7 @@ int TablePersistenceManager::recover(const std::vector<Imcu *> &imcus, uint64_t 
           break;
         }
       }
+
       if (!generation_valid) continue;  // incomplete generation → fallback
 
       generation = *it;
@@ -1072,12 +1193,16 @@ int TablePersistenceManager::recover(const std::vector<Imcu *> &imcus, uint64_t 
   // different topology must not be partially loaded into objects constructed
   // from the newest manifest; take the source reload lane instead.
   if (manifest.imcus.size() != imcus.size()) return HA_ERR_TABLE_DEF_CHANGED;
+
   std::unordered_set<uint32_t> requested_ids;
   for (const auto *imcu : imcus) {
     if (!imcu || !requested_ids.insert(imcu->get_imcu_id()).second) return HA_ERR_TABLE_DEF_CHANGED;
   }
-  for (const auto &entry : manifest.imcus)
+
+  for (const auto &entry : manifest.imcus) {
     if (!requested_ids.count(entry.imcu_id)) return HA_ERR_TABLE_DEF_CHANGED;
+  }
+
   if (has_manifest) {
     uint64_t current_table_id{0};
     uint64_t current_fp{0};
@@ -1088,10 +1213,12 @@ int TablePersistenceManager::recover(const std::vector<Imcu *> &imcus, uint64_t 
         break;
       }
     }
+
     if (manifest.table_id != 0 && current_table_id != 0 && manifest.table_id != current_table_id) {
       DBUG_PRINT("cu_recovery", ("table id mismatch — recovery aborted (CONFLICT)"));
       return HA_ERR_TABLE_DEF_CHANGED;
     }
+
     if (manifest.schema_fingerprint != 0 && current_fp != 0 && current_fp != manifest.schema_fingerprint) {
       DBUG_PRINT("cu_recovery", ("schema fingerprint mismatch — recovery aborted (CONFLICT)"));
       return HA_ERR_TABLE_DEF_CHANGED;
@@ -1104,11 +1231,13 @@ int TablePersistenceManager::recover(const std::vector<Imcu *> &imcus, uint64_t 
   CU::DictionaryRestoreContext dictionaries;
   bool reuse_dictionary{true};
   DBUG_EXECUTE_IF("rapid_recovery_repeat_dictionary", { reuse_dictionary = false; });
+
   const auto load_begin = std::chrono::steady_clock::now();
   size_t loaded{0};
 
   for (Imcu *imcu : imcus) {
     if (!imcu) continue;
+
     uint32_t iid = imcu->get_imcu_id();
     uint64_t lsn{0};
     const int snap_error =

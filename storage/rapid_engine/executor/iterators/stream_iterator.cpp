@@ -83,14 +83,18 @@ class ProjectionSource::LocalState final : public Parallel::LocalSourceState {
 
   Parallel::ParallelResultType GetData(Parallel::ExecutionContext &context, DataChunk &chunk) override {
     if (context.Cancelled()) return Parallel::ParallelResultType::kFinished;
+
     if (!chunk.Prepare(m_source->targets, Parallel::ParallelSource::kBatchRows)) {
       context.Fail();
       return Parallel::ParallelResultType::kFinished;
     }
+
     for (;;) {
       if (context.Cancelled()) return Parallel::ParallelResultType::kFinished;
+
       const Parallel::ParallelResultType result = m_child->GetData(context, m_input);
       if (result != Parallel::ParallelResultType::kHaveMoreOutput) return result;
+
       if (m_input.columns.size() != m_source->inputs.size()) {
         context.Fail();
         return Parallel::ParallelResultType::kFinished;
@@ -103,6 +107,7 @@ class ProjectionSource::LocalState final : public Parallel::LocalSourceState {
           return Parallel::ParallelResultType::kFinished;
         }
       }
+
       chunk.rows = m_input.rows;
       chunk.selection.swap(m_input.selection);
       chunk.ordinals.swap(m_input.ordinals);
@@ -122,6 +127,7 @@ std::unique_ptr<Parallel::LocalSourceState> ProjectionSource::CreateLocalState(P
     if (context.Ok()) context.Fail();
     return nullptr;
   }
+
   return std::make_unique<LocalState>(this, context.memory, std::move(child_state));
 }
 
@@ -137,10 +143,12 @@ bool VectorizedStreamIterator::CanVectorize(const Temp_table_param *param, TABLE
 
     Item *item = copy.func()->real_item();
     if (IsIntegerLiteral(item, copy.result_field())) continue;
+
     if (item->type() != Item::FIELD_ITEM) return false;
 
     Field *source = down_cast<Item_field *>(item)->field;
     if (!fields_eq(source, copy.result_field()) || source->is_flag_set(NOT_SECONDARY_FLAG)) return false;
+
     if ((source->is_nullable() || source->table->is_nullable()) && !copy.result_field()->is_nullable()) return false;
 
     if (Utils::Util::is_string(source->type())) {
@@ -155,11 +163,13 @@ bool VectorizedStreamIterator::CanVectorize(const Temp_table_param *param, TABLE
     bool mapped{false};
     for (const Func_ptr &copy : *param->items_to_copy) {
       if (copy.result_field() != table->field[i]) continue;
+
       mapped = true;
     }
 
     if (!mapped) return false;
   }
+
   return true;
 }
 
@@ -236,12 +246,14 @@ bool VectorizedStreamIterator::Init() {
       m_bindings.push_back({nullptr, target, SIZE_MAX, nullptr, item});
       continue;
     }
+
     Field *source = down_cast<Item_field *>(item)->field;
     const auto found = std::find(m_input_fields.begin(), m_input_fields.end(), source);
     if (found == m_input_fields.end()) return fall_back();
 
     auto dictionary = batch->Dictionary(source);
     if (Utils::Util::is_string(source->type()) && dictionary == nullptr) return fall_back();
+
     if (!dictionary && Utils::Util::normalized_length(source) != source->pack_length()) return fall_back();
 
     m_bindings.push_back({source, target, static_cast<size_t>(found - m_input_fields.begin()), std::move(dictionary)});
@@ -288,8 +300,10 @@ std::unique_ptr<Parallel::ParallelSource> VectorizedStreamIterator::CreateParall
 }
 
 std::shared_ptr<Compress::Dictionary> VectorizedStreamIterator::Dictionary(const Field *field) const {
-  for (const auto &binding : m_bindings)
+  for (const auto &binding : m_bindings) {
     if (binding.target == field) return binding.dictionary;
+  }
+
   return {};
 }
 
@@ -304,7 +318,7 @@ int VectorizedStreamIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, s
 
   // ReadBatch mutates JOIN ref-slice state shared by every iterator of the query,
   // so it may only run on the thread owning this iterator's THD.
-  assert(current_thd == thd());
+  ut_a(current_thd == thd());
   capacity = std::min(capacity, m_batch_capacity);
   if (capacity == 0) return 0;
 
@@ -322,10 +336,13 @@ int VectorizedStreamIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, s
     chunk.clear();
     if (chunk.valid() && chunk.capacity() < capacity && !chunk.grow(capacity)) return Error();
   }
+
   const int result = m_batch->ReadSelectedBatch(m_input, capacity, rows, m_input_selection);
   if (result != 0 && result != HA_ERR_END_OF_FILE) return result;
+
   for (auto &chunk : chunks) {
     if (!chunk.valid()) continue;
+
     const Binding *binding{nullptr};
     // First match, exactly as Dictionary() resolves it.
     for (const auto &candidate : m_bindings) {
@@ -334,17 +351,24 @@ int VectorizedStreamIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, s
         break;
       }
     }
+
     if (binding == nullptr) return Error();
+
     if (binding->literal) {
       // Convert once per batch using the destination field's storage format.
       Field *field = binding->target;
       if (!rows) continue;
+
       if (chunk.width() != field->pack_length() || binding->literal->save_in_field(field, false) != TYPE_OK)
         return Error();
-      for (size_t i = 0; i < rows; ++i)
+
+      for (size_t i = 0; i < rows; ++i) {
         if (!chunk.add(field->field_ptr(), chunk.width(), false)) return Error();
+      }
+
       continue;
     }
+
     const auto &input = m_input[binding->index];
     if (chunk.width() != input.width()) return Error();
 
@@ -353,6 +377,7 @@ int VectorizedStreamIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, s
     if (!chunk.append_rows_from(input, m_input_selection.empty() ? nullptr : m_input_selection.data(), rows))
       return Error();
   }
+
   return result;
 }
 

@@ -33,6 +33,7 @@
 
 class THD;
 class Field;
+struct TABLE;
 class Item;
 
 namespace ShannonBase {
@@ -54,6 +55,7 @@ class PlanningStatistics {
 
   static bool Column(THD *thd, const Field *field, ColumnEstimate *result);
   static bool Predicate(THD *thd, Item *condition, double *selectivity);
+  static double HavingRows(THD *thd, const TABLE *table, Item *condition, double groups);
   static bool Groups(THD *thd, const std::vector<Item *> &keys, double input_rows, double *groups);
   static bool ExtractLikePrefix(Item *condition, const Field **field, std::string *prefix);
   static bool LikeSelectivity(THD *thd, const Field *field, const std::string &prefix, double *selectivity);
