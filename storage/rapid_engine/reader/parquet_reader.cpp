@@ -179,7 +179,7 @@ arrow::Status ParquetReader::load_table() {
 namespace {
 // Fixed payload reserved for a STRING column, mirrored by get_row_size(). A
 // longer value is truncated into the slot instead of running past it.
-constexpr size_t kMaxInlineStringBytes = 256;
+constexpr size_t kMaxInlineStringBytes{256};
 }  // namespace
 
 arrow::Status ParquetReader::convert_row_to_buffer(size_t row_index, uchar *buffer, size_t buffer_length) {
@@ -193,7 +193,7 @@ arrow::Status ParquetReader::convert_row_to_buffer(size_t row_index, uchar *buff
     return arrow::Status::Invalid("Parquet row buffer length is zero");
   }
 
-  size_t buffer_offset = 0;
+  size_t buffer_offset{0};
 
   /*
    * Every column occupies a fixed-width slot: a one-byte NULL indicator
@@ -309,7 +309,7 @@ arrow::Status ParquetReader::convert_row_to_buffer(size_t row_index, uchar *buff
 }
 
 size_t ParquetReader::get_row_size() const {
-  size_t row_size = 0;
+  size_t row_size{0};
 
   if (!m_schema) {
     return 0;

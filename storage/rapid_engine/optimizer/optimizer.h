@@ -251,10 +251,6 @@ class Optimizer : public MemoryObject {
                                                              enum_field_types field_type);
   static Imcs::PredicateValue extract_value_from_sel_arg_max(const THD *thd, const SEL_ARG *sel_arg,
                                                              enum_field_types field_type);
-  static Imcs::PredicateValue extract_value_from_item(const THD *thd, const Item *item,
-                                                      enum_field_types target_type = MYSQL_TYPE_NULL,
-                                                      const Field *target_field = nullptr);
-
   /** A constant bound, and whether the extractor lost a non-NULL constant on the
     way. A NULL bound is read as 0 by the vectorized comparison, so a predicate
     built on a lost one must not be pushed; a literal NULL is a value rather than

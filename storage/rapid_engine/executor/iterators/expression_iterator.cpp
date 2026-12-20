@@ -40,7 +40,7 @@ namespace Executor {
 namespace {
 // int128 holds 38 decimal digits exactly. Wider DECIMAL columns are accepted and
 // the batches whose values do not fit are refused by DecodePackedDecimal128().
-constexpr unsigned kMaxExactPrecision = 38;
+constexpr unsigned kMaxExactPrecision{38};
 
 bool Rescale(int128_t value, unsigned scale, int128_t *result) {
   while (scale--) {
@@ -95,7 +95,7 @@ bool VectorizedExpression::Compile(Item *expression) {
   if (expression && expression->type() == Item::FUNC_ITEM) {
     auto *func = down_cast<Item_func *>(expression);
     Op op;
-    bool comparison = false;
+    bool comparison{false};
     switch (func->functype()) {
       case Item_func::EQ_FUNC:
         op = Op::EQ;
@@ -221,10 +221,10 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
     const bool is_or = cond->functype() == Item_func::COND_OR_FUNC;
     if (!is_and && !is_or) return false;
     List_iterator<Item> args(*cond->argument_list());
-    size_t combined = 0;
-    bool have = false;
+    size_t combined{0};
+    bool have{false};
     while (Item *arg = args++) {
-      size_t child = 0;
+      size_t child{0};
       if (!CompileNode(arg, &child, depth + 1)) return false;
       if (!have) {
         combined = child;
@@ -249,7 +249,7 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
   if (item != nullptr && item->type() == Item::FUNC_ITEM) {
     auto *func = down_cast<Item_func *>(item);
     Op op;
-    bool comparison = false;
+    bool comparison{false};
     switch (func->functype()) {
       case Item_func::EQ_FUNC:
         op = Op::EQ;
@@ -425,7 +425,7 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
     node.scale = 0;
   } else if (item->type() == Item::FUNC_ITEM) {
     auto *func = down_cast<Item_func *>(item);
-    bool comparison = false;
+    bool comparison{false};
     switch (func->functype()) {
       case Item_func::PLUS_FUNC:
         node.op = Op::ADD;
@@ -524,7 +524,7 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
     }
 
     if (node.op == Op::FIELD) {
-      const ColumnChunk *input = nullptr;
+      const ColumnChunk *input{nullptr};
       for (const auto &chunk : chunks) {
         if (chunk.valid() && chunk.source_field() == node.field) {
           input = &chunk;
@@ -554,7 +554,7 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
         return true;
       };
 
-      bool ok = false;
+      bool ok{false};
       switch (field->real_type()) {
         case MYSQL_TYPE_NEWDATE:
           ok = decode_rows([](const uchar *data, int128_t *value) {
@@ -660,7 +660,7 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
     const unsigned left_scale = m_nodes[node.left].scale, right_scale = m_nodes[node.right].scale;
     const size_t left_stride = m_nodes[node.left].op == Op::CONSTANT ? 0 : 1;
     const size_t right_stride = m_nodes[node.right].op == Op::CONSTANT ? 0 : 1;
-    int128_t left_factor = 1, right_factor = 1;
+    int128_t left_factor{1}, right_factor{1};
     if (node.op != Op::MULTIPLY && node.op != Op::NEGATE) {
       const unsigned scale = std::max(left_scale, right_scale);
       if (!Rescale(1, scale - left_scale, &left_factor) || !Rescale(1, scale - right_scale, &right_factor))
@@ -715,7 +715,7 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
     };
     const auto mul_wide = [](int128_t a, int128_t b, int128_t *r) { return !SHANNON_MUL_OVERFLOW(a, b, r); };
 
-    bool ok = false;
+    bool ok{false};
     switch (node.op) {
       case Op::ADD:
         ok = narrow ? run(add_narrow) : run(add_wide);

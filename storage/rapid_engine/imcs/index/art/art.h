@@ -105,7 +105,7 @@ class ART {
   // back to a leaf key (see Prefix_mismatch) -- so this trades a rare extra key
   // probe for a much smaller index. 16 covers the composite keys in practice
   // (TPC-H's widest primary key encodes to 12 bytes). Leaves do not carry it.
-  static constexpr uint32_t MAX_PREFIX_LEN = 16;
+  static constexpr uint32_t MAX_PREFIX_LEN{16};
 
   using ART_Func =
       std::function<int(void *data, const void *key, uint32_t key_len, const void *value, uint32_t value_len)>;
@@ -179,7 +179,7 @@ class ART {
     // Bytes of the node reserved for key + values before spilling to the heap.
     // 24 is the largest value that keeps sizeof(Art_leaf) at 40, which is what
     // make_shared turns into a single 64-byte allocation.
-    static constexpr uint32_t INLINE_CAPACITY = 24;
+    static constexpr uint32_t INLINE_CAPACITY{24};
 
     Art_leaf() : Art_node(LEAF) { m_inline[0] = 0; }
 

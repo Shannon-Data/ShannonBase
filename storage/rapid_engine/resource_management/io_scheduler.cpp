@@ -42,7 +42,7 @@ namespace ShannonBase {
 namespace ResMgmt {
 namespace {
 // The shared spill depth follows the effective AP limit, capped conservatively.
-constexpr size_t kMaxSpillIoDepth = 8;
+constexpr size_t kMaxSpillIoDepth{8};
 IoDepthGovernor spill_governor;
 std::mutex temp_mutex;
 TempSpaceUsage temp_usage{};
@@ -70,7 +70,7 @@ TempFile::TempFile(const char *prefix, const void *query, size_t buffer_bytes)
 // A spill file's IO_CACHE buffer is a cache, not a requirement: a tight
 // workspace gets a smaller one instead of failing to open the file.
 size_t TempFile::BufferBytesFor(size_t limit, size_t used) {
-  constexpr size_t kBufferShareDivisor = 4;
+  constexpr size_t kBufferShareDivisor{4};
   const size_t available = used < limit ? limit - used : 0;
 
   size_t bytes = available / kBufferShareDivisor;
@@ -221,7 +221,7 @@ bool TempFile::reserve(uint64_t bytes) {
 }
 
 bool TempFile::append(std::initializer_list<Part> parts) {
-  uint64_t bytes = 0;
+  uint64_t bytes{0};
   for (const auto &part : parts) {
     if (part.bytes > UINT64_MAX - bytes) {
       my_error(ER_OUT_OF_RESOURCES, MYF(0));
@@ -258,7 +258,7 @@ bool TempFile::append(std::initializer_list<Part> parts) {
 SpillIoScope::SpillIoScope(THD *thd, File file) {
   if (work_governor().mode() != IsolationMode::AUTO || file < 0) return;
 
-  uint64_t device = 0;
+  uint64_t device{0};
 #ifdef SHANNON_LINUX_PLATFORM
   struct stat state;
   if (!fstat(file, &state)) device = static_cast<uint64_t>(state.st_dev);

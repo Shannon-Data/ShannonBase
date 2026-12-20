@@ -65,7 +65,7 @@ inline void StoreBigEndian(UInt value, unsigned char *key) {
 
 template <typename UInt>
 inline UInt LoadBigEndian(const unsigned char *key) {
-  UInt v = 0;
+  UInt v{0};
   for (size_t i = 0; i < sizeof(UInt); ++i) v = static_cast<UInt>((v << 8) | key[i]);
   return v;
 }

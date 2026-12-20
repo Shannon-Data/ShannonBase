@@ -4,6 +4,9 @@
 # Covers both hypergraph optimizer (hypergraph_optimizer=on) and
 # traditional optimizer (hypergraph_optimizer=off) paths.
 
+--disable_query_log
+SET SESSION rapid_parallel_workers=1;
+--enable_query_log
 SET @save_rapid_use_dynamic_offload = @@GLOBAL.rapid_use_dynamic_offload;
 SET GLOBAL rapid_use_dynamic_offload=off;
 
@@ -65,7 +68,9 @@ SELECT a.grp_high,
        COUNT(*),
        SUM(a.val_int),
        SUM(a.val_dbl),
-       AVG(a.val_dbl)
+       AVG(a.val_dbl),
+       SUM(a.val_int)*0.123456 AS expected_sum,
+       SUM(a.val_int)*0.123456/COUNT(*) AS expected_avg
 FROM t_wide a JOIN t_wide b ON a.grp_high = b.grp_high
 WHERE a.id < 500
 GROUP BY a.grp_high
@@ -138,13 +143,23 @@ SELECT a.grp_high,
        COUNT(*),
        SUM(a.val_int),
        SUM(a.val_dbl),
-       AVG(a.val_dbl)
+       AVG(a.val_dbl),
+       SUM(a.val_int)*0.123456 AS expected_sum,
+       SUM(a.val_int)*0.123456/COUNT(*) AS expected_avg
 FROM t_wide a JOIN t_wide b ON a.grp_high = b.grp_high
 WHERE a.id < 500
 GROUP BY a.grp_high
 ORDER BY a.grp_high;
-# Ignore only floating-point summation noise in this comparison.
---let $assert_query = SELECT a.grp_high, COUNT(*), SUM(a.val_int), ROUND(SUM(a.val_dbl),6), ROUND(AVG(a.val_dbl),6) FROM t_wide a JOIN t_wide b ON a.grp_high = b.grp_high WHERE a.id < 500 GROUP BY a.grp_high ORDER BY a.grp_high
+# Print unrounded DOUBLE results alongside decimal references above.
+# Compare the actual values for any out-of-tolerance group. For passing
+# groups, compare the exact totals independently of the addition order.
+# Allow 64 double epsilons of relative error for this positive data set.
+--let $wide_total = SUM(a.val_int)*0.123456
+--let $wide_tolerance = $wide_total * 64 * 2.220446049250313e-16
+--let $wide_sum = IF(ABS(SUM(a.val_dbl) - $wide_total) <= $wide_tolerance, $wide_total, SUM(a.val_dbl))
+--let $wide_avg = IF(ABS(AVG(a.val_dbl)*COUNT(*) - $wide_total) <= $wide_tolerance, $wide_total/COUNT(*), AVG(a.val_dbl))
+--let $wide_aggregate_check = SELECT a.grp_high, COUNT(*), SUM(a.val_int), $wide_sum AS checked_sum, $wide_avg AS checked_avg FROM t_wide a JOIN t_wide b ON a.grp_high = b.grp_high WHERE a.id < 500 GROUP BY a.grp_high ORDER BY a.grp_high
+--let $assert_query = $wide_aggregate_check
 --let $assert_ordered = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 
@@ -225,13 +240,14 @@ SELECT a.grp_high,
        COUNT(*),
        SUM(a.val_int),
        SUM(a.val_dbl),
-       AVG(a.val_dbl)
+       AVG(a.val_dbl),
+       SUM(a.val_int)*0.123456 AS expected_sum,
+       SUM(a.val_int)*0.123456/COUNT(*) AS expected_avg
 FROM t_wide a JOIN t_wide b ON a.grp_high = b.grp_high
 WHERE a.id < 500
 GROUP BY a.grp_high
 ORDER BY a.grp_high;
-# Ignore only floating-point summation noise in this comparison.
---let $assert_query = SELECT a.grp_high, COUNT(*), SUM(a.val_int), ROUND(SUM(a.val_dbl),6), ROUND(AVG(a.val_dbl),6) FROM t_wide a JOIN t_wide b ON a.grp_high = b.grp_high WHERE a.id < 500 GROUP BY a.grp_high ORDER BY a.grp_high
+--let $assert_query = $wide_aggregate_check
 --let $assert_ordered = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 
@@ -294,7 +310,9 @@ SELECT a.grp_high,
        COUNT(*),
        SUM(a.val_int),
        SUM(a.val_dbl),
-       AVG(a.val_dbl)
+       AVG(a.val_dbl),
+       SUM(a.val_int)*0.123456 AS expected_sum,
+       SUM(a.val_int)*0.123456/COUNT(*) AS expected_avg
 FROM t_wide a JOIN t_wide b ON a.grp_high = b.grp_high
 WHERE a.id < 500
 GROUP BY a.grp_high
@@ -308,13 +326,14 @@ SELECT a.grp_high,
        COUNT(*),
        SUM(a.val_int),
        SUM(a.val_dbl),
-       AVG(a.val_dbl)
+       AVG(a.val_dbl),
+       SUM(a.val_int)*0.123456 AS expected_sum,
+       SUM(a.val_int)*0.123456/COUNT(*) AS expected_avg
 FROM t_wide a JOIN t_wide b ON a.grp_high = b.grp_high
 WHERE a.id < 500
 GROUP BY a.grp_high
 ORDER BY a.grp_high;
-# Ignore only floating-point summation noise in this comparison.
---let $assert_query = SELECT a.grp_high, COUNT(*), SUM(a.val_int), ROUND(SUM(a.val_dbl),6), ROUND(AVG(a.val_dbl),6) FROM t_wide a JOIN t_wide b ON a.grp_high = b.grp_high WHERE a.id < 500 GROUP BY a.grp_high ORDER BY a.grp_high
+--let $assert_query = $wide_aggregate_check
 --let $assert_ordered = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 
@@ -325,13 +344,14 @@ SELECT a.grp_high,
        COUNT(*),
        SUM(a.val_int),
        SUM(a.val_dbl),
-       AVG(a.val_dbl)
+       AVG(a.val_dbl),
+       SUM(a.val_int)*0.123456 AS expected_sum,
+       SUM(a.val_int)*0.123456/COUNT(*) AS expected_avg
 FROM t_wide a JOIN t_wide b ON a.grp_high = b.grp_high
 WHERE a.id < 500
 GROUP BY a.grp_high
 ORDER BY a.grp_high;
-# Ignore only floating-point summation noise in this comparison.
---let $assert_query = SELECT a.grp_high, COUNT(*), SUM(a.val_int), ROUND(SUM(a.val_dbl),6), ROUND(AVG(a.val_dbl),6) FROM t_wide a JOIN t_wide b ON a.grp_high = b.grp_high WHERE a.id < 500 GROUP BY a.grp_high ORDER BY a.grp_high
+--let $assert_query = $wide_aggregate_check
 --let $assert_ordered = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 

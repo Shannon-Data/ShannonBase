@@ -33,7 +33,9 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
+#include <new>
 #include <vector>
 
 #include "sql/iterators/basic_row_iterators.h"
@@ -46,7 +48,6 @@
 #include "storage/rapid_engine/executor/iterators/runtime_key_domain.h"
 #include "storage/rapid_engine/imcs/cu.h"
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
-#include "storage/rapid_engine/optimizer/runtime_bloom_filter.h"
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
@@ -54,6 +55,97 @@ class Item_eq_base;
 
 namespace ShannonBase {
 namespace Executor {
+// Snapshot-based policy: no hot-loop locks and no new resource reservation.
+// Active/queued AP and propagation work are Rapid's workload pressure signal.
+struct RuntimeBloomPolicy {
+  size_t max_bytes{0};
+  unsigned min_reject_percent{12};
+
+  // Placement hysteresis: compaction needs stronger filtering than probing.
+  // Resume after a selective window instead of trusting the initial sample
+  // for the entire query. Division avoids overflow for arbitrary counts.
+  static bool scan_pushdown_after_sample(bool active, size_t checks, size_t rejects) noexcept {
+    if (checks == 0) return active;
+    const size_t required = active ? checks / 2 + checks % 2 : checks - checks / 4;
+    return rejects >= required;
+  }
+
+  static RuntimeBloomPolicy choose(size_t operator_limit, size_t operator_used, size_t pool_capacity, size_t pool_used,
+                                   size_t pool_reserved, size_t active, bool waiting) noexcept {
+    if (operator_used >= operator_limit || pool_used >= pool_capacity) return {};
+    const size_t headroom = pool_capacity - std::max(pool_used, std::min(pool_reserved, pool_capacity));
+    const bool pressure = waiting || headroom < pool_capacity / 4;
+    const size_t share = std::clamp<size_t>(active, 1, 64);
+    const size_t cap = (1024 * 1024 / share) / (pressure ? 4 : 1);
+    return {std::min({operator_limit - operator_used, operator_limit / 32, headroom / 32, cap}),
+            pressure || active > 1 ? 50U : 12U};
+  }
+};
+
+// Query-local blocked Bloom filter. Hashes must come from the exact same
+// canonical key as the hash join. A positive always needs exact comparison.
+// Each lookup touches one 256-bit block; portable scalar implementation.
+class RuntimeBloomFilter {
+ public:
+  explicit RuntimeBloomFilter(std::pmr::memory_resource *resource) : m_blocks(resource) {}
+
+  RuntimeBloomFilter(const RuntimeBloomFilter &) = delete;
+  RuntimeBloomFilter &operator=(const RuntimeBloomFilter &) = delete;
+
+  void reset() noexcept { decltype(m_blocks)(m_blocks.get_allocator()).swap(m_blocks); }
+
+  bool prepare(size_t keys, size_t max_bytes) noexcept {
+    reset();
+    if (!keys || keys > std::numeric_limits<size_t>::max() / 2) return false;
+
+    // At least 16 bits per key. Round up to whole blocks, without overflow.
+    const size_t blocks = keys / 16 + (keys % 16 != 0);
+    if (blocks > std::numeric_limits<uint32_t>::max() || blocks > max_bytes / sizeof(Block)) return false;
+
+    try {
+      m_blocks.resize(blocks, Block{});
+    } catch (const std::bad_alloc &) {
+      reset();
+      return false;
+    }
+    return true;
+  }
+
+  void insert(uint64_t hash) noexcept {
+    if (m_blocks.empty()) return;
+    auto &block = m_blocks[block_index(hash)];
+    const uint32_t key = static_cast<uint32_t>(hash);
+    for (size_t i = 0; i < block.size(); ++i) block[i] |= mask(key, i);
+  }
+
+  bool may_contain(uint64_t hash) const noexcept {
+    if (m_blocks.empty()) return true;  // disabled filters never reject
+
+    const auto &block = m_blocks[block_index(hash)];
+    const uint32_t key = static_cast<uint32_t>(hash);
+    for (size_t i = 0; i < block.size(); ++i) {
+      if ((block[i] & mask(key, i)) == 0) return false;
+    }
+    return true;
+  }
+
+  size_t bytes() const noexcept { return m_blocks.capacity() * sizeof(Block); }
+
+ private:
+  using Block = std::array<uint32_t, 8>;
+
+  size_t block_index(uint64_t hash) const noexcept {
+    return ((hash >> 32) * static_cast<uint64_t>(m_blocks.size())) >> 32;
+  }
+
+  static uint32_t mask(uint32_t key, size_t lane) noexcept {
+    constexpr uint32_t salts[] = {0x47b6137bU, 0x44974d91U, 0x8824ad5bU, 0xa2b7289dU,
+                                  0x705495c7U, 0x2df1424bU, 0x9efc4947U, 0x5c6bfb31U};
+    return uint32_t{1} << ((key * salts[lane]) >> 27);
+  }
+
+  std::pmr::vector<Block> m_blocks;
+};
 
 struct HashJoinGrowth {
   bool fits{false};
@@ -73,8 +165,8 @@ inline HashJoinGrowth PlanHashJoinGrowth(size_t used, size_t limit, size_t slot_
   if (old_slots > used || key_capacity > used - old_slots) return {};
 
   const auto grow = [max](size_t current, size_t required) {
-    constexpr size_t kInitialCapacity = 64;
-    constexpr size_t kGrowthFactor = 2;
+    constexpr size_t kInitialCapacity{64};
+    constexpr size_t kGrowthFactor{2};
     if (required <= current) return current;
     size_t result = std::max<size_t>(kInitialCapacity, current);
     while (result < required) {
@@ -83,6 +175,7 @@ inline HashJoinGrowth PlanHashJoinGrowth(size_t used, size_t limit, size_t slot_
     }
     return result;
   };
+
   const auto attempt = [&](size_t slots, size_t keys) -> HashJoinGrowth {
     if (slots > max / slot_width) return {};
     size_t retained = used;
@@ -201,32 +294,35 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   bool SupportsBatchRead() const override;
   std::shared_ptr<Compress::Dictionary> Dictionary(const Field *field) const override;
   int ReadBatch(std::pmr::vector<ColumnChunk> &col_chunks, size_t capacity, size_t &rows_read) override;
-  std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
-                                                               const std::pmr::vector<Field *> &fields) override;
+  bool ParallelSource() const override { return true; }
+
+  std::unique_ptr<Parallel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
+                                                                 const std::pmr::vector<Field *> &fields) override;
   bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &chunks, size_t from_row, size_t total_rows) override;
 
  private:
-  // Morsel adapter that lets workers probe this join's published hash state.
+  // Parallel source adapter that lets workers probe this join's published hash state.
   // A build barrier precedes publication: only worker-local probe/output
   // buffers change afterwards, and workers never drive either SQL child
   // iterator. The definitions live in hash_join_iterator.cpp.
-  class JoinParallelSource final : public Morsel::ParallelSource {
+  class HashJoinProbeSource final : public Parallel::ParallelSource {
    public:
-    JoinParallelSource(VectorizedHashJoinIterator *join, ResMgmt::BoundedMemoryResource *memory);
+    HashJoinProbeSource(VectorizedHashJoinIterator &owner, ResMgmt::BoundedMemoryResource *memory);
 
-    // Morsel::ParallelSource interface
-    size_t tasks() const override;
+    // Parallel::ParallelSource interface
+    size_t MaxThreads() const override;
 
-    uint64_t max_ordinal() const override { return child->max_ordinal() * ordinal_stride + ordinal_stride - 1; }
+    uint64_t MaxOrdinal() const override { return child->MaxOrdinal() * ordinal_stride + ordinal_stride - 1; }
 
-    size_t extra_scratch_bytes() const override;
-    bool needs_serial_retry() const override;
+    size_t LocalStateBytes() const override;
     void CommitStats() override;
-    bool ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
-                     const Consumer &consume) override;
+    std::unique_ptr<Parallel::LocalSourceState> CreateLocalState(Parallel::ExecutionContext &context) override;
 
-    VectorizedHashJoinIterator *join;
-    std::unique_ptr<Morsel::ParallelSource> child;
+    // Explicit borrowed-owner handle: the iterator tree that created this
+    // source keeps `join` alive until every worker has joined; the source never
+    // outlives its owner (the reference makes the non-null contract explicit).
+    VectorizedHashJoinIterator &join;
+    std::unique_ptr<Parallel::ParallelSource> child;
     uint64_t ordinal_stride{1};
     std::pmr::vector<Field *> output_fields, probe_fields, key_fields;
     std::pmr::vector<DirectJoinKeyPart> key_parts;
@@ -234,6 +330,9 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
     bool buffered_key{false};
     std::mutex stats_mutex;
     PerformanceStats pending_stats;
+
+   private:
+    class LocalState;
   };
 
   CardinalityObservation m_cardinality;
@@ -263,7 +362,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   Field *m_key_domain_capture_field{nullptr};
   void BuildRuntimeFilter();
   void PublishBloomStats();
-  Optimizer::Utils::RuntimeBloomPolicy RuntimeFilterPolicy() const;
+  RuntimeBloomPolicy RuntimeFilterPolicy() const;
   void ReassessRuntimeFilter();
   bool RejectRuntimeHash(uint64_t hash);
   bool CanPushRuntimeFilter() const;
@@ -399,17 +498,17 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   };
 
   // Poll cancellation once per 256 rows/slots without division in hot loops.
-  static constexpr size_t kCancellationCheckInterval = 256;
+  static constexpr size_t kCancellationCheckInterval{256};
   static constexpr size_t kCancellationCheckMask = kCancellationCheckInterval - 1;
   static_assert((kCancellationCheckInterval & kCancellationCheckMask) == 0);
   // Low hash bits address buckets; spill partitions use independent high bits.
-  static constexpr unsigned kSpillHashBitOffset = 32;
-  static constexpr unsigned kSpillPartitionBits = 4;
+  static constexpr unsigned kSpillHashBitOffset{32};
+  static constexpr unsigned kSpillPartitionBits{4};
   static constexpr size_t kSpillFanout = size_t{1} << kSpillPartitionBits;
   size_t m_initial_spill_fanout{kSpillFanout};
   unsigned m_initial_spill_bits{kSpillPartitionBits};
-  static constexpr size_t kMaxSpillDepth = 6;
-  static constexpr uint64_t kSpillHashSeed = 0x9E3779B97F4A7C15ULL;
+  static constexpr size_t kMaxSpillDepth{6};
+  static constexpr uint64_t kSpillHashSeed{0x9E3779B97F4A7C15ULL};
 
   // Rows are fixed-width per column, so a serialized row is just, per column,
   // one null byte followed by chunk.width() payload bytes. No length prefix is
@@ -558,7 +657,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // hash tags, the slot each tag refers to, and an overflow chain for the rare
   // bucket that outgrows its inline slots. Keys live in one byte arena.
   static constexpr size_t kInvalidHashSlot = std::numeric_limits<size_t>::max();
-  static constexpr size_t kCacheLineBytes = CACHE_LINE_SIZE;
+  static constexpr size_t kCacheLineBytes{CACHE_LINE_SIZE};
 
 #if defined(SHANNON_VECTORIZE_SUPPORT) && defined(SHANNON_VECTOR_WIDTH)
   // One 16-bit tag per vector lane, so probing compares the whole bucket once.
@@ -588,7 +687,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   std::pmr::vector<Bucket> m_hash_buckets{&m_build_memory};
   std::pmr::vector<HashSlot> m_hash_slots{&m_build_memory};
   std::pmr::vector<uchar> m_hash_key_arena{&m_build_memory};
-  Optimizer::Utils::RuntimeBloomFilter m_bloom{&m_build_memory};
+  RuntimeBloomFilter m_bloom{&m_build_memory};
 
   std::vector<std::unique_ptr<Imcs::Predicate>> m_probe_range;
   bool m_bloom_active{false};
@@ -603,8 +702,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // still keeps probe compares selective; a tighter build budget degrades
   // further instead of spilling.
   static constexpr size_t kPreferredLoadFactor = (kBucketSlots * 3) / 4;
-  static constexpr size_t kMaxLoadFactor = kBucketSlots;
-  static constexpr size_t kMinHashBuckets = 1024;
+  static constexpr size_t kMaxLoadFactor{kBucketSlots};
+  static constexpr size_t kMinHashBuckets{1024};
 
   // ResetHashTable()'s ceiling, repeated so growth cannot step past it.
   static constexpr size_t kMaxHashBuckets = 1ULL << 28;

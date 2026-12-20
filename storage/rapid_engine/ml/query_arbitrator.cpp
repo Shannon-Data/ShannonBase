@@ -147,7 +147,7 @@ bool Query_arbitrator::load_model(const std::string &model_path) {
     }
 
     // Validate expected feature count (18 features)
-    int64_t expected_features = 18;
+    int64_t expected_features{18};
     int64_t model_features = m_input_node_dims[1];
     if (model_features != -1 && model_features != expected_features) {
       sql_print_warning("Query_arbitrator: Model expects %lld features, but we provide %lld", model_features,
@@ -271,9 +271,9 @@ Query_arbitrator::QueryFeatures Query_arbitrator::extract_features(THD *thd, Que
 
   Table_ref *tables_list = qb->get_table_list();
 
-  int table_count = 0;
-  int base_table_count = 0;
-  double base_table_sum_nrows = 0.0;
+  int table_count{0};
+  int base_table_count{0};
+  double base_table_sum_nrows{0.0};
 
   features.mysql_total_ts_nrows = 0.0;
   features.count_ref_index_ts = 0;
@@ -365,7 +365,7 @@ Query_arbitrator::QueryFeatures Query_arbitrator::extract_features(THD *thd, Que
   }
 
   if (features.has_subquery) {
-    double sub_scan = 0.0, sub_cost = 0.0;
+    double sub_scan{0.0}, sub_cost{0.0};
     walk_item_for_subqueries(qb->having_cond(), sub_scan, sub_cost);
     walk_item_for_subqueries(qb->where_cond(), sub_scan, sub_cost);
     // SELECT list scalar subqueries（such as: SELECT (SELECT ...) ...）
@@ -421,7 +421,7 @@ Query_arbitrator::WHERE2GO Query_arbitrator::predict_with_features(const QueryFe
 
   // Inference is advisory: a model that fails must not escape into the SQL
   // layer or fail an otherwise executable primary-engine query.
-  float prediction_score = 0.0f;
+  float prediction_score{0.0f};
   try {
     std::vector<int64_t> input_shape = {1, static_cast<int64_t>(feature_values.size())};
     Ort::MemoryInfo memory_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
@@ -454,7 +454,7 @@ Query_arbitrator::WHERE2GO Query_arbitrator::predict_with_features(const QueryFe
   // Apply threshold
   int olap_score = (int)features.has_group_by + (int)features.has_having + (int)features.has_aggregation +
                    (int)features.has_order_by + (int)features.has_subquery;
-  float effective_threshold = TO_RAPID_THRESHOLD;
+  float effective_threshold{TO_RAPID_THRESHOLD};
   if (olap_score >= Query_arbitrator::OLAP_FEATURE_THRESHOLD)
     effective_threshold *= Query_arbitrator::OLAP_FACTOR;  // Reduce threshold for complex OLAP queries
 
@@ -658,7 +658,7 @@ bool Query_arbitrator::check_dict_encoding_projection(THD *thd) {
     if (!rpd_table) return true;
 
     const auto &rapid_fields = rpd_table->meta().fields;
-    size_t rapid_idx = 0;
+    size_t rapid_idx{0};
     for (auto j = 0u; j < table_ref->table->s->fields; j++) {
       auto field_ptr = *(table_ref->table->field + j);
       if (field_ptr->is_flag_set(NOT_SECONDARY_FLAG)) continue;  // not in RAPID, skip both indices

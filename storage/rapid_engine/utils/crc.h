@@ -40,7 +40,7 @@ namespace Utils {
 static const std::array<uint32_t, 256> &crc32c_table() {
   static const std::array<uint32_t, 256> table = []() {
     std::array<uint32_t, 256> t{};
-    constexpr uint32_t kPoly = 0x82F63B78u;  // CRC32C
+    constexpr uint32_t kPoly{0x82F63B78u};  // CRC32C
 
     for (uint32_t i = 0; i < 256; ++i) {
       uint32_t crc = i;

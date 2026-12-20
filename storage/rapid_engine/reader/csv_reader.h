@@ -51,8 +51,8 @@ class CSVParser {
   static std::vector<std::string> parseLine(const std::string &line, char delimiter = ',') {
     std::vector<std::string> fields;
     std::string field;
-    bool in_quotes = false;
-    bool field_started = false;
+    bool in_quotes{false};
+    bool field_started{false};
 
     for (size_t i = 0; i < line.length(); ++i) {
       char c = line[i];

@@ -57,7 +57,7 @@ namespace Executor {
 class VectorizedWindowIterator final : public RowIterator {
  public:
   /// Rows ingested per vectorized pass.
-  static constexpr size_t kBatchRows = 1024;
+  static constexpr size_t kBatchRows{1024};
   // Requested lease; the resource manager applies operator/query/global caps.
   static constexpr size_t kDefaultBufferMemoryLimit = 64ULL * 1024ULL * 1024ULL;
 

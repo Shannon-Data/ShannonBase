@@ -208,13 +208,13 @@ bool ShouldEnableBatchMode(AccessPath *path) {
 }
 
 static AccessPath *FindSingleAccessPathOfType(AccessPath *path, AccessPath::Type type) {
-  AccessPath *found_path = nullptr;
+  AccessPath *found_path{nullptr};
 
   auto func = [type, &found_path](AccessPath *subpath, const JOIN *) {
 #ifdef NDEBUG
-    constexpr bool fast_exit = true;
+    constexpr bool fast_exit{true};
 #else
-    constexpr bool fast_exit = false;
+    constexpr bool fast_exit{false};
 #endif
     if (subpath->type == type) {
       assert(found_path == nullptr);
@@ -287,7 +287,7 @@ bool FinalizeMaterializedSubqueries(THD *thd, JOIN *join, AccessPath *path) {
   AggregateIterator's switching between groups.
  */
 static table_map GetNullableEqRefTables(const AccessPath *root_path) {
-  table_map tables = 0;
+  table_map tables{0};
   WalkAccessPaths(root_path, /*join=*/nullptr, WalkAccessPathPolicy::STOP_AT_MATERIALIZATION,
                   [&tables](const AccessPath *path, const JOIN *) {
                     if (path->type == AccessPath::EQ_REF) {
@@ -364,7 +364,7 @@ static bool CanStreamAntiBuild(AccessPath *path, Item *condition) {
       !IsSimpleBatchMaterializeInput(sort->sort().child))
     return false;
 
-  bool found = false;
+  bool found{false};
   for (const Func_ptr &copy : *projection->items_to_copy) {
     if (!copy.func() || !copy.result_field()) return false;
     Item *item = copy.func()->real_item();
@@ -442,7 +442,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
                                                                                  bool top_eligible_for_batch_mode) {
   if (top_path == nullptr) return nullptr;
 
-  size_t memory_operators = 0;
+  size_t memory_operators{0};
   WalkAccessPaths(
       top_path, top_join, WalkAccessPathPolicy::ENTIRE_TREE, [&memory_operators](const AccessPath *path, const JOIN *) {
         if (!path->vectorized) return false;
@@ -523,7 +523,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
 
     unique_ptr_destroy_only<RowIterator> iterator;
 
-    ha_rows *examined_rows = nullptr;
+    ha_rows *examined_rows{nullptr};
     if (path->count_examined_rows && join != nullptr) {
       examined_rows = &join->examined_rows;
     }
@@ -946,7 +946,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
             path->vectorized && !param.store_rowids && join_predicate != nullptr && join_predicate->expr != nullptr;
 
         std::vector<HashJoinCondition> conditions;
-        const Mem_root_array<Item *> *extra_conditions = nullptr;
+        const Mem_root_array<Item *> *extra_conditions{nullptr};
         if (join_predicate && join_predicate->expr) {
           conditions.reserve(join_predicate->expr->equijoin_conditions.size());
           for (Item_eq_base *cond : join_predicate->expr->equijoin_conditions) {
@@ -1032,8 +1032,8 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
                 ? HashJoinInput::kProbe
                 : HashJoinInput::kBuild;
 
-        bool preserve_probe_order = false;
-        const ShannonBase::Optimizer::RapidHashJoinParameters *hash_params = nullptr;
+        bool preserve_probe_order{false};
+        const ShannonBase::Optimizer::RapidHashJoinParameters *hash_params{nullptr};
         if (path->secondary_engine_data != nullptr) {
           hash_params = static_cast<const RapidHashJoinParameters *>(path->secondary_engine_data);
           preserve_probe_order = hash_params->preserves_probe_order;
@@ -1207,7 +1207,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
           SetupJobsForChildren(mem_root, param.child, join, eligible_for_batch_mode, &job, &todo);
           continue;
         }
-        ha_rows *send_records = nullptr;
+        ha_rows *send_records{nullptr};
         if (param.send_records_override != nullptr) {
           send_records = param.send_records_override;
         } else if (join != nullptr) {

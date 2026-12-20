@@ -278,13 +278,13 @@ class SelfLoadManager {
   static std::condition_variable m_worker_cv;
   static std::mutex m_worker_mutex;
 
-  static constexpr int QUIET_WAIT_SECONDS = 300;
-  static constexpr int MAX_QUIET_WAIT_ATTEMPTS = 10;
-  static constexpr int QUERY_QUIET_MINUTES = 5;
+  static constexpr int QUIET_WAIT_SECONDS{300};
+  static constexpr int MAX_QUIET_WAIT_ATTEMPTS{10};
+  static constexpr int QUERY_QUIET_MINUTES{5};
   static constexpr double IMPORTANCE_DECAY_FACTOR = 0.464;  // 0.464^3 ≈ 0.1 (3 days decline 90%)
-  static constexpr double IMPORTANCE_THRESHOLD = 0.001;     // 99.9% threshold of decline.
-  static constexpr int COLD_TABLE_DAYS = 3;
-  static constexpr double UPDATE_WEIGHT = 0.2;  // A smaller weight makes importance changes smoother
+  static constexpr double IMPORTANCE_THRESHOLD{0.001};      // 99.9% threshold of decline.
+  static constexpr int COLD_TABLE_DAYS{3};
+  static constexpr double UPDATE_WEIGHT{0.2};  // A smaller weight makes importance changes smoother
 
  public:
   SelfLoadManager();
@@ -361,39 +361,39 @@ class SelfLoadManager {
 
   // mysql.tables.
   // schema_id
-  static constexpr uint FIELD_SCH_ID_OFFSET_TABLES = 1;
+  static constexpr uint FIELD_SCH_ID_OFFSET_TABLES{1};
   // schema_name
-  static constexpr uint FIELD_NAME_OFFSET_TABLES = 2;
+  static constexpr uint FIELD_NAME_OFFSET_TABLES{2};
   // engine
-  static constexpr uint FIELD_ENGINE_OFFSET_TABLES = 4;
+  static constexpr uint FIELD_ENGINE_OFFSET_TABLES{4};
   // comment
-  static constexpr uint FIELD_COMMENT_OFFSET_TABLES = 8;
+  static constexpr uint FIELD_COMMENT_OFFSET_TABLES{8};
   // options
-  static constexpr uint FIELD_OPTIONS_OFFSET_TABLES = 10;
+  static constexpr uint FIELD_OPTIONS_OFFSET_TABLES{10};
 
   // mysql.schemata.
   // schema id
-  static constexpr uint FIELD_CAT_ID_OFFSET_SCHEMA = 0;
+  static constexpr uint FIELD_CAT_ID_OFFSET_SCHEMA{0};
   // schema name
-  static constexpr uint FIELD_CAT_NAME_OFFSET_SCHEMA = 2;
+  static constexpr uint FIELD_CAT_NAME_OFFSET_SCHEMA{2};
 
   // mysql.table_stats
   // schema name
-  static constexpr uint FIELD_SCH_NAME_OFFSET_STATS = 0;
+  static constexpr uint FIELD_SCH_NAME_OFFSET_STATS{0};
   // table name
-  static constexpr uint FIELD_TABLE_NAME_OFFSET_STATS = 1;
+  static constexpr uint FIELD_TABLE_NAME_OFFSET_STATS{1};
   // table # of rows
-  static constexpr uint FIELD_TABLE_ROWS_OFFSET_STATS = 2;
+  static constexpr uint FIELD_TABLE_ROWS_OFFSET_STATS{2};
   // data length
-  static constexpr uint FIELD_DATA_LEN_OFFSET_STATS = 4;
+  static constexpr uint FIELD_DATA_LEN_OFFSET_STATS{4};
   // index length
-  static constexpr uint FIELD_INDEX_LEN_OFFSET_STATS = 6;
+  static constexpr uint FIELD_INDEX_LEN_OFFSET_STATS{6};
 
   // information_schema.INNODB_TABLES
   // schema id
-  static constexpr uint FIELD_CAT_ID_OFFSET_INNODB_TABLES = 0;
+  static constexpr uint FIELD_CAT_ID_OFFSET_INNODB_TABLES{0};
   // schema name
-  static constexpr uint FIELD_CAT_NAME_OFFSET_INNODB_TABLES = 1;
+  static constexpr uint FIELD_CAT_NAME_OFFSET_INNODB_TABLES{1};
 };
 }  // namespace Autopilot
 }  // namespace ShannonBase

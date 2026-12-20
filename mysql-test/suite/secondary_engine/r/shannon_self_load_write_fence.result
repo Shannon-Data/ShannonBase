@@ -8,8 +8,8 @@ SUM(v)
 SET GLOBAL rapid_self_load_enabled=ON;
 SET DEBUG_SYNC='now WAIT_FOR rapid_self_load_fenced';
 UPDATE self_fence SET v=11 WHERE id=1;
-SET DEBUG_SYNC='now SIGNAL rapid_self_load_continue';
 SET GLOBAL rapid_self_load_enabled=OFF;
+SET DEBUG_SYNC='now SIGNAL rapid_self_load_continue';
 SET use_secondary_engine=FORCED;
 SELECT * FROM self_fence ORDER BY id;
 id	v

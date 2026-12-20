@@ -600,7 +600,7 @@ int ha_rapidpart::load_table(const TABLE &table, bool *skip_metadata_update) {
       });
     // ha_rapidpart::load_table() already raised a specific error and cleaned up its own state; only add one if it did
     // not.
-    int error = HA_ERR_GENERIC;
+    int error{HA_ERR_GENERIC};
     if (!m_thd->is_error()) error = fail_secondary("load of " + context.m_sch_tb_name + " into Rapid failed");
     context.m_trx->rollback_stmt();
     return error;
@@ -883,11 +883,11 @@ int ha_rapidpart::scan_partitions(const Rapid_load_context *context, ha_innopart
     sql_print_error("Rapid partition load: RPD Mirror entry not found for %s", context->m_sch_tb_name.c_str());
     return HA_ERR_GENERIC;
   }
-  constexpr uint64_t kProgressInterval = 1024;
+  constexpr uint64_t kProgressInterval{1024};
   const uint64_t total_to_load = std::max<uint64_t>(1, table_info->meta_copy().nrows);
   table_info->with_meta([](rpd_table_meta_info_t &meta) { meta.load_status = load_status_t::LOADING_RPDGSTABSTATE; });
 
-  uint64_t rows_seen = 0;
+  uint64_t rows_seen{0};
   context->m_thd->set_sent_row_count(0);
   TrxIsolationGuard iso_guard(thd_to_trx(context->m_thd), trx_t::READ_COMMITTED);
 
@@ -998,7 +998,7 @@ int ha_rapidpart::scan_partitions_parallel(const Rapid_load_context *context, ha
 
     Rapid_load_context::extra_info_t::m_active_part_key = task.part_key;
 
-    bool part_initialized = false;
+    bool part_initialized{false};
     struct PartitionGuard {
       bool &initialized;
       ha_innopart *handler;

@@ -1,0 +1,47 @@
+--source include/no_ps_protocol.inc
+CREATE DATABASE rapid_morsel_index;
+USE rapid_morsel_index;
+SET use_secondary_engine=OFF, cte_max_recursion_depth=30000;
+CREATE TABLE by_key(id INT PRIMARY KEY, g INT NOT NULL, n BIGINT, KEY ix(g)) SECONDARY_ENGINE=rapid;
+INSERT INTO by_key WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<20000)
+ SELECT n,MOD(n*23,97),IF(n%13=0,NULL,n) FROM seq;
+ALTER TABLE by_key SECONDARY_LOAD;
+SET secondary_engine_cost_threshold=0, rapid_parallel_workers=12;
+--disable_warnings
+SET optimizer_switch='hypergraph_optimizer=on';
+--enable_warnings
+SET optimizer_trace_max_mem_size=4194304;
+
+--let $query = SELECT g,SUM(n),COUNT(*) FROM by_key FORCE INDEX (ix) GROUP BY g ORDER BY g
+--let $pass = 2
+while ($pass) {
+  SET use_secondary_engine=OFF;
+  if ($pass == 1) {
+    --echo # Changing the indexed key requires serial candidate validation.
+    UPDATE by_key SET g=104 WHERE id=1;
+  }
+  --output $MYSQLTEST_VARDIR/tmp/by_key_innodb.out
+  --eval $query
+  SET use_secondary_engine=FORCED;
+  SELECT COUNT(*) FROM by_key;
+  SET optimizer_trace='enabled=on';
+  --output $MYSQLTEST_VARDIR/tmp/by_key_rapid.out
+  --eval $query
+  SET optimizer_trace='enabled=off';
+  --diff_files $MYSQLTEST_VARDIR/tmp/by_key_innodb.out $MYSQLTEST_VARDIR/tmp/by_key_rapid.out
+  if ($pass == 2) {
+    --echo # A forward scan can split a single IMCU into multiple runs.
+    SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
+           (JSON_VALUE(TRACE,'$**.rapid_parallel_index_scan.candidates') = 20000 AND
+            JSON_VALUE(TRACE,'$**.rapid_parallel_index_scan.runs') > 1) AS split_when_possible
+      FROM information_schema.OPTIMIZER_TRACE;
+  }
+  if ($pass == 1) {
+    SELECT JSON_EXTRACT(TRACE,'$**.rapid_parallel_index_scan') IS NULL AS serial_fallback
+      FROM information_schema.OPTIMIZER_TRACE;
+  }
+  --dec $pass
+}
+--remove_file $MYSQLTEST_VARDIR/tmp/by_key_innodb.out
+--remove_file $MYSQLTEST_VARDIR/tmp/by_key_rapid.out
+DROP DATABASE rapid_morsel_index;

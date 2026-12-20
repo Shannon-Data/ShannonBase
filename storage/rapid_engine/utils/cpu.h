@@ -159,7 +159,7 @@ class SimpleRatioAdjuster {
   double getMacOSCpuUsage() const {
     processor_info_array_t cpu_info;
     mach_msg_type_number_t num_cpu_info;
-    natural_t num_cpus = 0;
+    natural_t num_cpus{0};
 
     kern_return_t kr = host_processor_info(host_port_, PROCESSOR_CPU_LOAD_INFO, &num_cpus, &cpu_info, &num_cpu_info);
 
@@ -169,8 +169,8 @@ class SimpleRatioAdjuster {
 
     processor_cpu_load_info_t cpu_load = (processor_cpu_load_info_t)cpu_info;
 
-    uint64_t total_ticks = 0;
-    uint64_t idle_ticks = 0;
+    uint64_t total_ticks{0};
+    uint64_t idle_ticks{0};
 
     for (natural_t i = 0; i < num_cpus; i++) {
       for (int j = 0; j < CPU_STATE_MAX; j++) {

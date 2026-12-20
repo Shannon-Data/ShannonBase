@@ -73,7 +73,7 @@ class shared_promise {
   std::mutex m_mutex;
   std::condition_variable m_cond;
   std::optional<T> m_value;
-  bool m_ready = false;
+  bool m_ready{false};
 };
 
 template <typename T>

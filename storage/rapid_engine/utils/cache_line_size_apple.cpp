@@ -29,7 +29,7 @@
 #include <iostream>
 
 void get_cache_lines_size() {
-  size_t cacheline_size = 0;
+  size_t cacheline_size{0};
   size_t len = sizeof(cacheline_size);
 
   // cache line size

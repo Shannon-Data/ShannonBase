@@ -59,17 +59,17 @@ namespace Executor {
 // Only used for DISTINCT: equal keys may choose any input representative.
 // Four-bit MSD partitions need 32 size_t counters per digit, independent of
 // row count. Callers charge this scratch to the operator's memory reservation.
-inline constexpr size_t kRadixMaxKeyBytes = 16;
+inline constexpr size_t kRadixMaxKeyBytes{16};
 inline constexpr size_t kRadixShortKeyMaxBytes = sizeof(uint64_t) + sizeof(unsigned char);
-inline constexpr size_t kRadixMinRows = 512;
-inline constexpr size_t kRadixWideKeyMinRows = 4096;
-inline constexpr size_t kRadixDigitBits = 4;
+inline constexpr size_t kRadixMinRows{512};
+inline constexpr size_t kRadixWideKeyMinRows{4096};
+inline constexpr size_t kRadixDigitBits{4};
 inline constexpr size_t kRadixDigitsPerByte = CHAR_BIT / kRadixDigitBits;
 inline constexpr size_t kRadixBucketCount = size_t{1} << kRadixDigitBits;
 
 // Each digit retains cumulative bucket ends and the next write positions.
 inline constexpr size_t kRadixCountersPerDigit = kRadixBucketCount + kRadixBucketCount;
-inline constexpr size_t kRadixSmallPartitionRows = 64;
+inline constexpr size_t kRadixSmallPartitionRows{64};
 static_assert(CHAR_BIT % kRadixDigitBits == 0);
 
 inline bool UseRadixForDistinct(size_t rows, size_t width) {
@@ -138,7 +138,7 @@ inline void SortFixedDistinctKeys(uint32_t *order, size_t rows, const unsigned c
   assert(width > 0 && width <= kRadixMaxKeyBytes);
   // Avoid radix passes for ordered, reverse-ordered, or constant input. This
   // also protects workloads where comparison sort already does little work.
-  bool ascending = true, descending = true;
+  bool ascending{true}, descending{true};
   for (size_t i = 1; i < rows && (ascending || descending); ++i) {
     const int c = memcmp(keys + size_t{order[i - 1]} * width, keys + size_t{order[i]} * width, width);
     ascending &= c <= 0;
@@ -165,7 +165,7 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
 
  public:
   /// A key part wider than this leaves the sort to MySQL's filesort.
-  static constexpr size_t kMaxKeyPartBytes = 1024;
+  static constexpr size_t kMaxKeyPartBytes{1024};
   /// A LIMIT up to this many rows is kept in a bounded heap.
   static constexpr size_t kMaxTopNRows = 1 << 20;
   /// Rows per batch read from a batch-capable child.
@@ -255,7 +255,7 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
   bool ReadDescriptor(ResMgmt::TempFile &manifest, const SpillStream &file, Run *run);
   bool WriteRunRecord(Run *run, const uchar *key, const uchar *payload, size_t length);
   size_t m_max_record_bytes{0};
-  static constexpr size_t kMaxOpenRuns = 8;
+  static constexpr size_t kMaxOpenRuns{8};
 
   size_t MergeFanIn() const { return std::clamp(m_memory_budget / (32 * 1024), size_t{2}, kMaxOpenRuns); }
 

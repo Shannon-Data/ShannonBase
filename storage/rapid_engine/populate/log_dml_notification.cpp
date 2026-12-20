@@ -778,7 +778,7 @@ SourceTxnTracker::Registration SourceTxnTracker::register_change(THD *thd, table
   const Transaction::ID current_id = static_cast<Transaction::ID>(source_trx->id);
 
   std::unique_lock<std::mutex> lock(m_mutex);
-  Participant *registered = nullptr;
+  Participant *registered{nullptr};
   try {
     DBUG_EXECUTE_IF("rapid_registration_bad_alloc", { throw std::bad_alloc(); });
     registered = &m_participants[thd];
@@ -866,7 +866,7 @@ void SourceTxnTracker::quarantine_failed_transaction(THD *thd) noexcept {
   // participant mutex across notification gates (apply takes the reverse order).
   table_id_t previous{0};
   for (;;) {
-    table_id_t next = 0;
+    table_id_t next{0};
     {
       std::lock_guard<std::mutex> lock(m_mutex);
       auto it = m_participants.find(thd);
@@ -907,8 +907,8 @@ void SourceTxnTracker::on_statement_rollback(THD *thd) {
 void SourceTxnTracker::on_transaction_commit(THD *thd, const BinlogPosition &position) {
   if (thd == nullptr) return;
 
-  Transaction::ID source_trx_id = 0;
-  bool has_changes = false;
+  Transaction::ID source_trx_id{0};
+  bool has_changes{false};
   std::vector<table_id_t> captured_tables;
   {
     std::unique_lock<std::mutex> lock(m_mutex);

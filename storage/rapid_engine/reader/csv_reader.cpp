@@ -55,12 +55,12 @@ bool ReadLogicalRecord(FILE *file, std::string *out) {
   out->clear();
   if (file == nullptr) return false;
 
-  bool in_quotes = false;
+  bool in_quotes{false};
   // Whether any non-quote character has been seen in the current field. Quotes
   // are only special at the start of a field (RFC 4180), so a quote after
   // ordinary text is literal.
-  bool in_unquoted_field = false;
-  bool saw_any = false;
+  bool in_unquoted_field{false};
+  bool saw_any{false};
   int c;
   while ((c = fgetc(file)) != EOF) {
     saw_any = true;
@@ -286,7 +286,7 @@ void CSVReader::countRecords() {
 bool CSVReader::serializeRecord(uchar *buffer, size_t length) {
   if (!buffer || length == 0) return false;
 
-  size_t offset = 0;
+  size_t offset{0};
   for (size_t i = 0; i < m_current_record.size(); ++i) {
     const std::string &field = m_current_record[i];
     const bool last = (i + 1 == m_current_record.size());

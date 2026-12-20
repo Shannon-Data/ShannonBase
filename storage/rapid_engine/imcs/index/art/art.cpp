@@ -59,7 +59,7 @@ ART::InsertResult ART::Insert_locked(const unsigned char *key, int key_len, void
   if (old_out) *old_out = nullptr;
   if (!key || key_len <= 0 || !value || value_len == 0 || value_len > UINT16_MAX) return InsertResult::REJECTED;
 
-  InsertResult res = InsertResult::REJECTED;
+  InsertResult res{InsertResult::REJECTED};
   void *old = Recursive_insert(m_tree->root, key, key_len, value, value_len, 0, &res, 0);
   if (old_out) *old_out = old;
 
@@ -78,7 +78,7 @@ ART::InsertResult ART::ART_try_insert(const unsigned char *key, int key_len, con
 void *ART::ART_insert(const unsigned char *key, int key_len, void *value, uint value_len) {
   if (!m_inited.load(std::memory_order_acquire)) return nullptr;
   std::unique_lock tree_lock(m_tree->tree_mutex);
-  void *old = nullptr;
+  void *old{nullptr};
   Insert_locked(key, key_len, value, value_len, &old);
   return old;
 }
@@ -92,8 +92,8 @@ void *ART::ART_delete(const unsigned char *key, int key_len) {
 
   std::unique_lock<std::shared_mutex> tree_lock(m_tree->tree_mutex);
 
-  void *result = nullptr;
-  uint32_t removed = 0;
+  void *result{nullptr};
+  uint32_t removed{0};
   ArtNodePtr leaf = Recursive_delete(m_tree->root, key, key_len, 0, result, &removed);
   if (!leaf) return nullptr;
 
@@ -115,8 +115,8 @@ bool ART::Delete_value_locked(const unsigned char *key, int key_len, const void 
   m_tree->size.fetch_sub(1, std::memory_order_acq_rel);
   // The leaf keeps its other duplicate values; it leaves the tree only with its last one.
   if (leaf->value_count() == 0) {
-    void *dummy = nullptr;
-    uint32_t removed = 0;
+    void *dummy{nullptr};
+    uint32_t removed{0};
     ArtNodePtr res = Recursive_delete(m_tree->root, key, key_len, 0, dummy, &removed);
     if (res && res.get() == m_tree->root.get() && is_leaf(res.get())) m_tree->root = nullptr;
   }
@@ -161,7 +161,7 @@ ART::InsertResult ART::ART_move_value(const unsigned char *old_key, int old_len,
  */
 ART::Art_leaf *ART::Find_leaf(const unsigned char *key, int key_len) {
   Art_node *n = m_tree->root.get();
-  int depth = 0;
+  int depth{0};
 
   while (n) {
     if (is_leaf(n)) {
@@ -525,7 +525,7 @@ int ART::Recursive_iter(Art_node *node, ART_Func &cb, void *data) {
     return 0;
   }
 
-  int res = 0;
+  int res{0};
   switch (node->type()) {
     case NODE4: {
       auto *n4 = static_cast<Art_node4 *>(node);
@@ -573,7 +573,7 @@ ART::Art_leaf *ART::Minimum(const Art_node *n) {
   if (!n) return nullptr;
   if (is_leaf(n)) return const_cast<Art_leaf *>(to_leaf(n));
 
-  const Art_node *child = nullptr;
+  const Art_node *child{nullptr};
   switch (n->type()) {
     case NODE4:
       child = static_cast<const Art_node4 *>(n)->children[0].get();
@@ -609,7 +609,7 @@ ART::Art_leaf *ART::Maximum(const Art_node *n) {
   if (!n) return nullptr;
   if (is_leaf(n)) return const_cast<Art_leaf *>(to_leaf(n));
 
-  const Art_node *child = nullptr;
+  const Art_node *child{nullptr};
   switch (n->type()) {
     case NODE4: {
       auto *p = static_cast<const Art_node4 *>(n);
@@ -659,7 +659,7 @@ ART::ArtNodePtr ART::Add_child48(ArtNodePtr old_node, unsigned char c, const Art
   auto *n = static_cast<Art_node48 *>(old_node.get());
 
   if (n->num_children < 48) {
-    int pos = 0;
+    int pos{0};
     while (pos < 48 && n->children[pos]) pos++;
     n->children[pos] = child;
     n->keys[c] = static_cast<unsigned char>(pos + 1);
@@ -682,7 +682,7 @@ ART::ArtNodePtr ART::Add_child16(ArtNodePtr old_node, unsigned char c, const Art
   auto *n = static_cast<Art_node16 *>(old_node.get());
 
   if (n->num_children < 16) {
-    int idx = 0;
+    int idx{0};
     for (; idx < n->num_children; ++idx)
       if (c < n->keys[idx]) break;
 
@@ -712,7 +712,7 @@ ART::ArtNodePtr ART::Add_child4(ArtNodePtr old_node, unsigned char c, const ArtN
   auto *n = static_cast<Art_node4 *>(old_node.get());
 
   if (n->num_children < 4) {
-    int idx = 0;
+    int idx{0};
     for (; idx < n->num_children; ++idx)
       if (c < n->keys[idx]) break;
 
@@ -770,7 +770,7 @@ void ART::Remove_child256(ArtNodePtr &node, unsigned char c) {
     auto new_node = make_art_node<Art_node48>();
     if (!new_node) return;
     auto *n48 = new_node.get();
-    int pos = 0;
+    int pos{0};
     for (int i = 0; i < 256; ++i) {
       if (n->children[i]) {
         n48->children[pos] = n->children[i];
@@ -799,7 +799,7 @@ void ART::Remove_child48(ArtNodePtr &node, unsigned char c) {
     if (!new_node) return;
     Copy_header(new_node.get(), n);
     auto *n16 = new_node.get();
-    int slot = 0;
+    int slot{0};
     for (int i = 0; i < 256 && slot < 16; ++i) {
       if (n->keys[i]) {
         n16->keys[slot] = static_cast<unsigned char>(i);
@@ -818,7 +818,7 @@ void ART::Remove_child16(ArtNodePtr &node, const ArtNodePtr &child) {
   assert(node->type() == NODE16);
   auto *n = static_cast<Art_node16 *>(node.get());
 
-  int idx = 0;
+  int idx{0};
   for (; idx < n->num_children; ++idx)
     if (n->children[idx] == child) break;
 
@@ -847,7 +847,7 @@ void ART::Remove_child4(ArtNodePtr &node, const ArtNodePtr &child) {
   assert(node->type() == NODE4);
   auto *n = static_cast<Art_node4 *>(node.get());
 
-  int idx = 0;
+  int idx{0};
   for (; idx < n->num_children; ++idx)
     if (n->children[idx] == child) break;
 
@@ -924,7 +924,7 @@ int ART::Check_prefix(const Art_inner_node *n, const unsigned char *key, int key
 int ART::Prefix_mismatch(const Art_inner_node *n, const unsigned char *key, int key_len, int depth) {
   int min_tmp = static_cast<int>(std::min(n->partial_len, MAX_PREFIX_LEN));
   int max_cmp = std::min(min_tmp, key_len - depth);
-  int idx = 0;
+  int idx{0};
 
   for (; idx < max_cmp; ++idx)
     if (n->partial[idx] != key[depth + idx]) return idx;

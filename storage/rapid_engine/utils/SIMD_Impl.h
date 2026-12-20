@@ -184,8 +184,8 @@ inline int32_t horizontal_max_epi32(__m128i v) {
 // ============================================================================
 
 inline size_t popcount_bitmap_common(const uint8_t *data, size_t bytes) {
-  size_t sum = 0;
-  size_t i = 0;
+  size_t sum{0};
+  size_t i{0};
   for (; i + 8 <= bytes; i += 8) {
     uint64_t v;
     std::memcpy(&v, data + i, sizeof(v));
@@ -197,8 +197,8 @@ inline size_t popcount_bitmap_common(const uint8_t *data, size_t bytes) {
 
 inline size_t popcount_bitmap_sse2(const uint8_t *data, size_t bytes) {
 #if defined(SHANNON_HAVE_SSE2)
-  size_t sum = 0;
-  size_t i = 0;
+  size_t sum{0};
+  size_t i{0};
   if (bytes >= 16) {
     __m128i mask1 = _mm_set1_epi8(0x55);
     __m128i mask2 = _mm_set1_epi8(0x33);
@@ -224,8 +224,8 @@ inline size_t popcount_bitmap_sse2(const uint8_t *data, size_t bytes) {
 
 SHANNON_TARGET_AVX2 inline size_t popcount_bitmap_avx2(const uint8_t *data, size_t bytes) {
 #if defined(SHANNON_HAVE_AVX2) || defined(SHANNON_RUNTIME_AVX2)
-  size_t sum = 0;
-  size_t i = 0;
+  size_t sum{0};
+  size_t i{0};
   if (bytes >= 32) {
     alignas(32) static const uint8_t lut[16] = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4};
     __m256i vlut = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(lut)));
@@ -250,7 +250,7 @@ SHANNON_TARGET_AVX2 inline size_t popcount_bitmap_avx2(const uint8_t *data, size
 
 inline size_t popcount_bitmap_neon(const uint8_t *data, size_t bytes) {
 #if defined(SHANNON_HAVE_NEON_A64)
-  size_t sum = 0, i = 0;
+  size_t sum{0}, i{0};
   for (; i + 16 <= bytes; i += 16) sum += vaddvq_u8(vcntq_u8(vld1q_u8(data + i)));
   for (; i < bytes; ++i) sum += std::popcount(static_cast<unsigned>(data[i]));
   return sum;
@@ -288,7 +288,7 @@ inline size_t popcount_bitmap(const std::vector<uint8_t> &bm) {
 
 template <typename T>
 T sum_generic(const T *data, const uint8_t *null_mask, size_t row_count) {
-  T sum = 0;
+  T sum{0};
   for (size_t i = 0; i < row_count; ++i)
     if (!is_null(null_mask, i)) sum += data[i];
   return sum;
@@ -297,7 +297,7 @@ T sum_generic(const T *data, const uint8_t *null_mask, size_t row_count) {
 template <typename T>
 T min_generic(const T *data, const uint8_t *null_mask, size_t row_count) {
   T val = std::numeric_limits<T>::max();
-  bool found = false;
+  bool found{false};
   for (size_t i = 0; i < row_count; ++i) {
     if (!is_null(null_mask, i) && (!found || data[i] < val)) {
       val = data[i];
@@ -310,7 +310,7 @@ T min_generic(const T *data, const uint8_t *null_mask, size_t row_count) {
 template <typename T>
 T max_generic(const T *data, const uint8_t *null_mask, size_t row_count) {
   T val = std::numeric_limits<T>::lowest();
-  bool found = false;
+  bool found{false};
   for (size_t i = 0; i < row_count; ++i) {
     if (!is_null(null_mask, i) && (!found || data[i] > val)) {
       val = data[i];
@@ -323,7 +323,7 @@ T max_generic(const T *data, const uint8_t *null_mask, size_t row_count) {
 template <typename T, typename Allocator>
 size_t filter_generic(const T *data, const uint8_t *null_mask, size_t row_count, std::function<bool(T)> predicate,
                       std::vector<size_t, Allocator> &out) {
-  size_t cnt = 0;
+  size_t cnt{0};
   for (size_t i = 0; i < row_count; ++i)
     if (!is_null(null_mask, i) && predicate(data[i])) {
       out.push_back(i);
@@ -388,7 +388,7 @@ struct Sse2Tag {};
 template <>
 struct Vec<Sse2Tag, float> {
   using Reg = __m128;
-  static constexpr unsigned lanes = 4;
+  static constexpr unsigned lanes{4};
 
   static Reg load(const float *p) { return _mm_loadu_ps(p); }
 
@@ -423,7 +423,7 @@ struct Vec<Sse2Tag, float> {
 template <>
 struct Vec<Sse2Tag, double> {
   using Reg = __m128d;
-  static constexpr unsigned lanes = 2;
+  static constexpr unsigned lanes{2};
 
   static Reg load(const double *p) { return _mm_loadu_pd(p); }
 
@@ -457,7 +457,7 @@ struct Vec<Sse2Tag, double> {
 template <>
 struct Vec<Sse2Tag, int32_t> {
   using Reg = __m128i;
-  static constexpr unsigned lanes = 4;
+  static constexpr unsigned lanes{4};
 
   static Reg load(const int32_t *p) { return _mm_loadu_si128(reinterpret_cast<const __m128i *>(p)); }
 
@@ -495,7 +495,7 @@ struct Vec<Sse2Tag, int32_t> {
 template <>
 struct Vec<Sse2Tag, int64_t> {
   using Reg = __m128i;
-  static constexpr unsigned lanes = 2;
+  static constexpr unsigned lanes{2};
 
   static Reg load(const int64_t *p) { return _mm_loadu_si128(reinterpret_cast<const __m128i *>(p)); }
 
@@ -533,7 +533,7 @@ inline T aggregate_sse2(const T *data, const uint8_t *null_mask, size_t row_coun
   constexpr unsigned kAll = (1u << kLanes) - 1u;
   const typename V::Reg neutral = V::splat(Op::template identity<T>());
   typename V::Reg acc = neutral;
-  size_t i = 0;
+  size_t i{0};
   // Separated: the per-vector null check halves the maskless path.
   if (null_mask == nullptr) {
     for (; i + kLanes <= row_count; i += kLanes) acc = V::template combine<Op>(acc, V::load(data + i));
@@ -569,7 +569,7 @@ struct Avx2Tag {};
 template <>
 struct Vec<Avx2Tag, float> {
   using Reg = __m256;
-  static constexpr unsigned lanes = 8;
+  static constexpr unsigned lanes{8};
 
   SHANNON_TARGET_AVX2 static Reg load(const float *p) { return _mm256_loadu_ps(p); }
 
@@ -606,7 +606,7 @@ struct Vec<Avx2Tag, float> {
 template <>
 struct Vec<Avx2Tag, double> {
   using Reg = __m256d;
-  static constexpr unsigned lanes = 4;
+  static constexpr unsigned lanes{4};
 
   SHANNON_TARGET_AVX2 static Reg load(const double *p) { return _mm256_loadu_pd(p); }
 
@@ -643,7 +643,7 @@ struct Vec<Avx2Tag, double> {
 template <>
 struct Vec<Avx2Tag, int32_t> {
   using Reg = __m256i;
-  static constexpr unsigned lanes = 8;
+  static constexpr unsigned lanes{8};
 
   SHANNON_TARGET_AVX2 static Reg load(const int32_t *p) {
     return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
@@ -681,7 +681,7 @@ struct Vec<Avx2Tag, int32_t> {
 template <>
 struct Vec<Avx2Tag, int64_t> {
   using Reg = __m256i;
-  static constexpr unsigned lanes = 4;
+  static constexpr unsigned lanes{4};
 
   SHANNON_TARGET_AVX2 static Reg load(const int64_t *p) {
     return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
@@ -732,7 +732,7 @@ SHANNON_TARGET_AVX2 inline T aggregate_avx2(const T *data, const uint8_t *null_m
   constexpr unsigned kAll = (1u << kLanes) - 1u;
   const typename V::Reg neutral = V::splat(Op::template identity<T>());
   typename V::Reg acc = neutral;
-  size_t i = 0;
+  size_t i{0};
   // Separated: the per-vector null check halves the maskless path.
   if (null_mask == nullptr) {
     for (; i + kLanes <= row_count; i += kLanes) acc = V::template combine<Op>(acc, V::load(data + i));
@@ -982,7 +982,7 @@ struct NeonTag {};
 template <>
 struct Vec<NeonTag, float> {
   using Reg = float32x4_t;
-  static constexpr unsigned lanes = 4;
+  static constexpr unsigned lanes{4};
 
   static Reg load(const float *p) { return vld1q_f32(p); }
 
@@ -1020,7 +1020,7 @@ struct Vec<NeonTag, float> {
 template <>
 struct Vec<NeonTag, int32_t> {
   using Reg = int32x4_t;
-  static constexpr unsigned lanes = 4;
+  static constexpr unsigned lanes{4};
 
   static Reg load(const int32_t *p) { return vld1q_s32(p); }
 
@@ -1065,7 +1065,7 @@ struct Vec<NeonTag, int32_t> {
 template <>
 struct Vec<NeonTag, double> {
   using Reg = float64x2_t;
-  static constexpr unsigned lanes = 2;
+  static constexpr unsigned lanes{2};
 
   static Reg load(const double *p) { return vld1q_f64(p); }
 
@@ -1103,7 +1103,7 @@ struct Vec<NeonTag, double> {
 template <>
 struct Vec<NeonTag, int64_t> {
   using Reg = int64x2_t;
-  static constexpr unsigned lanes = 2;
+  static constexpr unsigned lanes{2};
 
   static Reg load(const int64_t *p) { return vld1q_s64(p); }
 
@@ -1149,7 +1149,7 @@ inline T aggregate_neon(const T *data, const uint8_t *null_mask, size_t row_coun
   constexpr unsigned kAll = (1u << kLanes) - 1u;
   const typename V::Reg neutral = V::splat(Op::template identity<T>());
   typename V::Reg acc = neutral;
-  size_t i = 0;
+  size_t i{0};
   // Separated: the per-vector null check halves the maskless path.
   if (null_mask == nullptr) {
     for (; i + kLanes <= row_count; i += kLanes) acc = V::template combine<Op>(acc, V::load(data + i));
@@ -1319,7 +1319,7 @@ inline bool compare_scalar(T lhs, T rhs, CompareOp op) {
 namespace detail {
 // Rows per gathered block: a multiple of every lane width below, so a block
 // never needs a partial vector.
-constexpr size_t kCmpBlockRows = 64;
+constexpr size_t kCmpBlockRows{64};
 
 struct CmpRequest {
   CompareOp op{CompareOp::EQ};
@@ -1329,7 +1329,7 @@ struct CmpRequest {
 
 template <typename T>
 inline uint64_t cmp_block_scalar(const T *vals, T lower, T upper, const CmpRequest &req) {
-  uint64_t mask = 0;
+  uint64_t mask{0};
   for (size_t j = 0; j < kCmpBlockRows; ++j) {
     if constexpr (std::is_floating_point_v<T>) {
       // Floating-point NOT BETWEEN is ordered LT || GT, not the complement
@@ -1393,7 +1393,7 @@ SHANNON_TARGET_AVX2 inline uint64_t cmp_block_avx2_i32(const int32_t *vals, int3
   const __m256i lo = _mm256_set1_epi32(lower);
   const __m256i hi = _mm256_set1_epi32(upper);
   const __m256i all_ones = _mm256_set1_epi32(-1);
-  uint64_t mask = 0;
+  uint64_t mask{0};
   for (size_t j = 0; j < kCmpBlockRows; j += 8) {
     const __m256i values = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(vals + j));
     __m256i cmp = cmp_avx2_i32(values, lo, req.op);
@@ -1409,7 +1409,7 @@ SHANNON_TARGET_AVX2 inline uint64_t cmp_block_avx2_i64(const int64_t *vals, int6
   const __m256i lo = _mm256_set1_epi64x(lower);
   const __m256i hi = _mm256_set1_epi64x(upper);
   const __m256i all_ones = _mm256_set1_epi64x(-1);
-  uint64_t mask = 0;
+  uint64_t mask{0};
   for (size_t j = 0; j < kCmpBlockRows; j += 4) {
     const __m256i values = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(vals + j));
     __m256i cmp = cmp_avx2_i64(values, lo, req.op);
@@ -1447,7 +1447,7 @@ inline uint64_t cmp_block_sse_i32(const int32_t *vals, int32_t lower, int32_t up
   const __m128i lo = _mm_set1_epi32(lower);
   const __m128i hi = _mm_set1_epi32(upper);
   const __m128i all_ones = _mm_set1_epi32(-1);
-  uint64_t mask = 0;
+  uint64_t mask{0};
   for (size_t j = 0; j < kCmpBlockRows; j += 4) {
     const __m128i values = _mm_loadu_si128(reinterpret_cast<const __m128i *>(vals + j));
     __m128i cmp = cmp_sse_i32(values, lo, req.op);
@@ -1483,7 +1483,7 @@ inline uint64_t cmp_block_sse_i64(const int64_t *vals, int64_t lower, int64_t up
   const __m128i lo = _mm_set1_epi64x(lower);
   const __m128i hi = _mm_set1_epi64x(upper);
   const __m128i all_ones = _mm_set1_epi64x(-1);
-  uint64_t mask = 0;
+  uint64_t mask{0};
   for (size_t j = 0; j < kCmpBlockRows; j += 2) {
     const __m128i values = _mm_loadu_si128(reinterpret_cast<const __m128i *>(vals + j));
     __m128i cmp = cmp_sse_i64(values, lo, req.op);
@@ -1502,7 +1502,7 @@ inline uint64_t cmp_block_sse_i64(const int64_t *vals, int64_t lower, int64_t up
 inline uint8_t neon_lane_mask_u32(uint32x4_t mask) {
   alignas(16) uint32_t lanes[4];
   vst1q_u32(lanes, mask);
-  uint8_t bits = 0;
+  uint8_t bits{0};
   for (unsigned j = 0; j < 4; ++j)
     if (lanes[j] != 0) bits = static_cast<uint8_t>(bits | (1u << j));
   return bits;
@@ -1512,7 +1512,7 @@ inline uint64_t cmp_block_neon_i32(const int32_t *vals, int32_t lower, int32_t u
   const int32x4_t lo = vdupq_n_s32(lower);
   const int32x4_t hi = vdupq_n_s32(upper);
   const uint32x4_t all_ones = vdupq_n_u32(0xFFFFFFFFu);
-  uint64_t mask = 0;
+  uint64_t mask{0};
   for (size_t j = 0; j < kCmpBlockRows; j += 4) {
     const int32x4_t values = vld1q_s32(vals + j);
     uint32x4_t cmp;
@@ -1551,7 +1551,7 @@ inline uint64_t cmp_block_neon_i32(const int32_t *vals, int32_t lower, int32_t u
 inline uint8_t neon_lane_mask_u64(uint64x2_t mask) {
   alignas(16) uint64_t lanes[2];
   vst1q_u64(lanes, mask);
-  uint8_t bits = 0;
+  uint8_t bits{0};
   for (unsigned j = 0; j < 2; ++j)
     if (lanes[j] != 0) bits = static_cast<uint8_t>(bits | (1u << j));
   return bits;
@@ -1561,7 +1561,7 @@ inline uint64_t cmp_block_neon_i64(const int64_t *vals, int64_t lower, int64_t u
   const int64x2_t lo = vdupq_n_s64(lower);
   const int64x2_t hi = vdupq_n_s64(upper);
   const uint64x2_t all_ones = vdupq_n_u64(0xFFFFFFFFFFFFFFFFull);
-  uint64_t mask = 0;
+  uint64_t mask{0};
   for (size_t j = 0; j < kCmpBlockRows; j += 2) {
     const int64x2_t values = vld1q_s64(vals + j);
     uint64x2_t cmp;
@@ -1663,7 +1663,7 @@ SHANNON_TARGET_AVX2 inline uint64_t cmp_block_avx2_f64(const double *vals, doubl
   const __m256d lo = _mm256_set1_pd(lower);
   const __m256d hi = _mm256_set1_pd(upper);
   const __m256d all_ones = _mm256_castsi256_pd(_mm256_set1_epi64x(-1));
-  uint64_t mask = 0;
+  uint64_t mask{0};
   for (size_t j = 0; j < kCmpBlockRows; j += 4) {
     const __m256d values = _mm256_loadu_pd(vals + j);
     __m256d cmp = cmp_avx2_f64(values, lo, req.op);
@@ -1686,7 +1686,7 @@ inline uint64_t cmp_block_sse_f64(const double *vals, double lower, double upper
   const __m128d lo = _mm_set1_pd(lower);
   const __m128d hi = _mm_set1_pd(upper);
   const __m128d all_ones = _mm_castsi128_pd(_mm_set1_epi64x(-1));
-  uint64_t mask = 0;
+  uint64_t mask{0};
   for (size_t j = 0; j < kCmpBlockRows; j += 2) {
     const __m128d values = _mm_loadu_pd(vals + j);
     __m128d cmp;
@@ -1732,7 +1732,7 @@ inline uint64_t cmp_block_neon_f64(const double *vals, double lower, double uppe
   const float64x2_t lo = vdupq_n_f64(lower);
   const float64x2_t hi = vdupq_n_f64(upper);
   const uint64x2_t all_ones = vdupq_n_u64(0xFFFFFFFFFFFFFFFFull);
-  uint64_t mask = 0;
+  uint64_t mask{0};
   for (size_t j = 0; j < kCmpBlockRows; j += 2) {
     const float64x2_t values = vld1q_f64(vals + j);
     uint64x2_t cmp;
@@ -1806,10 +1806,10 @@ inline size_t gather_compare_bitmap(const unsigned char *const *cells, size_t ro
   const T lo = static_cast<T>(lower ^ bias);
   const T hi = static_cast<T>(upper ^ bias);
   alignas(32) T vals[kCmpBlockRows];
-  size_t matched = 0;
+  size_t matched{0};
   for (size_t first = 0; first < rows; first += kCmpBlockRows) {
     const size_t count = std::min(kCmpBlockRows, rows - first);
-    uint64_t valid = 0;
+    uint64_t valid{0};
     for (size_t j = 0; j < kCmpBlockRows; ++j) {
       if (j >= count) {
         vals[j] = bias;
@@ -1838,10 +1838,10 @@ inline size_t gather_compare_double_bitmap(const unsigned char *const *cells, si
                                            const CmpRequest &req, Decode decode, uint8_t *out_bits) {
   if (cells == nullptr || out_bits == nullptr || rows == 0) return 0;
   alignas(32) double vals[kCmpBlockRows];
-  size_t matched = 0;
+  size_t matched{0};
   for (size_t first = 0; first < rows; first += kCmpBlockRows) {
     const size_t count = std::min(kCmpBlockRows, rows - first);
-    uint64_t valid = 0;
+    uint64_t valid{0};
     for (size_t j = 0; j < kCmpBlockRows; ++j) {
       if (j >= count) {
         vals[j] = 0.0;
@@ -1870,14 +1870,14 @@ inline size_t filter_compare_indexed(const T *data, const uint8_t *null_mask, si
                                      std::vector<size_t, Allocator> &out) {
   if (data == nullptr || row_count == 0) return 0;
   const CmpRequest req{op, false, false};
-  size_t matched = 0;
-  size_t i = 0;
+  size_t matched{0};
+  size_t i{0};
   for (; i + kCmpBlockRows <= row_count; i += kCmpBlockRows) {
     uint64_t mask = cmp_block<T>(data + i, value, value, req);
     if (mask == 0) continue;
     if (null_mask != nullptr) {
       // kCmpBlockRows is a multiple of 8, so one block covers whole mask bytes.
-      uint64_t valid = 0;
+      uint64_t valid{0};
       for (unsigned byte = 0; byte < kCmpBlockRows / 8; ++byte)
         valid |= static_cast<uint64_t>(static_cast<uint8_t>(~null_mask[(i >> 3) + byte])) << (byte * 8);
       mask &= valid;
@@ -2120,7 +2120,7 @@ inline uint32_t bucket_tag_mask_neon(const uint16_t *tags, uint16_t tag) {
   const uint16x8_t equal = vceqq_u16(values, vdupq_n_u16(tag));
   uint16_t lanes[8];
   vst1q_u16(lanes, equal);
-  uint32_t mask = 0;
+  uint32_t mask{0};
   for (size_t i = 0; i < 8; ++i) mask |= static_cast<uint32_t>(lanes[i] != 0) << i;
   return mask;
 }
@@ -2128,8 +2128,8 @@ inline uint32_t bucket_tag_mask_neon(const uint16_t *tags, uint16_t tag) {
 
 inline uint64_t bucket_tag_mask(const uint16_t *tags, size_t count, uint16_t tag) {
   if (tags == nullptr || count == 0) return 0;
-  uint64_t mask = 0;
-  size_t i = 0;
+  uint64_t mask{0};
+  size_t i{0};
 
   const SIMDType simd_type = simd_support();
 #if defined(SHANNON_X86_PLATFORM) && (defined(SHANNON_HAVE_AVX2) || defined(SHANNON_RUNTIME_AVX2))
@@ -2230,11 +2230,11 @@ inline size_t filter_range_int64_bitmap(const unsigned char *const *cells, size_
 
 inline size_t filter_null_bitmap(const unsigned char *const *cells, size_t rows, bool negate, uint8_t *out_bits) {
   if (cells == nullptr || out_bits == nullptr || rows == 0) return 0;
-  size_t matched = 0;
+  size_t matched{0};
   for (size_t j = 0; j < rows; j += 8) {
     const unsigned lanes = static_cast<unsigned>(std::min<size_t>(8, rows - j));
     const uint8_t keep = static_cast<uint8_t>((1u << lanes) - 1u);
-    uint8_t bits = 0;
+    uint8_t bits{0};
     for (unsigned lane = 0; lane < lanes; ++lane)
       if ((cells[j + lane] == nullptr) != negate) bits = static_cast<uint8_t>(bits | (1u << lane));
     uint8_t &byte = out_bits[j >> 3];

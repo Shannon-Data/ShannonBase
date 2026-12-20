@@ -39,6 +39,11 @@ SET use_secondary_engine=OFF;
 # Non-clustered composite grouping with a selective residual. LIMIT in
 # the derived block must continue to consume the requested descending order.
 --disable_query_log
+SET use_secondary_engine=FORCED;
+--let $assert_query = SELECT g,SUM(v) FROM stream_groups GROUP BY g
+--let $assert_queries_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET use_secondary_engine=OFF;
 CREATE TABLE stream_detail (
  id INT PRIMARY KEY, part INT, supp INT, v DECIMAL(15,2), KEY by_part(part,supp)
 ) SECONDARY_ENGINE=rapid;
@@ -54,5 +59,21 @@ SET use_secondary_engine=FORCED;
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 SET use_secondary_engine=OFF;
 DROP TABLE stream_detail;
+# Reuse each packed input for SUM and AVG across batches, including an
+# all-NULL group, signed values, different scales and a filtered selection.
+CREATE TABLE dense_groups (
+ id INT PRIMARY KEY, k CHAR(1) NOT NULL, v DECIMAL(15,2), w DECIMAL(18,4)
+) SECONDARY_ENGINE=rapid;
+INSERT INTO dense_groups SELECT a.i*256+b.i,CHAR(65+MOD(b.i,4)),
+ IF(MOD(b.i,4)=0 OR MOD(a.i,5)=0,NULL,(a.i-b.i)*0.25), (b.i-a.i)*0.0001
+ FROM stream_seq a JOIN stream_seq b;
+ALTER TABLE dense_groups SECONDARY_LOAD;
+SET rapid_parallel_workers=1;
+SET use_secondary_engine=FORCED;
+--let $assert_query = SELECT k,SUM(v),AVG(w),COUNT(*),AVG(v),SUM(w) FROM dense_groups WHERE id%7<>0 GROUP BY k
+--let $assert_queries_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET use_secondary_engine=OFF;
+DROP TABLE dense_groups;
 --enable_query_log
 DROP TABLE stream_groups,stream_seq;

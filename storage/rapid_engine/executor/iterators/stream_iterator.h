@@ -47,8 +47,10 @@ class VectorizedStreamIterator final : public RowIterator, public BatchReadable 
   int Read() override;
   int ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) override;
   bool SupportsBatchRead() const override { return m_batch != nullptr; }
-  std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
-                                                               const std::pmr::vector<Field *> &fields) override;
+  bool ParallelSource() const override { return true; }
+
+  std::unique_ptr<Parallel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
+                                                                 const std::pmr::vector<Field *> &fields) override;
   bool PreservesBatchNullRows() const override;
   bool BatchNullRow(TABLE *table, size_t row) const override;
   std::shared_ptr<Compress::Dictionary> Dictionary(const Field *field) const override;
@@ -88,22 +90,21 @@ class VectorizedStreamIterator final : public RowIterator, public BatchReadable 
   size_t m_batch_capacity{0};
 };
 
-class ProjectionParallelSource final : public Morsel::ParallelSource {
+class ProjectionSource final : public Parallel::ParallelSource {
  public:
-  explicit ProjectionParallelSource(ResMgmt::BoundedMemoryResource *memory);
+  explicit ProjectionSource(ResMgmt::BoundedMemoryResource *memory);
 
   std::pmr::vector<Field *> targets, inputs;
-  std::unique_ptr<Morsel::ParallelSource> child;
+  std::unique_ptr<Parallel::ParallelSource> child;
 
-  size_t tasks() const override;
-  uint64_t max_ordinal() const override;
-  bool needs_serial_retry() const override;
+  size_t MaxThreads() const override;
+  uint64_t MaxOrdinal() const override;
   void CommitStats() override;
-  size_t extra_scratch_bytes() const override;
+  size_t LocalStateBytes() const override;
+  std::unique_ptr<Parallel::LocalSourceState> CreateLocalState(Parallel::ExecutionContext &context) override;
 
  private:
-  bool ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
-                   const Morsel::ParallelSource::Consumer &consume) override;
+  class LocalState;
 };
 }  // namespace detail
 

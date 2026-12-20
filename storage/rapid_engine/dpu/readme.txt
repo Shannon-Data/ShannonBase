@@ -48,7 +48,7 @@ Contents
 The engine is already columnar and vectorized, so nothing under sql/iterators/
 (MySQL upstream) has to change. Two places are enough:
 
-  ColumnChunkOper::Sum / Min / Max / CountNonNull / Filter
+  ColumnChunk::Sum / Min / Max / CountNonNull / Filter
       executor/iterators/iterator.h  (the body of each function)
   VectorizedExpression::Evaluate
       executor/iterators/expression_iterator.h
@@ -153,7 +153,7 @@ Tier 1, recommended first. One representation, no branch divergence, no pointer
 chasing; a single dispatch point covers the whole cost.
 
   scan projection        ha_rapid::rnd_next_batch -> ReadBatch    bandwidth
-  predicate filter       VectorizedFilterIterator + ColumnChunkOper::Filter
+  predicate filter       VectorizedFilterIterator + ColumnChunk::Filter
   exact SUM/AVG/COUNT    aggregate_iterator ProcessVectorizedAggregates
   expression tree        VectorizedExpression (fixed-point int128 IR)
   VECTOR distance        not implemented yet; only the type exists
@@ -207,7 +207,7 @@ Tier 3, do not offload.
      host result; MTR covers the SQL-level parity.
 
 One backend per computation model. CUDA/HIP/SYCL launch per kernel and attach to
-ColumnChunkOper directly. A TPU or NPU has no per-kernel model, so it needs an
+ColumnChunk directly. A TPU or NPU has no per-kernel model, so it needs an
 exported graph boundary (XLA / StableHLO / PJRT) instead: the vectorized
 expression program plus the aggregate reduction, submitted as one unit.
 

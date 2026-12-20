@@ -62,64 +62,64 @@ namespace Optimizer {
  */
 struct MySQLCostConstants {
   // Server costs (CPU operations)
-  static constexpr double ROW_EVALUATE_COST = 0.1;        // Cost to evaluate WHERE on a row
-  static constexpr double KEY_COMPARE_COST = 0.05;        // Cost to compare two keys
-  static constexpr double MEMORY_TEMPTABLE_CREATE = 1.0;  // Cost to create temp table in memory
-  static constexpr double MEMORY_TEMPTABLE_ROW = 0.1;     // Cost per row in memory temp table
-  static constexpr double DISK_TEMPTABLE_CREATE = 20.0;   // Cost to create temp table on disk
-  static constexpr double DISK_TEMPTABLE_ROW = 0.5;       // Cost per row in disk temp table
+  static constexpr double ROW_EVALUATE_COST{0.1};        // Cost to evaluate WHERE on a row
+  static constexpr double KEY_COMPARE_COST{0.05};        // Cost to compare two keys
+  static constexpr double MEMORY_TEMPTABLE_CREATE{1.0};  // Cost to create temp table in memory
+  static constexpr double MEMORY_TEMPTABLE_ROW{0.1};     // Cost per row in memory temp table
+  static constexpr double DISK_TEMPTABLE_CREATE{20.0};   // Cost to create temp table on disk
+  static constexpr double DISK_TEMPTABLE_ROW{0.5};       // Cost per row in disk temp table
 
   // Engine costs (I/O operations)
-  static constexpr double MEMORY_BLOCK_READ = 0.25;  // Cost to read block from buffer pool
-  static constexpr double IO_BLOCK_READ = 1.0;       // Cost to read block from disk (SSD)
-  static constexpr double DISK_SEEK_COST = 2.0;      // Cost of disk seek operation
+  static constexpr double MEMORY_BLOCK_READ{0.25};  // Cost to read block from buffer pool
+  static constexpr double IO_BLOCK_READ = 1.0;      // Cost to read block from disk (SSD)
+  static constexpr double DISK_SEEK_COST{2.0};      // Cost of disk seek operation
 };
 
 struct RapidCostConstants {
   // IMCU memory read (DRAM ~50GB/s, each IMCU ~4MB)
   // vs MySQL IO_BLOCK_READ=1.0 (disk I/O)
-  static constexpr double kImcuReadCost = 0.01;
+  static constexpr double kImcuReadCost{0.01};
 
   // Vectorized CPU cost per row (AVX2, 8 doubles/cycle)
   // vs MySQL ROW_EVALUATE_COST=0.1
-  static constexpr double kVectorCpuPerRow = 0.002;
+  static constexpr double kVectorCpuPerRow{0.002};
 
   // Columnar decompression cost per cell
-  static constexpr double kVectorDecompCostPerCell = 0.0005;
+  static constexpr double kVectorDecompCostPerCell{0.0005};
 
   // NULL bitmap check (SIMD bit operations)
-  static constexpr double kNullBitmapCheckCost = 0.0001;
+  static constexpr double kNullBitmapCheckCost{0.0001};
 
   // Hash Build per row
-  static constexpr double kHashBuildPerRow = 0.003;
+  static constexpr double kHashBuildPerRow{0.003};
 
   // Hash Probe per row
-  static constexpr double kHashProbePerRow = 0.002;
+  static constexpr double kHashProbePerRow{0.002};
 
   // Memory write (materialization)
-  static constexpr double kMemoryWritePerRow = 0.001;
+  static constexpr double kMemoryWritePerRow{0.001};
 
   // Minimum rows for offload (small tables not worth offloading)
-  static constexpr ha_rows kMinRowsForOffload = 1000;
+  static constexpr ha_rows kMinRowsForOffload{1000};
 
   // Placeholder row count used when a table has no row-count statistics yet (e.g. never
   // ANALYZEd). Distinct from kMinRowsForOffload above despite the same value today: this is a
   // fallback estimate for costing, not an offload-eligibility threshold.
-  static constexpr ha_rows kDefaultRowsForMissingStats = 1000;
+  static constexpr ha_rows kDefaultRowsForMissingStats{1000};
 
   // Fraction of MySQL's per-row/per-block cost that a columnar read is assumed
   // to take, crediting cache locality: only the projected columns are touched
   // and each is contiguous. Applied to both the CPU and the memory factor.
-  static constexpr double kColumnarEfficiency = 0.7;
+  static constexpr double kColumnarEfficiency{0.7};
 
   // Fraction of the uncompressed I/O an IMCU read is assumed to cost, crediting
   // LZ4/ZSTD/dictionary compression for moving fewer bytes.
-  static constexpr double kCompressionBenefit = 0.5;
+  static constexpr double kCompressionBenefit{0.5};
 
   // Selectivity assumed for a filter when not one of its tables produced a
   // usable per-column estimate -- i.e. the value that stands in for "we have no
   // statistics at all". Deliberately looser than kDefaultJoinSelectivity.
-  static constexpr double kUnestimatedFilterSelectivity = 0.3;
+  static constexpr double kUnestimatedFilterSelectivity{0.3};
 
   // Discount for running a query across multiple cores. 1.0 -- none -- because
   // the Rapid executor is single-threaded: ColumnChunk is deliberately
@@ -131,7 +131,7 @@ struct RapidCostConstants {
   // where the missing parallelism hurts most, and it grew worse the bigger the
   // machine. Raise this again only together with real intra-query parallelism,
   // and then to a factor measured on the operators that actually got it.
-  static constexpr double kParallelismFactor = 1.0;
+  static constexpr double kParallelismFactor{1.0};
 
   // Unit-of-work multipliers.
   // Each is a dimensionless fraction applied to one of the estimator's three
@@ -146,123 +146,123 @@ struct RapidCostConstants {
   // PerRow/PerCell/PerImcu/PerMb says what the multiplier is multiplied by.
 
   // Materializing one row of a hash join's output.
-  static constexpr double kHashJoinOutputPerRow = 0.001;
+  static constexpr double kHashJoinOutputPerRow{0.001};
   // Initial byte-work weights relative to calibrated memory/CPU costs. These
   // supplement per-row costs; they are not a measured bandwidth guarantee.
-  static constexpr double kHashBuildCopyPerByte = 0.00001;
-  static constexpr double kHashKeyPerByte = 0.00001;
+  static constexpr double kHashBuildCopyPerByte{0.00001};
+  static constexpr double kHashKeyPerByte{0.00001};
   // Per-row CPU in the metadata-only scan estimate, which has no column detail
   // to work from (estimate_scan_cost(rows, num_imcus)).
-  static constexpr double kMetadataScanPerRow = 0.001;
+  static constexpr double kMetadataScanPerRow{0.001};
   // Evaluating a non-equijoin predicate against one row of join output.
-  static constexpr double kJoinPredicatePerRow = 0.005;
+  static constexpr double kJoinPredicatePerRow{0.005};
   // Probing a hash table for one row, in the string-dictionary path.
-  static constexpr double kHashLookupPerRow = 0.001;
+  static constexpr double kHashLookupPerRow{0.001};
   // Decoding one row through a string column's dictionary.
-  static constexpr double kDictDecodePerRow = 0.002;
+  static constexpr double kDictDecodePerRow{0.002};
   // Copying one byte of a decoded string out of the dictionary arena.
-  static constexpr double kStringCopyPerByte = 0.0001;
+  static constexpr double kStringCopyPerByte{0.0001};
   // Testing one (row, nullable column) pair against a NULL bitmap.
-  static constexpr double kNullCheckPerCell = 0.0001;
+  static constexpr double kNullCheckPerCell{0.0001};
 
   // Decompressing one megabyte of column data.
-  static constexpr double kDecompressionPerMb = 0.01;
+  static constexpr double kDecompressionPerMb{0.01};
   // Touching one megabyte of hash-table memory.
-  static constexpr double kMemoryAccessPerMb = 0.1;
+  static constexpr double kMemoryAccessPerMb{0.1};
   // Per-megabyte bookkeeping overhead of the hash table itself.
-  static constexpr double kHashTableOverheadPerMb = 0.01;
+  static constexpr double kHashTableOverheadPerMb{0.01};
 
   // Reading one IMCU's header without reading its data.
-  static constexpr double kImcuMetadataPerImcu = 0.001;
+  static constexpr double kImcuMetadataPerImcu{0.001};
   // Reading one IMCU that storage-index pruning could not skip.
-  static constexpr double kPrunedImcuScanPerImcu = 0.1;
+  static constexpr double kPrunedImcuScanPerImcu{0.1};
   // Reading one IMCU when there is no storage index to prune with.
-  static constexpr double kFullImcuScanPerImcu = 0.2;
+  static constexpr double kFullImcuScanPerImcu{0.2};
   // Discount on per-IMCU I/O when a storage index narrowed the read.
-  static constexpr double kPrunedImcuIoDiscount = 0.5;
+  static constexpr double kPrunedImcuIoDiscount{0.5};
   // Seeking from one column's data to the next in a multi-column scan.
-  static constexpr double kColumnSeekPerColumn = 0.01;
+  static constexpr double kColumnSeekPerColumn{0.01};
 
   // Storage-index pruning is approximate: min/max ranges overlap, so some IMCUs
   // are read and then discarded. Budget 10% more IMCUs than selectivity implies.
-  static constexpr double kStorageIndexFalsePositiveFactor = 1.1;
+  static constexpr double kStorageIndexFalsePositiveFactor{1.1};
   // Assumed on-disk size of a column as a fraction of its unpacked width.
-  static constexpr double kColumnCompressionRatio = 0.3;
+  static constexpr double kColumnCompressionRatio{0.3};
 
   // Selectivity used when a predicate cannot be analysed at all -- an unknown
   // function, a non-field argument, or a column with no statistics. Distinct
   // from kUnestimatedFilterSelectivity, which applies when the predicate *was*
   // understood but no table under it produced a per-column estimate.
-  static constexpr double kUnknownPredicateSelectivity = 0.5;
+  static constexpr double kUnknownPredicateSelectivity{0.5};
 
   // Hash-join spill estimation (EstimateHashSpill, cost.cpp).
   // Sizes and pass counts rather than fractions of the calibrated factors, so
   // they get their own section.
   // Bytes in one I/O block. MySQL's block-read costs are calibrated per block,
   // so spilled bytes are converted to blocks before multiplying by io_factor.
-  static constexpr double kIoBlockBytes = 16384.0;
+  static constexpr double kIoBlockBytes{16384.0};
   // An ordered spill writes each byte out once and reads it back once.
-  static constexpr double kSpillWriteReadPasses = 2.0;
+  static constexpr double kSpillWriteReadPasses{2.0};
   // Retained hash metadata per build row, on top of the record image.
-  static constexpr double kHashEntryOverheadBytes = 32.0;
+  static constexpr double kHashEntryOverheadBytes{32.0};
   // Join key plus row-id/flag carried by each spilled output row.
-  static constexpr double kSpillOutputRowExtraBytes = 9.0;
+  static constexpr double kSpillOutputRowExtraBytes{9.0};
   // Floor on the hash-join memory grant: a smaller SQL budget would otherwise
   // make every join look like it spills.
   static constexpr size_t kMinHashJoinMemoryGrant = 4 * 1024 * 1024;
   // The grant is split between the build side and the probe/partition side.
-  static constexpr size_t kHashJoinGrantParts = 2;
+  static constexpr size_t kHashJoinGrantParts{2};
   // The executor gives the build three quarters of its grant; the spill
   // estimate has to price the build against the same share.
-  static constexpr size_t kHashJoinBuildGrantDivisor = 4;
+  static constexpr size_t kHashJoinBuildGrantDivisor{4};
 
   // Plan-tree node costs, used by cost(const Plan &) when a query is priced
   // from Rapid's own PlanNode tree rather than from a JOIN or an AccessPath.
   // Same convention as above: a fraction of one of the calibrated factors.
-  static constexpr double kPlanScanPerRow = 0.001;
-  static constexpr double kPlanSortPrepPerRow = 0.005;
-  static constexpr double kPlanHashBuildPerRow = 0.05;
-  static constexpr double kPlanHashProbePerRow = 0.01;
-  static constexpr double kPlanFilterPerRow = 0.005;
-  static constexpr double kPlanAggregatePerRow = 0.02;
+  static constexpr double kPlanScanPerRow{0.001};
+  static constexpr double kPlanSortPrepPerRow{0.005};
+  static constexpr double kPlanHashBuildPerRow{0.05};
+  static constexpr double kPlanHashProbePerRow{0.01};
+  static constexpr double kPlanFilterPerRow{0.005};
+  static constexpr double kPlanAggregatePerRow{0.02};
   // Top-N and full sort are both charged per row per log2 of the rows kept.
-  static constexpr double kPlanHeapSortPerRow = 0.01;
-  static constexpr double kPlanFullSortPerRow = 0.02;
+  static constexpr double kPlanHeapSortPerRow{0.01};
+  static constexpr double kPlanFullSortPerRow{0.02};
   // A LIMIT node truncates an already-produced stream; charge one row's CPU.
-  static constexpr double kPlanLimitCost = 0.001;
+  static constexpr double kPlanLimitCost{0.001};
   // Fraction of a scan's cost left after storage-index pruning is applied to
   // the whole node, i.e. "assume SI keeps 20% of the work".
-  static constexpr double kPlanStorageIndexDiscount = 0.2;
+  static constexpr double kPlanStorageIndexDiscount{0.2};
 
   // ART index access. These are absolute costs in Rapid units, not fractions
   // of a factor: the ART lives in memory and is priced directly.
   // Fixed setup for positioning an ART range cursor, before any row is read.
-  static constexpr double kArtRangeSetupCost = 0.01;
+  static constexpr double kArtRangeSetupCost{0.01};
   // Per-probe cost of a nested-loop index lookup as executed: iterator restart,
   // ART descent and row materialisation that a batch does not amortise.
-  static constexpr double kIndexLookupFixedOverhead = 0.01;
+  static constexpr double kIndexLookupFixedOverhead{0.01};
   // Walking one row of an ART range once the cursor is positioned.
-  static constexpr double kArtRangePerRow = 0.0001;
+  static constexpr double kArtRangePerRow{0.0001};
   // Walking one row of a full ART scan, which has no range to narrow it.
-  static constexpr double kArtScanPerRow = 0.0005;
+  static constexpr double kArtScanPerRow{0.0005};
   // Gathering the rows an ART walk identified out of the column store. Above
   // 1.0 because the row ids arrive in key order, so the fetch is scattered
   // across IMCUs rather than sequential.
-  static constexpr double kArtBatchFetchFactor = 1.5;
+  static constexpr double kArtBatchFetchFactor{1.5};
   // Ceiling on the share of a table an equality lookup is assumed to return,
   // so a bad/absent NDV cannot make an index lookup look like a full scan.
-  static constexpr double kIndexLookupMaxSelectivity = 0.1;
+  static constexpr double kIndexLookupMaxSelectivity{0.1};
   // Above this many outer rows, a nested-loop index lookup is rejected in
   // favour of a hash join: per-row ART probes and row materialization do not
   // amortize once the loop runs into the thousands.
-  static constexpr double kMaxNestedLoopIndexLookups = 4096.0;
-  static constexpr double kMaxAntiJoinIndexLookups = 1024.0;
+  static constexpr double kMaxNestedLoopIndexLookups{4096.0};
+  static constexpr double kMaxAntiJoinIndexLookups{1024.0};
   // Below this selectivity an index scan is assumed to beat a column scan.
-  static constexpr double kArtScanSelectivityThreshold = 0.5;
+  static constexpr double kArtScanSelectivityThreshold{0.5};
   // Storage-index skipping is less effective than raw selectivity suggests --
   // rows matching a range are clustered, not spread evenly over IMCUs -- so
   // damp the skip ratio before applying it.
-  static constexpr double kIndexScanImcuSkipDamping = 0.7;
+  static constexpr double kIndexScanImcuSkipDamping{0.7};
 };
 
 class RpdCostEstimator;
@@ -296,7 +296,7 @@ class SelectivityEstimator : public MemoryObject {
    */
   static double estimate_join_selectivity(const Item_field *left_field, const Item_field *right_field);
   static double estimate_join_selectivity(const std::vector<Item *> &join_conditions);
-  static constexpr double kDefaultJoinSelectivity = 0.1;
+  static constexpr double kDefaultJoinSelectivity{0.1};
 
  private:
   static double estimate_predicate_selectivity_internal(const TABLE *table, const Item *condition,
@@ -320,8 +320,8 @@ class SelectivityEstimator : public MemoryObject {
 
   static Imcs::ColumnStatistics *get_column_statistics(TABLE *table, uint32_t col_idx);
 
-  static constexpr double kMinJoinSelectivity = 0.001;
-  static constexpr double kMaxJoinSelectivity = 1.0;
+  static constexpr double kMinJoinSelectivity{0.001};
+  static constexpr double kMaxJoinSelectivity{1.0};
   friend class RpdCostEstimator;
 };
 
@@ -503,7 +503,7 @@ class RpdCostEstimator : public CostEstimator {
     double input_groups{0};
     bool assumes_uniform_matches{true};
 
-    static constexpr double kRequiredCostRatio = 0.8;
+    static constexpr double kRequiredCostRatio{0.8};
 
     bool push_aggregation() const { return valid && aggregate_first < join_first * kRequiredCostRatio; }
 
@@ -531,21 +531,21 @@ class RpdCostEstimator : public CostEstimator {
     }
   };
 
-  static constexpr double VECTOR_CPU_FACTOR = 0.001;  // vectorized CPU factor
-  static constexpr double HASH_BUILD_FACTOR = 0.02;   // Hash building cost factor
-  static constexpr double HASH_PROBE_FACTOR = 0.01;   // Hash probing cost factor
+  static constexpr double VECTOR_CPU_FACTOR{0.001};  // vectorized CPU factor
+  static constexpr double HASH_BUILD_FACTOR{0.02};   // Hash building cost factor
+  static constexpr double HASH_PROBE_FACTOR{0.01};   // Hash probing cost factor
   // One index lookup into a Rapid index, relative to cpu_factor. Cheaper than
   // InnoDB's eq_ref (no page fetch), but well above a single row evaluation.
-  static constexpr double INDEX_LOOKUP_FACTOR = 1.0;
+  static constexpr double INDEX_LOOKUP_FACTOR{1.0};
   // Per-row sort cost, relative to cpu_factor. The greedy optimizer charges a
   // flat one cost unit per sorted row (consider_plan(), sql/sql_planner.cc);
   // this is that same heuristic expressed in Rapid's CPU unit.
-  static constexpr double SORT_FACTOR = 1.0;
+  static constexpr double SORT_FACTOR{1.0};
 
   // Rapid efficiency multipliers
-  static constexpr double COLUMNAR_EFFICIENCY = 0.7;    // Cache locality benefit
-  static constexpr double COMPRESSION_BENEFIT = 0.5;    // I/O reduction from compression
-  static constexpr double STORAGE_INDEX_BENEFIT = 0.2;  // Skip factor with storage indexes
+  static constexpr double COLUMNAR_EFFICIENCY{0.7};    // Cache locality benefit
+  static constexpr double COMPRESSION_BENEFIT{0.5};    // I/O reduction from compression
+  static constexpr double STORAGE_INDEX_BENEFIT{0.2};  // Skip factor with storage indexes
 
   RpdCostEstimator(double cpu_factor, double mem_factor, double io_factor) {
     m_cost_estimator_type = CostEstimator::Type::RPD_ENG;
@@ -728,9 +728,9 @@ class CostModelServer : public Cost_model_server {
   }
 
  private:
-  static constexpr double MIN_CPU_FACTOR = 0.01;  // At least 1/10th of MySQL's cost
-  static constexpr double MIN_MEM_FACTOR = 0.05;  // At least 1/5th of MySQL's cost
-  static constexpr double MIN_IO_FACTOR = 0.05;   // At least 1/20th of MySQL's cost
+  static constexpr double MIN_CPU_FACTOR{0.01};  // At least 1/10th of MySQL's cost
+  static constexpr double MIN_MEM_FACTOR{0.05};  // At least 1/5th of MySQL's cost
+  static constexpr double MIN_IO_FACTOR{0.05};   // At least 1/20th of MySQL's cost
 
   static std::unordered_map<CostEstimator::Type, CostEstimator *> instances_;
   static std::mutex instance_mutex_;

@@ -49,9 +49,9 @@ namespace ShannonBase {
 namespace Compress {
 class Dictionary {
  public:
-  static constexpr uint64 DEFAULT_STRID = 0;
+  static constexpr uint64 DEFAULT_STRID{0};
   static constexpr uint64 INVALID_STRID = static_cast<uint64>(-1);
-  static constexpr size_t kMinCompressThreshold = 64;
+  static constexpr size_t kMinCompressThreshold{64};
 
   explicit Dictionary(ENCODING_TYPE type = ENCODING_TYPE::NONE);
   ~Dictionary();
@@ -188,7 +188,7 @@ class Dictionary {
     Segment 0 holds kSegment0 ids; segment k > 0 holds kSegment0 << (k - 1),
     which covers the whole uint32 id space.
   */
-  static constexpr uint32 kSegment0Bits = 10;
+  static constexpr uint32 kSegment0Bits{10};
   static constexpr uint32 kSegment0 = 1u << kSegment0Bits;
   static constexpr uint32 kNumSegments = 32 - kSegment0Bits + 1;
 
@@ -212,7 +212,7 @@ class Dictionary {
 
   /// The published entry for @a strid, or nullptr. Lock-free.
   const Entry *lookup(uint64 strid) const {
-    uint32 segment = 0, index = 0;
+    uint32 segment{0}, index{0};
     locate(strid, segment, index);
     if (segment >= kNumSegments) return nullptr;
     EntrySlot *slots = m_segments[segment].load(std::memory_order_acquire);

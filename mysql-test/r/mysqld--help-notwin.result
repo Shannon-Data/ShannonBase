@@ -2043,7 +2043,7 @@ rapid-min-versions-for-purge 10
 rapid-parallel-load-max 10000
 rapid-parallel-max-workers ####
 rapid-parallel-part-load-threshold 32
-rapid-parallel-workers 1
+rapid-parallel-workers ####
 rapid-propagation-mode DIRECT_NOTIFICATION
 rapid-purge-batch-size 64
 rapid-purge-efficiency-threshold 0.1

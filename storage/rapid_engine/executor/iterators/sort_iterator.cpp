@@ -582,7 +582,7 @@ bool VectorizedSortIterator::LoadRow(const uchar *row) {
 }
 
 bool VectorizedSortIterator::Sink() {
-  size_t total = 0;
+  size_t total{0};
   for (;;) {
     const long rows = FetchBlock();
     if (rows < 0) return true;
@@ -590,7 +590,7 @@ bool VectorizedSortIterator::Sink() {
     total += rows;
     for (long row = 0; row < rows; ++row) {
       if (m_payload_offsets.size() > UINT32_MAX && SpillRun()) return true;
-      size_t length = 0;
+      size_t length{0};
       const uchar *payload = BlockPayload(row, &length);
       if (!payload) return true;
       const uchar *key = m_block_keys.data() + row * m_key_width;
@@ -1138,7 +1138,7 @@ bool VectorizedSortIterator::LoadTailRow() {
     return AllocationError("Rapid sort tail row image allocation failed");
   m_row_image.resize(m_row_width);
   for (const auto &field : m_payload_fields) {
-    const ColumnChunk *source = nullptr;
+    const ColumnChunk *source{nullptr};
     for (const auto &chunk : m_output_tail)
       if (chunk.valid() && chunk.source_field() == field.field) source = &chunk;
     if (source == nullptr) return true;
@@ -1153,7 +1153,7 @@ bool VectorizedSortIterator::LoadTailRow() {
 
 int VectorizedSortIterator::Read() {
   if (m_output_tail_count != 0) return LoadTailRow() ? 1 : 0;
-  const uchar *row = nullptr;
+  const uchar *row{nullptr};
   const int result = NextPayload(&row);
   return result == 0 ? (LoadRow(row) ? 1 : 0) : result;
 }
@@ -1179,7 +1179,7 @@ int VectorizedSortIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks,
     return 1;
   }
   for (const auto &chunk : chunks) {
-    const PayloadField *column = nullptr;
+    const PayloadField *column{nullptr};
     if (chunk.valid()) {
       for (const auto &field : m_payload_fields)
         if (field.field == chunk.source_field()) column = &field;
@@ -1203,7 +1203,7 @@ int VectorizedSortIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks,
       ++m_output_tail_start;
       --m_output_tail_count;
     } else {
-      const uchar *row = nullptr;
+      const uchar *row{nullptr};
       const int result = NextPayload(&row);
       if (result != 0) return result == -1 ? HA_ERR_END_OF_FILE : result;
       for (size_t i = 0; i < chunks.size(); ++i) {

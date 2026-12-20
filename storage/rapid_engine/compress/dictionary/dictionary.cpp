@@ -63,7 +63,7 @@ Dictionary::~Dictionary() {
 }
 
 void Dictionary::publish_entry(uint64 strid, Entry entry) {
-  uint32 segment = 0, index = 0;
+  uint32 segment{0}, index{0};
   locate(strid, segment, index);
   if (segment >= kNumSegments) return;  // beyond the uint32 id space; store() cannot reach it
 
@@ -131,7 +131,7 @@ uint32 Dictionary::store(const uchar *data, size_t len, ENCODING_TYPE type) {
   // Compress outside the lock; it is the expensive part and it needs no shared
   // state beyond the algorithm.
   std::string compressed;
-  bool is_compressed = false;
+  bool is_compressed{false};
   if (len >= kMinCompressThreshold && type != ENCODING_TYPE::NONE) {
     auto candidate = get_compressor(type)->compress(value);
     if (!candidate.empty() && candidate.size() + 16 < len) {
@@ -206,7 +206,7 @@ void Dictionary::restore_entry(uint64 strid, const uchar *data, size_t len) {
   // same hash if the same value is restored twice.
   const uint64 hash = value_hash(value);
   const auto range = m_reverse_index.equal_range(hash);
-  bool already_indexed = false;
+  bool already_indexed{false};
   for (auto it = range.first; it != range.second; ++it) {
     if (it->second == strid) {
       already_indexed = true;
@@ -278,7 +278,7 @@ std::shared_ptr<const Dictionary::OrderRanks> Dictionary::order_ranks(const CHAR
   std::shared_lock entries_lock(m_dict_mutex);
   const size_t count = m_next_id.load(std::memory_order_relaxed);
   if (count > kMaxRankedEntries) return {};
-  size_t decoded_bytes = 0;
+  size_t decoded_bytes{0};
   constexpr size_t kMaxOrderBytes = 8u << 20;
   for (size_t id = 1; id < count; ++id) {
     const size_t length = length_of(id);
@@ -302,7 +302,7 @@ std::shared_ptr<const Dictionary::OrderRanks> Dictionary::order_ranks(const CHAR
                                         reinterpret_cast<const uchar *>(values[b].data()), values[b].size());
     };
     std::sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) { return compare(a, b) < 0; });
-    uint32_t rank = 0;
+    uint32_t rank{0};
     for (size_t i = 0; i < ids.size(); ++i) {
       if (i && compare(ids[i - 1], ids[i]) != 0) ++rank;
       order->ranks[ids[i]] = rank;

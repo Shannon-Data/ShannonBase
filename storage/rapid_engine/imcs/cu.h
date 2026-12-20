@@ -71,21 +71,21 @@ class RpdTable;
 class Imcu;
 
 // Magic 0x55484353; little-endian bytes are "SCHU".
-static constexpr uint32_t CU_SERIAL_MAGIC = 0x55484353u;
+static constexpr uint32_t CU_SERIAL_MAGIC{0x55484353u};
 // 2: LZ4 and zlib payloads carry a 4-byte little-endian original-length
 // prefix. Version 1 blobs have a different byte layout inside every
 // compressed stripe and dictionary, so they must be rejected by version
 // rather than read and reported as corruption.
-static constexpr uint16_t CU_FORMAT_VERSION = 2u;
+static constexpr uint16_t CU_FORMAT_VERSION{2u};
 
 // Bit-flags in the 1-byte Flags field of the binary header.
-static constexpr uint8_t CU_FLAG_COMPRESSED = 0x01u;
-static constexpr uint8_t CU_FLAG_HAS_DICT = 0x02u;
-static constexpr uint8_t CU_FLAG_HAS_VERSIONS = 0x04u;
-static constexpr uint8_t CU_FLAG_HAS_VARLEN = 0x08u;
+static constexpr uint8_t CU_FLAG_COMPRESSED{0x01u};
+static constexpr uint8_t CU_FLAG_HAS_DICT{0x02u};
+static constexpr uint8_t CU_FLAG_HAS_VERSIONS{0x04u};
+static constexpr uint8_t CU_FLAG_HAS_VARLEN{0x08u};
 // The data payload is a bit-packed stream (see BitPackedColumn), not a slot
 // array; the packed section that follows it carries the code width and bias.
-static constexpr uint8_t CU_FLAG_BITPACKED = 0x10u;
+static constexpr uint8_t CU_FLAG_BITPACKED{0x10u};
 
 /**
  * Algorithm tag persisted in the snapshot (decoupled from the runtime enum so
@@ -555,7 +555,7 @@ class CU : public MemoryObject {
   void invalidate_stripes_locked();
 
   /** Number of rows per compression stripe. */
-  static constexpr size_t STRIPE_ROWS = 4096;
+  static constexpr size_t STRIPE_ROWS{4096};
 
   /**
    * Pick the best compressor for this CU and optionally return the algo tag.
@@ -767,7 +767,7 @@ class CU : public MemoryObject {
 
     size_t get_version_count() const {
       std::shared_lock lock(m_mutex);
-      size_t count = 0;
+      size_t count{0};
       for (const auto &[row, head] : m_versions)
         for (auto *version = head.get(); version; version = version->prev.get()) ++count;
       return count;

@@ -116,9 +116,11 @@ class VectorizedRecordIterator : public RowIterator, public BatchReadable {
 
   // This adapter is a transport shim, not an operator: a parallel pipeline can
   // read the operator underneath it directly, so forward instead of declining.
-  std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
-                                                               const std::pmr::vector<Field *> &fields) override {
-    if (m_batch_source == nullptr) return {};
+  bool ParallelSource() const override { return m_batch_source && m_batch_source->ParallelSource(); }
+
+  std::unique_ptr<Parallel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
+                                                                 const std::pmr::vector<Field *> &fields) override {
+    if (m_batch_source == nullptr || !m_batch_source->ParallelSource()) return {};
     return m_batch_source->CreateParallelSource(memory, fields);
   }
 
@@ -155,6 +157,11 @@ class VectorizedRecordIterator : public RowIterator, public BatchReadable {
   unique_ptr_destroy_only<RowIterator> m_source;
   BatchReadable *m_batch_source{nullptr};
   std::pmr::vector<ColumnChunk> m_scalar_chunks;
+  // Row-mode reads pull a full batch from the batch source and serve rows from
+  // this buffer, instead of re-entering ReadBatch() once per row.
+  std::pmr::vector<uint64_t> m_row_nulls;
+  size_t m_scalar_pos{0}, m_scalar_count{0};
+  bool m_scalar_eof{false};
   const char *m_operator_name{nullptr};
   pack_rows::TableCollection m_tables;
   std::pmr::vector<Encoding> m_encodings;

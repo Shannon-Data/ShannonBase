@@ -54,8 +54,10 @@ class VectorizedMaterializeIterator final : public RowIterator, public BatchRead
 
   void EndPSIBatchModeIfStarted() override { m_source->EndPSIBatchModeIfStarted(); }
 
-  std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
-                                                               const std::pmr::vector<Field *> &fields) override;
+  bool ParallelSource() const override { return true; }
+
+  std::unique_ptr<Parallel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
+                                                                 const std::pmr::vector<Field *> &fields) override;
 
   bool SupportsBatchRead() const override { return true; }
 
@@ -74,7 +76,9 @@ class VectorizedMaterializeIterator final : public RowIterator, public BatchRead
   ResMgmt::BoundedMemoryResource m_memory;
   unique_ptr_destroy_only<RowIterator> m_source;
   TABLE *m_table{nullptr};
-  std::pmr::vector<ColumnChunk> m_columns, m_tail;
+  // Shared so a MaterializedSource keeps the resident block alive on its own.
+  std::shared_ptr<std::pmr::vector<ColumnChunk>> m_columns;
+  std::pmr::vector<ColumnChunk> m_tail;
   std::pmr::vector<ColumnChunk> m_input;
   std::pmr::vector<uint32_t> m_input_selection{&m_memory};
   std::shared_ptr<ResMgmt::TempFile> m_file;
@@ -86,27 +90,34 @@ class VectorizedMaterializeIterator final : public RowIterator, public BatchRead
   bool m_ready{false};
 };
 
-namespace Morsel {
+namespace Parallel {
 // Serves a resident, immutable column block to parallel workers; ordinals are the
-// serial row positions, and Replay() lets a nested loop rescan one inner block.
-class MaterializedSource final : public ParallelSource, public ReplayableParallelSource {
+// serial row positions, and ScanRange() lets a nested loop rescan one inner block.
+class MaterializedSource final : public ParallelSource, public ReplayableSource {
  public:
-  MaterializedSource(ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<ColumnChunk> &rows,
+  MaterializedSource(ResMgmt::BoundedMemoryResource *memory, std::shared_ptr<const std::pmr::vector<ColumnChunk>> rows,
                      size_t row_count, const std::pmr::vector<Field *> &fields)
-      : m_rows(rows), m_fields(fields, memory), m_queue(memory), m_row_count(row_count) {
+      : m_rows(std::move(rows)), m_fields(fields, memory), m_queue(memory), m_row_count(row_count) {
     m_queue.Add(0, row_count);
     m_max_ordinal = row_count ? row_count - 1 : 0;
   }
 
-  size_t tasks() const override { return m_queue.size(); }
+  size_t MaxThreads() const override { return m_queue.size(); }
 
-  uint64_t max_ordinal() const override { return m_max_ordinal; }
+  uint64_t MaxOrdinal() const override { return m_max_ordinal; }
 
-  size_t replay_row_count() const override { return m_row_count; }
+  size_t LocalStateBytes() const override {
+    size_t bytes = m_fields.size() * sizeof(ColumnChunk);
+    for (const Field *field : m_fields) bytes += kBatchRows * (Utils::Util::normalized_length(field) + 1);
+    bytes += kBatchRows * sizeof(uint64_t);
+    return bytes;
+  }
+
+  size_t RowCount() const override { return m_row_count; }
 
   // Any thread may copy any range out of the block. Chunks must be bound to the
   // same fields, in the same order, this source was created with.
-  bool Replay(size_t from, size_t count, std::pmr::vector<ColumnChunk> &chunks) override {
+  bool ScanRange(size_t from, size_t count, std::pmr::vector<ColumnChunk> &chunks) override {
     if (count == 0) return true;
     if (chunks.size() != m_fields.size()) return false;
     for (size_t col = 0; col < m_fields.size(); ++col) {
@@ -116,23 +127,24 @@ class MaterializedSource final : public ParallelSource, public ReplayableParalle
     return true;
   }
 
-  bool ExecuteImpl(THD *, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
-                   const Consumer &consume) override;
+  std::unique_ptr<LocalSourceState> CreateLocalState(ExecutionContext &context) override;
 
  private:
+  class LocalState;
+
   const ColumnChunk *Find(const Field *field) const {
-    for (const auto &candidate : m_rows)
+    for (const auto &candidate : *m_rows)
       if (candidate.valid() && candidate.source_field() == field) return &candidate;
     return nullptr;
   }
 
-  const std::pmr::vector<ColumnChunk> &m_rows;
+  std::shared_ptr<const std::pmr::vector<ColumnChunk>> m_rows;
   std::pmr::vector<Field *> m_fields;
-  ParallelQueue m_queue;
+  ParallelScanState m_queue;
   size_t m_row_count{0};
   uint64_t m_max_ordinal{0};
 };
-}  // namespace Morsel
+}  // namespace Parallel
 }  // namespace Executor
 }  // namespace ShannonBase
 #endif

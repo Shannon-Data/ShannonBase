@@ -294,7 +294,7 @@ class RowBuffer {
    * Get owned memory size (excluding zero-copy parts)
    */
   inline size_t get_owned_memory_size() const {
-    size_t total = 0;
+    size_t total{0};
     for (const auto &col : m_columns) {
       if (col.owned_buffer) total += col.length;
     }

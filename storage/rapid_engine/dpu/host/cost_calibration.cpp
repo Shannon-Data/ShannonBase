@@ -46,7 +46,7 @@ uint64_t HostReduction(const KernelRequest &request) {
                                      : Utils::SIMD::max(data, column.null_mask, column.rows));
   }
 
-  uint64_t count = 0;
+  uint64_t count{0};
   T value{};
   for (size_t i = 0; i < request.selection.count; ++i) {
     const size_t row = request.selection.rows[i];

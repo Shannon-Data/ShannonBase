@@ -50,7 +50,7 @@ class VectorizedLimitIterator final : public RowIterator, public BatchReadable {
   void EndPSIBatchModeIfStarted() override;
 
  private:
-  static constexpr size_t kMaxBatchRows = 1024;
+  static constexpr size_t kMaxBatchRows{1024};
   int Error();
 
   ResMgmt::MemoryBudget::Reservation m_reservation;

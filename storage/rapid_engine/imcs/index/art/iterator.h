@@ -147,7 +147,7 @@ class ARTIterator {
 
     ART::ArtNodePtr current = tree_root();
     if (!current) return false;
-    uint32_t depth = 0;
+    uint32_t depth{0};
 
     while (current && !ART::is_leaf(current.get())) {
       const PrefixDecision prefix_decision = compare_target_with_node_prefix(current.get(), target, target_len, depth);
@@ -194,7 +194,7 @@ class ARTIterator {
 
     ART::ArtNodePtr current = tree_root();
     if (!current) return false;
-    uint32_t depth = 0;
+    uint32_t depth{0};
 
     while (current && !ART::is_leaf(current.get())) {
       const PrefixDecision prefix_decision = compare_target_with_node_prefix(current.get(), target, target_len, depth);
@@ -375,7 +375,7 @@ class ARTIterator {
     if (!same) return true;
 
     const int64_t cnt = static_cast<int64_t>(m_leaf->value_count());
-    int64_t pos = -1;
+    int64_t pos{-1};
     if (m_leaf->value_length() == sizeof(value_t)) {
       for (int64_t i = 0; i < cnt; ++i)
         if (std::memcmp(m_leaf->value_at(static_cast<uint32_t>(i)), &val, sizeof(value_t)) == 0) {
@@ -455,7 +455,7 @@ class ARTIterator {
     const ART::Art_inner_node *inner = ART::to_inner(node);
     if (!inner || inner->partial_len == 0) return PrefixDecision::MATCHED;
 
-    const ART::Art_leaf *representative = nullptr;
+    const ART::Art_leaf *representative{nullptr};
     if (inner->partial_len > ART::MAX_PREFIX_LEN) representative = representative_leaf(node);
 
     for (uint32_t i = 0; i < inner->partial_len; ++i) {

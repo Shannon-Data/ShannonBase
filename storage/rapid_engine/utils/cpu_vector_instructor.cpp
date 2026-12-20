@@ -66,7 +66,7 @@ static uint64_t safe_read_xcr0() {
   sa_new.sa_flags = 0;
   sigaction(SIGILL, &sa_new, &sa_old);
 
-  uint64_t val = 0;
+  uint64_t val{0};
   if (sigsetjmp(s_jmp, 1) == 0) {
 #if defined(_MSC_VER)
     val = _xgetbv(0);
@@ -96,7 +96,7 @@ int main() {
   const bool avx512f = (ebx7 >> 16) & 1u;
   const bool avx512bw = (ebx7 >> 30) & 1u;
 
-  bool ymm_ok = false, zmm_ok = false;
+  bool ymm_ok{false}, zmm_ok{false};
   if (osxsave) {
     uint64_t xcr0 = safe_read_xcr0();
     if (s_xcr0_ok) {
@@ -108,7 +108,7 @@ int main() {
     }
   }
 
-  int level = 0;
+  int level{0};
   if (sse42) level = 1;
   if ((avx1 || avx2) && ymm_ok) level = 2;
   if (avx512f && avx512bw && zmm_ok) level = 3;

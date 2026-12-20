@@ -69,6 +69,9 @@
 
 // Only the pointer and reference parameters below need the type.
 class my_decimal;
+class Field;
+class Item;
+class THD;
 
 namespace ShannonBase {
 namespace Compress {
@@ -220,11 +223,17 @@ class PredicateValue {
   /** The exact digits of a DECIMAL, or null when they cannot be read. */
   static PredicateValue from_decimal(const my_decimal *dec);
 
+  /** Build a PredicateValue from a constant Item, coercing through target_field
+      when the item's result category differs from the target column type. */
+  static PredicateValue build_from_item(const THD *thd, const Item *item,
+                                        enum_field_types target_type = MYSQL_TYPE_NULL,
+                                        const Field *target_field = nullptr);
+
   inline bool is_null() const { return type == PredicateValueType::NULL_VALUE; }
 
   /** Numeric coercion accepts a numeric prefix and reports range errors. */
   static bool parse_numeric(const std::string &s, double &out) {
-    char *end = nullptr;
+    char *end{nullptr};
     const int saved_errno = errno;
     errno = 0;
     const double value = std::strtod(s.c_str(), &end);
@@ -235,7 +244,7 @@ class PredicateValue {
   }
 
   static double stod_or_zero(const std::string &s) {
-    double value = 0.0;
+    double value{0.0};
     parse_numeric(s, value);
     return value;
   }
@@ -331,7 +340,7 @@ class PredicateValue {
     if (type == PredicateValueType::NULL_VALUE || other.type == PredicateValueType::NULL_VALUE) return false;
 
     if (decimal_exact_pair(other)) {
-      bool ok = false;
+      bool ok{false};
       const int cmp = compare_decimal_strings(as_string(), other.as_string(), &ok);
       if (ok) return cmp == 0;
     }
@@ -345,8 +354,8 @@ class PredicateValue {
         case PredicateValueType::DOUBLE:
           return double_value == other.double_value;
         case PredicateValueType::DECIMAL: {
-          double lhs = 0.0;
-          double rhs = 0.0;
+          double lhs{0.0};
+          double rhs{0.0};
           if (try_as_numeric(lhs) && other.try_as_numeric(rhs)) {
             return lhs == rhs;
           }
@@ -366,8 +375,8 @@ class PredicateValue {
       }
     }
 
-    double lhs = 0.0;
-    double rhs = 0.0;
+    double lhs{0.0};
+    double rhs{0.0};
     if (try_as_numeric(lhs) && other.try_as_numeric(rhs)) {
       return lhs == rhs;
     }
@@ -379,7 +388,7 @@ class PredicateValue {
     if (type == PredicateValueType::NULL_VALUE || other.type == PredicateValueType::NULL_VALUE) return false;
 
     if (decimal_exact_pair(other)) {
-      bool ok = false;
+      bool ok{false};
       const int cmp = compare_decimal_strings(as_string(), other.as_string(), &ok);
       if (ok) return cmp < 0;
     }
@@ -396,8 +405,8 @@ class PredicateValue {
         case PredicateValueType::DOUBLE:
           return double_value < other.double_value;
         case PredicateValueType::DECIMAL: {
-          double lhs = 0.0;
-          double rhs = 0.0;
+          double lhs{0.0};
+          double rhs{0.0};
           if (try_as_numeric(lhs) && other.try_as_numeric(rhs)) {
             return lhs < rhs;
           }
@@ -417,8 +426,8 @@ class PredicateValue {
       }
     }
 
-    double lhs = 0.0;
-    double rhs = 0.0;
+    double lhs{0.0};
+    double rhs{0.0};
     if (try_as_numeric(lhs) && other.try_as_numeric(rhs)) {
       return lhs < rhs;
     }
@@ -684,7 +693,7 @@ class Simple_Predicate : public Predicate {
   void evaluate_decimal_packed(const std::vector<const uchar *> &col_data, size_t num_rows, bit_array_t &result);
 
   /// Widest my_decimal binary form: DECIMAL(65,30) packs into 30 bytes.
-  static constexpr size_t kMaxDecimalBinarySize = 32;
+  static constexpr size_t kMaxDecimalBinarySize{32};
   mutable uchar m_packed_lower_bound[kMaxDecimalBinarySize]{};
   mutable uchar m_packed_upper_bound[kMaxDecimalBinarySize]{};
   /// Written once, under m_packed_flag: the size of the bound(s), or 0 when they
@@ -766,6 +775,14 @@ class Predicate_Builder {
 
   static std::unique_ptr<Compound_Predicate> create_not(std::unique_ptr<Predicate> predicate);
 };
+
+// Helper: create a Simple_Predicate and set column_name from a Field pointer.
+template <typename... Args>
+std::unique_ptr<Simple_Predicate> make_predicate(const Field *field, Args &&...args) {
+  auto p = std::make_unique<Simple_Predicate>(std::forward<Args>(args)...);
+  p->set_column_name_from_field(field);
+  return p;
+}
 }  // namespace Imcs
 }  // namespace ShannonBase
 #endif  //__SHANNONBASE_IMCS_PREDICATE_H__

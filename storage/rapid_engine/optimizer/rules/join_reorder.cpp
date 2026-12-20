@@ -385,7 +385,7 @@ int JoinReOrder::find_table_for_field(Item_field *field, const std::vector<Plan 
 double JoinReOrder::estimate_storage_index_selectivity(ScanTable *scan) {
   if (!scan->prune_predicate || !scan->rpd_table) return 1.0;
 
-  double total_selectivity = 1.0;
+  double total_selectivity{1.0};
 
   // Use first IMCU's Storage Index as representative sample
   // In production, would sample multiple IMCUs
@@ -569,14 +569,14 @@ Plan JoinReOrder::reorder_with_greedy(const JoinGraph &graph, Plan &root, double
 
   // 2. Greedily add remaining tables one by one
   for (size_t i = 1; i < n; i++) {
-    int best_next = -1;
-    double min_join_cost = DBL_MAX;
+    int best_next{-1};
+    double min_join_cost{DBL_MAX};
 
     for (size_t j = 0; j < n; j++) {
       if (joined[j]) continue;
 
       // Check if there is a join edge between the current joined set and table j
-      bool has_edge = false;
+      bool has_edge{false};
       for (size_t k : order) {
         for (const auto &edge : graph.edges[k]) {
           if (edge.right_table == static_cast<int>(j)) {
@@ -599,7 +599,7 @@ Plan JoinReOrder::reorder_with_greedy(const JoinGraph &graph, Plan &root, double
 
     // If no table with join edge is found (handling disconnected graph), select the smallest remaining table
     if (best_next == -1) {
-      double min_card = DBL_MAX;
+      double min_card{DBL_MAX};
       for (size_t j = 0; j < n; j++) {
         if (!joined[j] && graph.tables[j].cardinality < min_card) {
           min_card = graph.tables[j].cardinality;
@@ -638,7 +638,7 @@ double JoinReOrder::calculate_current_plan_cost(const Plan &root, const JoinGrap
   if (!root) return 0.0;
 
   // Recursively calculate cost using IMCS cost model
-  double total_cost = 0.0;
+  double total_cost{0.0};
 
   switch (root->type()) {
     case PlanNode::Type::HASH_JOIN:
@@ -736,7 +736,7 @@ double JoinReOrder::calculate_hash_join_cost(ha_rows left_card, ha_rows right_ca
  */
 ha_rows JoinReOrder::estimate_join_cardinality(const DPState &left, const DPState &right, const JoinGraph &graph) {
   // Default selectivity if no statistics available
-  double selectivity = SelectivityEstimator::kDefaultJoinSelectivity;
+  double selectivity{SelectivityEstimator::kDefaultJoinSelectivity};
 
   for (size_t i = 0; i < graph.num_tables; ++i) {
     if (!(left.left_subset & (1ULL << i)) && !(left.right_subset & (1ULL << i))) continue;
@@ -758,7 +758,7 @@ ha_rows JoinReOrder::estimate_join_cardinality(const DPState &left, const DPStat
  * Find smallest table in the join graph
  */
 size_t JoinReOrder::find_smallest_table(const JoinGraph &graph) {
-  size_t smallest = 0;
+  size_t smallest{0};
   ha_rows min_cardinality = graph.tables[0].cardinality;
 
   for (size_t i = 1; i < graph.num_tables; i++) {

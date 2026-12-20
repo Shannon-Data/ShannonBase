@@ -44,13 +44,13 @@
 namespace ShannonBase {
 namespace Imcs {
 class Imcu;
-static constexpr uint32_t SNAP_MAGIC = 0x50414E53u;
-static constexpr uint16_t SNAP_FORMAT_VER = 2u;
-static constexpr uint32_t MANIFEST_MAGIC = 0x4E414D52u;
-static constexpr uint16_t MANIFEST_FORMAT_VER = 3u;
+static constexpr uint32_t SNAP_MAGIC{0x50414E53u};
+static constexpr uint16_t SNAP_FORMAT_VER{2u};
+static constexpr uint32_t MANIFEST_MAGIC{0x4E414D52u};
+static constexpr uint16_t MANIFEST_FORMAT_VER{3u};
 static constexpr uint64_t MAX_CU_SNAPSHOT_SIZE = (1ull << 40);
-static constexpr size_t kMaxRetainedGenerations = 2;
-static constexpr size_t SNAP_FILE_HEADER_SIZE = 36;
+static constexpr size_t kMaxRetainedGenerations{2};
+static constexpr size_t SNAP_FILE_HEADER_SIZE{36};
 enum class ManifestImcuState : uint8_t {
   NEVER_CHECKPOINTED = 0,
   CHECKPOINTED = 1,

@@ -150,7 +150,7 @@ class ColumnStatistics : public MemoryObject {
 
   // Quantiles
   struct SHANNON_ALIGNAS Quantiles {
-    static constexpr size_t NUM_QUANTILES = 100;  // Percentiles
+    static constexpr size_t NUM_QUANTILES{100};  // Percentiles
 
     double values[NUM_QUANTILES + 1];  // 0%, 1%, 2%, ..., 100%
 
@@ -183,8 +183,8 @@ class ColumnStatistics : public MemoryObject {
    private:
     friend class ColumnStatistics;
 
-    static constexpr size_t NUM_REGISTERS = 1024;  // 2^10
-    static constexpr size_t REGISTER_BITS = 10;
+    static constexpr size_t NUM_REGISTERS{1024};  // 2^10
+    static constexpr size_t REGISTER_BITS{10};
 
     // Atomic registers rather than a mutex-guarded byte array. add() is on the
     // per-value write path, and a register update is a max() -- idempotent and

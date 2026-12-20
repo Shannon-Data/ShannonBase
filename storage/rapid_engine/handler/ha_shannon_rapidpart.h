@@ -238,7 +238,7 @@ class ha_rapidpart : public ha_rapid, public Partition_helper, public Partition_
   not yet fetched any row, else false */
   bool m_start_of_scan{false};
 
-  bool m_current_part_empty = false;
+  bool m_current_part_empty{false};
 
   struct PartIndexScanState {
     bool valid{false};

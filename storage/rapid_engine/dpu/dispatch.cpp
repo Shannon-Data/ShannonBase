@@ -41,7 +41,7 @@ namespace Dpu {
 namespace {
 // A handful of accelerators is the realistic maximum; a device is never added
 // or removed while a statement runs.
-constexpr size_t kMaxBackends = 4;
+constexpr size_t kMaxBackends{4};
 
 // Rows one request covers: a sparse selection renumbers them, so the selection
 // length, not the column length, is the work size.
@@ -159,7 +159,7 @@ Status DeviceDispatcher::Execute(const KernelRequest &request, const KernelResul
   // Snapshot the claimant, then run it without the registry lock: a kernel must
   // not serialise registration, and backends are never unregistered while a
   // statement can still reference them.
-  DeviceBackend *claimant = nullptr;
+  DeviceBackend *claimant{nullptr};
   {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     if (!m_impl->policy.enabled) {

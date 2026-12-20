@@ -32,7 +32,9 @@
 #include "sql/partition_info.h"
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/cost/cost.h"
+#include "storage/rapid_engine/executor/iterators/materialize_iterator.h"
 #include "storage/rapid_engine/executor/iterators/nested_loop_iterator.h"
+#include "storage/rapid_engine/executor/iterators/record_iterator.h"
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/include/rapid_table_info.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
@@ -176,7 +178,7 @@ struct BatchPfsState {
   size_t starts{0}, ends{0}, init_calls{0};
   bool active{false}, fail_reads{false}, supports_batches{true};
 };
-class BatchDataRows final : public RowIterator, public ShannonBase::Executor::BatchReadable {
+class BatchDataRows : public RowIterator, public ShannonBase::Executor::BatchReadable {
  public:
   BatchDataRows(THD *thd, TABLE *table, size_t *calls, Field *outer = nullptr, BatchPfsState *pfs = nullptr)
       : RowIterator(thd), m_table(table), m_calls(calls), m_outer(outer), m_pfs(pfs) {}
@@ -227,6 +229,99 @@ class BatchDataRows final : public RowIterator, public ShannonBase::Executor::Ba
   longlong m_key{0};
   BatchPfsState *m_pfs;
 };
+
+class ParallelRows final : public BatchDataRows {
+ public:
+  ParallelRows(THD *thd, TABLE *table, size_t *calls, size_t rows) : BatchDataRows(thd, table, calls), m_rows(rows) {}
+
+  bool ParallelSource() const override { return true; }
+
+  std::unique_ptr<ShannonBase::Executor::Parallel::ParallelSource> CreateParallelSource(
+      ShannonBase::ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields) override {
+    auto data = std::make_shared<std::pmr::vector<ColumnChunk>>(memory);
+    data->emplace_back(fields.front(), m_rows, memory);
+    for (size_t i = 0; i < m_rows; ++i) {
+      const int32 value = static_cast<int32>(i + 1);
+      if (!data->front().add(reinterpret_cast<const uchar *>(&value), sizeof(value), false)) return {};
+    }
+    return std::make_unique<ShannonBase::Executor::Parallel::MaterializedSource>(memory, data, m_rows, fields);
+  }
+
+ private:
+  size_t m_rows;
+};
+
+TEST_F(RapidNestedLoop, ParallelInnerSlicesResumeAtOutputBoundaries) {
+  using namespace ShannonBase::Executor;
+  constexpr size_t outer_rows = Parallel::ParallelScanState::kClaimRows + 1;
+  Fake_TABLE dimension(1, false);
+  bitmap_set_all(dimension.read_set);
+  bitmap_set_all(dimension.write_set);
+  Prealloced_array<TABLE *, 4> tables(PSI_NOT_INSTRUMENTED), outer(PSI_NOT_INSTRUMENTED), inner(PSI_NOT_INSTRUMENTED);
+  tables.push_back(left.get());
+  tables.push_back(&dimension);
+  outer.push_back(left.get());
+  inner.push_back(&dimension);
+  for (size_t inner_rows : {size_t{3}, Parallel::ParallelSource::kBatchRows + 1}) {
+    size_t calls = 0;
+    ShannonBase::Executor::detail::BatchNestedLoop loop(
+        server.thd(), NewIterator<ParallelRows>(server.thd(), server.thd()->mem_root, left.get(), &calls, outer_rows),
+        NewIterator<ParallelRows>(server.thd(), server.thd()->mem_root, &dimension, &calls, inner_rows),
+        JoinType::INNER, false, tables, outer, inner, 256 * 1024);
+    ASSERT_FALSE(loop.Init());
+    ShannonBase::ResMgmt::BoundedMemoryResource memory(1024 * 1024);
+    std::pmr::vector<Field *> fields{left->field[0], dimension.field[0]};
+    auto source = loop.CreateParallelSource(&memory, fields);
+    ASSERT_NE(nullptr, source);
+    std::atomic<bool> cancelled{false};
+    size_t seen = 0;
+    auto result = source->Execute(server.thd(), &memory, cancelled, [&](const DataChunk &chunk) {
+      if (!chunk.selection.empty() || !chunk.rows || chunk.rows != chunk.ordinals.size()) return true;
+      for (size_t row = 0; row < chunk.rows; ++row, ++seen) {
+        if (chunk.ordinals[row] != seen || Value(chunk.columns[0], row) != static_cast<int32>(seen / inner_rows + 1) ||
+            Value(chunk.columns[1], row) != static_cast<int32>(seen % inner_rows + 1))
+          return true;
+      }
+      return false;
+    });
+    EXPECT_EQ(Parallel::ParallelResult::kSuccess, result);
+    EXPECT_EQ(outer_rows * inner_rows, seen);
+    EXPECT_EQ(0U, calls);
+  }
+}
+
+TEST_F(RapidNestedLoop, RecordPrefetchPreservesPushbackAndFinalBatchAcrossReadModes) {
+  size_t calls = 0;
+  Prealloced_array<TABLE *, 4> tables(PSI_NOT_INSTRUMENTED);
+  tables.push_back(left.get());
+  ShannonBase::Executor::VectorizedRecordIterator adapter(
+      server.thd(), NewIterator<BatchDataRows>(server.thd(), server.thd()->mem_root, left.get(), &calls), tables,
+      256 * 1024, 3, "ref");
+  std::pmr::vector<ColumnChunk> chunks;
+  chunks.emplace_back(left->field[0], 1);
+  for (int pass = 0; pass < 2; ++pass) {
+    ASSERT_FALSE(adapter.Init());
+    ASSERT_EQ(0, adapter.Read());
+    EXPECT_EQ(1, left->field[0]->val_int());
+    size_t rows = 0;
+    chunks[0].clear();
+    ASSERT_EQ(0, adapter.ReadBatch(chunks, 1, rows));
+    ASSERT_EQ(1U, rows);
+    EXPECT_EQ(2, Value(chunks[0], 0));
+    ASSERT_FALSE(adapter.PushbackBatchTail(chunks, 0, rows));
+    ASSERT_EQ(0, adapter.Read());
+    EXPECT_EQ(2, left->field[0]->val_int());
+    chunks[0].clear();
+    ASSERT_EQ(HA_ERR_END_OF_FILE, adapter.ReadBatch(chunks, 1, rows));
+    ASSERT_EQ(1U, rows);
+    EXPECT_EQ(9, Value(chunks[0], 0));
+    ASSERT_FALSE(adapter.PushbackBatchTail(chunks, 0, rows));
+    ASSERT_EQ(0, adapter.Read());
+    EXPECT_EQ(9, left->field[0]->val_int());
+    EXPECT_EQ(-1, adapter.Read());
+  }
+  EXPECT_EQ(0U, calls);
+}
 
 TEST_F(RapidNestedLoop, BatchReinitAndErrorsEndTheActiveInnerPfsBatch) {
   for (bool fail : {false, true}) {

@@ -267,7 +267,7 @@ void QuarantineCascadeChildren(const TABLE *table, bool for_delete) {
                       for_delete ? "DELETE" : "UPDATE", table->s->db.str, table->s->table_name.str, db, name);
   };
 
-  bool cascades = false;
+  bool cascades{false};
   for (uint i = 0; i < table->s->foreign_key_parents; ++i) {
     const auto &fk = table->s->foreign_key_parent[i];
     const auto rule = for_delete ? fk.delete_rule : fk.update_rule;

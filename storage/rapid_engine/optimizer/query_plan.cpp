@@ -135,6 +135,7 @@ AccessPath *RebuildMaterializeWithOperands(THD *thd, AccessPath *original,
   const size_t count = std::min(param->m_operands.size(), inner_plans.size());
   for (size_t i = 0; i < count; ++i) {
     if (!inner_plans[i]) continue;
+
     AccessPath *rewritten = inner_plans[i]->ToAccessPath(thd);
     if (rewritten != nullptr) param->m_operands[i].subquery_path = rewritten;
   }
@@ -178,7 +179,7 @@ AccessPath *ScanTable::ToAccessPath(THD *thd) {
   path->vectorized = this->vectorized && !this->row_mode;
 
   const dd::cache::Dictionary_client::Auto_releaser releaser(thd->dd_client());
-  const dd::Table *table_def = nullptr;
+  const dd::Table *table_def{nullptr};
   if (thd->dd_client()->acquire(this->source_table->s->db.str, this->source_table->s->table_name.str, &table_def)) {
     // Error is reported by the dictionary subsystem.
     path->vectorized = false;
@@ -214,6 +215,7 @@ AccessPath *ScanTable::ToAccessPath(THD *thd) {
     rapid_scan_params->index_no = this->index_no;
     rapid_scan_params->reverse = this->reverse;
   }
+
   path->secondary_engine_data = rapid_scan_params;
   PropagateCostAndRows(this, path);
   // A vectorized scan feeds ColumnChunks to whoever reads it.
@@ -279,6 +281,7 @@ AccessPath *NestLoopJoin::ToAccessPath(THD *thd) {
         input->vectorized = false;
     }
   }
+
   path->secondary_engine_data = nullptr;
   if (path->vectorized) {
     auto *params = new (thd->mem_root) RapidNestedLoopParameters;
@@ -301,9 +304,7 @@ std::string NestLoopJoin::ToString(int indent) const {
 AccessPath *HashJoin::ToAccessPath(THD *thd) {
   // A missing child cannot produce an executable hash join; fall back to the
   // original (native) AccessPath rather than dereferencing a null child.
-  if (children.size() < 2 || !children[0] || !children[1]) {
-    return original_path;
-  }
+  if (children.size() < 2 || !children[0] || !children[1]) return original_path;
 
   auto *path = new (thd->mem_root) AccessPath();
   path->type = AccessPath::HASH_JOIN;
@@ -394,6 +395,7 @@ AccessPath *HashJoin::ToAccessPath(THD *thd) {
   path->vectorized = !this->row_mode && !materialized_input && !path->hash_join().store_rowids &&
                      path->hash_join().join_predicate != nullptr && path->hash_join().join_predicate->expr != nullptr;
   path->secondary_engine_data = nullptr;
+
   if (path->vectorized) {
     auto *params = new (thd->mem_root) RapidHashJoinParameters;
     params->preserves_probe_order = this->preserves_probe_order;
@@ -401,6 +403,7 @@ AccessPath *HashJoin::ToAccessPath(THD *thd) {
     params->key_domain_capture_field = this->key_domain_capture_field;
     path->secondary_engine_data = params;
   }
+
   PropagateCostAndRows(this, path);
   // The join materializes chunks even over row-at-a-time inputs; Init() re-checks.
   this->produces_batches = path->vectorized;
@@ -425,7 +428,7 @@ AccessPath *LocalAgg::ToAccessPath(THD *thd) {
       }
       case PlanNode::Type::HASH_JOIN: {
         if (node->original_path == nullptr) return false;
-        bool supported = true;
+        bool supported{true};
         WalkTablesUnderAccessPath(
             node->original_path,
             [&](TABLE *table) {
@@ -508,9 +511,9 @@ AccessPath *LocalAgg::ToAccessPath(THD *thd) {
        input->type() == PlanNode::Type::STREAM || input->type() == PlanNode::Type::MATERIALIZE_DERIVED ||
        input->type() == PlanNode::Type::LIMIT || input->type() == PlanNode::Type::REF_LOOKUP ||
        input->type() == PlanNode::Type::NESTED_LOOP_JOIN);
-  bool consumes_batches = true;
-  bool count_distinct_streaming = false;
-  bool has_expression_group_key = false;
+  bool consumes_batches{true};
+  bool count_distinct_streaming{false};
+  bool has_expression_group_key{false};
   if (expanded_transport && strategy == AggregateStrategy::STREAMING) {
     // Use the same expression admission as the aggregate executor. Only
     // COUNT(DISTINCT) streams; other DISTINCT aggregates need row transport.
@@ -545,7 +548,7 @@ AccessPath *LocalAgg::ToAccessPath(THD *thd) {
       for (Item *key : group_by) {
         Item *item = key->real_item();
         Field *field = item->type() == Item::FIELD_ITEM ? down_cast<Item_field *>(item)->field : nullptr;
-        bool found = false;
+        bool found{false};
         if (field != nullptr) {
           WalkTablesUnderAccessPath(
               input->original_path,
@@ -558,13 +561,13 @@ AccessPath *LocalAgg::ToAccessPath(THD *thd) {
           // Expression keys need only their referenced input columns available
           // in the table buffers when the streaming aggregate rebuilds the row.
           has_expression_group_key = true;
-          bool all_found = true;
-          bool has_field = false;
+          bool all_found{true};
+          bool has_field{false};
           WalkItem(item, enum_walk::POSTFIX, [&](Item *node) {
             if (node->type() != Item::FIELD_ITEM) return false;
 
             Field *ref = down_cast<Item_field *>(node)->field;
-            bool table_found = false;
+            bool table_found{false};
             WalkTablesUnderAccessPath(
                 input->original_path,
                 [&](TABLE *table) {
@@ -661,7 +664,8 @@ bool LocalAgg::FitsHashMemoryBudget(THD *thd) const {
   }
   double groups;
   if (!PlanningStatistics::Groups(thd, group_by, input_rows, &groups)) return true;
-  double key_bytes = 0.0;
+
+  double key_bytes{0.0};
   for (const Item *item : group_by) key_bytes += static_cast<double>(item->max_length) + 1.0;
 
   const double group_bytes =
@@ -758,6 +762,7 @@ AccessPath *RemoveDuplicates::ToAccessPath(THD *thd) {
   auto &dedup = path->remove_duplicates();
   dedup.child = children[0]->ToAccessPath(thd);
   if (!dedup.child) return nullptr;
+
   Field *key = down_cast<Item_field *>(dedup.group_items[0]->real_item())->field;
   path->vectorized = (key->type() == MYSQL_TYPE_LONG || key->type() == MYSQL_TYPE_LONGLONG) &&
                      bitmap_is_set(key->table->read_set, key->field_index());
@@ -853,6 +858,7 @@ const char *InheritedCause(const AccessPath *original) {
   if (original != nullptr) {
     if (original->type == AccessPath::ZERO_ROWS && original->zero_rows().cause != nullptr)
       return original->zero_rows().cause;
+
     if (original->type == AccessPath::ZERO_ROWS_AGGREGATED && original->zero_rows_aggregated().cause != nullptr)
       return original->zero_rows_aggregated().cause;
   }
@@ -1003,6 +1009,7 @@ std::string Stream::ToString(int indent) const { return std::string(indent, ' ')
 
 void WalkPlan(PlanNode *node, std::function<void(PlanNode *)> cb) {
   if (!node) return;
+
   cb(node);
   for (auto &child : node->children) {
     WalkPlan(child.get(), cb);

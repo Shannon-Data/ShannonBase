@@ -87,7 +87,7 @@ class Ringbuffer {
     auto *chunk = new (std::nothrow) Storage[chunk_size];
     if (!chunk) return false;
 
-    Storage *expected = nullptr;
+    Storage *expected{nullptr};
     if (!slot.compare_exchange_strong(expected, chunk, std::memory_order_release, std::memory_order_acquire))
       delete[] chunk;
     return true;
@@ -121,7 +121,7 @@ class Ringbuffer {
   bool try_put(T &&item) noexcept { return try_put_impl(std::move(item)); }
 
   size_t try_put_bulk(const T *items, size_t count) noexcept {
-    size_t written = 0;
+    size_t written{0};
     while (written < count && try_put(items[written])) ++written;
     return written;
   }
@@ -148,7 +148,7 @@ class Ringbuffer {
   }
 
   size_t try_pop_bulk(T *items, size_t count) noexcept {
-    size_t read = 0;
+    size_t read{0};
     while (read < count && try_pop(items[read])) ++read;
     return read;
   }

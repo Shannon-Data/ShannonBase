@@ -126,7 +126,7 @@ double ColumnStatistics::EquiHeightHistogram::estimate_equality_selectivity(doub
   // 4 distinct values over 64 buckets puts each value in ~16 buckets, and
   // stopping at the first reported a sixteenth of the real frequency (a
   // selectivity of 1/64 instead of 1/4).
-  double matched_rows = 0.0;
+  double matched_rows{0.0};
   for (const auto &bucket : m_buckets) {
     if (value < bucket.lower_bound || value > bucket.upper_bound || bucket.distinct_count == 0) continue;
 
@@ -140,7 +140,7 @@ double ColumnStatistics::EquiHeightHistogram::estimate_equality_selectivity(doub
 }
 
 uint64 ColumnStatistics::EquiHeightHistogram::get_total_rows() const {
-  uint64 total = 0;
+  uint64 total{0};
   for (const auto &bucket : m_buckets) {
     total += bucket.count;
   }
@@ -195,8 +195,8 @@ void ColumnStatistics::HyperLogLog::add(uint64 hash) {
 uint64 ColumnStatistics::HyperLogLog::estimate() const {
   double alpha = 0.7213 / (1.0 + 1.079 / NUM_REGISTERS);
 
-  double sum = 0.0;
-  int zero_count = 0;
+  double sum{0.0};
+  int zero_count{0};
 
   for (size_t i = 0; i < NUM_REGISTERS; i++) {
     const uint8_t reg = m_registers[i].load(std::memory_order_relaxed);
@@ -363,7 +363,7 @@ void ColumnStatistics::update(const std::string &value) {
     m_string_stats->max_length = std::max(m_string_stats->max_length, len);
     m_string_stats->min_length = std::min(m_string_stats->min_length, len);
 
-    constexpr size_t kMaxSamples = 1024;
+    constexpr size_t kMaxSamples{1024};
     const uint64 seen = ++m_string_stats->sample_seen;
     if (m_string_stats->samples.size() < kMaxSamples) {
       m_string_stats->samples.push_back(value);
@@ -501,8 +501,8 @@ ColumnStatistics::PlanningSnapshot ColumnStatistics::planning_snapshot(RpdTable 
         const uchar *slot = packed ? unpacked.data() + i * width : cu->get_data_address(row);
         if (!slot) return {};
         if (is_string_type()) {
-          const uchar *value = nullptr;
-          size_t length = 0;
+          const uchar *value{nullptr};
+          size_t length{0};
           if (!cu->copy_varlen_cell(slot, scratch, &value, &length)) return {};
           fresh.update(std::string(reinterpret_cast<const char *>(value), length));
         } else {
@@ -532,7 +532,7 @@ bool ColumnStatistics::try_avg(double *result) const {
 }
 
 double ColumnStatistics::avg_or(double fallback) const {
-  double result = 0.0;
+  double result{0.0};
   return try_avg(&result) ? result : fallback;
 }
 
@@ -657,7 +657,7 @@ bool ColumnStatistics::estimate_like_prefix_selectivity(const std::string &prefi
     return true;
   };
 
-  size_t matched = 0;
+  size_t matched{0};
   for (const auto &sample : samples) {
     if (matches(sample)) ++matched;
   }
@@ -704,8 +704,8 @@ bool ColumnStatistics::estimate_like_prefix_selectivity(const std::string &prefi
 //  [values: double × (NUM_QUANTILES + 1)]
 // ---------------------------------------------------------------------------
 
-static constexpr uint32_t kColStatsMagic = 0xC0157A71u;
-static constexpr uint16_t kColStatsVersion = 1u;
+static constexpr uint32_t kColStatsMagic{0xC0157A71u};
+static constexpr uint16_t kColStatsVersion{1u};
 
 // Upper bounds for sizes read from a stream.  deserialize() used to resize
 // buffers straight from the file, so a corrupt or truncated image could request
@@ -721,7 +721,7 @@ static bool write_string(std::ostream &out, const std::string &s) {
 }
 
 static bool read_string(std::istream &in, std::string &s) {
-  size_t len = 0;
+  size_t len{0};
   in.read(reinterpret_cast<char *>(&len), sizeof(len));
   if (!in.good()) return false;
   if (len > kMaxStatsString) return false;
@@ -836,8 +836,8 @@ bool ColumnStatistics::serialize(std::ostream &out) const {
 
 bool ColumnStatistics::deserialize(std::istream &in) {
   // Verify magic and format version before touching any state.
-  uint32_t magic = 0;
-  uint16_t version = 0;
+  uint32_t magic{0};
+  uint16_t version{0};
   if (!read_pod(in, magic) || magic != kColStatsMagic) return false;
   if (!read_pod(in, version) || version != kColStatsVersion) return false;
 
@@ -847,9 +847,9 @@ bool ColumnStatistics::deserialize(std::istream &in) {
   if (!read_pod(in, m_column_type)) return false;
 
   // BasicStats
-  uint64 row_count = 0, null_count = 0, distinct_count = 0;
-  double sum = 0, min_v = 0, max_v = 0;
-  double avg = 0, null_fraction = 0, variance = 0, stddev = 0, cardinality = 0;
+  uint64 row_count{0}, null_count{0}, distinct_count{0};
+  double sum{0}, min_v{0}, max_v{0};
+  double avg{0}, null_fraction{0}, variance{0}, stddev{0}, cardinality{0};
 
   if (!read_pod(in, row_count)) return false;
   if (!read_pod(in, null_count)) return false;
@@ -876,7 +876,7 @@ bool ColumnStatistics::deserialize(std::istream &in) {
   m_basic_stats.cardinality.store(cardinality, std::memory_order_release);
 
   // StringStats
-  bool has_str = false;
+  bool has_str{false};
   if (!read_pod(in, has_str)) return false;
   if (has_str) {
     m_string_stats = std::make_unique<StringStats>();
@@ -900,7 +900,7 @@ bool ColumnStatistics::deserialize(std::istream &in) {
   }
 
   // HyperLogLog
-  bool has_hll = false;
+  bool has_hll{false};
   if (!read_pod(in, has_hll)) return false;
   if (has_hll) {
     m_hll = std::make_unique<HyperLogLog>();
@@ -913,10 +913,10 @@ bool ColumnStatistics::deserialize(std::istream &in) {
   }
 
   // EquiHeightHistogram
-  bool has_hist = false;
+  bool has_hist{false};
   if (!read_pod(in, has_hist)) return false;
   if (has_hist) {
-    size_t nbuckets = 0;
+    size_t nbuckets{0};
     if (!read_pod(in, nbuckets)) return false;
     if (nbuckets > kMaxHistogramBuckets) return false;
     m_histogram = std::make_unique<EquiHeightHistogram>(nbuckets);
@@ -932,7 +932,7 @@ bool ColumnStatistics::deserialize(std::istream &in) {
   }
 
   // Quantiles
-  bool has_quant = false;
+  bool has_quant{false};
   if (!read_pod(in, has_quant)) return false;
   if (has_quant) {
     m_quantiles = std::make_unique<Quantiles>();
@@ -991,7 +991,7 @@ void ColumnStatistics::compute_variance(const std::vector<double> &samples) {
   }
 
   double mean = m_basic_stats.avg;
-  double sum_sq_diff = 0.0;
+  double sum_sq_diff{0.0};
 
   for (double value : samples) {
     double diff = value - mean;

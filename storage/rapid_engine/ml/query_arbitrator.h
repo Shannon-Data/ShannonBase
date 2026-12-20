@@ -42,7 +42,7 @@ namespace ShannonBase {
 namespace ML {
 class Query_arbitrator {
  public:
-  static constexpr float TO_RAPID_THRESHOLD = 0.5f;
+  static constexpr float TO_RAPID_THRESHOLD{0.5f};
   enum class WHERE2GO { TO_PRIMARY = 0, TO_SECONDARY };
 
   // Feature extraction result
@@ -169,7 +169,7 @@ class Query_arbitrator {
   std::vector<const char *> m_input_node_names;
   std::vector<const char *> m_output_node_names;
   std::vector<int64_t> m_input_node_dims;
-  static constexpr int OLAP_FEATURE_THRESHOLD = 4;
+  static constexpr int OLAP_FEATURE_THRESHOLD{4};
   static constexpr float OLAP_FACTOR = 0.6f;  // Reduce threshold for OLAP queries
 };
 }  // namespace ML

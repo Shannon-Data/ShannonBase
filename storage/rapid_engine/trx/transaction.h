@@ -136,7 +136,7 @@ class Transaction : public MemoryObject {
         return;
       }
 
-      uint64_t min_scn = UINT64_MAX;
+      uint64_t min_scn{UINT64_MAX};
       for (const auto &[txn_id, start_scn] : active_txns) {
         if (start_scn < min_scn) min_scn = start_scn;
       }
@@ -410,7 +410,7 @@ class TransactionJournal {
   };
 
   // Number of shards for reducing lock contention on concurrent writes.
-  static constexpr size_t NUM_JOURNAL_SHARDS = 32;
+  static constexpr size_t NUM_JOURNAL_SHARDS{32};
 
   TransactionJournal(size_t capacity) : m_capacity(capacity) {
     m_shards = std::make_unique<JournalShard[]>(NUM_JOURNAL_SHARDS);
@@ -596,7 +596,7 @@ class TransactionJournal {
     snapshot can still ask for one: the value has to be at or below the GC floor.
   */
   inline uint64_t max_entry_scn() const {
-    uint64_t newest = 0;
+    uint64_t newest{0};
     for (size_t i = 0; i < NUM_JOURNAL_SHARDS; ++i) newest = std::max(newest, m_shards[i].max_entry_scn.load());
     return newest;
   }
@@ -604,7 +604,7 @@ class TransactionJournal {
   inline size_t get_total_size() const { return m_total_size.load(); }
 
   inline size_t get_active_txn_count() const {
-    size_t count = 0;
+    size_t count{0};
     for (size_t i = 0; i < NUM_JOURNAL_SHARDS; ++i) {
       std::shared_lock lock(m_shards[i].mutex);
       count += m_shards[i].active_txns.size();

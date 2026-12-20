@@ -179,13 +179,13 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   ResMgmt::BoundedMemoryResource m_aux_memory;
 
  public:
-  static constexpr int kFatalError = 1;
-  static constexpr int kHashNeedSpill = 2;
+  static constexpr int kFatalError{1};
+  static constexpr int kHashNeedSpill{2};
 
   static constexpr size_t kInvalidGroupIndex = static_cast<size_t>(-1);
 
-  static constexpr size_t kHashSpillFanout = 16;
-  static constexpr size_t kHashMaxSpillDepth = 8;
+  static constexpr size_t kHashSpillFanout{16};
+  static constexpr size_t kHashMaxSpillDepth{8};
 
   static constexpr size_t kDefaultHashMemoryLimit = 64ULL * SHANNON_MB;
 
@@ -502,7 +502,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // The packed projection commonly consists of a group key and one numeric
   // argument. Keep it in the slot. Wider records retain their actual length.
   struct GroupRecord {
-    static constexpr uint8_t kExternal = 255;
+    static constexpr uint8_t kExternal{255};
 
     union {
       uchar bytes[48]{};

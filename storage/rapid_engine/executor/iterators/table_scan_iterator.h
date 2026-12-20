@@ -28,6 +28,8 @@
 
 #include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #include "sql/iterators/basic_row_iterators.h"
 #include "sql/iterators/row_iterator.h"
@@ -50,44 +52,54 @@ class ART;
 
 namespace ShannonBase {
 namespace Executor {
-namespace Morsel {
+namespace Parallel {
 
-class ParallelScan final : public ParallelSource {
+// Owned copy of what a parallel scan needs from the cursor: the IMCUs stay
+// alive through shared_ptr, predicates are cloned, and the snapshot metadata
+// is copied. Only the foreground THD pointer remains borrowed for its
+// statement-scoped lifetime (used to observe KILL during index collection).
+struct ScanInputs {
+  Transaction *trx{nullptr};
+  Transaction::ID trxid{0};
+  Transaction::ID scn{0};
+  std::string schema_name, table_name;
+  std::vector<std::shared_ptr<Imcs::Imcu>> imcus;
+  std::vector<std::unique_ptr<Imcs::Predicate>> predicates;
+  THD *owner_thd{nullptr};
+};
+
+class TableScanSource final : public ParallelSource {
  public:
-  ParallelScan(ResMgmt::BoundedMemoryResource *memory, const Rapid_scan_context *snapshot,
-               const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
-               const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates, const std::pmr::vector<Field *> &fields,
-               bool storage_index);
+  TableScanSource(ResMgmt::BoundedMemoryResource *memory, const Rapid_scan_context *snapshot,
+                  const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
+                  const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates,
+                  const std::pmr::vector<Field *> &fields, bool storage_index);
 
-  size_t tasks() const override { return m_queue.size(); }
+  size_t MaxThreads() const override { return m_queue.size(); }
 
-  uint64_t max_ordinal() const override { return m_max_ordinal; }
+  uint64_t MaxOrdinal() const override { return m_max_ordinal; }
 
-  size_t extra_scratch_bytes() const override { return m_storage_scratch_bytes; }
+  size_t LocalStateBytes() const override;
 
-  bool ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
-                   const Consumer &consume) override;
+  std::unique_ptr<LocalSourceState> CreateLocalState(ExecutionContext &context) override;
 
  private:
-  // The foreground cursor owns the snapshot, reader pins and predicates and
-  // cannot be advanced/destroyed until all workers have joined AND this
-  // borrowed source has been destroyed. Workers only read the shared ReadView.
-  const Rapid_scan_context *m_snapshot;
-  const std::vector<std::shared_ptr<Imcs::Imcu>> &m_imcus;
-  const std::vector<std::unique_ptr<Imcs::Predicate>> &m_predicates;
+  class LocalState;
+
+  ScanInputs m_inputs;
   std::pmr::vector<Field *> m_fields;
   std::pmr::vector<uint64_t> m_ordinal_bases;
   ResMgmt::BoundedMemoryResource::Reservation m_projection_charge;
   std::vector<uint32_t> m_projection;
-  ParallelQueue m_queue;
+  ParallelScanState m_queue;
   bool m_storage_index;
   uint64_t m_max_ordinal{0};
   size_t m_storage_scratch_bytes{0};
 };
 
-// Index-driven ParallelScan: the ART walk stays on the coordinator and becomes
+// Index-driven TableScanSource: the ART walk stays on the coordinator and becomes
 // per-IMCU offset runs that workers materialize independently.
-class ParallelIndexScan final : public ParallelSource {
+class IndexScanSource final : public ParallelSource {
  public:
   /// Upper bound on index candidates one source holds; create_parallel_source()
   /// refuses to build a source above it rather than return an empty result.
@@ -99,53 +111,55 @@ class ParallelIndexScan final : public ParallelSource {
     size_t begin, count;  // Slice of the shared offset array.
   };
 
-  // The ART walk that produces the runs is deferred to Collect(): doing it in
-  // the constructor paid for a full index traversal even when the caller then
-  // abandoned the parallel phase, which is exactly what a cost gate decides.
-  ParallelIndexScan(ResMgmt::BoundedMemoryResource *memory, const Rapid_scan_context *snapshot,
-                    const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
-                    const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates,
-                    const std::pmr::vector<Field *> &fields, uint32_t rows_per_imcu, Imcs::Index::ART *index,
-                    size_t row_bound);
+  // The ART walk runs in the constructor, on the coordinator: it allocates from
+  // the coordinator-provided resource (which is neither thread-safe nor charged
+  // to a worker) and a cancellation check needs the foreground THD.
+  IndexScanSource(ResMgmt::BoundedMemoryResource *memory, const Rapid_scan_context *snapshot,
+                  const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
+                  const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates,
+                  const std::pmr::vector<Field *> &fields, Imcs::Index::ART *index);
 
-  size_t tasks() const override {
-    const size_t runs = m_ready_runs.load(std::memory_order_acquire);
-    // Before collection the candidate count is unknown; the row bound is a safe
-    // upper estimate for worker sizing.
-    return runs != 0 ? runs : std::max<size_t>(1, m_row_bound / ParallelQueue::kClaimRows);
+  size_t MaxThreads() const override {
+    return std::min(m_runs.size(),
+                    (m_offsets.size() + ParallelScanState::kClaimRows - 1) / ParallelScanState::kClaimRows);
   }
 
-  uint64_t max_ordinal() const override { return m_max_ordinal.load(std::memory_order_acquire); }
+  void CommitStats() override;
 
-  size_t extra_scratch_bytes() const override { return m_storage_scratch_bytes; }
+  uint64_t MaxOrdinal() const override { return m_max_ordinal; }
 
-  bool ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
-                   const Consumer &consume) override;
+  size_t LocalStateBytes() const override;
+
+  std::unique_ptr<LocalSourceState> CreateLocalState(ExecutionContext &context) override;
 
  private:
-  // Walks the index once, on whichever worker arrives first. Later callers block
-  // until it finishes, then read the finished run list.
-  void Collect();
+  class LocalState;
 
-  const Rapid_scan_context *m_snapshot;
-  const std::vector<std::shared_ptr<Imcs::Imcu>> &m_imcus;
-  const std::vector<std::unique_ptr<Imcs::Predicate>> &m_predicates;
+  struct ImcuRange {
+    row_id_t start;
+    row_id_t end;
+    size_t index;
+  };
+
+  // Walks the index on the coordinator and folds candidates into per-IMCU runs.
+  void Collect(Imcs::Index::ART *index);
+
+  ScanInputs m_inputs;
   std::pmr::vector<Field *> m_fields;
+  ResMgmt::BoundedMemoryResource::Reservation m_projection_charge;
   std::vector<uint32_t> m_projection;
   std::pmr::vector<uint32_t> m_offsets;
   std::pmr::vector<Run> m_runs;
-  std::once_flag m_collect;
   /// Set when Collect() gave up: an empty run list looks exactly like an empty index.
-  std::atomic<bool> m_overflow{false};
-  std::atomic<size_t> m_ready_runs{0};
+  bool m_overflow{false};
+  /// Collect() refused an allocation from the coordinator budget; the parallel
+  /// phase must fall back to the serial scan instead of run on an empty source.
+  bool m_collect_failed{false};
   std::atomic<size_t> m_next_run{0};
-  Imcs::Index::ART *m_index;
-  size_t m_row_bound;
-  uint32_t m_rows_per_imcu;
-  std::atomic<uint64_t> m_max_ordinal{0};
+  uint64_t m_max_ordinal{0};
   size_t m_storage_scratch_bytes{0};
 };
-}  // namespace Morsel
+}  // namespace Parallel
 }  // namespace Executor
 }  // namespace ShannonBase
 
@@ -192,9 +206,11 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
                         std::pmr::vector<uint32_t> &selection, void *owner, RuntimeFilter filter,
                         const std::vector<std::unique_ptr<Imcs::Predicate>> *join_range);
 
+  bool ParallelSource() const override { return true; }
+
   std::shared_ptr<Compress::Dictionary> Dictionary(const Field *field) const override;
-  std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
-                                                               const std::pmr::vector<Field *> &fields) override;
+  std::unique_ptr<Parallel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
+                                                                 const std::pmr::vector<Field *> &fields) override;
 
   // Buffers rows [from_row, total_rows) so the next ReadBatch() re-delivers them
   // first; called when a GROUP BY boundary falls inside a batch.

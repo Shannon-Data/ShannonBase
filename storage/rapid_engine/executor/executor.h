@@ -46,60 +46,62 @@ class BoundedMemoryResource;
 
 namespace Executor {
 class ColumnChunk;
+struct DataChunk;
 
-namespace Morsel {
+namespace Parallel {
 
-struct Task {
+struct MorselRange {
   size_t partition{0};
   size_t begin{0};
   size_t count{0};
 };
 
-// Built by the coordinator, then immutable except for the claim cursor.
-// A parallel is a physical interval, including rows rejected by visibility/filter.
+// Shared scan-range queue, built by the coordinator and then immutable except
+// for the claim cursor. A morsel is a physical interval, including rows
+// rejected by visibility/filter.
 //
-// Rows are NOT pre-split into parallels. The queue stores one row range per
+// Workers claim ranges dynamically. The queue stores one row range per
 // partition and hands out fixed-size slices from a single atomic cursor, so a
 // worker that finishes early takes the next slice instead of waiting for the
 // slowest pre-split chunk. Static splitting made the tail of an uneven
 // partition (visibility, predicates, dictionary misses) run on one thread while
 // the rest idled; that whole tail is gone once the slice size, not the
 // partition size, bounds the imbalance.
-class ParallelQueue {
+class ParallelScanState {
  public:
   // Claim granularity: small enough that one slow claim cannot strand the rest
   // of the workers, large enough that the claim itself stays noise next to a
   // slice's materialization work.
-  static constexpr size_t kClaimRows = 4096;
+  static constexpr size_t kClaimRows{4096};
 
-  explicit ParallelQueue(std::pmr::memory_resource *memory) : m_ranges(memory) {}
+  explicit ParallelScanState(std::pmr::memory_resource *memory) : m_ranges(memory) {}
 
   // Records [0, rows) of one partition. Partitions must be added once each.
   // Every partition starts on a kClaimRows boundary of the global cursor. The
   // cursor advances by a fixed kClaimRows per claim, so a partition whose size
   // is not a multiple of it would otherwise leave the next claim landing in the
   // middle of its neighbour and skip that neighbour's leading rows. The padding
-  // is never handed out: Claim() skips claims that begin past a partition's end.
+  // is never handed out: NextTask() skips claims that begin past a partition's end.
   void Add(size_t partition, size_t rows) {
     if (rows == 0) return;
     m_ranges.push_back({partition, m_total_rows, rows});
     m_total_rows += (rows + kClaimRows - 1) / kClaimRows * kClaimRows;
   }
 
-  bool Claim(Task *task) {
+  bool NextTask(MorselRange *range) {
     for (;;) {
       const size_t base = m_next.fetch_add(kClaimRows, std::memory_order_relaxed);
       if (base >= m_total_rows) return false;
       // A claim never straddles a partition: a slice that would cross the
       // boundary is cut at it, and the next claim continues in the neighbour.
-      const size_t range = FindRange(base);
-      if (range >= m_ranges.size()) return false;
+      const size_t range_index = FindRange(base);
+      if (range_index >= m_ranges.size()) return false;
 
-      const auto &entry = m_ranges[range];
+      const auto &entry = m_ranges[range_index];
       const size_t begin = base - entry.start;
       if (begin >= entry.rows) continue;
 
-      *task = {entry.partition, begin, std::min(kClaimRows, entry.rows - begin)};
+      *range = {entry.partition, begin, std::min(kClaimRows, entry.rows - begin)};
       return true;
     }
   }
@@ -132,91 +134,158 @@ class ParallelQueue {
   std::atomic<size_t> m_next{0};
 };
 
-// Immutable SQL metadata is compiled by the foreground thread. Execute owns
-// all mutable chunks/scratch through the supplied worker-local memory resource.
-// Callbacks are synchronous; no column, selection or ordinal escapes a call.
-// A source borrows its cursor's pins, predicates and transaction ReadView. Workers
-// may only READ that snapshot. Shared SQL buffers cannot change while workers
-// run. The coordinator must not advance a transaction/cursor or release pins
-// until every worker has joined and the source is destroyed.
-// Execute(false) means success or cancellation;
-// Execute(true) means error, or speculative failure when needs_serial_retry().
-// Ordinals encode serial input order, including build-row fanout at joins.
+// Result of one worker's scan of a ParallelSource. kSerialRetry means the
+// speculative parallel attempt failed for a recoverable reason (most often a
+// budget refusal) and the caller must replay serially; kError is a real
+// failure. Cancellation is reported as kSuccess: whoever set `cancelled`
+// already owns the error.
+enum class ParallelResult : uint8_t { kSuccess, kSerialRetry, kError };
+
+// DuckDB's pull protocol. A local source state returns kHaveMoreOutput when it
+// filled the caller's chunk, kFinished at end of input, and kBlocked when it
+// cannot make progress right now (synchronous Rapid sources never block).
+enum class ParallelResultType : uint8_t { kHaveMoreOutput, kFinished, kBlocked };
+
+// Per-worker execution context, the analogue of DuckDB's ExecutionContext.
+// `result` carries terminal errors or a speculative retry request out of
+// GetData(); cancellation is observed through `cancelled`.
+struct ExecutionContext {
+  THD *worker{nullptr};
+  ResMgmt::BoundedMemoryResource *memory{nullptr};
+  const std::atomic<bool> *cancelled{nullptr};
+  ParallelResult result{ParallelResult::kSuccess};
+
+  inline bool Cancelled() const { return cancelled != nullptr && cancelled->load(std::memory_order_acquire); }
+  inline bool Ok() const { return result == ParallelResult::kSuccess; }
+  inline void RequestSerialRetry() {
+    if (result != ParallelResult::kError) result = ParallelResult::kSerialRetry;
+  }
+  inline void Fail() { result = ParallelResult::kError; }
+};
+
+// Per-worker scan state, the analogue of LocalSourceState. All
+// mutable chunks and scratch belong here; the global ParallelSource is
+// immutable once workers start.
+class LocalSourceState {
+ public:
+  virtual ~LocalSourceState() = default;
+
+  // Pulls the next batch into `chunk`. Sources initialize `chunk` on first
+  // use and clear it before filling it. Terminal failure is recorded in
+  // `context.result`; cancellation returns kFinished with kSuccess.
+  virtual ParallelResultType GetData(ExecutionContext &context, DataChunk &chunk) = 0;
+};
+
+// Shared (global) source state and operator identity, the analogue of
+// PhysicalOperator + GlobalSourceState. Immutable SQL metadata is compiled by
+// the foreground thread. Workers create their own LocalSourceState through
+// CreateLocalState() and pull batches with GetData(). The coordinator must not
+// advance a transaction/cursor or release pins until every worker has joined
+// and the source is destroyed. Ordinals encode serial input order, including
+// build-row fanout at joins.
 class ParallelSource {
  public:
   // Transport capacity shared by scan/filter/join sources and their budget estimates.
-  static constexpr size_t kBatchRows = 1024;
-  using Consumer = std::function<bool(const std::pmr::vector<ColumnChunk> &, size_t, const std::pmr::vector<uint32_t> &,
-                                      const std::pmr::vector<uint64_t> &)>;
+  static constexpr size_t kBatchRows{1024};
+
+  // Push adapter used by operators that consume batches synchronously. The
+  // callback receives a batch that is valid only for the duration of the call.
+  using BatchSink = std::function<bool(const DataChunk &)>;
+
   virtual ~ParallelSource() = default;
-  virtual size_t tasks() const = 0;
-  virtual uint64_t max_ordinal() const = 0;
 
-  virtual size_t extra_scratch_bytes() const { return 0; }
+  // Upper bound on desired threads for this source, as in
+  // GlobalSourceState::MaxThreads(); it is a claim-count bound, not a promise
+  // that this many workers will be started.
+  virtual size_t MaxThreads() const = 0;
 
-  virtual bool needs_serial_retry() const { return m_serial_retry.load(std::memory_order_relaxed); }
+  // Upper bound on the output ordinal range (ShannonBase-specific contract).
+  virtual uint64_t MaxOrdinal() const = 0;
+
+  // Complete per-worker scratch requirement in bytes (DuckDB has no direct
+  // analogue; the allocator accounts for it there).
+  virtual size_t LocalStateBytes() const { return 0; }
 
   // Called once by the coordinator after all workers join and the consumer
   // accepts the complete result. Speculative retries discard pending stats.
   virtual void CommitStats() {}
 
-  bool Execute(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
-               const Consumer &consume);
+  virtual std::unique_ptr<LocalSourceState> CreateLocalState(ExecutionContext &context) = 0;
+
+  // Convenience push adapter over CreateLocalState()/GetData(). It exists so
+  // consuming operators can keep their synchronous batch callback; the source
+  // protocol itself is pull-based.
+  ParallelResult Execute(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
+                         const BatchSink &sink);
 
  protected:
-  virtual bool ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
-                           const Consumer &consume) = 0;
   bool m_test_budget_refusal{false};
-
- private:
-  std::atomic<bool> m_serial_retry{false};
 };
 
 /**
  * A source whose rows are an immutable, memory-resident block can be read more
  * than once, by any thread, in any order. Operators that rescan their input
- * once per outer row (nested loop join) need that: ParallelSource::Execute() is
+ * once per outer row (nested loop join) need that: ParallelSource::GetData() is
  * one-shot by contract, so a plain source cannot be re-entered.
  *
- * Replay() appends block rows [from, from + count) into caller-owned chunks
+ * ScanRange() appends block rows [from, from + count) into caller-owned chunks
  * that the caller bound to the same fields the source was created with.
  * Implementations are read-only and thread-safe.
  */
-class ReplayableParallelSource {
+class ReplayableSource {
  public:
-  virtual ~ReplayableParallelSource() = default;
-  virtual size_t replay_row_count() const = 0;
-  virtual bool Replay(size_t from, size_t count, std::pmr::vector<ColumnChunk> &chunks) = 0;
+  virtual ~ReplayableSource() = default;
+  virtual size_t RowCount() const = 0;
+  virtual bool ScanRange(size_t from, size_t count, std::pmr::vector<ColumnChunk> &chunks) = 0;
 };
 
 // A worker costs a thread, an admission slot and its own scratch, and that cost
 // does not shrink with the input: the same fixed work is paid on a 100k-row
 // build as on a 10M-row one. Entering the parallel phase is only worth it when
 // every worker gets enough input to amortise it.
-inline constexpr size_t kMinWindowsPerWorker = 16;
+inline constexpr size_t kMinWindowsPerWorker{4};
 
-// True when `workers` threads have enough rows to be worth starting. Both
-// callers pass a source-derived row bound, so this is a cost check, not a
-// heuristic on data size: it says "the fixed coordination cost is amortised".
-inline bool EnoughWorkForWorkers(size_t workers, double rows) {
-  if (workers < 2 || rows <= 0) return false;
-  const double windows = rows / static_cast<double>(ParallelSource::kBatchRows);
-  return windows >= static_cast<double>(kMinWindowsPerWorker * workers);
+// The session setting is a ceiling. A small source can still use a smaller
+// team. MaxOrdinal is inclusive and the last claim may be only partly full.
+inline size_t WorkersForSource(const ParallelSource &source, size_t limit) {
+  constexpr uint64_t rows_per_worker = kMinWindowsPerWorker * ParallelSource::kBatchRows;
+  const uint64_t last = source.MaxOrdinal();
+  const uint64_t by_rows = last / rows_per_worker + (last % rows_per_worker == rows_per_worker - 1);
+  return std::min<uint64_t>({limit, source.MaxThreads(), std::max<uint64_t>(1, by_rows)});
 }
 
-unsigned ParallelWorkers(THD *thd);
+// Session-configured worker limit (capped by hardware), the analogue of a
+// pipeline's MaxThreads(THD*).
+unsigned MaxThreads(THD *thd);
 void RegisterParallelThreads();
 // Uses the same os_thread_create / IB_thread / internal THD lifecycle as
 // change propagation. Joins every started worker before returning, on all exits.
 // Only the coordinator raises the statement error.
-enum class ParallelRunResult { SUCCESS, RETRY, ERROR };
-ParallelRunResult RunParallelWorkers(THD *coordinator, size_t workers,
-                                     const std::function<const char *(size_t, THD *, const std::atomic<bool> &)> &work);
+enum class ScheduleResult { kSuccess, kRetry, kError };
+using WorkerTask = std::function<const char *(size_t, THD *, const std::atomic<bool> &)>;
+
+// A team belongs to one operator and must not outlive its worker lease.
+// Run waits for the whole phase. Finish also joins workers before publication.
+// Tasks must never wait on locks held by the coordinating statement.
+class WorkerTeam {
+ public:
+  WorkerTeam(THD *coordinator, const ResMgmt::WorkGovernor::WorkerLease &lease);
+  ~WorkerTeam();
+  ScheduleResult Run(const WorkerTask &task);
+  ScheduleResult Finish(const WorkerTask &task);
+
+ private:
+  struct State;
+  std::unique_ptr<State> m_state;
+  ScheduleResult Dispatch(const WorkerTask &task, bool final);
+};
+
+ScheduleResult ScheduleParallel(THD *coordinator, size_t workers, const WorkerTask &work);
 // Reuse admission across sequential phases. The caller retains the lease until
-// all phases finish; this overload never reacquires slots or returns RETRY.
-ParallelRunResult RunParallelWorkers(THD *coordinator, const ResMgmt::WorkGovernor::ParallelLease &admission,
-                                     const std::function<const char *(size_t, THD *, const std::atomic<bool> &)> &work);
-}  // namespace Morsel
+// all phases finish; this overload never reacquires slots or returns kRetry.
+ScheduleResult ScheduleParallel(THD *coordinator, const ResMgmt::WorkGovernor::WorkerLease &admission,
+                                const WorkerTask &work);
+}  // namespace Parallel
 }  // namespace Executor
 }  // namespace ShannonBase
 #endif  //__SHANNONBASE_EXECUTOR_H__

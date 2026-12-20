@@ -98,11 +98,11 @@ class VarlenDataPool : public MemoryObject {
   // the pool; external callers must use copy_data().
   friend class CU;
 
-  static constexpr size_t INLINE_THRESHOLD = 256;     // Inline threshold
-  static constexpr size_t DEFAULT_BLOCK_SIZE = 1024;  // Default block size
-  static constexpr size_t MIN_BLOCK_SIZE = 64;        // Minimum block size
-  static constexpr size_t MAX_BLOCK_SIZE = 65536;     // Maximum block size
-  static constexpr size_t ALIGNMENT = 8;              // Memory alignment
+  static constexpr size_t INLINE_THRESHOLD{256};     // Inline threshold
+  static constexpr size_t DEFAULT_BLOCK_SIZE{1024};  // Default block size
+  static constexpr size_t MIN_BLOCK_SIZE{64};        // Minimum block size
+  static constexpr size_t MAX_BLOCK_SIZE{65536};     // Maximum block size
+  static constexpr size_t ALIGNMENT{8};              // Memory alignment
 
   // Largest payload that can be represented end-to-end.  VarlenReference.length
   // and BlockHeader.{size,used_size} are all uint32_t, and align_size() adds up
@@ -124,7 +124,7 @@ class VarlenDataPool : public MemoryObject {
 
     BlockHeader *next_free{nullptr};  // Next free block (for free list)
 
-    static constexpr uint32_t MAGIC_NUMBER = 0xDEADBEEF;
+    static constexpr uint32_t MAGIC_NUMBER{0xDEADBEEF};
 
     BlockHeader() = default;
 
@@ -382,7 +382,7 @@ class VarlenDataPool : public MemoryObject {
   };
 
   // Free lists (different size levels)
-  static constexpr size_t NUM_FREELISTS = 8;
+  static constexpr size_t NUM_FREELISTS{8};
   FreeList m_freelists[NUM_FREELISTS];
 
   // Block index (block_id -> block)

@@ -129,7 +129,7 @@ bool VarlenDataPool::copy_data(const VarlenReference &ref, void *out, size_t max
 size_t VarlenDataPool::reclaim() {
   std::lock_guard lock(m_mutex);
 
-  size_t reclaimed_capacity = 0;
+  size_t reclaimed_capacity{0};
 
   // Free whole blocks whose allocations have all been retired.  Append-only
   // arena semantics: a block is reusable only when no live reference points
@@ -271,7 +271,7 @@ bool VarlenDataPool::allocate_in_pool(const uchar *data, size_t length, VarlenRe
   //    see, so a repeatedly-updated BLOB/JSON/VECTOR column consumed memory in
   //    proportion to every value ever written.
   {
-    uint32_t reuse_block_id = 0, reuse_offset = 0;
+    uint32_t reuse_block_id{0}, reuse_offset{0};
     if (take_retired_extent(aligned_length, reuse_block_id, reuse_offset)) {
       auto rit = m_block_index.find(reuse_block_id);
       if (rit != m_block_index.end() && rit->second != nullptr && rit->second->header.is_valid()) {

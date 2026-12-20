@@ -156,7 +156,7 @@ RowBuffer::FieldDataInfo RowBuffer::extract_field_data(const Rapid_load_context 
                                                        ulong *null_bitmasks, bool use_offpage_data1) {
   FieldDataInfo info{nullptr, 0, false, false};
   // Determine data source pointer
-  uchar *base_ptr = nullptr;
+  uchar *base_ptr{nullptr};
   base_ptr = rowdata + col_offsets[col_idx];
   info.is_null = (fld->is_nullable()) ? is_field_null(col_idx, rowdata, null_byte_offsets, null_bitmasks) : false;
 
@@ -179,7 +179,7 @@ RowBuffer::FieldDataInfo RowBuffer::extract_field_data(const Rapid_load_context 
       // freed once the originating statement ends -- by the time the async
       // propagation worker runs, that is a use-after-free.
       const auto *offpage = use_offpage_data1 ? context->m_offpage_data1 : context->m_offpage_data0;
-      bool resolved_off_page = false;
+      bool resolved_off_page{false};
       if (offpage && offpage->size()) {  // in propagation mode, in hook mode.
         auto it = offpage->find(col_idx);
         if (it != offpage->end()) {
@@ -201,7 +201,7 @@ RowBuffer::FieldDataInfo RowBuffer::extract_field_data(const Rapid_load_context 
         // returns the field's internal String::ptr that may be stale on cloned fields).
         auto bfld = down_cast<Field_blob *>(fld);
         uint pack_len = bfld->pack_length_no_ptr();
-        size_t data_len = 0;
+        size_t data_len{0};
         switch (pack_len) {
           case 1:
             data_len = base_ptr[0];
@@ -216,7 +216,7 @@ RowBuffer::FieldDataInfo RowBuffer::extract_field_data(const Rapid_load_context 
             data_len = uint4korr(base_ptr);
             break;
         }
-        uchar *blob_ptr = nullptr;
+        uchar *blob_ptr{nullptr};
         std::memcpy(&blob_ptr, base_ptr + pack_len, sizeof(uchar *));
         info.data_ptr = blob_ptr;
         info.data_len = data_len;

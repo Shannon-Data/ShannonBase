@@ -123,7 +123,7 @@ inline bool contains_correlated_subquery(Item *item) {
   // return (item->used_tables() & OUTER_REF_TABLE_BIT) ? true : false;
 
   if (!item || !item->has_subquery()) return false;
-  bool found = false;
+  bool found{false};
   WalkItem(item, enum_walk::POSTFIX, [&](Item *it) -> bool {
     if (it->type() == Item::SUBQUERY_ITEM) {
       auto *sub = static_cast<Item_subselect *>(it);

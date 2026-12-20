@@ -104,14 +104,14 @@ item by a co-routine to promot the performance.
 //   3) a Rapid query requesting data from a changed table.
 // Internal propagation outcomes; primary DML must not fail or wait on these.
 enum class PROPAGATION_FAILED : int { WRITE_REJECTED = 1, BUFFER_FULL = 2, ALLOCATION_FAILED = 3 };
-constexpr uint64 POP_MAX_WAIT_TIMEOUT = 200;  // coordinator periodic batch interval in ms.
+constexpr uint64 POP_MAX_WAIT_TIMEOUT{200};  // coordinator periodic batch interval in ms.
 constexpr uint64 CHANGE_PROPAGATION_BUFFER_TRIGGER_BYTES = 64ULL * 1024ULL * 1024ULL;
 
 // Coordinator ticks between table-health refreshes (~5s at a 200ms tick).
-constexpr uint64 PROPAGATION_HEALTH_REFRESH_TICKS = 25;
-constexpr uint64 QUERY_PROPAGATION_WAIT_SLICE_MS = 200;
+constexpr uint64 PROPAGATION_HEALTH_REFRESH_TICKS{25};
+constexpr uint64 QUERY_PROPAGATION_WAIT_SLICE_MS{200};
 constexpr uint64 TABLE_WORKER_IDLE_TIMEOUT = 5000;  // if 5s no incoming new data,the exit the table-level workers.
-constexpr uint16_t BATCH_PROCESS_NUM = 256;
+constexpr uint16_t BATCH_PROCESS_NUM{256};
 /**
  * key, (uint64_t)lsn_t, start lsn of this mtr record. a change_record_buff_t is consisted of
  * serveral mlog records. Taking ISNERT as an instance, an insert operation is
@@ -122,7 +122,7 @@ constexpr uint16_t BATCH_PROCESS_NUM = 256;
  * when transaction commits. `mtr_t::Command::execute`. After that cp all change_record_buff_t to
  * shannon_pop_buff.
  */
-static constexpr size_t POP_SHARD_COUNT = 16;
+static constexpr size_t POP_SHARD_COUNT{16};
 
 struct SHANNON_ALIGNAS PopBufferShard {
   mutable std::shared_mutex mutex;
@@ -152,7 +152,7 @@ inline bool pop_buff_empty() noexcept {
 }
 
 inline size_t pop_buff_table_count() noexcept {
-  size_t n = 0;
+  size_t n{0};
   for (auto &shard : shannon_pop_shards) {
     std::shared_lock<std::shared_mutex> lk(shard.mutex);
     for (const auto &[_, tbuf] : shard.buffers)

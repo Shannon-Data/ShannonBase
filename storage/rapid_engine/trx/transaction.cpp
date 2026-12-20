@@ -907,8 +907,8 @@ void TransactionJournal::commit_transaction(Transaction::ID txn_id, uint64_t com
 }
 
 size_t TransactionJournal::abort_transaction(Transaction::ID txn_id, ShannonBase::bit_array_t *del_mask) {
-  size_t marked = 0;
-  size_t tombstones_created = 0;
+  size_t marked{0};
+  size_t tombstones_created{0};
   for (size_t i = 0; i < NUM_JOURNAL_SHARDS; ++i) {
     if (m_shards[i].txn_entry_count.load(std::memory_order_acquire) == 0) continue;
 
@@ -960,7 +960,7 @@ bool TransactionJournal::is_row_visible(row_id_t row_id, Transaction::ID reader_
   // TransactionJournal is a delta chain over the IMCU base image.  LOAD rows
   // have no synthetic INSERT entry, so falling off such a chain means the base
   // row still exists.  A chain rooted at INSERT has no base row.
-  bool base_row_exists = true;
+  bool base_row_exists{true};
   Entry *entry = it->second.get();
   while (entry != nullptr) {
     const auto operation = static_cast<ShannonBase::OPER_TYPE>(entry->operation);
@@ -1006,7 +1006,7 @@ bool TransactionJournal::is_row_visible(row_id_t row_id, Transaction::ID reader_
     }
 
     if (entry->status == COMMITTED) {
-      bool creator_visible = true;
+      bool creator_visible{true};
       if (sql_reader) {
         // SQL readers have exactly one visibility oracle: the primary InnoDB
         // ReadView. txn_id 0 denotes a transaction-independent committed
@@ -1077,8 +1077,8 @@ ShannonBase::OPER_TYPE TransactionJournal::get_row_state_at_scn(
 }
 
 size_t TransactionJournal::purge(uint64_t min_active_scn, size_t limit, uint64_t source_trx_limit) {
-  size_t purged = 0;
-  size_t aborted_removed = 0;
+  size_t purged{0};
+  size_t aborted_removed{0};
   for (size_t s = 0; s < NUM_JOURNAL_SHARDS && purged < limit; ++s) {
     std::unique_lock lock(m_shards[s].mutex);
     auto &shard = m_shards[s];
@@ -1086,8 +1086,8 @@ size_t TransactionJournal::purge(uint64_t min_active_scn, size_t limit, uint64_t
       Entry *const original_head = it->second.get();
       Entry *head = original_head;
       Entry *current = head;
-      Entry *prev_kept = nullptr;
-      bool found_floor = false;
+      Entry *prev_kept{nullptr};
+      bool found_floor{false};
 
       while (current != nullptr) {
         if (purged < limit && current->status == ABORTED) {
@@ -1166,7 +1166,7 @@ size_t TransactionJournal::purge(uint64_t min_active_scn, size_t limit, uint64_t
 }
 
 size_t TransactionJournal::purge_aborted() {
-  size_t purged = 0;
+  size_t purged{0};
   for (size_t s = 0; s < NUM_JOURNAL_SHARDS; ++s) {
     std::unique_lock lock(m_shards[s].mutex);
     auto &shard = m_shards[s];

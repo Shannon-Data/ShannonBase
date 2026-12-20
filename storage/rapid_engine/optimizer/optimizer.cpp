@@ -82,9 +82,8 @@
 
 namespace ShannonBase {
 namespace Optimizer {
-
+using Imcs::make_predicate;
 namespace {
-
 bool HasGrouping(const JOIN *join) {
   return join != nullptr && (join->grouped || !join->group_fields.is_empty() ||
                              (join->query_block != nullptr && join->query_block->group_list.first != nullptr));
@@ -92,7 +91,7 @@ bool HasGrouping(const JOIN *join) {
 
 table_map GroupingTableMap(const JOIN *join) {
   if (join == nullptr) return 0;
-  table_map tables = 0;
+  table_map tables{0};
   ORDER *group = join->group_list.order;
   if (group == nullptr && join->query_block != nullptr) group = join->query_block->group_list.first;
   if (group != nullptr) {
@@ -122,14 +121,6 @@ void SplitConjunctions(Item *condition, std::vector<Item *> *out) {
   out->push_back(condition);
 }
 
-// Helper: create a Simple_Predicate and set column_name from a Field pointer.
-template <typename... Args>
-std::unique_ptr<Imcs::Simple_Predicate> make_predicate(const Field *field, Args &&...args) {
-  auto p = std::make_unique<Imcs::Simple_Predicate>(std::forward<Args>(args)...);
-  p->set_column_name_from_field(field);
-  return p;
-}
-
 template <typename... Types>
 constexpr bool IsFieldTypeOneOf(enum_field_types type, Types... allowed) {
   return ((type == allowed) || ...);
@@ -141,28 +132,35 @@ bool IsHashAggregateGroupField(const Field *field) {
 
 // Sorting a dictionary-encoded group key wins only when the dictionary is
 // large in absolute terms and most rows would open a new hash group.
-constexpr double kDictionarySortMinDistinct = 4096.0;
-constexpr double kDictionarySortDistinctFraction = 0.5;
+constexpr double kDictionarySortMinDistinct{4096.0};
+constexpr double kDictionarySortDistinctFraction{0.5};
 
 bool PreferSortedAggregateForDictionary(const JOIN *join, const AccessPath *sorted_input) {
   // Keep explicit hash-path tests and forced spill on the hash aggregate.
   DBUG_EXECUTE_IF("rapid_hash_aggregate_row_input", { return false; });
   DBUG_EXECUTE_IF("rapid_hash_aggregate_tiny_budget", { return false; });
   DBUG_EXECUTE_IF("rapid_hash_aggregate_hash_path", { return false; });
+
   if (join == nullptr || sorted_input == nullptr || sorted_input->type != AccessPath::SORT ||
       sorted_input->sort().child == nullptr)
     return false;
+
   ORDER *group = join->group_list.order;
   if (group == nullptr && join->query_block != nullptr) group = join->query_block->group_list.first;
   if (group == nullptr || group->next != nullptr || group->item == nullptr || *group->item == nullptr) return false;
+
   Item *item = (*group->item)->real_item();
   if (item == nullptr || item->type() != Item::FIELD_ITEM) return false;
+
   Field *field = down_cast<Item_field *>(item)->field;
   if (field == nullptr || !ShannonBase::Utils::Util::is_string(field->type())) return false;
+
   auto *table = Utils::rpd_lookup_func()(field->table);
   if (table == nullptr || field->field_index() >= table->meta().fields.size()) return false;
+
   const auto &dictionary = table->meta().fields[field->field_index()].dictionary;
   const double rows = sorted_input->sort().child->num_output_rows();
+
   if (dictionary == nullptr || rows <= 0.0) return false;
   const double distinct = static_cast<double>(dictionary->size() > 0 ? dictionary->size() - 1 : 0);
   // Only favor sorting when the dictionary suggests that most rows would
@@ -186,21 +184,25 @@ bool PreferOrderedAggregate(THD *thd, const JOIN *join, const AccessPath *input)
   DBUG_EXECUTE_IF("rapid_hash_aggregate_row_input", { return false; });
   DBUG_EXECUTE_IF("rapid_hash_aggregate_tiny_budget", { return false; });
   DBUG_EXECUTE_IF("rapid_hash_aggregate_hash_path", { return false; });
+
   if (!join || !input || input->type != AccessPath::INDEX_SCAN) return false;
+
   const auto &scan = input->index_scan();
   TABLE *table = scan.table;
   const unsigned long need = HA_READ_ORDER | (scan.reverse ? HA_READ_PREV : HA_READ_NEXT);
   if (!table || !table->file || table->part_info || (table->file->index_flags(scan.idx, 0, true) & need) != need)
     return false;
+
   const double rows = input->num_output_rows();
   if (!std::isfinite(rows) || rows <= 0) return false;
+
   ORDER *group = join->group_list.order;
   if (!group && join->query_block) group = join->query_block->group_list.first;
   // A single-column NDV is directly observed. Do not extrapolate independent
   // multi-column NDVs into a large memory estimate without correlation stats.
-  Item *key = nullptr;
+  Item *key{nullptr};
   if (group) {
-    size_t key_count = 0;
+    size_t key_count{0};
     for (ORDER *item = group; item != nullptr; item = item->next) {
       if (item->item != nullptr && *item->item != nullptr) ++key_count;
     }
@@ -212,25 +214,36 @@ bool PreferOrderedAggregate(THD *thd, const JOIN *join, const AccessPath *input)
       key = cached.get_item();
     }
   }
+
   if (!key) return false;
+
   key = key->real_item();
   if (key->type() != Item::FIELD_ITEM) return false;
+
   Field *field = down_cast<Item_field *>(key)->field;
   if (!field || field->table != table) return false;
+
   const KEY &key_info = table->key_info[scan.idx];
   if (key_info.actual_key_parts == 0 || key_info.key_part[0].field != field ||
       (key_info.key_part[0].key_part_flag & HA_PART_KEY_SEG) != 0)
     return false;
+
   ColumnEstimate stats;
   if (!PlanningStatistics::Column(thd, field, &stats)) return false;
+
   const double groups = std::min(rows, stats.non_null_distinct_values + (stats.null_fraction > 0 ? 1.0 : 0.0));
   if (groups <= 0) return false;
-  size_t aggregates = 0;
-  if (join->sum_funcs)
+
+  size_t aggregates{0};
+  if (join->sum_funcs) {
     for (Item_sum **sum = join->sum_funcs; *sum; ++sum) ++aggregates;
+  }
+
   double row_bytes = table->s->null_bytes;
-  for (uint i = 0; i < table->s->fields; ++i)
+  for (uint i = 0; i < table->s->fields; ++i) {
     if (!table->read_set || bitmap_is_set(table->read_set, i)) row_bytes += table->field[i]->pack_length();
+  }
+
   const double group_bytes =
       row_bytes + field->pack_length() + Executor::VectorizedAggregateIterator::HashGroupFixedBytes(aggregates);
   const double budget = ShannonBase::Utils::Util::hash_aggregate_memory_budget(
@@ -277,20 +290,24 @@ bool CanUseHashAggregate(const JOIN *join, THD *trace_thd = nullptr) {
     }
     return false;
   };
+
   if (join == nullptr || !HasGrouping(join) || join->sum_funcs == nullptr ||
       join->rollup_state != JOIN::RollupState::NONE)
     return fail("not_grouped_or_rollup");
 
   const auto valid_group_item = [](Item *item) {
     if (item == nullptr) return false;
+
     item = item->real_item();
     if (item->type() != Item::FIELD_ITEM || !IsHashAggregateGroupField(down_cast<Item_field *>(item)->field))
       return false;
+
     return true;
   };
 
   ORDER *group = join->group_list.order;
   if (group == nullptr && join->query_block != nullptr) group = join->query_block->group_list.first;
+
   if (group != nullptr) {
     for (; group != nullptr; group = group->next) {
       if (group->item == nullptr || !valid_group_item(*group->item)) return fail("group_item");
@@ -312,6 +329,7 @@ bool CanUseHashAggregate(const JOIN *join, THD *trace_thd = nullptr) {
       case Item_sum::COUNT_FUNC:
         if (agg->arg_count == 0) continue;  // COUNT(*)
         if (agg->get_arg(0) == nullptr) return fail("count_arg_null");
+
         if (agg->get_arg(0)->const_item()) {
           // COUNT(NULL) has different state semantics from COUNT(non-NULL
           // constant); keep it on the native/scalar path for now.
@@ -332,7 +350,9 @@ bool CanUseHashAggregate(const JOIN *join, THD *trace_thd = nullptr) {
       default:
         return fail("aggregate_kind");
     }
+
     if (agg->arg_count == 0 || agg->get_arg(0) == nullptr) return fail("aggregate_arg_missing");
+
     Item *argument = agg->get_arg(0)->real_item();
     if (argument->type() != Item::FIELD_ITEM) {
       // SUM/AVG over an arithmetic expression -- SUM(l_extendedprice * (1 -
@@ -363,17 +383,17 @@ bool IsGroupingSort(const AccessPath *path, const JOIN *join) {
 
   ORDER *group_order = join->group_list.order;
   if (group_order == nullptr && join->query_block != nullptr) group_order = join->query_block->group_list.first;
-  size_t sort_item_count = 0;
+  size_t sort_item_count{0};
   for (ORDER *order = sort.order; order != nullptr; order = order->next) {
     if (order->item == nullptr || *order->item == nullptr) return false;
     ++sort_item_count;
   }
 
-  size_t group_item_count = 0;
+  size_t group_item_count{0};
   const auto appears_in_sort = [&sort, &group_item_count](Item *group_item) {
     if (group_item == nullptr) return false;
     ++group_item_count;
-    bool found = false;
+    bool found{false};
     for (ORDER *order = sort.order; order != nullptr; order = order->next) {
       if (order->item != nullptr && *order->item != nullptr &&
           group_item->real_item()->eq((*order->item)->real_item(), /*binary_cmp=*/true)) {
@@ -412,7 +432,7 @@ AccessPath *ChooseOrderedAggregateInput(THD *thd, const JOIN *join, AccessPath *
   ORDER *order = grouping_sort ? input->sort().order : nullptr;
   if (grouping_sort && (!order || order->next)) return nullptr;
   AccessPath *scan = grouping_sort ? input->sort().child : input;
-  TABLE *table = nullptr;
+  TABLE *table{nullptr};
   if (scan->type == AccessPath::TABLE_SCAN) table = scan->table_scan().table;
   if (scan->type == AccessPath::INDEX_SCAN) table = scan->index_scan().table;
   if (!table || table->part_info) return nullptr;
@@ -460,20 +480,20 @@ bool IsGroupingSortOfJoin(const AccessPath *path, const JOIN *join, const JoinPr
     return false;
   };
 
-  size_t sort_item_count = 0;
+  size_t sort_item_count{0};
   for (ORDER *order = sort.order; order != nullptr; order = order->next) {
     if (order->item == nullptr || *order->item == nullptr) return false;
     ++sort_item_count;
   }
 
-  size_t group_item_count = 0;
+  size_t group_item_count{0};
   ORDER *group_order = join->group_list.order;
   if (group_order == nullptr && join->query_block != nullptr) group_order = join->query_block->group_list.first;
   if (group_order != nullptr) {
     for (ORDER *group = group_order; group != nullptr; group = group->next) {
       if (group->item == nullptr) return false;
       ++group_item_count;
-      bool found = false;
+      bool found{false};
       for (ORDER *order = sort.order; order != nullptr && !found; order = order->next) {
         if (order->item != nullptr && *order->item != nullptr && items_equivalent(*group->item, *order->item)) {
           found = true;
@@ -487,7 +507,7 @@ bool IsGroupingSortOfJoin(const AccessPath *path, const JOIN *join, const JoinPr
       Item *item = cached.get_item();
       if (item == nullptr) return false;
       ++group_item_count;
-      bool found = false;
+      bool found{false};
       for (ORDER *order = sort.order; order != nullptr && !found; order = order->next) {
         if (order->item != nullptr && *order->item != nullptr && items_equivalent(item, *order->item)) {
           found = true;
@@ -567,7 +587,7 @@ bool NoSpillBuildWouldNotFit(const THD *thd, AccessPath *build_side, AccessPath 
   // larger than the probe side, i.e. when the forced orientation is what makes
   // the spill expensive rather than the data volume itself.
   const double probe_rows = (probe_side != nullptr) ? std::max(1.0, probe_side->num_output_rows()) : 1.0;
-  constexpr double kAbsurdBuildToProbeRatio = 8.0;
+  constexpr double kAbsurdBuildToProbeRatio{8.0};
   return build_rows > probe_rows * kAbsurdBuildToProbeRatio;
 }
 
@@ -659,17 +679,17 @@ static bool DeliversGroupOrder(const PlanNode *node, ORDER *group_order) {
   // set, so the aggregate below it cannot rely on the ordering alone.
   if (sort->order == nullptr || sort->remove_duplicates || sort->limit != HA_POS_ERROR) return false;
 
-  size_t sort_keys = 0;
+  size_t sort_keys{0};
   for (ORDER *o = sort->order; o != nullptr; o = o->next) {
     if (o->item == nullptr || *o->item == nullptr) return false;
     ++sort_keys;
   }
 
-  size_t group_keys = 0;
+  size_t group_keys{0};
   for (ORDER *g = group_order; g != nullptr; g = g->next) {
     if (g->item == nullptr || *g->item == nullptr) return false;
     ++group_keys;
-    bool found = false;
+    bool found{false};
     for (ORDER *o = sort->order; o != nullptr; o = o->next) {
       if ((*g->item)->real_item()->eq((*o->item)->real_item(), /*binary_cmp=*/true)) {
         found = true;
@@ -754,13 +774,13 @@ Field *FindDerivedGroupField(const MaterializeDerived *derived, const LocalAgg *
 // True when the sort emits exactly the aggregate's group keys.
 static bool SortCoversGroupBy(const Sort *sort, const LocalAgg *aggregate) {
   if (sort == nullptr || sort->order == nullptr || aggregate == nullptr || aggregate->group_by.empty()) return false;
-  size_t order_count = 0;
+  size_t order_count{0};
   for (ORDER *o = sort->order; o != nullptr; o = o->next) {
     if (++order_count > aggregate->group_by.size()) return false;
     Item *item = (o->item != nullptr && o->item[0] != nullptr) ? o->item[0]->real_item() : nullptr;
     if (item == nullptr || item->type() != Item::FIELD_ITEM) return false;
     auto *field = down_cast<Item_field *>(item)->field;
-    bool found = false;
+    bool found{false};
     for (Item *group : aggregate->group_by) {
       Item *group_item = group ? group->real_item() : nullptr;
       if (group_item != nullptr && group_item->type() == Item::FIELD_ITEM &&
@@ -792,13 +812,16 @@ bool AttachKeyDomainPushdown(THD *thd, HashJoin *join) {
 
   auto *derived = static_cast<MaterializeDerived *>(join->children[0].get());
   if (derived->inner_plans.empty() || derived->inner_plans[0] == nullptr) return miss("derived_empty");
+
   LocalAgg *aggregate = FindPlanLocalAgg(derived->inner_plans[0].get());
   if (aggregate == nullptr)
     return miss("no_local_agg", derived->inner_plans[0]->type() == PlanNode::Type::SCAN ? "scan_root" : "other_root");
+
   if (aggregate->olap == ROLLUP_TYPE) return miss("rollup");
 
   const AccessPath *original = join->original_path;
   if (original == nullptr || original->type != AccessPath::HASH_JOIN) return miss("no_hash_join_path");
+
   const RelationalExpression *expr =
       original->hash_join().join_predicate ? original->hash_join().join_predicate->expr : nullptr;
   if (expr == nullptr ||
@@ -813,13 +836,13 @@ bool AttachKeyDomainPushdown(THD *thd, HashJoin *join) {
   }
   if (tmp_table == nullptr) return miss("no_tmp_table");
 
-  const char *unmapped_detail = nullptr;
+  const char *unmapped_detail{nullptr};
   for (Item_eq_base *condition : expr->equijoin_conditions) {
     Field *left_field, *right_field;
     if (!EquijoinFields(condition, &left_field, &right_field)) continue;
 
-    Field *derived_field = nullptr;
-    Field *capture_field = nullptr;
+    Field *derived_field{nullptr};
+    Field *capture_field{nullptr};
     if (left_field->table == tmp_table && right_field->table != tmp_table) {
       derived_field = left_field;
       capture_field = right_field;
@@ -909,7 +932,7 @@ JoinType ToJoinType(RelationalExpression::Type type) {
 // filter so callers do not base a lookup-widening decision on that estimate.
 bool PathHasAggregateFilter(const AccessPath *path) {
   if (path == nullptr) return false;
-  bool found = false;
+  bool found{false};
   WalkAccessPaths(path, static_cast<const JOIN *>(nullptr), WalkAccessPathPolicy::ENTIRE_TREE,
                   [&found](const AccessPath *candidate, const JOIN *) {
                     if (found || candidate == nullptr) return found;
@@ -964,30 +987,39 @@ void Optimizer::AddDefaultRules() {
   m_registered.store(true, std::memory_order_relaxed);
 }
 
-namespace Morsel {
+namespace Parallel {
 /** Plan-time view of whether a pipeline can run on native parallel workers.
     Only static facts are used: the runtime additionally requires a batch
     iterator and an idle worker budget, so this is an upper bound, not a
     promise. */
-struct ParallelClass {
+struct ParallelizableContext {
   bool parallel{false};
   const char *reason{"unsupported_node"};
 };
 
-ParallelClass ClassifyParallelInput(const PlanNode *node);
+ParallelizableContext ClassifyParallelInput(const PlanNode *node);
+
+// Only an inner nested loop has a parallel source (BatchNestedLoop); OUTER,
+// SEMI and ANTI emit complement or per-probe rows and stay serial.
+bool NestedLoopParallelCapable(const PlanNode *node) {
+  const AccessPath *path = node->original_path;
+  return path != nullptr && path->type == AccessPath::NESTED_LOOP_JOIN &&
+         path->nested_loop_join().join_type == JoinType::INNER;
+}
 
 /** Why a subtree cannot feed a batch pipeline; nullptr when it can.
-    Only structural blockers are reported: a nested loop, a materialized
-    derived table, a MySQL native island, an index lookup or a union. Scan
-    width/limit and index metadata are NOT treated as blockers because they
-    are decided per iterator at execution time. */
+    Only structural blockers are reported: a non-inner nested loop, a MySQL
+    native island, an index lookup, an ordered deduplication or a union.
+    Scan width/limit, materialization spilling and index metadata are NOT
+    treated as blockers because they are decided per iterator at execution
+    time; a materialized derived table can serve a resident block in parallel
+    and falls back to serial when it spills. */
 const char *BlockingReason(const PlanNode *node) {
   if (node == nullptr) return nullptr;
   switch (node->type()) {
     case PlanNode::Type::NESTED_LOOP_JOIN:
-      return "nested_loop_join";
-    case PlanNode::Type::MATERIALIZE_DERIVED:
-      return "materialized_derived";
+      if (!NestedLoopParallelCapable(node)) return "nested_loop_join";
+      break;
     case PlanNode::Type::REMOVE_DUPLICATES:
       return "ordered_deduplication";
     case PlanNode::Type::MYSQL_NATIVE:
@@ -1004,8 +1036,8 @@ const char *BlockingReason(const PlanNode *node) {
   return nullptr;
 }
 
-ParallelClass ClassifyParallelInput(const PlanNode *node) {
-  ParallelClass result;
+ParallelizableContext ClassifyParallelInput(const PlanNode *node) {
+  ParallelizableContext result;
   if (node == nullptr) {
     result = {false, "no_input"};
     return result;
@@ -1030,7 +1062,7 @@ ParallelClass ClassifyParallelInput(const PlanNode *node) {
   return result;
 }
 
-bool AggregateParallelizable(const LocalAgg *agg, ParallelClass *result) {
+bool AggregateParallelizable(const LocalAgg *agg, ParallelizableContext *result) {
   if (agg->olap != olap_type::UNSPECIFIED_OLAP_TYPE) {
     *result = {false, "rollup_not_supported"};
     return false;
@@ -1046,17 +1078,18 @@ bool AggregateParallelizable(const LocalAgg *agg, ParallelClass *result) {
         return false;
     }
   }
-  *result = agg->children.empty() ? ParallelClass{false, "no_input"} : ClassifyParallelInput(agg->children[0].get());
+  *result =
+      agg->children.empty() ? ParallelizableContext{false, "no_input"} : ClassifyParallelInput(agg->children[0].get());
   return result->parallel;
 }
 
-bool JoinParallelCandidate(const HashJoin *join, ParallelClass *result) {
+bool JoinParallelCandidate(const HashJoin *join, ParallelizableContext *result) {
   *result = ClassifyParallelInput(join);
   return result->parallel;
 }
 
 /** Classify one node; op is null for nodes that carry no parallel decision. */
-const char *ClassifyNode(const PlanNode *node, ParallelClass *result) {
+const char *ClassifyNode(const PlanNode *node, ParallelizableContext *result) {
   switch (node->type()) {
     case PlanNode::Type::LOCAL_AGGREGATE:
       AggregateParallelizable(static_cast<const LocalAgg *>(node), result);
@@ -1065,10 +1098,10 @@ const char *ClassifyNode(const PlanNode *node, ParallelClass *result) {
       JoinParallelCandidate(static_cast<const HashJoin *>(node), result);
       return "hash_join";
     case PlanNode::Type::NESTED_LOOP_JOIN:
-      *result = {false, "nested_loop_join"};
+      *result = ClassifyParallelInput(node);
       return "nested_loop_join";
     case PlanNode::Type::MATERIALIZE_DERIVED:
-      *result = {false, "materialized_derived"};
+      *result = ClassifyParallelInput(node);
       return "materialized_derived";
     case PlanNode::Type::MYSQL_NATIVE:
       *result = {false, "mysql_native_island"};
@@ -1080,8 +1113,10 @@ const char *ClassifyNode(const PlanNode *node, ParallelClass *result) {
 
 bool PlanHasParallelCandidate(const PlanNode *node) {
   if (node == nullptr) return false;
-  ParallelClass cls;
+
+  ParallelizableContext cls;
   if (ClassifyNode(node, &cls) != nullptr && cls.parallel) return true;
+
   for (const auto &child : node->children)
     if (PlanHasParallelCandidate(child.get())) return true;
   return false;
@@ -1089,7 +1124,8 @@ bool PlanHasParallelCandidate(const PlanNode *node) {
 
 void EmitParallelCandidates(Opt_trace_context &trace, const PlanNode *node) {
   if (node == nullptr) return;
-  ParallelClass cls;
+
+  ParallelizableContext cls;
   if (const char *op = ClassifyNode(node, &cls); op != nullptr) {
     Opt_trace_object entry(&trace);
     entry.add_alnum("operator", op)
@@ -1115,32 +1151,37 @@ const char *IsolationName(ResMgmt::IsolationMode mode) {
   return "unknown";
 }
 
+}  // namespace Parallel
+
 /** Records, at planning time, whether any operator could run on parallel
     workers. Execution-only facts (batch iterator availability, free worker
     slots, row counts) are deliberately not claimed here. */
-void TraceParallelPlan(Opt_trace_context &trace, const PlanNode *root, const THD *thd) {
+void TraceQueryPlan(Opt_trace_context &trace, const PlanNode *root, const THD *thd) {
   if (!trace.is_started() || root == nullptr) return;
-  const unsigned workers = Executor::Morsel::ParallelWorkers(const_cast<THD *>(thd));
+  const unsigned workers = Executor::Parallel::MaxThreads(const_cast<THD *>(thd));
   const ResMgmt::IsolationMode mode = ResMgmt::work_governor().mode();
   const bool isolation_ok = mode != ResMgmt::IsolationMode::STRICT_CPU && mode != ResMgmt::IsolationMode::AUTO;
-  const bool plan_ok = PlanHasParallelCandidate(root);
+  const bool plan_ok = Parallel::PlanHasParallelCandidate(root);
+
   Opt_trace_object parallel(&trace, "rapid_parallel");
   const unsigned recommended = std::min<unsigned>(4u, SHANNON_HARDWARE_WORKERS);
+
   parallel.add("session_workers", static_cast<ulonglong>(workers));
   parallel.add("recommended_workers", static_cast<ulonglong>(recommended));
   parallel.add("worker_limit", static_cast<ulonglong>(ResMgmt::work_governor().parallel_limit()));
-  parallel.add_alnum("isolation", IsolationName(mode));
+  parallel.add_alnum("isolation", Parallel::IsolationName(mode));
   parallel.add_alnum("parallel_capable", (workers > 1 && isolation_ok && plan_ok) ? "yes" : "no");
+
   if (workers <= 1)
     parallel.add_alnum("blocked_by", "parallel_workers_le_1");
   else if (!isolation_ok)
     parallel.add_alnum("blocked_by", "cpu_isolation");
   else if (!plan_ok)
     parallel.add_alnum("blocked_by", "plan_shape");
+
   Opt_trace_array candidates(&trace, "candidates");
-  EmitParallelCandidates(trace, root);
+  Parallel::EmitParallelCandidates(trace, root);
 }
-}  // namespace Morsel
 
 Plan Optimizer::Optimize(const OptimizeContext *context, const THD *thd, const JOIN *join) {
   if (!m_registered.load()) AddDefaultRules();
@@ -1151,22 +1192,26 @@ Plan Optimizer::Optimize(const OptimizeContext *context, const THD *thd, const J
   // No plan means "Rapid declines this statement". Running the rules over a
   // null root would leave every one of them to check for it individually.
   if (!plan.root) return nullptr;
+
   auto *trace_context = &const_cast<THD *>(thd)->opt_trace;
   Opt_trace_object rapid_trace(trace_context);
   {
     Opt_trace_array rules_trace(trace_context, "rapid_optimizer_rules");
+
     for (auto &rule : m_optimize_rules) {
       Opt_trace_object rule_trace(trace_context);
       if (trace_context->is_started()) rule_trace.add_alnum("rule", rule->name().c_str());
+
       Opt_trace_array decisions_trace(trace_context, "decisions");
       Timer rule_timer;
       rule->apply(plan.root);
+
       DBUG_PRINT("optimizer", ("Rule %s took %s", rule->name().c_str(), rule_timer.lap_formatted().c_str()));
     }
   }
   // Planning-time answer to "could this pipeline use parallel workers?". It must
   // be a keyed object, so the rules array above has to be closed first.
-  Morsel::TraceParallelPlan(*trace_context, plan.root.get(), thd);
+  TraceQueryPlan(*trace_context, plan.root.get(), thd);
   return std::move(plan.root);
 }
 
@@ -1200,7 +1245,7 @@ Plan Optimizer::get_query_plan(OptimizeContext *context, THD *thd, const JOIN *j
             if (operand.subquery_path == nullptr || operand.join == nullptr || operand.join->query_block == nullptr)
               continue;
 
-            AccessPath **fake_child = nullptr;
+            AccessPath **fake_child{nullptr};
             if (operand.subquery_path->type == AccessPath::FAKE_SINGLE_ROW) {
               fake_child = &operand.subquery_path;
             } else if (operand.subquery_path->type == AccessPath::FILTER &&
@@ -1214,7 +1259,8 @@ Plan Optimizer::get_query_plan(OptimizeContext *context, THD *thd, const JOIN *j
                 param->unit == nullptr ? operand.join->query_block : param->unit->first_query_block();
             JOIN *inner_join = inner_qb == nullptr ? nullptr : inner_qb->join;
             if (inner_qb == nullptr || inner_join == nullptr) continue;
-            TABLE *inner_table = nullptr;
+
+            TABLE *inner_table{nullptr};
             if (param->unit != nullptr) {
               Table_ref *inner_ref = inner_qb->leaf_tables;
               inner_table = inner_ref == nullptr ? nullptr : inner_ref->table;
@@ -1228,6 +1274,7 @@ Plan Optimizer::get_query_plan(OptimizeContext *context, THD *thd, const JOIN *j
                 return inner_table != nullptr;
               });
             }
+
             if (inner_table == nullptr) {
               Table_ref *inner_ref = inner_qb->leaf_tables;
               inner_table = inner_ref == nullptr ? nullptr : inner_ref->table;
@@ -1241,6 +1288,7 @@ Plan Optimizer::get_query_plan(OptimizeContext *context, THD *thd, const JOIN *j
             // fields; keep this conservative because the operand's
             // copy_items list can reference hidden expressions.
             if (inner_table->read_set != nullptr) bitmap_set_all(inner_table->read_set);
+
             AccessPath *inner_path = NewTableScanAccessPath(thd, inner_table, /*count_examined_rows=*/true);
             // JOIN::where_cond is the optimized condition and can
             // already be folded against the const-table row that
@@ -1248,6 +1296,7 @@ Plan Optimizer::get_query_plan(OptimizeContext *context, THD *thd, const JOIN *j
             // predicate so the restored scan evaluates every row.
             Item *inner_condition = inner_qb->where_cond();
             if (inner_condition != nullptr) inner_path = NewFilterAccessPath(thd, inner_path, inner_condition);
+
             operand.subquery_path = inner_path;
             operand.join = inner_join;
           }
@@ -1256,6 +1305,9 @@ Plan Optimizer::get_query_plan(OptimizeContext *context, THD *thd, const JOIN *j
   }
 
   TranslateState root_state;
+  // Batch transport is the default execution model. Operators still fall back
+  // to row images when a shape or blocker cannot serve batches.
+  root_state.batch_requested = true;
   if (translate_access_path(&root_state, thd, join->query_expression()->root_access_path(), join)) return nullptr;
 
   // translate_access_path() sets plan_node on every success path, so this is
@@ -1308,6 +1360,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         make_native_plan(state, path);
         return false;
       }
+
       auto scan = std::make_unique<ScanTable>();
       scan->original_path = path;
       TABLE *table{nullptr};
@@ -1324,6 +1377,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         const auto &irs = path->index_range_scan();
         if (irs.used_key_part != nullptr && irs.num_used_key_parts > 0 && irs.used_key_part[0].field != nullptr)
           table = irs.used_key_part[0].field->table;
+
         scan->scan_type = ScanTable::ScanType::INDEX_SCAN;
         if (irs.ranges != nullptr && irs.num_ranges > 0) {
           /*
@@ -1353,6 +1407,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
           for (unsigned i = 0; i < irs.num_ranges; ++i) {
             QUICK_RANGE *qr = irs.ranges[i];
             if (!qr) continue;
+
             auto range_pred = Optimizer::convert_range_to_predicate(qr, table, irs.index);
             if (!range_pred) {
               ranges_fully_converted = false;
@@ -1431,9 +1486,11 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       const table_map nlj_outer_tables = Utils::get_tablescovered(nlj.outer);
       auto ref_keys_supplied_by_outer = [&](const Index_lookup *ref) {
         if (ref == nullptr) return false;
+
         for (uint i = 0; i < ref->key_parts; ++i) {
           const Item *item = ref->items[i];
           if (item == nullptr) return false;
+
           const table_map used = const_cast<Item *>(item)->used_tables();
           if (used & (OUTER_REF_TABLE_BIT | RAND_TABLE_BIT)) return false;
           if (used & ~nlj_outer_tables) return false;
@@ -1443,12 +1500,14 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       const AccessPath *lookup_path = nlj.inner;
       while (lookup_path != nullptr && lookup_path->type == AccessPath::FILTER)
         lookup_path = lookup_path->filter().child;
-      const Index_lookup *lookup = nullptr;
-      TABLE *lookup_table = nullptr;
+
+      const Index_lookup *lookup{nullptr};
+      TABLE *lookup_table{nullptr};
       if (lookup_path != nullptr && lookup_path->type == AccessPath::REF) {
         lookup = lookup_path->ref().ref;
         lookup_table = lookup_path->ref().table;
       }
+
       if (lookup_path != nullptr && lookup_path->type == AccessPath::EQ_REF) {
         lookup = lookup_path->eq_ref().ref;
         lookup_table = lookup_path->eq_ref().table;
@@ -1465,7 +1524,9 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       bool prefer_hash = thd->lex->using_hypergraph_optimizer() && lookup != nullptr &&
                          ref_keys_supplied_by_outer(lookup) &&
                          WideningLookupCost(thd, lookup_path, nlj_outer_rows, build_outer_lookup);
+
       DBUG_EXECUTE_IF("rapid_force_vectorized_nlj", { prefer_hash = false; });
+
       if (!prefer_hash && Executor::SelectVectorizedNestedLoop(thd, path, state->batch_requested)) {
         TranslateState outer, inner;
         // The selected join consumes chunks itself. Preserve that demand on
@@ -1475,15 +1536,18 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         inner.costed_batch_lookup = true;
         if (translate_access_path(&outer, thd, nlj.outer, join) || translate_access_path(&inner, thd, nlj.inner, join))
           return true;
+
         if (!outer.plan_node || !inner.plan_node) {
           make_native_plan(state, path);
           return false;
         }
+
         auto node = std::make_unique<NestLoopJoin>();
         node->original_path = path;
         node->batch_output_requested = state->batch_requested;
         node->estimated_rows = SafeRowEstimate(path->num_output_rows());
         node->cost = path->cost();
+
         if (thd->lex->using_hypergraph_optimizer()) {
           node->source_join_predicate = nlj.join_predicate;
           node->already_expanded_predicates = nlj.already_expanded_predicates;
@@ -1522,7 +1586,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       // widened to an index or table scan.
       AccessPath &inner_scan_storage = *new (thd->mem_root) AccessPath();
       AccessPath *inner_child = nlj.inner;
-      AccessPath *inner_filter = nullptr;
+      AccessPath *inner_filter{nullptr};
       AccessPath *lookup_child = inner_child;
       if (lookup_child != nullptr && lookup_child->type == AccessPath::FILTER &&
           lookup_child->filter().child != nullptr &&
@@ -1535,8 +1599,10 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       std::vector<Item *> widened_key_conditions;
       auto rebuild_ref_key_conditions = [&](TABLE *ref_table, const Index_lookup *ref) {
         if (ref_table == nullptr || ref == nullptr) return;
+
         const uint key_idx = ref->key;
         if (key_idx >= ref_table->s->keys) return;
+
         const KEY *key_info = &ref_table->key_info[key_idx];
         for (uint i = 0; i < ref->key_parts; ++i) {
           Item *outer_expr = ref->items[i];
@@ -1557,6 +1623,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
 
       auto widened_table_rows = [](TABLE *tbl, double fallback) {
         if (tbl == nullptr || tbl->file == nullptr) return fallback;
+
         auto share = ShannonBase::shannon_loaded_tables->get(tbl->s->db.str, tbl->s->table_name.str);
         if (share != nullptr) {
           Imcs::RpdTable *rpd = Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
@@ -1570,12 +1637,13 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       // Widening trades one lookup per outer row for one scan of the table plus
       // a hash build, priced by the cost model from the row estimates. The plan
       // was charged the lookup loop, so widening can only make it cheaper.
-      bool keep_point_lookup = false;
-      bool widened_lookup = false;
+      bool keep_point_lookup{false};
+      bool widened_lookup{false};
 
       switch (lookup_child->type) {
         case AccessPath::REF: {
           if (!ref_keys_supplied_by_outer(lookup_child->ref().ref)) break;  // keep the lookup
+
           TABLE *ref_table = lookup_child->ref().table;
           if (!prefer_hash) {
             // Keep the lookup, but not at the price of the island: the outer
@@ -1584,6 +1652,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
             keep_point_lookup = true;
             break;
           }
+
           inner_scan_storage.type = AccessPath::TABLE_SCAN;
           inner_scan_storage.table_scan().table = ref_table;
           inner_scan_storage.set_cost(widened_scan_cost(ref_table, lookup_child));
@@ -1602,6 +1671,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
             keep_point_lookup = true;
             break;
           }
+
           inner_scan_storage.type = AccessPath::TABLE_SCAN;
           inner_scan_storage.table_scan().table = ref_table;
           inner_scan_storage.set_cost(widened_scan_cost(ref_table, lookup_child));
@@ -1618,6 +1688,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         default:
           break;  // Use inner child as-is (e.g. TABLE_SCAN, FILTER, etc.).
       }
+
       if (widened_lookup && inner_filter != nullptr) {
         const double lookup_rows = lookup_child->num_output_rows();
         const double filtered_rows = inner_filter->num_output_rows();
@@ -1979,7 +2050,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       // table, so it can also stream groups from a costed ART scan. Keep the
       // legacy temporary-table binding contract unchanged.
       AccessPath *aggregate_input = tta.subquery_path;
-      ORDER *hash_output_order = nullptr;
+      ORDER *hash_output_order{nullptr};
       const bool has_grouping_sort = IsGroupingSort(aggregate_input, join);
       AccessPath *ordered_input = !legacy_optimizer && has_grouping && CanUseHashAggregate(join, thd)
                                       ? ChooseOrderedAggregateInput(thd, join, aggregate_input, has_grouping_sort)
@@ -2034,7 +2105,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         // AVG's argument Item is rebound to a temp-table column by the legacy
         // temp-table setup, so the vectorized finalizer (which reads args[0])
         // sees an unpopulated field. Keep any AVG group on the native iterator.
-        bool has_avg = false;
+        bool has_avg{false};
         if (join->sum_funcs != nullptr) {
           for (Item_sum **s = join->sum_funcs; *s != nullptr; ++s) {
             if ((*s)->sum_func() == Item_sum::AVG_FUNC) has_avg = true;
@@ -2121,7 +2192,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       bool has_grouping = HasGrouping(join);
       auto &agg_ap = path->aggregate();
       AccessPath *aggregate_child = agg_ap.child;
-      ORDER *hash_output_order = nullptr;
+      ORDER *hash_output_order{nullptr};
       const bool has_grouping_sort = IsGroupingSort(aggregate_child, join);
 
       AccessPath *ordered_input = has_grouping && CanUseHashAggregate(join, thd)
@@ -2141,6 +2212,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         }
         ordered_input = aggregate_child;
       }
+
       const bool prefer_ordered_scan = ordered_input != nullptr;
       const bool prefer_sorted_dictionary =
           !prefer_ordered_scan && has_grouping_sort && PreferSortedAggregateForDictionary(join, aggregate_child);
@@ -2150,9 +2222,11 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         hash_output_order = aggregate_child->sort().order;
         aggregate_child = aggregate_child->sort().child;
       }
+
       TranslateState child_state;
       child_state.batch_requested = true;
       if (translate_access_path(&child_state, thd, aggregate_child, join)) return true;
+
       if (filtered_order) {
         auto *filter = child_state.plan_node.get();
         if (!filter || filter->type() != PlanNode::Type::FILTER || filter->children.size() != 1 ||
@@ -2162,6 +2236,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         }
         static_cast<ScanTable *>(filter->children[0].get())->has_required_order = true;
       }
+
       if (prefer_ordered_scan && child_state.plan_node && child_state.plan_node->type() == PlanNode::Type::SCAN)
         static_cast<ScanTable *>(child_state.plan_node.get())->has_required_order = true;
 
@@ -2231,10 +2306,12 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
 
       ORDER *group_order = join ? join->group_list.order : nullptr;
       if (group_order == nullptr && join && join->query_block) group_order = join->query_block->group_list.first;
+
       if (!thd->lex->using_hypergraph_optimizer() && join != nullptr && !join->group_fields.is_empty()) {
         // Legacy GROUP BY can already name a later output slice. Cached Items
         // describe this aggregate's physical input; retain their reversed order.
         for (const Cached_item &cached : join->group_fields) node->group_by.push_back(cached.get_item());
+
         std::reverse(node->group_by.begin(), node->group_by.end());
       } else if (group_order != nullptr) {
         for (ORDER *group = group_order; group; group = group->next) {
@@ -2263,9 +2340,9 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         const auto &scan = aggregate_child->index_scan();
         const KEY &key_info = scan.table->key_info[scan.idx];
         ORDER **tail = &node->hash_output_order;
-        size_t covered = 0;
+        size_t covered{0};
         for (uint k = 0; k < key_info.actual_key_parts && covered < node->group_by.size(); ++k) {
-          Item *matching = nullptr;
+          Item *matching{nullptr};
           for (Item *item : node->group_by) {
             Item *real = item->real_item();
             if (real->type() == Item::FIELD_ITEM &&
@@ -2301,7 +2378,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       // A selective filter on a secondary index otherwise gathers every
       // row in key order. Sort only survivors, retaining an explicit order
       // even if the aggregate or its input falls back to row transport.
-      bool sort_filtered_input = false;
+      bool sort_filtered_input{false};
       if (filtered_order && group_order && thd->lex->using_hypergraph_optimizer() && CanUseHashAggregate(join, thd) &&
           join->query_expression()->derived_table && !join->query_block->order_list.elements &&
           !join->query_block->select_limit && !join->query_block->has_windows() &&
@@ -2490,6 +2567,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
           Plan operand_plan;
           if (operand.subquery_path) {
             TranslateState operand_state;
+            operand_state.batch_requested = state->batch_requested;
             if (!translate_access_path(&operand_state, thd, operand.subquery_path, operand.join))
               operand_plan = std::move(operand_state.plan_node);
           }
@@ -2536,6 +2614,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
           Plan operand_plan;
           if (operand.subquery_path) {
             TranslateState operand_state;
+            operand_state.batch_requested = state->batch_requested;
             if (!translate_access_path(&operand_state, thd, operand.subquery_path, operand.join))
               operand_plan = std::move(operand_state.plan_node);
           }
@@ -2579,6 +2658,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
     case AccessPath::WINDOW: {
       const auto &win = path->window();
       TranslateState child_state;
+      child_state.batch_requested = state->batch_requested;
       if (translate_access_path(&child_state, thd, win.child, join)) return true;
 
       // A child that could not be translated leaves nothing to gain, and
@@ -2761,7 +2841,8 @@ std::unique_ptr<Imcs::Predicate> Optimizer::convert_item_to_predicate(const THD 
 
   // Check for impossible NULL references
   if (lookup->impossible_null_ref()) return nullptr;  // This will never match
-  KEY *key_info = nullptr;
+
+  KEY *key_info{nullptr};
   if (table && lookup->key >= 0 && lookup->key < (int)table->s->keys) {
     key_info = &table->key_info[lookup->key];
   }
@@ -2778,28 +2859,31 @@ std::unique_ptr<Imcs::Predicate> Optimizer::convert_item_to_predicate(const THD 
     if (lookup->cond_guards && lookup->cond_guards[0] && !(*lookup->cond_guards[0])) return nullptr;
 
     // Get target field information from the key
-    Field *target_field = nullptr;
-    enum_field_types field_type = MYSQL_TYPE_NULL;
-    uint32 col_idx = 0;
+    Field *target_field{nullptr};
+    enum_field_types field_type{MYSQL_TYPE_NULL};
+    uint32 col_idx{0};
     if (!key_info || !key_info->key_part) return nullptr;
+
     target_field = key_info->key_part[0].field;
     if (!target_field) return nullptr;
+
     field_type = target_field->type();
     col_idx = target_field->field_index();
     // Extract the value with target field type for proper conversion
     // This handles type conversion: string -> datetime, int -> datetime, string -> int, etc.
     // A lookup key, not a scan bound: a NULL value needs no bound-lost guard.
-    Imcs::PredicateValue value = extract_value_from_item(thd, item, field_type, target_field);
+    Imcs::PredicateValue value = Imcs::PredicateValue::build_from_item(thd, item, field_type, target_field);
 
     // Check if this is a NULL-rejecting equality
     bool is_null_rejecting = (lookup->null_rejecting & 1);
     if (is_null_rejecting && value.is_null()) return nullptr;
+
     return make_predicate(target_field, col_idx, Imcs::PredicateOperator::EQUAL, value, field_type);
   }
 
   // Multiple key parts - create compound predicate with AND
   auto compound = std::make_unique<Imcs::Compound_Predicate>(Imcs::PredicateOperator::AND);
-  bool has_predicates = false;
+  bool has_predicates{false};
 
   for (uint i = 0; i < lookup->key_parts; i++) {
     Item *item = lookup->items[i];
@@ -2812,12 +2896,13 @@ std::unique_ptr<Imcs::Predicate> Optimizer::convert_item_to_predicate(const THD 
     }
 
     // Get target field information from the key
-    Field *target_field = nullptr;
-    enum_field_types field_type = MYSQL_TYPE_NULL;
-    uint32 col_idx = 0;
+    Field *target_field{nullptr};
+    enum_field_types field_type{MYSQL_TYPE_NULL};
+    uint32 col_idx{0};
     if (key_info && i < key_info->user_defined_key_parts) {
       target_field = key_info->key_part[i].field;
       if (!target_field) continue;
+
       field_type = target_field->type();
       col_idx = target_field->field_index();
     } else {
@@ -2828,7 +2913,7 @@ std::unique_ptr<Imcs::Predicate> Optimizer::convert_item_to_predicate(const THD 
     // Extract value with proper type conversion
     // item is the lookup value, target_field provides the type information
     // A lookup key, not a scan bound: a NULL value needs no bound-lost guard.
-    Imcs::PredicateValue value = extract_value_from_item(thd, item, field_type, target_field);
+    Imcs::PredicateValue value = Imcs::PredicateValue::build_from_item(thd, item, field_type, target_field);
 
     // Check for NULL-rejecting
     bool is_null_rejecting = (lookup->null_rejecting & (1 << i));
@@ -2842,9 +2927,9 @@ std::unique_ptr<Imcs::Predicate> Optimizer::convert_item_to_predicate(const THD 
 
   if (!has_predicates) return nullptr;
   // If only one predicate was created, return it directly
-  if (compound->children.size() == 1) {
+  if (compound->children.size() == 1)
     return std::move(compound->children[0]);  // Transfer ownership of the single child
-  }
+
   return compound;
 }
 
@@ -3168,13 +3253,13 @@ std::unique_ptr<Imcs::Predicate> Optimizer::convert_comparison_to_predicate(cons
   Item *right = func->arguments()[1];
 
   // We need one side to be a field reference
-  Item_field *field_item = nullptr;
-  Item *value_item = nullptr;
+  Item_field *field_item{nullptr};
+  Item *value_item{nullptr};
 
   // Only `field OP constant` maps onto a Simple_Predicate. A column-to-column
   // comparison (t.a = t.b, or a join residual) has no constant to store, so it
   // must stay an ordinary Item evaluated by a Filter above the scan. Checking
-  // const_item() here is what keeps extract_value_from_item() from being handed
+  // const_item() here is what keeps PredicateValue::build_from_item() from being handed
   // a Field it cannot evaluate.
   if (left->type() == Item::FIELD_ITEM && right->const_item()) {
     field_item = static_cast<Item_field *>(left);
@@ -3286,7 +3371,7 @@ std::unique_ptr<Imcs::Predicate> Optimizer::convert_in_to_predicate(const THD *t
   std::vector<Imcs::PredicateValue> values;
   for (uint i = 1; i < in_func->argument_count(); i++) {
     Item *value_item = in_func->arguments()[i];
-    Imcs::PredicateValue val = extract_value_from_item(thd, value_item, field_type, field);
+    Imcs::PredicateValue val = Imcs::PredicateValue::build_from_item(thd, value_item, field_type, field);
     values.push_back(val);
   }
 
@@ -3354,14 +3439,18 @@ std::unique_ptr<Imcs::Predicate> Optimizer::convert_like_to_predicate(const THD 
   if (!field->table || !ShannonBase::Utils::Util::is_string(field->type()) ||
       ShannonBase::Utils::Util::is_off_page(field))
     return nullptr;
+
   if (field->real_type() == MYSQL_TYPE_ENUM || field->real_type() == MYSQL_TYPE_SET) return nullptr;
+
   const CHARSET_INFO *charset = like_func->compare_collation();
   if (!charset || field->charset() != charset || pattern_arg->collation.collation != charset) return nullptr;
   if (field->type() == MYSQL_TYPE_STRING && (thd->variables.sql_mode & MODE_PAD_CHAR_TO_FULL_LENGTH)) return nullptr;
+
   auto *rpd_table = Utils::rpd_lookup_func()(field->table);
   if (!rpd_table || field->field_index() >= rpd_table->meta().fields.size() ||
       !rpd_table->meta().fields[field->field_index()].dictionary)
     return nullptr;
+
   uint32 col_idx = field->field_index();
   enum_field_types field_type = field->type();
 
@@ -3370,6 +3459,7 @@ std::unique_ptr<Imcs::Predicate> Optimizer::convert_like_to_predicate(const THD 
   String buffer;
   String *pattern = pattern_arg->val_str(&buffer);
   if (!pattern || pattern_arg->null_value || thd->is_error()) return nullptr;
+
   Imcs::PredicateOperator op = is_negated ? Imcs::PredicateOperator::NOT_LIKE : Imcs::PredicateOperator::LIKE;
   return make_predicate(field, col_idx, op, Imcs::PredicateValue(std::string(pattern->ptr(), pattern->length())),
                         field_type, charset, like_func->escape());
@@ -3382,7 +3472,7 @@ std::unique_ptr<Imcs::Predicate> Optimizer::convert_range_to_predicate(const QUI
 
   const uchar *min_ptr = qr->min_key;
   const uchar *max_ptr = qr->max_key;
-  uint current_offset = 0;
+  uint current_offset{0};
 
   for (unsigned part_idx = 0; part_idx < key_info->user_defined_key_parts; ++part_idx) {
     const KEY_PART_INFO *key_part = &key_info->key_part[part_idx];
@@ -3517,7 +3607,7 @@ bool Optimizer::decode_key_value(const uchar *key_ptr, const Field *field, Imcs:
   uchar *old_ptr = mutable_field->field_ptr();
   mutable_field->set_field_ptr(const_cast<uchar *>(key_ptr));
 
-  bool decoded = true;
+  bool decoded{true};
   if (field_type == MYSQL_TYPE_TIMESTAMP || field_type == MYSQL_TYPE_TIMESTAMP2) {
     // The key image and IMCS cell both store UTC epoch seconds. val_int()
     // would instead return a timezone-dependent YYYYMMDDHHMMSS value.
@@ -3548,178 +3638,12 @@ bool Optimizer::decode_key_value(const uchar *key_ptr, const Field *field, Imcs:
   return decoded;
 }
 
-/**
- * Extract value from Item
- */
-namespace {
-/** A DECIMAL constant as a PredicateValue, keeping the item's own exact digits
-  rather than the column's. */
-Imcs::PredicateValue DecimalItemValue(Item *item) {
-  my_decimal dec_buf;
-  return Imcs::PredicateValue::from_decimal(item->val_decimal(&dec_buf));
-}
-}  // namespace
-
 Optimizer::ExtractedBound Optimizer::extract_bound(const THD *thd, const Item *item, enum_field_types target_type,
                                                    const Field *target_field) {
   ExtractedBound bound;
-  bound.value = extract_value_from_item(thd, item, target_type, target_field);
+  bound.value = Imcs::PredicateValue::build_from_item(thd, item, target_type, target_field);
   bound.lost = bound.value.is_null() && item != nullptr && item->type() != Item::NULL_ITEM;
   return bound;
-}
-
-Imcs::PredicateValue Optimizer::extract_value_from_item(const THD *thd, const Item *item, enum_field_types target_type,
-                                                        const Field *target_field) {
-  // Test SQL NULL before Field conversion: val_str(NULL) writes nothing and
-  // otherwise leaves the previous row's bytes looking like a valid bound.
-  if (!item || target_type == MYSQL_TYPE_NULL || !item->const_item() || const_cast<Item *>(item)->is_null())
-    return Imcs::PredicateValue::null_value();
-
-  if (target_type != MYSQL_TYPE_NULL && target_field) {
-    Field *mutable_target_field = const_cast<Field *>(target_field);
-    Item_result item_result_type = item->result_type();
-    Item_result target_result_type;
-
-    if (target_field->real_type() == MYSQL_TYPE_ENUM || target_field->real_type() == MYSQL_TYPE_SET) {
-      target_result_type = INT_RESULT;
-    } else {
-      switch (target_type) {
-        case MYSQL_TYPE_FLOAT:
-        case MYSQL_TYPE_DOUBLE:
-        case MYSQL_TYPE_DECIMAL:
-        case MYSQL_TYPE_NEWDECIMAL:
-          // Decides only whether the constant needs converting; a DECIMAL target
-          // still returns exact digits below.
-          target_result_type = REAL_RESULT;
-          break;
-        case MYSQL_TYPE_VARCHAR:
-        case MYSQL_TYPE_STRING:
-        case MYSQL_TYPE_VAR_STRING:
-          target_result_type = STRING_RESULT;
-          break;
-        default:
-          target_result_type = INT_RESULT;
-      }
-    }
-
-    if (item_result_type !=
-        target_result_type) {  // convert item_type to target_field type. such as datetime op '2022-12-12'
-      type_conversion_status store_result = TYPE_OK;
-      Item *mutable_item = const_cast<Item *>(item);
-      ShannonBase::Utils::ColumnMapGuard write_guard(mutable_target_field->table,
-                                                     ShannonBase::Utils::ColumnMapGuard::TYPE::WRITE);
-      // store() leaves the NULL bit as it found it, so a bit left by the previous
-      // statement's row would make the !is_null() guard below reject a good value.
-      const bool had_null_bit = mutable_target_field->is_nullable() && mutable_target_field->is_null();
-      mutable_target_field->set_notnull();
-      auto restore_null_bit = create_scope_guard([mutable_target_field, had_null_bit]() {
-        if (had_null_bit) mutable_target_field->set_null();
-      });
-
-      switch (item_result_type) {
-        case INT_RESULT:
-          store_result = mutable_target_field->store(mutable_item->val_int(), item->unsigned_flag);
-          break;
-        case REAL_RESULT:
-          store_result = mutable_target_field->store(mutable_item->val_real());
-          break;
-        case STRING_RESULT: {
-          String str_buf;
-          if (String *str = mutable_item->val_str(&str_buf))
-            store_result = mutable_target_field->store(str->ptr(), str->length(), str->charset());
-        } break;
-        case DECIMAL_RESULT: {
-          my_decimal decimal_buf;
-          if (my_decimal *dec = mutable_item->val_decimal(&decimal_buf))
-            store_result = mutable_target_field->store_decimal(dec);
-        } break;
-        default:
-          // ROW_RESULT / INVALID_RESULT have no scalar Field representation.
-          // Decline the conversion rather than aborting the server.
-          return Imcs::PredicateValue::null_value();
-      }
-      if (store_result == TYPE_OK && !mutable_target_field->is_null()) {
-        if (target_result_type == INT_RESULT) {
-          int64 int_value = mutable_target_field->val_int();
-          return Imcs::PredicateValue(int_value);
-        }
-        // A DECIMAL target keeps its exact digits whatever the mapping above
-        // chose, so the predicate need not decode each cell to compare.
-        if (target_result_type == DECIMAL_RESULT || target_type == MYSQL_TYPE_NEWDECIMAL ||
-            target_type == MYSQL_TYPE_DECIMAL) {
-          my_decimal dec_buf;
-          return Imcs::PredicateValue::from_decimal(mutable_target_field->val_decimal(&dec_buf));
-        }
-        if (target_result_type == REAL_RESULT) {
-          double real_value = mutable_target_field->val_real();
-          return Imcs::PredicateValue(real_value);
-        }
-        if (target_result_type == STRING_RESULT) {
-          String str_buf;
-          String *str = mutable_target_field->val_str(&str_buf);
-          std::string string_value = str ? std::string(str->ptr(), str->length()) : "";
-          return Imcs::PredicateValue(string_value);
-        }
-      }
-    }
-  }
-
-  switch (item->type()) {
-    case Item::INT_ITEM: {
-      auto *int_item = const_cast<Item_int *>(static_cast<const Item_int *>(item));
-      return Imcs::PredicateValue(static_cast<int64>(int_item->val_int()));
-    } break;
-    case Item::REAL_ITEM: {
-      auto *float_item = const_cast<Item_float *>(static_cast<const Item_float *>(item));
-      return Imcs::PredicateValue(float_item->val_real());
-    } break;
-    case Item::DECIMAL_ITEM:
-      return DecimalItemValue(const_cast<Item *>(item));
-    case Item::STRING_ITEM: {
-      auto *string_item = const_cast<Item_string *>(static_cast<const Item_string *>(item));
-      String *str = string_item->val_str(nullptr);
-      return str ? Imcs::PredicateValue(std::string(str->ptr(), str->length())) : Imcs::PredicateValue::null_value();
-    } break;
-    case Item::NULL_ITEM:
-      return Imcs::PredicateValue::null_value();
-      break;
-    case Item::FUNC_ITEM: {
-      // Try to evaluate the function
-      auto *func = const_cast<Item_func *>(static_cast<const Item_func *>(item));
-      if (func->result_type() == INT_RESULT) {
-        return Imcs::PredicateValue(static_cast<int64>(func->val_int()));
-      } else if (func->result_type() == DECIMAL_RESULT) {
-        return DecimalItemValue(func);
-      } else if (func->result_type() == REAL_RESULT) {
-        return Imcs::PredicateValue(func->val_real());
-      } else if (func->result_type() == STRING_RESULT) {
-        String str_buf;
-        String *str = func->val_str(&str_buf);
-        if (str) {
-          return Imcs::PredicateValue(std::string(str->ptr(), str->length()));
-        }
-      }
-      return Imcs::PredicateValue::null_value();
-    } break;
-    default:
-      // For other types, try generic evaluation
-      if (item->result_type() == INT_RESULT) {
-        return Imcs::PredicateValue(static_cast<int64>(const_cast<Item *>(item)->val_int()));
-      } else if (item->result_type() == DECIMAL_RESULT) {
-        // Reached by a constant that arrives wrapped -- an Item_cache built for
-        // BETWEEN, say -- which does not match DECIMAL_ITEM above.
-        return DecimalItemValue(const_cast<Item *>(item));
-      } else if (item->result_type() == REAL_RESULT) {
-        return Imcs::PredicateValue(const_cast<Item *>(item)->val_real());
-      } else if (item->result_type() == STRING_RESULT) {
-        String str_buf;
-        String *str = const_cast<Item *>(item)->val_str(&str_buf);
-        if (str) {
-          return Imcs::PredicateValue(std::string(str->ptr(), str->length()));
-        }
-      }
-      return Imcs::PredicateValue::null_value();
-  }
 }
 
 /**
@@ -3743,6 +3667,5 @@ Imcs::PredicateOperator Optimizer::swap_operator(Imcs::PredicateOperator op) {
       return op;
   }
 }
-
 }  // namespace Optimizer
 }  // namespace ShannonBase

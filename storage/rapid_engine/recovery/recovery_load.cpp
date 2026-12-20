@@ -118,7 +118,7 @@ int LoadFlagManager::query_loaded_tables(THD *thd, std::vector<SecondaryLoadedTa
       if (incomplete) *incomplete = true;
       continue;
     }
-    const dd::Schema *schema_ptr = nullptr;
+    const dd::Schema *schema_ptr{nullptr};
     if (client->acquire(schema_name.c_str(), &schema_ptr) || !schema_ptr) {
       if (schema_vanished(schema_name_raw)) continue;
       sql_print_error("LoadFlagManager: cannot acquire schema '%s'; its loaded tables will not be recovered",

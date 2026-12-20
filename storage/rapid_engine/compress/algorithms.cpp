@@ -53,7 +53,7 @@ namespace {
   So both formats carry the original length in a 4-byte little-endian prefix.
   Zstd needs none: its frame header already has one.
 */
-constexpr size_t kSizePrefixBytes = 4;
+constexpr size_t kSizePrefixBytes{4};
 
 void put_size_prefix(std::string &out, size_t size) {
   out.resize(kSizePrefixBytes);
@@ -71,8 +71,8 @@ void put_size_prefix(std::string &out, size_t size) {
   length and resize() would try for up to 4 GiB before the decompressor got a
   chance to reject it.
 */
-constexpr uint64_t kLz4MaxExpansion = 256;
-constexpr uint64_t kZlibMaxExpansion = 1032;
+constexpr uint64_t kLz4MaxExpansion{256};
+constexpr uint64_t kZlibMaxExpansion{1032};
 
 /**
   Read the original-length prefix and check it against what @a data could
@@ -171,7 +171,7 @@ std::string Lz4Compressor::compress(std::string_view data) const {
 }
 
 std::string Lz4Compressor::decompress(std::string_view data) const {
-  uint32_t original_size = 0;
+  uint32_t original_size{0};
   std::string_view payload;
   if (!read_size_prefix(data, kLz4MaxExpansion, original_size, payload)) return {};
   if (original_size == 0) return {};
@@ -189,7 +189,7 @@ std::string Lz4Compressor::decompress(std::string_view data) const {
 }
 
 size_t Lz4Compressor::decompress(std::string_view data, char *buf, size_t buf_len) const {
-  uint32_t original_size = 0;
+  uint32_t original_size{0};
   std::string_view payload;
   if (!read_size_prefix(data, kLz4MaxExpansion, original_size, payload)) return 0;
   if (original_size == 0 || original_size > buf_len) return 0;
@@ -230,7 +230,7 @@ std::string ZlibCompressor::compress(std::string_view data) const {
 }
 
 std::string ZlibCompressor::decompress(std::string_view data) const {
-  uint32_t original_size = 0;
+  uint32_t original_size{0};
   std::string_view payload;
   if (!read_size_prefix(data, kZlibMaxExpansion, original_size, payload)) return {};
   if (original_size == 0) return {};
@@ -246,7 +246,7 @@ std::string ZlibCompressor::decompress(std::string_view data) const {
 }
 
 size_t ZlibCompressor::decompress(std::string_view data, char *buf, size_t buf_len) const {
-  uint32_t original_size = 0;
+  uint32_t original_size{0};
   std::string_view payload;
   if (!read_size_prefix(data, kZlibMaxExpansion, original_size, payload)) return 0;
   if (original_size == 0 || original_size > buf_len) return 0;

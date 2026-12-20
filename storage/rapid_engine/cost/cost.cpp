@@ -125,7 +125,7 @@ CostEstimator *CostModelServer::Instance(CostEstimator::Type type) {
     // No intra-query parallelism discount: see kParallelismFactor. This used to
     // scale the CPU factor down by core count (0.5 at 64 cores), promising the
     // hypergraph optimizer a speedup the executor cannot deliver.
-    const double parallelism_factor = RapidCostConstants::kParallelismFactor;
+    const double parallelism_factor{RapidCostConstants::kParallelismFactor};
     // CPU factor: MySQL baseline * columnar * vectorization * parallelism
     cpu_factor =
         MySQLCostConstants::ROW_EVALUATE_COST * columnar_efficiency * vectorization_speedup * parallelism_factor;
@@ -191,8 +191,8 @@ double SelectivityEstimator::estimate_join_selectivity(const Item_field *left_fi
   uint32_t left_col_idx = left_field->field->field_index();
   uint32_t right_col_idx = right_field->field->field_index();
 
-  size_t left_ndv = 0;
-  size_t right_ndv = 0;
+  size_t left_ndv{0};
+  size_t right_ndv{0};
   if (auto *left_stats = left_rpd->get_column_stats(left_col_idx))
     left_ndv = static_cast<size_t>(left_stats->planning_snapshot(*left_rpd).ndv);
 
@@ -262,8 +262,8 @@ double SelectivityEstimator::estimate_filter_selectivity(const JoinHypergraph &g
   std::vector<TABLE *> tables = get_tables_from_tablemap(covered_tables, graph);
   if (tables.empty()) return 1.0;
 
-  double combined_selectivity = 1.0;
-  bool has_any_estimate = false;
+  double combined_selectivity{1.0};
+  bool has_any_estimate{false};
 
   auto *est = CostModelServer::Instance(CostEstimator::Type::RPD_ENG);
   if (!est) return RapidCostConstants::kUnknownPredicateSelectivity;
@@ -314,7 +314,7 @@ double SelectivityEstimator::estimate_aggregate_selectivity(const JoinHypergraph
 
   std::sort(ndv_values.begin(), ndv_values.end(), std::greater<uint64_t>());
 
-  uint64_t estimated_ndv = 0;
+  uint64_t estimated_ndv{0};
   if (ndv_values.size() == 1) {
     estimated_ndv = ndv_values[0];
   } else {
@@ -348,8 +348,8 @@ double SelectivityEstimator::estimate_join_selectivity(const JoinHypergraph &gra
 
   if (join_conds.empty()) return kDefaultJoinSelectivity;
 
-  double combined = 1.0;
-  int matched = 0;
+  double combined{1.0};
+  int matched{0};
 
   for (const Item *cond : join_conds) {
     if (!cond) continue;
@@ -410,7 +410,7 @@ uint64_t SelectivityEstimator::estimate_multicolumnNDV(const std::vector<uint64_
 
   double geometric_mean = std::sqrt(static_cast<double>(ndv1) * static_cast<double>(ndv2));
 
-  constexpr double correlation_factor = 1.5;
+  constexpr double correlation_factor{1.5};
   uint64_t combined_ndv = static_cast<uint64_t>(geometric_mean * correlation_factor);
 
   if (column_ndvs.size() > 2) {
@@ -488,7 +488,7 @@ double SelectivityEstimator::estimate_selectivity_fallback(const Item *condition
       Item_cond *cond = static_cast<Item_cond *>(const_cast<Item *>(condition));
       if (cond->functype() == Item_func::COND_AND_FUNC) {
         // AND: multiply selectivities
-        double sel = 1.0;
+        double sel{1.0};
         List_iterator<Item> li(*cond->argument_list());
         Item *arg;
         while ((arg = li++)) {
@@ -497,7 +497,7 @@ double SelectivityEstimator::estimate_selectivity_fallback(const Item *condition
         return sel;
       } else if (cond->functype() == Item_func::COND_OR_FUNC) {
         // OR: 1 - product of (1 - selectivity)
-        double prob_none = 1.0;
+        double prob_none{1.0};
         List_iterator<Item> li(*cond->argument_list());
         Item *arg;
         while ((arg = li++)) {
@@ -583,7 +583,7 @@ namespace {
 size_t projected_column_count(const AccessPath *path, const Imcs::RpdTable *rpd_table) {
   const size_t all_columns = const_cast<Imcs::RpdTable *>(rpd_table)->meta().fields.size();
 
-  const TABLE *table = nullptr;
+  const TABLE *table{nullptr};
   for (const AccessPath *p = path; p != nullptr && table == nullptr;) {
     switch (p->type) {
       case AccessPath::TABLE_SCAN:
@@ -627,10 +627,10 @@ double RpdCostEstimator::estimate_scan_cost(const THD *thd, const Imcs::RpdTable
   ha_rows total_rows = table->meta().total_rows.load(std::memory_order_relaxed);
   size_t total_imcus = table->meta().total_imcus.load(std::memory_order_relaxed);
 
-  double imcu_skip_ratio = 0.0;
-  double row_selectivity = 1.0;
+  double imcu_skip_ratio{0.0};
+  double row_selectivity{1.0};
 
-  Item *filter_cond = nullptr;
+  Item *filter_cond{nullptr};
   if (path->type == AccessPath::FILTER) {
     filter_cond = path->filter().condition;
   }
@@ -713,7 +713,7 @@ double RpdCostEstimator::cost(const JOIN *join) {
     }
 
     double scan_cost = calculate_scan_cost_detailed(table, base_rows, selectivity, can_use_storage_index, tab);
-    double join_cost = 0.0;
+    double join_cost{0.0};
     if (i > 0) {
       // Determine join type and algorithm
       double probe_rows = cumulative_cardinality;   // Left side (probe)
@@ -938,13 +938,13 @@ double RpdCostEstimator::calculate_decompression_cost(TABLE *table, Imcs::RpdTab
     if (!bitmap_is_set(table->read_set, col_idx)) continue;
 
     // Determine compression algorithm if metadata available
-    Compress::COMPRESS_LEVEL comp_level = Compress::COMPRESS_LEVEL::DEFAULT;
+    Compress::COMPRESS_LEVEL comp_level{Compress::COMPRESS_LEVEL::DEFAULT};
     if (rpd_table && col_idx < rpd_table->meta().fields.size()) {
       comp_level = rpd_table->meta().fields[col_idx].compression_level;
     }
 
     // Calculate decompression CPU cost based on compression level
-    double decompress_cpu_factor = 0.01;  // Default
+    double decompress_cpu_factor{0.01};  // Default
     switch (comp_level) {
       case Compress::COMPRESS_LEVEL::NONE:
         decompress_cpu_factor = 0.0;  // No decompression needed
@@ -986,7 +986,7 @@ double RpdCostEstimator::calculate_dictionary_decoding_cost(TABLE *table, Imcs::
 
     Field *field = table->field[col_idx];
     // Check if column is dictionary-encoded
-    bool is_dictionary_encoded = false;
+    bool is_dictionary_encoded{false};
     if (rpd_table && col_idx < rpd_table->meta().fields.size()) {
       const auto &field_meta = rpd_table->meta().fields[col_idx];
       // Dictionary encoding is typically used for strings (except ENUM, Set, etc.)
@@ -1069,7 +1069,7 @@ double RpdCostEstimator::calculate_filter_evaluation_cost(TABLE *table, ha_rows 
   // 3. Vectorization efficiency
 
   // Count columns in read_set as proxy for predicate complexity
-  size_t columns_in_predicates = 0;
+  size_t columns_in_predicates{0};
   for (uint col_idx = 0; col_idx < table->s->fields; ++col_idx) {
     if (bitmap_is_set(table->read_set, col_idx)) {
       columns_in_predicates++;
@@ -1188,7 +1188,7 @@ Imcs::RpdTable *RpdCostEstimator::get_rapid_table(TABLE *table) {
 
 double PredicateAnalyzer::analyze(const Item *condition, bool *can_use_si) {
   if (!condition) return 1.0;
-  bool can_prune = false;
+  bool can_prune{false};
   double selectivity = analyze_recursive(condition, &can_prune);
   if (can_use_si) {
     *can_use_si = can_prune;
@@ -1216,7 +1216,7 @@ double PredicateAnalyzer::analyze_function(const Item_func *func, bool *can_prun
   // rather than letting it fall through to the default guess.
   if (func->functype() == Item_func::LIKE_FUNC) {
     *can_prune = false;
-    const Field *field = nullptr;
+    const Field *field{nullptr};
     std::string prefix;
     if (THD *thd = current_thd;
         thd != nullptr && PlanningStatistics::ExtractLikePrefix(mutable_func, &field, &prefix)) {
@@ -1234,8 +1234,8 @@ double PredicateAnalyzer::analyze_function(const Item_func *func, bool *can_prun
   // default guess and leave its case below unreachable.
   const bool is_between = (func->functype() == Item_func::BETWEEN);
   auto comparison = func->functype();
-  Item_field *field_item = nullptr;
-  Item *value_item = nullptr;
+  Item_field *field_item{nullptr};
+  Item *value_item{nullptr};
 
   if (is_between) {
     if (func->argument_count() != 3) return RapidCostConstants::kUnknownPredicateSelectivity;
@@ -1314,7 +1314,7 @@ double PredicateAnalyzer::analyze_function(const Item_func *func, bool *can_prun
   const double col_max = stats->get_basic_stats().max_value.load(std::memory_order_acquire);
 
   // Estimate selectivity based on operator and statistics
-  double selectivity = RapidCostConstants::kUnknownPredicateSelectivity;
+  double selectivity{RapidCostConstants::kUnknownPredicateSelectivity};
   switch (comparison) {
     case Item_func::EQ_FUNC:
       selectivity = stats->estimate_equality_selectivity(value);
@@ -1371,11 +1371,11 @@ double PredicateAnalyzer::analyze_condition(const Item_cond *cond, bool *can_pru
   List_iterator<Item> li(*mutable_cond->argument_list());
   if (cond->functype() == Item_func::COND_AND_FUNC) {
     // AND: multiply selectivities
-    double sel = 1.0;
-    bool any_can_prune = false;  // AND: can be purned, just has anyone item can be purned.
+    double sel{1.0};
+    bool any_can_prune{false};  // AND: can be purned, just has anyone item can be purned.
     Item *arg;
     while ((arg = li++)) {
-      bool child_can_prune = false;
+      bool child_can_prune{false};
       sel *= analyze_recursive(arg, &child_can_prune);
       any_can_prune |= child_can_prune;
     }
@@ -1383,10 +1383,10 @@ double PredicateAnalyzer::analyze_condition(const Item_cond *cond, bool *can_pru
     return sel;
   } else if (cond->functype() == Item_func::COND_OR_FUNC) {
     // OR: 1 - product of (1 - selectivity)
-    double prob_none = 1.0;
+    double prob_none{1.0};
     Item *arg;
     while ((arg = li++)) {
-      bool child_can_prune = false;
+      bool child_can_prune{false};
       double child_sel = analyze_recursive(arg, &child_can_prune);
       prob_none *= (1.0 - child_sel);
     }
@@ -1604,9 +1604,9 @@ double CorrectUniqueKeySelectivity(THD *thd, const std::unordered_map<TABLE *, s
       const double table_rows = RapidTableRowCount(table);
       if (table_rows <= 0.0) continue;
 
-      bool all_parts_matched = true;
-      uint matched_parts = 0;
-      double old_selectivity = 1.0;
+      bool all_parts_matched{true};
+      uint matched_parts{0};
+      double old_selectivity{1.0};
       for (uint part = 0; part < key.actual_key_parts; ++part) {
         Field *field = key.key_part[part].field;
         if (field == nullptr || field->is_nullable() ||
@@ -1747,7 +1747,7 @@ void RefinePathRows(THD *thd, const JoinHypergraph &graph, AccessPath *path) {
   const double original_rows = path->num_output_rows();
   const double original_before_filter = path->num_output_rows_before_filter;
   double rows = original_rows;
-  bool changed = false;
+  bool changed{false};
   for (int index : BitsSetIn(path->filter_predicates)) {
     if (static_cast<unsigned>(index) >= graph.num_where_predicates) break;
 
@@ -1802,7 +1802,7 @@ bool ModifyTableScanCost(const THD *thd, const JoinHypergraph &graph, const Acce
     const double original_rows = path->num_output_rows();
     const double original_before_filter = path->num_output_rows_before_filter;
     double rows = original_rows;
-    bool changed = false;
+    bool changed{false};
     for (int index : BitsSetIn(path->filter_predicates)) {
       if (static_cast<unsigned>(index) >= graph.num_where_predicates) break;
       const auto &predicate = graph.predicates[index];
@@ -1881,7 +1881,7 @@ bool ModifyTableScanCost(const THD *thd, const JoinHypergraph &graph, const Acce
     return false;
   }
 
-  hypergraph::NodeMap node_bit = 0;
+  hypergraph::NodeMap node_bit{0};
   for (size_t i = 0; i < graph.nodes.size(); ++i) {
     if (graph.nodes[i].table() == table) {
       node_bit = TableBitmap(i);
@@ -1899,15 +1899,15 @@ bool ModifyTableScanCost(const THD *thd, const JoinHypergraph &graph, const Acce
   }
 
   // using PredicateAnalyzer estimate selectivity and Storage Index
-  bool can_use_si = false;
-  double row_selectivity = 1.0;
+  bool can_use_si{false};
+  double row_selectivity{1.0};
   if (!applicable_predicates.empty()) {
     Item *combined = Utils::combine_with_and(applicable_predicates, thd);
     PredicateAnalyzer analyzer(table, rpd_table);
     row_selectivity = analyzer.analyze(combined, &can_use_si);
   }
 
-  double imcu_skip_ratio = 0.0;
+  double imcu_skip_ratio{0.0};
   if (can_use_si && total_imcus > 0 && !applicable_predicates.empty()) {
     std::vector<std::unique_ptr<ShannonBase::Imcs::Predicate>> imcs_predicates;
     for (Item *item : applicable_predicates) {
@@ -1915,7 +1915,7 @@ bool ModifyTableScanCost(const THD *thd, const JoinHypergraph &graph, const Acce
       if (pred) imcs_predicates.push_back(std::move(pred));
     }
 
-    size_t skippable_imcus = 0;
+    size_t skippable_imcus{0};
     for (size_t imcu_idx = 0; imcu_idx < total_imcus; ++imcu_idx) {
       auto imcu = rpd_table->locate_imcu(imcu_idx);
       if (!imcu) continue;
@@ -2003,7 +2003,7 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
     const double original_rows = path->num_output_rows();
     const double original_before_filter = path->num_output_rows_before_filter;
     double rows = original_rows;
-    bool changed = false;
+    bool changed{false};
     for (int index : BitsSetIn(path->filter_predicates)) {
       if (static_cast<unsigned>(index) >= graph.num_where_predicates) break;
 
@@ -2086,8 +2086,8 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
     return false;
   }
 
-  double estimated_rows = 0.0;
-  double index_cost = 0.0;
+  double estimated_rows{0.0};
+  double index_cost{0.0};
   // Native REF/EQ_REF iterators reconstruct projected TABLE fields one row at
   // a time. A returned row pays for every projected cell, even when its ART
   // lookup is cheap. Do not price these as rnd_next().
@@ -2103,14 +2103,14 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
     // against a table it should be scanning once.
     estimated_rows = 1.0;
     if (index != nullptr) {
-      constexpr double kArtProbeCost = 0.001;
+      constexpr double kArtProbeCost{0.001};
       index_cost = kArtProbeCost + projected_cols * RapidCostConstants::kVectorDecompCostPerCell +
                    RapidCostConstants::kVectorCpuPerRow;
     } else {
       index_cost = static_cast<double>(total_rows) * RapidCostConstants::kVectorCpuPerRow;
     }
   } else if (path->type == AccessPath::REF) {
-    double index_cardinality = 1.0;
+    double index_cardinality{1.0};
     if (key_info && key_info->actual_key_parts > 0) {
       // from the first key col gets NDV
       uint col_idx = key_info->key_part[0].fieldnr - 1;
@@ -2135,7 +2135,7 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
                      ? art_range_cost + row_fetch_cost
                      : static_cast<double>(total_rows) * RapidCostConstants::kVectorCpuPerRow + row_fetch_cost;
   } else {  // INDEX_SCAN / INDEX_RANGE_SCAN
-    double selectivity = 1.0;
+    double selectivity{1.0};
     if (path->type == AccessPath::INDEX_RANGE_SCAN) {
       const double range_rows = path->num_output_rows();
       if (range_rows >= 0.0) selectivity = std::min(1.0, range_rows / static_cast<double>(total_rows));
@@ -2209,7 +2209,7 @@ double ProjectedJoinWidth(AccessPath *input, bool *numeric = nullptr) {
 }
 
 double JoinKeyWidth(const RelationalExpression *expr) {
-  double width = 0;
+  double width{0};
   if (expr == nullptr) return width;
   for (const auto *condition : expr->equijoin_conditions) {
     // The executor's direct integer key is a type tag plus int64. Other
@@ -2283,7 +2283,7 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
   const double probe_cpu = outer_rows * estimator->cpu_factor() * RpdCostEstimator::HASH_PROBE_FACTOR;
   double join_cost =
       build_cpu + probe_cpu + output_rows * estimator->cpu_factor() * RapidCostConstants::kHashJoinOutputPerRow;
-  bool numeric = true;
+  bool numeric{true};
   const double build_width = ProjectedJoinWidth(hj.inner, &numeric);
   ProjectedJoinWidth(hj.outer, &numeric);
   if (hj_expr) {
@@ -2310,7 +2310,7 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
     build_work_cost += copy_cost + inner_rows * key_width * hash_byte_cost;
   }
   const auto spill = EstimateHashSpill(thd, hj.inner, hj.outer, output_rows, key_width);
-  const unsigned parallel_workers = Executor::Morsel::ParallelWorkers(thd);
+  const unsigned parallel_workers = Executor::Parallel::MaxThreads(thd);
   if (parallel_workers > 1) {
     // Parallel build/probe reduces join work; keep a conservative efficiency cap.
     const double worker_factor = 1.0 + (std::min<unsigned>(parallel_workers, 4) - 1) * 0.5;
@@ -2336,8 +2336,8 @@ static double VectorizedHashJoinCost(double build_rows, double probe_rows) {
 
 bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer) {
   if (lookup == nullptr || outer_rows < 0.0) return false;
-  TABLE *table = nullptr;
-  const Index_lookup *ref = nullptr;
+  TABLE *table{nullptr};
+  const Index_lookup *ref{nullptr};
   if (lookup->type == AccessPath::REF) {
     table = lookup->ref().table;
     ref = lookup->ref().ref;
@@ -2419,7 +2419,7 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
                                WideningLookupCost(thd, inner_lookup, outer_rows, /*build_outer=*/false);
   const bool outer_is_hash_join = nlj.outer != nullptr && nlj.outer->type == AccessPath::HASH_JOIN;
   const bool direct_lookup = nlj.inner == inner_lookup;
-  TABLE *lookup_table = nullptr;
+  TABLE *lookup_table{nullptr};
   if (inner_lookup != nullptr) {
     if (inner_lookup->type == AccessPath::REF)
       lookup_table = inner_lookup->ref().table;
@@ -2428,7 +2428,7 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
   }
   const double lookup_table_rows = RapidTableRowCount(lookup_table);
   const bool inner_table_is_small = lookup_table_rows > 0.0 && lookup_table_rows <= outer_rows * 0.25;
-  bool query_has_semi_or_anti = false;
+  bool query_has_semi_or_anti{false};
   for (const auto &edge : graph.edges) {
     if (edge.expr != nullptr &&
         (edge.expr->type == RelationalExpression::SEMIJOIN || edge.expr->type == RelationalExpression::ANTIJOIN)) {
@@ -2564,8 +2564,8 @@ bool ModifyLimitCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
 bool ModifyMaterializeCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
                            ShannonBase::Rapid_execution_context *rapid_ctx) {
   auto &mat = path->materialize();
-  double child_rows = 0;
-  double child_cost = 0;
+  double child_rows{0};
+  double child_cost{0};
   for (auto &op : mat.param->m_operands) {
     if (op.subquery_path) {
       const double rows = op.subquery_path->num_output_rows();
