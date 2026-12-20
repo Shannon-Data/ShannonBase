@@ -61,7 +61,7 @@ class VectorizedRemoveDuplicatesIterator final : public RowIterator, public Batc
     m_chunks.clear();
     m_key_index = SIZE_MAX;
 
-    size_t count = 0, width = sizeof(uint32_t);
+    size_t count{0}, width = sizeof(uint32_t);
     for (const auto &entry : m_tables.tables()) {
       count += entry.table->s->fields;
       for (const auto &col : entry.columns) width += Utils::Util::normalized_length(col.field) + 1;

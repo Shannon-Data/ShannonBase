@@ -54,6 +54,7 @@ VarlenDataPool::~VarlenDataPool() {
 
 bool VarlenDataPool::allocate(const uchar *data, size_t length, VarlenReference &ref) {
   if (!data || length == 0) return false;
+
   if (length > MAX_VARLEN_VALUE_SIZE) return false;  // would truncate in uint32 ref/block fields
 
   // 1. Determine storage type
@@ -71,6 +72,7 @@ bool VarlenDataPool::allocate(const uchar *data, size_t length, VarlenReference 
 
 void VarlenDataPool::retire(const VarlenReference &ref) {
   if (ref.is_inline()) return;  // inline needs no bookkeeping
+
   if (ref.is_pool()) retire_in_pool(ref);
 }
 
@@ -117,10 +119,12 @@ bool VarlenDataPool::copy_data(const VarlenReference &ref, void *out, size_t max
 
   DataBlock *block = it->second;
   if (!block || !block->header.is_valid()) return false;
+
   if (static_cast<uint64_t>(ref.offset) + ref.length > block->header.high_water) return false;
 
   const size_t copy_len = std::min(static_cast<size_t>(ref.length), max_len);
   if (copy_len > 0 && out == nullptr) return false;
+
   if (copy_len > 0) std::memcpy(out, block->data + ref.offset, copy_len);
   out_len = copy_len;
   return true;
@@ -259,6 +263,7 @@ void VarlenDataPool::dump_summary(std::ostream &out) const {
 
 bool VarlenDataPool::allocate_in_pool(const uchar *data, size_t length, VarlenReference &ref) {
   if (!data || length == 0) return false;
+
   if (length > MAX_VARLEN_VALUE_SIZE) return false;
 
   std::lock_guard lock(m_mutex);
@@ -391,6 +396,7 @@ void VarlenDataPool::retire_in_pool(const VarlenReference &ref) {
   if (block->header.live_allocations > 0) {
     --block->header.live_allocations;
   }
+
   m_retired_count.fetch_add(1);
 
   // Hand the bytes back so a later allocate() can use them.  allocate_in_pool()
@@ -401,6 +407,7 @@ void VarlenDataPool::retire_in_pool(const VarlenReference &ref) {
   } else {
     m_header.used_size = 0;
   }
+
   add_retired_extent(ref.block_id, ref.offset, static_cast<uint32_t>(aligned_length));
 }
 
@@ -418,6 +425,7 @@ size_t VarlenDataPool::read_from_pool(const VarlenReference &ref, uchar *buffer,
 
   const size_t copy_len = std::min(static_cast<size_t>(ref.length), buffer_size);
   if (copy_len > 0 && buffer == nullptr) return 0;
+
   if (copy_len > 0) std::memcpy(buffer, block->data + ref.offset, copy_len);
 
   return copy_len;
@@ -427,6 +435,7 @@ VarlenDataPool::DataBlock *VarlenDataPool::allocate_new_block(size_t size) {
   // Align size
   size_t aligned_size = align_size(size);
   if (aligned_size > MAX_VARLEN_VALUE_SIZE) return nullptr;  // must fit BlockHeader::size (uint32_t)
+
   size_t total_size = sizeof(BlockHeader) + aligned_size;
 
   void *mem = m_memory_pool ? m_memory_pool->allocate(total_size) : ::operator new(total_size, std::nothrow);
@@ -518,6 +527,7 @@ void VarlenDataPool::remove_from_freelist_at(BlockHeader *header, size_t idx) {
       m_header.free_blocks--;
       return;
     }
+
     current = &(*current)->next_free;
   }
 }
@@ -553,6 +563,7 @@ bool VarlenDataPool::take_retired_extent(size_t aligned_size, uint32_t &block_id
       return true;
     }
   }
+
   return false;
 }
 
@@ -564,6 +575,7 @@ void VarlenDataPool::add_retired_extent(uint32_t block_id, uint32_t offset, uint
     m_lost_fragment_bytes.fetch_add(size, std::memory_order_relaxed);
     return;
   }
+
   m_retired_extents[get_freelist_index(size)].push_back({block_id, offset, size});
 }
 
@@ -581,12 +593,19 @@ size_t VarlenDataPool::get_freelist_index(size_t size) const {
   // [0, 128), [128, 256), [256, 512), [512, 1024), ...
 
   if (size < 128) return 0;
+
   if (size < 256) return 1;
+
   if (size < 512) return 2;
+
   if (size < 1024) return 3;
+
   if (size < 2048) return 4;
+
   if (size < 4096) return 5;
+
   if (size < 8192) return 6;
+
   return 7;
 }
 

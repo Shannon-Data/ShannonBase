@@ -68,6 +68,7 @@
 #include "storage/rapid_engine/imcs/index/art/iterator.h"
 #include "storage/rapid_engine/imcs/index/encoder.h"
 #include "storage/rapid_engine/imcs/index/index.h"
+#include "storage/rapid_engine/imcs/index/iterator.h"
 
 namespace shannon_rapid_art_unittest {
 
@@ -662,6 +663,30 @@ TEST_P(RapidArtCursor, WalksEveryRowInBothDirections) {
 
   std::vector<std::pair<Key, RowId>> reversed(expected.rbegin(), expected.rend());
   EXPECT_EQ(reversed, cursor.Backward(nullptr, false, nullptr, false));
+}
+
+TEST_P(RapidArtCursor, RowIdWindowsCanSplitDuplicateKeys) {
+  LoadShuffled(3);
+  ShannonBase::Imcs::Index::Art_Iterator cursor(&m_tree);
+  auto expected = Flatten(m_oracle);
+  for (bool reverse : {false, true}) {
+    if (reverse) {
+      std::reverse(expected.begin(), expected.end());
+      cursor.init_reverse_scan(nullptr, 0, false, nullptr, 0, false);
+    } else {
+      cursor.init_scan(nullptr, 0, false, nullptr, 0, false);
+    }
+
+    RowId ids[7];
+    EXPECT_EQ(0u, cursor.read_rowids(ids, 0, reverse));
+    size_t offset = 0;
+    while (offset < expected.size()) {
+      const size_t n = cursor.read_rowids(ids, 7, reverse);
+      ASSERT_EQ(std::min<size_t>(7, expected.size() - offset), n);
+      for (size_t i = 0; i < n; ++i) EXPECT_EQ(expected[offset++].second, ids[i]);
+    }
+    EXPECT_EQ(0u, cursor.read_rowids(ids, 7, reverse));
+  }
 }
 
 TEST_P(RapidArtCursor, HonoursBothBoundsAndTheirInclusivity) {

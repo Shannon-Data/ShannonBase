@@ -1,0 +1,16 @@
+id
+0
+estimated
+1
+g	SUM(v)
+0	200.00
+reversed_comparison
+1
+g	SUM(signed_v)
+0	200
+signed_fallback
+1
+g	SUM(v)
+0	200.00
+join_fallback
+1

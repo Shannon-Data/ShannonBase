@@ -57,8 +57,10 @@ bool VectorizedNestedLoopIterator::CanVectorize(AccessPath *path) {
           supported = false;
           return false;
         }
+
         for (uint i = 0; i < table->s->fields; ++i) {
           if (!bitmap_is_set(table->read_set, i)) continue;
+
           Field *field = table->field[i];
           if (!field || Utils::Util::is_off_page(field) ||
               (Utils::Util::normalized_length(field) != field->pack_length() && !RecordDictionary(field)))
@@ -68,6 +70,7 @@ bool VectorizedNestedLoopIterator::CanVectorize(AccessPath *path) {
               field->real_type() != MYSQL_TYPE_SET && !RecordDictionary(field))
             supported = false;
         }
+
         return false;
       },
       true);
@@ -79,6 +82,7 @@ bool SelectVectorizedNestedLoop(THD *thd, AccessPath *path, bool batch_consumer)
 
   bool force{false};
   DBUG_EXECUTE_IF("rapid_disable_vectorized_nlj", { return false; });
+
   DBUG_EXECUTE_IF("rapid_force_vectorized_nlj", { force = true; });
 
   if (!batch_consumer && !force) return false;
@@ -90,12 +94,14 @@ bool SelectVectorizedNestedLoop(THD *thd, AccessPath *path, bool batch_consumer)
         record_width += table->s->null_bytes + 1;
         for (uint i = 0; i < table->s->fields; ++i) {
           if (!bitmap_is_set(table->read_set, i)) continue;
+
           const Field *field = table->field[i];
           ++columns;
           width += Utils::Util::normalized_length(field);
           record_width += field->pack_length();
           strings += RecordDictionary(field) != nullptr;
         }
+
         return false;
       },
       true);
@@ -170,6 +176,7 @@ bool BatchNestedLoop::Init() {
   m_inner_block_rows = 0;
   m_inner_block_bytes = 0;
   m_inner_active = nullptr;
+  m_window_active = false;
   m_outer_batch = dynamic_cast<BatchReadable *>(m_outer->real_iterator());
   m_inner_batch = dynamic_cast<BatchReadable *>(m_inner->real_iterator());
 
@@ -187,6 +194,7 @@ bool BatchNestedLoop::Init() {
   for (const auto &entry : m_outer_tables.tables()) {
     if (entry.table->is_nullable() && !m_outer_batch->PreservesBatchNullRows()) return m_native.Init();
   }
+
   for (const auto &entry : m_inner_tables.tables()) {
     if (entry.table->is_nullable() && !m_inner_batch->PreservesBatchNullRows()) return m_native.Init();
   }
@@ -200,6 +208,7 @@ bool BatchNestedLoop::Init() {
       decode = std::max(decode, static_cast<size_t>(column.field->pack_length()));
     }
   }
+
   m_capacity = SelectBatchRows(width, m_reservation.bytes(), 4);
   if (m_capacity == 0) return AllocationError("Rapid batch nested loop row exceeds its workspace");
 
@@ -245,6 +254,7 @@ bool BatchNestedLoop::BatchNullRow(TABLE *table, size_t row) const {
     if (entry.table == table) return row < m_output_nulls.size() && (m_output_nulls[row] & (uint64_t{1} << bit));
     ++bit;
   }
+
   return false;
 }
 
@@ -265,19 +275,24 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
   m_outer_bound = false;
   if (!ShannonBase::Utils::Reserve(m_output_columns, chunks.size()))
     return AllocationError("Rapid nested loop output mapping allocation failed");
+
   for (size_t target = 0; target < chunks.size(); ++target) {
     if (!chunks[target].valid()) continue;
+
     bool found{false};
     for (bool inner : {false, true}) {
       const auto &source = inner ? m_inner_chunks : m_outer_chunks;
       for (size_t col = 0; col < source.size(); ++col) {
         if (source[col].source_field() != chunks[target].source_field()) continue;
+
         m_output_columns.push_back({target, col, inner});
         found = true;
         break;
       }
+
       if (found) break;
     }
+
     if (!found) return 1;
   }
   while (rows < capacity) {
@@ -290,13 +305,17 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
     if (!m_probe) {
       if (m_outer_pos == m_outer_rows) {
         if (m_outer_eof) return HA_ERR_END_OF_FILE;
+
         const int error =
             Fetch(m_outer_batch, m_outer_chunks, m_outer_selection, m_outer_nulls, m_outer_rows, m_outer_eof);
         if (error) return error;
+
         m_outer_pos = 0;
         if (!m_outer_rows) return HA_ERR_END_OF_FILE;
       }
+
       if (BindOuter()) return 1;
+
       m_outer_bound = true;
 
       m_inner->SetNullRowFlag(false);
@@ -304,6 +323,7 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
       if (m_inner->Init()) return 1;
 
       m_inner_active = m_inner_batch->SupportsBatchRead() ? m_inner_batch : nullptr;
+      StartLookupWindow();
       m_inner_pos = m_inner_rows = 0;
       m_inner_eof = m_found = false;
       m_probe = true;
@@ -311,8 +331,9 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
 
     if (m_inner_pos == m_inner_rows && !m_inner_eof) {
       // A consumer may overwrite every TABLE buffer after each output batch.
-      if (!m_outer_bound) {
+      if (!m_outer_bound && !m_window_active) {
         if (BindOuter()) return 1;
+
         m_outer_bound = true;
       }
 
@@ -320,13 +341,20 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
                                                m_inner_rows, m_inner_eof)
                                        : FetchInnerRows();
       if (error) return error;
+
       m_inner_pos = 0;
     }
 
-    if (m_inner_pos == m_inner_rows) {
+    if (m_inner_pos == m_inner_rows || (m_window_active && m_probe_positions[CurrentInnerRow()] != m_outer_pos)) {
       const bool complement = (m_type == JoinType::OUTER && !m_found) || m_type == JoinType::ANTI;
       if (complement && !Emit(chunks, true)) return 1;
-      FinishProbe();
+
+      if (m_window_active && m_outer_pos + 1 < m_outer_rows) {
+        ++m_outer_pos;
+        m_found = false;
+      } else {
+        FinishProbe();
+      }
       if (complement) ++rows;
       continue;
     }
@@ -338,7 +366,16 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
     }
     // Consume a lookup's matching run column by column. A partial output
     // batch resumes at the next logical match of this same outer row.
-    const size_t count = std::min(capacity - rows, m_inner_rows - m_inner_pos);
+    size_t count = std::min(capacity - rows, m_inner_rows - m_inner_pos);
+    if (m_window_active) {
+      size_t run = 1;
+      while (run < count) {
+        const size_t pos = m_inner_pos + run;
+        if (m_probe_positions[m_inner_selection.empty() ? pos : m_inner_selection[pos]] != m_outer_pos) break;
+        ++run;
+      }
+      count = run;
+    }
     if (count > 1 && !m_inner_single_row && m_type != JoinType::SEMI) {
       const size_t outer = CurrentOuterRow();
       for (const auto &column : m_output_columns) {
@@ -352,23 +389,54 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
           }
         } else {
           const auto &source = m_outer_chunks[column.source];
-          for (size_t i = 0; i < count; ++i)
+          for (size_t i = 0; i < count; ++i) {
             if (!target.append_from(source, outer)) return 1;
+          }
         }
       }
+
       const uint64_t flags = m_outer_nulls[m_outer_pos];
       for (size_t i = 0; i < count; ++i) m_output_nulls.push_back(flags | m_inner_nulls[m_inner_pos + i]);
       rows += count;
       m_inner_pos += count;
       continue;
     }
+
     if (!Emit(chunks, false)) return 1;
 
     ++rows;
     ++m_inner_pos;
     if (m_type == JoinType::SEMI || m_inner_single_row) FinishProbe();
   }
+
   return 0;
+}
+
+void BatchNestedLoop::StartLookupWindow() {
+  m_window_active = false;
+  if (!m_inner_active || m_inner_single_row || m_outer_pos || m_outer_rows < 2 ||
+      (m_type != JoinType::INNER && m_type != JoinType::OUTER) || m_inner_tables.tables().size() != 1)
+    return;
+  auto *input = m_inner_active;
+  if (auto *filter = dynamic_cast<VectorizedFilterIterator *>(input))
+    input = filter->LocalLookupInput(m_inner_tables.tables().begin()->table);
+  auto *record = dynamic_cast<VectorizedRecordIterator *>(input);
+  auto *lookup = record ? record->LookupInput() : nullptr;
+  Field *key = lookup ? lookup->DirectProbeField() : nullptr;
+  if (!key) return;
+  for (const auto &chunk : m_outer_chunks) {
+    if (chunk.source_field() != key || chunk.width() != key->pack_length()) continue;
+    if (!Utils::Reserve(m_probe_positions, m_capacity)) return;
+    m_window = {&chunk, &m_outer_selection, &m_probe_positions, m_outer_rows};
+    lookup->StartWindow(&m_window);
+    if (thd()->opt_trace.is_started()) {
+      Opt_trace_object wrapper(&thd()->opt_trace);
+      Opt_trace_object trace(&thd()->opt_trace, "rapid_lookup_window");
+      trace.add("keys", static_cast<ulonglong>(m_outer_rows));
+    }
+    m_window_active = true;
+    return;
+  }
 }
 
 bool BatchNestedLoop::Prepare(const pack_rows::TableCollection &tables, std::pmr::vector<ColumnChunk> &chunks) {
@@ -376,12 +444,15 @@ bool BatchNestedLoop::Prepare(const pack_rows::TableCollection &tables, std::pmr
   size_t count{0};
   for (const auto &entry : tables.tables()) count += entry.table->s->fields;
   if (!ShannonBase::Utils::Reserve(chunks, count)) return false;
-  for (const auto &entry : tables.tables())
+
+  for (const auto &entry : tables.tables()) {
     for (uint i = 0; i < entry.table->s->fields; ++i) {
       chunks.emplace_back(bitmap_is_set(entry.table->read_set, i) ? entry.table->field[i] : nullptr, m_capacity,
                           &m_memory);
       if (chunks.back().failed()) return false;
     }
+  }
+
   return true;
 }
 
@@ -398,11 +469,14 @@ int BatchNestedLoop::Fetch(BatchReadable *source, std::pmr::vector<ColumnChunk> 
   size_t bit{0};
   for (const auto &entry : m_tables.tables()) {
     if (entry.table->is_nullable()) {
-      for (size_t row = 0; row < rows; ++row)
+      for (size_t row = 0; row < rows; ++row) {
         if (source->BatchNullRow(entry.table, row)) nulls[row] |= uint64_t{1} << bit;
+      }
     }
+
     ++bit;
   }
+
   return 0;
 }
 
@@ -415,13 +489,16 @@ bool BatchNestedLoop::MaterializeInnerBlock() {
   constexpr size_t capacity{Parallel::ParallelSource::kBatchRows};
   std::pmr::vector<ColumnChunk> read(&m_memory);
   if (!Prepare(m_inner_tables, read)) return false;
-  for (auto &chunk : read)
+
+  for (auto &chunk : read) {
     if (chunk.valid() && !chunk.grow(capacity)) return false;
+  }
 
   m_inner_block->clear();
   m_inner_block_rows = 0;
   m_inner_block_bytes = 0;
   if (!ShannonBase::Utils::Reserve(*m_inner_block, read.size())) return false;
+
   for (const auto &chunk : read) {
     m_inner_block->emplace_back(chunk.valid() ? chunk.source_field() : nullptr, chunk.valid() ? capacity : 0,
                                 &m_memory);
@@ -438,25 +515,32 @@ bool BatchNestedLoop::MaterializeInnerBlock() {
     if (result != 0 && result != HA_ERR_END_OF_FILE) return false;
 
     size_t row_bytes{0};
-    for (const auto &chunk : *m_inner_block)
+    for (const auto &chunk : *m_inner_block) {
       if (chunk.valid()) row_bytes += chunk.width() + 1;
+    }
+
     if (rows != 0 && budget != 0 && m_inner_block_bytes + rows * row_bytes > budget) return false;
 
     if (rows != 0) {
       const size_t needed = m_inner_block_rows + rows;
-      for (auto &chunk : *m_inner_block)
+      for (auto &chunk : *m_inner_block) {
         if (chunk.valid() && chunk.capacity() < needed && !chunk.grow(std::max(needed, chunk.capacity() * 2)))
           return false;
+      }
+
       for (size_t col = 0; col < m_inner_block->size(); ++col) {
         auto &target = (*m_inner_block)[col];
         if (target.valid() && !target.append_range_from(read[col], 0, rows)) return false;
       }
     }
+
     m_inner_block_rows += rows;
     m_inner_block_bytes += rows * row_bytes;
     if (result == HA_ERR_END_OF_FILE) break;
+
     if (rows == 0) return false;
   }
+
   return m_inner_block_rows > 0;
 }
 
@@ -473,6 +557,7 @@ int BatchNestedLoop::FetchInnerRows() {
         m_inner_eof = true;
         return 0;
       }
+
       return result;
     }
 
@@ -482,33 +567,40 @@ int BatchNestedLoop::FetchInnerRows() {
       Field *field = chunk.source_field();
       if (field->is_null()) {
         if (!chunk.add(nullptr, 0, true)) return 1;
+
         continue;
       }
+
       auto dictionary = RecordDictionary(field);
       if (dictionary) {
         String view;
         const String *value = field->val_str(&view);
         if (!value) return 1;
+
         int64 id{-1};
         if (field->type() == MYSQL_TYPE_STRING)
           id = dictionary->find_id(
               std::string_view(reinterpret_cast<const char *>(field->field_ptr()), field->pack_length()));
         if (id < 0) id = dictionary->find_id(std::string_view(value->ptr(), value->length()));
         if (id < 0 || static_cast<uint64_t>(id) > UINT32_MAX) return 1;
+
         const uint32 code = static_cast<uint32>(id);
         if (!chunk.add(reinterpret_cast<const uchar *>(&code), sizeof(code), false)) return 1;
       } else if (!chunk.add(field->field_ptr(), field->pack_length(), false))
         return 1;
     }
+
     uint64_t flags{0};
     size_t bit{0};
     for (const auto &entry : m_tables.tables()) {
       if (entry.table->has_null_row()) flags |= uint64_t{1} << bit;
       ++bit;
     }
+
     m_inner_nulls.push_back(flags);
     ++m_inner_rows;
   }
+
   return 0;
 }
 
@@ -526,6 +618,7 @@ bool BatchNestedLoop::BindOuter() {
       else
         entry.table->reset_null_row();
     }
+
     ++bit;
   }
 
@@ -534,10 +627,12 @@ bool BatchNestedLoop::BindOuter() {
 
     Field *field = chunk.source_field();
     if (field->table->has_null_row()) continue;
+
     if (chunk.nullable_fast(row)) {
       field->set_null();
       continue;
     }
+
     field->set_notnull();
 
     auto dictionary = m_outer_batch->Dictionary(field);
@@ -550,6 +645,7 @@ bool BatchNestedLoop::BindOuter() {
     } else
       std::memcpy(field->field_ptr(), chunk.data_fast(row), field->pack_length());
   }
+
   return false;
 }
 
@@ -575,6 +671,7 @@ bool BatchNestedLoop::Emit(std::pmr::vector<ColumnChunk> &output, bool complemen
       for (const auto &inner : m_inner_tables.tables()) {
         if (entry.table == inner.table) flags |= uint64_t{1} << bit;
       }
+
       ++bit;
     }
   } else
@@ -661,35 +758,43 @@ class NestedLoopSource::LocalState final : public Parallel::LocalSourceState {
 
   Parallel::ParallelResultType GetData(Parallel::ExecutionContext &context, DataChunk &chunk) override {
     if (m_outer_finished || context.Cancelled()) return Parallel::ParallelResultType::kFinished;
+
     if (!chunk.Prepare(m_source->m_output_fields, Parallel::ParallelSource::kBatchRows)) {
       context.Fail();
       return Parallel::ParallelResultType::kFinished;
     }
+
     constexpr size_t capacity{Parallel::ParallelSource::kBatchRows};
     for (;;) {
       if (context.Cancelled()) return Parallel::ParallelResultType::kFinished;
+
       if (!m_have_outer) {
         const Parallel::ParallelResultType result = m_outer_state->GetData(context, m_outer_chunk);
         if (result != Parallel::ParallelResultType::kHaveMoreOutput) {
           if (!context.Ok() || result == Parallel::ParallelResultType::kBlocked) return result;
+
           m_outer_finished = true;
           if (!chunk.ordinals.empty()) {
             chunk.rows = chunk.ordinals.size();
             chunk.selection.clear();
             return Parallel::ParallelResultType::kHaveMoreOutput;
           }
+
           return result;
         }
+
         m_have_outer = true;
         m_outer_pos = 0;
         m_row_active = false;
       }
+
       const size_t outer_rows = m_outer_chunk.selection.empty() ? m_outer_chunk.rows : m_outer_chunk.selection.size();
       if (m_outer_pos >= outer_rows) {
         m_have_outer = false;
         m_row_active = false;
         continue;
       }
+
       if (!m_row_active) {
         m_outer_row = m_outer_chunk.selection.empty() ? m_outer_pos : m_outer_chunk.selection[m_outer_pos];
         // ordinals is dense (indexed by chunk row), while outer_pos indexes the
@@ -711,6 +816,7 @@ class NestedLoopSource::LocalState final : public Parallel::LocalSourceState {
             context.Fail();
             return Parallel::ParallelResultType::kFinished;
           }
+
           m_slice_loaded = true;
           m_inner_i = 0;
         }
@@ -720,6 +826,7 @@ class NestedLoopSource::LocalState final : public Parallel::LocalSourceState {
         for (const auto &column : m_source->m_output_columns) {
           auto &target = chunk.columns[column.target];
           if (!target.valid()) continue;
+
           if (column.inner) {
             if (!target.append_range_from(m_inner_chunk.columns[column.source], m_inner_i, count)) {
               context.Fail();
@@ -735,6 +842,7 @@ class NestedLoopSource::LocalState final : public Parallel::LocalSourceState {
             }
           }
         }
+
         const uint64_t first = m_base + m_slice_start + m_inner_i;
         for (size_t i = 0; i < count; ++i) chunk.ordinals.push_back(first + i);
         m_inner_i += count;
@@ -742,11 +850,13 @@ class NestedLoopSource::LocalState final : public Parallel::LocalSourceState {
           m_slice_start += m_slice_count;
           m_slice_loaded = m_slice_count == m_source->m_inner_rows;
         }
+
         if (chunk.ordinals.size() == capacity) {
           chunk.rows = capacity;
           return Parallel::ParallelResultType::kHaveMoreOutput;
         }
       }
+
       m_row_active = false;
       ++m_outer_pos;
     }
@@ -775,6 +885,7 @@ std::unique_ptr<Parallel::LocalSourceState> NestedLoopSource::CreateLocalState(P
     if (context.Ok()) context.Fail();
     return nullptr;
   }
+
   return std::make_unique<LocalState>(this, context, std::move(outer_state));
 }
 }  // namespace
@@ -788,14 +899,19 @@ std::unique_ptr<Parallel::ParallelSource> BatchNestedLoop::CreateParallelSource(
     return {};
 
   // The parallel transport has no per-row table NULL channel.
-  for (const auto &entry : m_outer_tables.tables())
+  for (const auto &entry : m_outer_tables.tables()) {
     if (entry.table->is_nullable()) return {};
-  for (const auto &entry : m_inner_tables.tables())
+  }
+
+  for (const auto &entry : m_inner_tables.tables()) {
     if (entry.table->is_nullable()) return {};
+  }
 
   const auto belongs_to = [](const pack_rows::TableCollection &tables, const Field *field) {
-    for (const auto &entry : tables.tables())
+    for (const auto &entry : tables.tables()) {
       if (entry.table == field->table) return true;
+    }
+
     return false;
   };
 
@@ -812,6 +928,7 @@ std::unique_ptr<Parallel::ParallelSource> BatchNestedLoop::CreateParallelSource(
     } else
       return {};
   }
+
   if (outer_fields.empty() || inner_fields.empty()) return {};
 
   auto outer = m_outer_batch->CreateParallelSource(memory, outer_fields);
@@ -833,6 +950,7 @@ std::unique_ptr<Parallel::ParallelSource> BatchNestedLoop::CreateParallelSource(
     replay = dynamic_cast<Parallel::ReplayableSource *>(inner.get());
     if (replay == nullptr || replay->RowCount() < 1) return {};
   }
+
   if (outer->MaxOrdinal() == UINT64_MAX || replay->RowCount() > UINT64_MAX / (outer->MaxOrdinal() + 1)) return {};
 
   return std::make_unique<NestedLoopSource>(memory, std::move(outer), std::move(inner), replay, fields, outer_fields,

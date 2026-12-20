@@ -29,6 +29,7 @@
 #include <string.h>
 #include <strings.h>
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 
 #ifdef __i386__
@@ -39,6 +40,7 @@
 #endif
 #endif
 
+#include "storage/innobase/include/ut0dbg.h"  // ut_a
 #include "storage/rapid_engine/imcs/index/art/art.h"
 
 namespace ShannonBase {
@@ -71,12 +73,14 @@ ART::InsertResult ART::Insert_locked(const unsigned char *key, int key_len, void
 
 ART::InsertResult ART::ART_try_insert(const unsigned char *key, int key_len, const void *value, uint32_t value_len) {
   if (!m_inited.load(std::memory_order_acquire)) return InsertResult::REJECTED;
+
   std::unique_lock tree_lock(m_tree->tree_mutex);
   return Insert_locked(key, key_len, const_cast<void *>(value), value_len, nullptr);
 }
 
 void *ART::ART_insert(const unsigned char *key, int key_len, void *value, uint value_len) {
   if (!m_inited.load(std::memory_order_acquire)) return nullptr;
+
   std::unique_lock tree_lock(m_tree->tree_mutex);
   void *old{nullptr};
   Insert_locked(key, key_len, value, value_len, &old);
@@ -120,6 +124,7 @@ bool ART::Delete_value_locked(const unsigned char *key, int key_len, const void 
     ArtNodePtr res = Recursive_delete(m_tree->root, key, key_len, 0, dummy, &removed);
     if (res && res.get() == m_tree->root.get() && is_leaf(res.get())) m_tree->root = nullptr;
   }
+
   m_tree->version.fetch_add(1, std::memory_order_release);
   return true;
 }
@@ -129,6 +134,7 @@ void *ART::ART_delete_value(const unsigned char *key, int key_len, const void *v
 
   std::unique_lock<std::shared_mutex> tree_lock(m_tree->tree_mutex);
   if (!Delete_value_locked(key, key_len, value, value_len)) return nullptr;
+
   return const_cast<void *>(value);  // non-null marker: caller only needs found/not-found
 }
 
@@ -144,6 +150,7 @@ ART::InsertResult ART::ART_move_value(const unsigned char *old_key, int old_len,
   // Insert first: if the new entry is refused the old one must survive.
   const InsertResult r = Insert_locked(new_key, new_len, const_cast<void *>(value), value_len, nullptr);
   if (r == InsertResult::REJECTED) return r;
+
   Delete_value_locked(old_key, old_len, value, value_len);  // absent on replay: fine
   return r;
 }
@@ -173,6 +180,7 @@ ART::Art_leaf *ART::Find_leaf(const unsigned char *key, int key_len) {
     if (inner->partial_len) {
       const int prefix_len = Check_prefix(inner, key, key_len, depth);
       if (static_cast<uint32_t>(prefix_len) != std::min(MAX_PREFIX_LEN, inner->partial_len)) return nullptr;
+
       depth += inner->partial_len;
     }
 
@@ -181,6 +189,7 @@ ART::Art_leaf *ART::Find_leaf(const unsigned char *key, int key_len) {
     n = Find_child_raw(n, key[depth]);
     depth++;
   }
+
   return nullptr;
 }
 
@@ -190,6 +199,7 @@ void *ART::ART_search(const unsigned char *key, int key_len) {
   std::shared_lock<std::shared_mutex> tree_lock(m_tree->tree_mutex);
   Art_leaf *leaf = Find_leaf(key, key_len);
   if (!leaf || leaf->value_count() == 0) return nullptr;
+
   return leaf->mutable_value_at(leaf->value_count() - 1);
 }
 
@@ -199,6 +209,7 @@ bool ART::ART_search_copy(const unsigned char *key, int key_len, void *out, uint
   std::shared_lock<std::shared_mutex> tree_lock(m_tree->tree_mutex);
   Art_leaf *leaf = Find_leaf(key, key_len);
   if (!leaf || leaf->value_count() == 0 || leaf->value_length() != out_len) return false;
+
   std::memcpy(out, leaf->value_at(leaf->value_count() - 1), out_len);
   return true;
 }
@@ -216,6 +227,7 @@ std::vector<std::vector<uint8_t>> ART::ART_search_all(const unsigned char *key, 
     const unsigned char *v = leaf->value_at(vi);
     results.emplace_back(v, v + leaf->value_length());
   }
+
   return results;
 }
 
@@ -225,6 +237,7 @@ std::vector<std::vector<uint8_t>> ART::ART_search_all(const unsigned char *key, 
  */
 int ART::ART_iter(ART_Func cb, void *data) {
   if (!m_inited.load(std::memory_order_acquire) || !m_tree) return 0;
+
   std::shared_lock<std::shared_mutex> tree_lock(m_tree->tree_mutex);
   return Recursive_iter(m_tree->root.get(), cb, data);
 }
@@ -232,9 +245,12 @@ int ART::ART_iter(ART_Func cb, void *data) {
 namespace {
 bool copy_leaf_value(const ART::Art_leaf *leaf, void *out, uint32_t out_len, uint32_t idx) {
   if (!leaf || !out || out_len == 0) return false;
+
   if (leaf->value_length() != out_len) return false;
+
   const unsigned char *v = leaf->value_at(idx);
   if (!v) return false;
+
   std::memcpy(out, v, out_len);
   return true;
 }
@@ -242,24 +258,28 @@ bool copy_leaf_value(const ART::Art_leaf *leaf, void *out, uint32_t out_len, uin
 
 bool ART::ART_minimum_copy(void *out, uint32_t out_len, uint32_t idx) {
   if (!m_inited.load(std::memory_order_acquire)) return false;
+
   std::shared_lock lk(m_tree->tree_mutex);
   return copy_leaf_value(Minimum(m_tree->root.get()), out, out_len, idx);
 }
 
 bool ART::ART_maximum_copy(void *out, uint32_t out_len, uint32_t idx) {
   if (!m_inited.load(std::memory_order_acquire)) return false;
+
   std::shared_lock lk(m_tree->tree_mutex);
   return copy_leaf_value(Maximum(m_tree->root.get()), out, out_len, idx);
 }
 
 ART::Art_leaf *ART::ART_minimum() {
   if (!m_inited.load(std::memory_order_acquire)) return nullptr;
+
   std::shared_lock lk(m_tree->tree_mutex);
   return Minimum(m_tree->root.get());
 }
 
 ART::Art_leaf *ART::ART_maximum() {
   if (!m_inited.load(std::memory_order_acquire)) return nullptr;
+
   std::shared_lock lk(m_tree->tree_mutex);
   return Maximum(m_tree->root.get());
 }
@@ -291,6 +311,7 @@ void *ART::Recursive_insert(ArtNodePtr &node, const unsigned char *key, int key_
       // Same key -- append or replace value.
       if (replace && leaf->value_count()) {
         if (!leaf->replace_first_value(value, value_len)) return nullptr;  // REJECTED
+
         *res = InsertResult::REPLACED;
         return leaf->mutable_value_at(0);
       }
@@ -303,6 +324,7 @@ void *ART::Recursive_insert(ArtNodePtr &node, const unsigned char *key, int key_
       }
       // add_value refuses a width that differs from the values already stored.
       if (!leaf->add_value(value, value_len)) return nullptr;  // REJECTED
+
       *res = InsertResult::INSERTED;
       return nullptr;
     }
@@ -396,20 +418,25 @@ ART::ArtNodePtr *ART::Find_child_slot(Art_node *n, unsigned char c) {
   switch (n->type()) {
     case NODE4: {
       auto *p = static_cast<Art_node4 *>(n);
-      for (int i = 0; i < p->num_children; ++i)
+      for (int i = 0; i < p->num_children; ++i) {
         if (p->keys[i] == c) return &p->children[i];
+      }
+
       break;
     }
     case NODE16: {
       auto *p = static_cast<Art_node16 *>(n);
-      for (int i = 0; i < p->num_children; ++i)
+      for (int i = 0; i < p->num_children; ++i) {
         if (p->keys[i] == c) return &p->children[i];
+      }
+
       break;
     }
     case NODE48: {
       auto *p = static_cast<Art_node48 *>(n);
       const int idx = p->keys[c];
       if (idx) return &p->children[idx - 1];
+
       break;
     }
     case NODE256: {
@@ -419,6 +446,7 @@ ART::ArtNodePtr *ART::Find_child_slot(Art_node *n, unsigned char c) {
     default:
       break;
   }
+
   return nullptr;
 }
 
@@ -458,6 +486,7 @@ ART::ArtNodePtr ART::Recursive_delete(ArtNodePtr &node, const unsigned char *key
   if (inner->partial_len) {
     int prefix_len = Check_prefix(inner, key, key_len, depth);
     if (prefix_len != std::min(static_cast<int>(MAX_PREFIX_LEN), static_cast<int>(inner->partial_len))) return nullptr;
+
     depth += inner->partial_len;
   }
 
@@ -469,6 +498,7 @@ ART::ArtNodePtr ART::Recursive_delete(ArtNodePtr &node, const unsigned char *key
   if (is_leaf(child_slot->get())) {
     auto leaf = to_leaf(child_slot->get());
     if (Leaf_compare(leaf, key, key_len, depth)) return nullptr;
+
     result = leaf;
     *removed = leaf->value_count();
 
@@ -489,20 +519,25 @@ ART::Art_node *ART::Find_child_raw(const Art_node *n, unsigned char c) const {
   switch (n->type()) {
     case NODE4: {
       auto *p = static_cast<const Art_node4 *>(n);
-      for (int i = 0; i < p->num_children; ++i)
+      for (int i = 0; i < p->num_children; ++i) {
         if (p->keys[i] == c) return p->children[i].get();
+      }
+
       break;
     }
     case NODE16: {
       auto *p = static_cast<const Art_node16 *>(n);
-      for (int i = 0; i < p->num_children; ++i)
+      for (int i = 0; i < p->num_children; ++i) {
         if (p->keys[i] == c) return p->children[i].get();
+      }
+
       break;
     }
     case NODE48: {
       auto *p = static_cast<const Art_node48 *>(n);
       const int idx = p->keys[c];
       if (idx) return p->children[idx - 1].get();
+
       break;
     }
     case NODE256:
@@ -510,6 +545,7 @@ ART::Art_node *ART::Find_child_raw(const Art_node *n, unsigned char c) const {
     default:
       break;
   }
+
   return nullptr;
 }
 
@@ -522,6 +558,7 @@ int ART::Recursive_iter(Art_node *node, ART_Func &cb, void *data) {
       int r = cb(data, leaf->key(), leaf->key_length(), leaf->value_at(vi), leaf->value_length());
       if (r) return r;
     }
+
     return 0;
   }
 
@@ -533,6 +570,7 @@ int ART::Recursive_iter(Art_node *node, ART_Func &cb, void *data) {
         res = Recursive_iter(n4->children[i].get(), cb, data);
         if (res) return res;
       }
+
       break;
     }
     case NODE16: {
@@ -541,6 +579,7 @@ int ART::Recursive_iter(Art_node *node, ART_Func &cb, void *data) {
         res = Recursive_iter(n16->children[i].get(), cb, data);
         if (res) return res;
       }
+
       break;
     }
     case NODE48: {
@@ -548,29 +587,35 @@ int ART::Recursive_iter(Art_node *node, ART_Func &cb, void *data) {
       for (int i = 0; i < 256; ++i) {
         int idx = n48->keys[i];
         if (!idx) continue;
+
         res = Recursive_iter(n48->children[idx - 1].get(), cb, data);
         if (res) return res;
       }
+
       break;
     }
     case NODE256: {
       auto *n256 = static_cast<Art_node256 *>(node);
       for (int i = 0; i < 256; ++i) {
         if (!n256->children[i]) continue;
+
         res = Recursive_iter(n256->children[i].get(), cb, data);
         if (res) return res;
       }
+
       break;
     }
     default:
-      assert(false);
+      ut_a(false);
   }
+
   return 0;
 }
 
 // Minimum / Maximum  (no per-node locks — tree_mutex shared held by caller)
 ART::Art_leaf *ART::Minimum(const Art_node *n) {
   if (!n) return nullptr;
+
   if (is_leaf(n)) return const_cast<Art_leaf *>(to_leaf(n));
 
   const Art_node *child{nullptr};
@@ -583,30 +628,36 @@ ART::Art_leaf *ART::Minimum(const Art_node *n) {
       break;
     case NODE48: {
       auto *p = static_cast<const Art_node48 *>(n);
-      for (int i = 0; i < 256; ++i)
+      for (int i = 0; i < 256; ++i) {
         if (p->keys[i]) {
           child = p->children[p->keys[i] - 1].get();
           break;
         }
+      }
+
       break;
     }
     case NODE256: {
       auto *p = static_cast<const Art_node256 *>(n);
-      for (int i = 0; i < 256; ++i)
+      for (int i = 0; i < 256; ++i) {
         if (p->children[i]) {
           child = p->children[i].get();
           break;
         }
+      }
+
       break;
     }
     default:
       return nullptr;
   }
+
   return child ? Minimum(child) : nullptr;
 }
 
 ART::Art_leaf *ART::Maximum(const Art_node *n) {
   if (!n) return nullptr;
+
   if (is_leaf(n)) return const_cast<Art_leaf *>(to_leaf(n));
 
   const Art_node *child{nullptr};
@@ -623,31 +674,36 @@ ART::Art_leaf *ART::Maximum(const Art_node *n) {
     }
     case NODE48: {
       auto *p = static_cast<const Art_node48 *>(n);
-      for (int i = 255; i >= 0; --i)
+      for (int i = 255; i >= 0; --i) {
         if (p->keys[i]) {
           child = p->children[p->keys[i] - 1].get();
           break;
         }
+      }
+
       break;
     }
     case NODE256: {
       auto *p = static_cast<const Art_node256 *>(n);
-      for (int i = 255; i >= 0; --i)
+      for (int i = 255; i >= 0; --i) {
         if (p->children[i]) {
           child = p->children[i].get();
           break;
         }
+      }
+
       break;
     }
     default:
       return nullptr;
   }
+
   return child ? Maximum(child) : nullptr;
 }
 
 // Add_child*  — no per-node locks needed (caller holds tree exclusive)
 ART::ArtNodePtr ART::Add_child256(ArtNodePtr old_node, unsigned char c, const ArtNodePtr &child) {
-  assert(old_node->type() == NODE256);
+  ut_a(old_node->type() == NODE256);
   auto *n = static_cast<Art_node256 *>(old_node.get());
   n->children[c] = child;
   n->num_children++;
@@ -655,7 +711,7 @@ ART::ArtNodePtr ART::Add_child256(ArtNodePtr old_node, unsigned char c, const Ar
 }
 
 ART::ArtNodePtr ART::Add_child48(ArtNodePtr old_node, unsigned char c, const ArtNodePtr &child) {
-  assert(old_node->type() == NODE48);
+  ut_a(old_node->type() == NODE48);
   auto *n = static_cast<Art_node48 *>(old_node.get());
 
   if (n->num_children < 48) {
@@ -670,21 +726,25 @@ ART::ArtNodePtr ART::Add_child48(ArtNodePtr old_node, unsigned char c, const Art
   // Upgrade to NODE256
   auto node256 = make_art_node<Art_node256>();
   if (!node256) return old_node;
+
   Copy_header(node256.get(), n);
-  for (int i = 0; i < 256; ++i)
+  for (int i = 0; i < 256; ++i) {
     if (n->keys[i]) node256->children[i] = n->children[n->keys[i] - 1];
+  }
+
   node256->num_children = n->num_children;
   return Add_child256(node256, c, child);
 }
 
 ART::ArtNodePtr ART::Add_child16(ArtNodePtr old_node, unsigned char c, const ArtNodePtr &child) {
-  assert(old_node->type() == NODE16);
+  ut_a(old_node->type() == NODE16);
   auto *n = static_cast<Art_node16 *>(old_node.get());
 
   if (n->num_children < 16) {
     int idx{0};
-    for (; idx < n->num_children; ++idx)
+    for (; idx < n->num_children; ++idx) {
       if (c < n->keys[idx]) break;
+    }
 
     std::memmove(n->keys + idx + 1, n->keys + idx, n->num_children - idx);
     for (int i = n->num_children; i > idx; --i) n->children[i] = n->children[i - 1];
@@ -698,23 +758,26 @@ ART::ArtNodePtr ART::Add_child16(ArtNodePtr old_node, unsigned char c, const Art
   // Upgrade to NODE48
   auto node48 = make_art_node<Art_node48>();
   if (!node48) return old_node;
+
   Copy_header(node48.get(), n);
   for (int i = 0; i < n->num_children; ++i) {
     node48->children[i] = n->children[i];
     node48->keys[n->keys[i]] = static_cast<unsigned char>(i + 1);
   }
+
   node48->num_children = n->num_children;
   return Add_child48(node48, c, child);
 }
 
 ART::ArtNodePtr ART::Add_child4(ArtNodePtr old_node, unsigned char c, const ArtNodePtr &child) {
-  assert(old_node->type() == NODE4);
+  ut_a(old_node->type() == NODE4);
   auto *n = static_cast<Art_node4 *>(old_node.get());
 
   if (n->num_children < 4) {
     int idx{0};
-    for (; idx < n->num_children; ++idx)
+    for (; idx < n->num_children; ++idx) {
       if (c < n->keys[idx]) break;
+    }
 
     std::memmove(n->keys + idx + 1, n->keys + idx, n->num_children - idx);
     for (int i = n->num_children; i > idx; --i) n->children[i] = n->children[i - 1];
@@ -728,18 +791,21 @@ ART::ArtNodePtr ART::Add_child4(ArtNodePtr old_node, unsigned char c, const ArtN
   // Upgrade to NODE16
   auto node16 = make_art_node<Art_node16>();
   if (!node16) return old_node;
+
   Copy_header(node16.get(), n);
   for (int i = 0; i < 4; ++i) {
     node16->children[i] = n->children[i];
     node16->keys[i] = n->keys[i];
   }
+
   node16->num_children = n->num_children;
   return Add_child16(node16, c, child);
 }
 
 void ART::Add_child(ArtNodePtr &new_node, ArtNodePtr &old_node, unsigned char c, const ArtNodePtr &child) {
   if (!old_node) return;
-  assert(!is_leaf(old_node.get()));
+
+  ut_a(!is_leaf(old_node.get()));
   switch (old_node->type()) {
     case NODE4:
       new_node = Add_child4(old_node, c, child);
@@ -759,16 +825,18 @@ void ART::Add_child(ArtNodePtr &new_node, ArtNodePtr &old_node, unsigned char c,
 }
 
 void ART::Remove_child256(ArtNodePtr &node, unsigned char c) {
-  assert(node->type() == NODE256);
+  ut_a(node->type() == NODE256);
   auto *n = static_cast<Art_node256 *>(node.get());
 
   if (!n->children[c]) return;
+
   n->children[c] = nullptr;
   n->num_children--;
 
   if (n->num_children == 37) {
     auto new_node = make_art_node<Art_node48>();
     if (!new_node) return;
+
     auto *n48 = new_node.get();
     int pos{0};
     for (int i = 0; i < 256; ++i) {
@@ -778,6 +846,7 @@ void ART::Remove_child256(ArtNodePtr &node, unsigned char c) {
         pos++;
       }
     }
+
     n48->num_children = pos;
     Copy_header(new_node.get(), n);
     node = std::move(new_node);
@@ -785,11 +854,12 @@ void ART::Remove_child256(ArtNodePtr &node, unsigned char c) {
 }
 
 void ART::Remove_child48(ArtNodePtr &node, unsigned char c) {
-  assert(node->type() == NODE48);
+  ut_a(node->type() == NODE48);
   auto *n = static_cast<Art_node48 *>(node.get());
 
   unsigned char pos = n->keys[c];
   if (!pos) return;
+
   n->children[pos - 1] = nullptr;
   n->keys[c] = 0;
   n->num_children--;
@@ -797,6 +867,7 @@ void ART::Remove_child48(ArtNodePtr &node, unsigned char c) {
   if (n->num_children == 12) {
     auto new_node = make_art_node<Art_node16>();
     if (!new_node) return;
+
     Copy_header(new_node.get(), n);
     auto *n16 = new_node.get();
     int slot{0};
@@ -815,12 +886,13 @@ void ART::Remove_child48(ArtNodePtr &node, unsigned char c) {
 }
 
 void ART::Remove_child16(ArtNodePtr &node, const ArtNodePtr &child) {
-  assert(node->type() == NODE16);
+  ut_a(node->type() == NODE16);
   auto *n = static_cast<Art_node16 *>(node.get());
 
   int idx{0};
-  for (; idx < n->num_children; ++idx)
+  for (; idx < n->num_children; ++idx) {
     if (n->children[idx] == child) break;
+  }
 
   if (idx < n->num_children) {
     std::memmove(n->keys + idx, n->keys + idx + 1, n->num_children - idx - 1);
@@ -832,24 +904,27 @@ void ART::Remove_child16(ArtNodePtr &node, const ArtNodePtr &child) {
   if (n->num_children == 3) {
     auto new_node = make_art_node<Art_node4>();
     if (!new_node) return;
+
     Copy_header(new_node.get(), n);
     auto *n4 = new_node.get();
     for (int i = 0; i < n->num_children; ++i) {
       n4->keys[i] = n->keys[i];
       n4->children[i] = n->children[i];
     }
+
     n4->num_children = n->num_children;
     node = std::move(new_node);
   }
 }
 
 void ART::Remove_child4(ArtNodePtr &node, const ArtNodePtr &child) {
-  assert(node->type() == NODE4);
+  ut_a(node->type() == NODE4);
   auto *n = static_cast<Art_node4 *>(node.get());
 
   int idx{0};
-  for (; idx < n->num_children; ++idx)
+  for (; idx < n->num_children; ++idx) {
     if (n->children[idx] == child) break;
+  }
 
   if (idx < n->num_children) {
     std::memmove(n->keys + idx, n->keys + idx + 1, n->num_children - idx - 1);
@@ -889,12 +964,14 @@ void ART::Remove_child4(ArtNodePtr &node, const ArtNodePtr &child) {
       // remaining->partial and remaining->partial_len with the shorter parent
       // values, discarding the combined prefix we just computed.
     }
+
     node = std::move(remaining);
   }
 }
 
 void ART::Remove_child(ArtNodePtr &node, unsigned char c, const ArtNodePtr &child) {
   if (!node) return;
+
   switch (node->type()) {
     case NODE4:
       Remove_child4(node, child);
@@ -916,8 +993,10 @@ void ART::Remove_child(ArtNodePtr &node, unsigned char c, const ArtNodePtr &chil
 int ART::Check_prefix(const Art_inner_node *n, const unsigned char *key, int key_len, int depth) {
   int min_tmp = static_cast<int>(std::min(n->partial_len, MAX_PREFIX_LEN));
   int max_cmp = std::min(min_tmp, key_len - depth);
-  for (int i = 0; i < max_cmp; ++i)
+  for (int i = 0; i < max_cmp; ++i) {
     if (n->partial[i] != key[depth + i]) return i;
+  }
+
   return max_cmp;
 }
 
@@ -926,36 +1005,44 @@ int ART::Prefix_mismatch(const Art_inner_node *n, const unsigned char *key, int 
   int max_cmp = std::min(min_tmp, key_len - depth);
   int idx{0};
 
-  for (; idx < max_cmp; ++idx)
+  for (; idx < max_cmp; ++idx) {
     if (n->partial[idx] != key[depth + idx]) return idx;
+  }
 
   if (n->partial_len > MAX_PREFIX_LEN) {
     // Minimum() walks children, so it needs the shared_ptr-shaped node; the
     // caller always holds one, and Find_child never hands out a raw parent.
     Art_leaf *l = Minimum(n);
     if (!l) return idx;
+
     int mkcmp = std::min(static_cast<int>(l->key_length()), key_len) - depth;
-    for (; idx < mkcmp; ++idx)
+    for (; idx < mkcmp; ++idx) {
       if (l->key()[idx + depth] != key[depth + idx]) return idx;
+    }
   }
+
   return idx;
 }
 
 int ART::Longest_common_prefix(const Art_leaf *l1, const Art_leaf *l2, int depth) {
   int max_cmp = static_cast<int>(std::min(l1->key_length(), l2->key_length())) - depth;
-  for (int i = 0; i < max_cmp; ++i)
+  for (int i = 0; i < max_cmp; ++i) {
     if (l1->key()[depth + i] != l2->key()[depth + i]) return i;
+  }
+
   return max_cmp;
 }
 
 int ART::Leaf_compare(const Art_leaf *n, const unsigned char *key, int key_len, int /*depth*/) {
   if (n->key_length() != static_cast<uint32_t>(key_len)) return 1;
+
   return std::memcmp(n->key(), key, key_len);
 }
 
 int ART::Leaf_partial_matches(const Art_leaf *n, const unsigned char *key, int key_len, int depth) {
   int max_cmp = static_cast<int>(std::min(n->key_length(), static_cast<uint32_t>(key_len))) - depth;
   if (max_cmp < 0) return 1;
+
   return std::memcmp(n->key() + depth, key + depth, max_cmp);
 }
 

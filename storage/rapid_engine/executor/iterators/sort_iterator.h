@@ -135,7 +135,7 @@ inline void RadixDistinctKeys(uint32_t *order, size_t rows, const unsigned char 
 
 inline void SortFixedDistinctKeys(uint32_t *order, size_t rows, const unsigned char *keys, size_t width,
                                   size_t *scratch) {
-  assert(width > 0 && width <= kRadixMaxKeyBytes);
+  ut_a(width > 0 && width <= kRadixMaxKeyBytes);
   // Avoid radix passes for ordered, reverse-ordered, or constant input. This
   // also protects workloads where comparison sort already does little work.
   bool ascending{true}, descending{true};

@@ -129,6 +129,21 @@ class Art_Iterator : public Iterator {
     return step(/*forward=*/false, key_out, key_len_out, value_out);
   }
 
+  // A caller gathering only row IDs needs no copy of the leaf key. The
+  // iterator still records its last key/value to resync between windows.
+  size_t read_rowids(row_id_t *out, size_t count, bool reverse) {
+    if (!m_art_iter || !m_art_tree || !out || !count) return 0;
+    std::shared_lock lock(m_art_tree->tree_mutex);
+    const uchar *key{nullptr};
+    uint32_t length{0};
+    size_t n{0};
+    while (n < count &&
+           (reverse ? m_art_iter->prev(&key, &length, out + n) : m_art_iter->next(&key, &length, out + n))) {
+      ++n;
+    }
+    return n;
+  }
+
   bool initialized() const override { return m_initialized; }
 
  private:

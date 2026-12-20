@@ -74,6 +74,7 @@ void BkgWorkerPool::auto_maintenance_thread() {
 
   while (m_auto_thread_running.load(std::memory_order_acquire)) {
     if (!m_maintenance_wait.wait()) break;
+
     if (!m_auto_thread_running.load(std::memory_order_acquire)) break;
 
     try {
@@ -110,9 +111,11 @@ void BkgWorkerPool::auto_maintenance_thread() {
       if (Imcu::compaction_supported()) {
         imcs->for_each_table([&](RpdTable *table) {
           if (!m_auto_thread_running.load(std::memory_order_acquire)) return;
+
           auto imcus = table->get_imcus();
           for (auto &imcu : imcus) {
             if (!imcu || imcu->has_active_readers() || !imcu->needs_compaction()) continue;
+
             if (m_auto_thread_running.load(std::memory_order_acquire)) {
               pool->schedule_compact(table, imcu);
             }
@@ -169,6 +172,7 @@ void BkgWorkerPool::worker_loop() {
       std::unique_lock<std::mutex> lk(m_mutex);
       m_worker_cv.wait(lk, [this] { return should_worker_exit_locked() || !m_ready_queue.empty(); });
       if (should_worker_exit_locked()) break;
+
       if (m_ready_queue.empty()) continue;
 
       task = std::move(m_ready_queue.front());
@@ -234,6 +238,7 @@ void BkgWorkerPool::worker_loop() {
         m_state = PoolState::kStopping;
         m_worker_cv.notify_all();
       }
+
       m_scheduler_cv.notify_all();
       m_shutdown_cv.notify_all();
     }
@@ -277,6 +282,7 @@ void BkgWorkerPool::scheduler_loop() {
         fail_task_locked(task);
       }
     }
+
     m_worker_cv.notify_all();
   }
 
@@ -294,6 +300,7 @@ void BkgWorkerPool::enqueue_ready_locked(TaskPtr task) {
   auto pos = std::find_if(m_ready_queue.begin(), m_ready_queue.end(), [&](const TaskPtr &queued) {
     if (task->priority != queued->priority)
       return static_cast<int>(task->priority) > static_cast<int>(queued->priority);
+
     return task->sequence < queued->sequence;
   });
   m_ready_queue.insert(pos, std::move(task));
@@ -320,8 +327,10 @@ bool BkgWorkerPool::remove_queued_task_locked(const TaskPtr &task) {
       removed = true;
       continue;
     }
+
     kept.push(std::move(item));
   }
+
   m_scheduled_queue.swap(kept);
   update_queue_size_locked();
   return removed;
@@ -368,6 +377,7 @@ void BkgWorkerPool::fail_task_locked(TaskPtr task) {
 
 void BkgWorkerPool::cancel_task_locked(TaskPtr task) {
   if (!task) return;
+
   const TaskState state = task->state.load(std::memory_order_acquire);
   if (state == TaskState::kCompleted || state == TaskState::kFailed || state == TaskState::kCancelled) {
     m_tasks_by_id.erase(task->task_id);
@@ -417,7 +427,9 @@ bool BkgWorkerPool::no_outstanding_work_locked() const {
 
 bool BkgWorkerPool::should_worker_exit_locked() const {
   if (m_state == PoolState::kStopped) return true;
+
   if (m_state == PoolState::kStopping) return m_ready_queue.empty();
+
   return false;
 }
 
@@ -431,9 +443,11 @@ void BkgWorkerPool::begin_drain_locked() {
     TaskPtr task = std::move(m_scheduled_queue.top().task);
     m_scheduled_queue.pop();
     if (task->state.load(std::memory_order_acquire) == TaskState::kCancelled) continue;
+
     task->state.store(TaskState::kReady, std::memory_order_release);
     enqueue_ready_locked(std::move(task));
   }
+
   update_queue_size_locked();
 }
 
@@ -449,6 +463,7 @@ void BkgWorkerPool::begin_cancel_pending_locked() {
     m_scheduled_queue.pop();
     cancel_task_locked(task);
   }
+
   update_queue_size_locked();
 }
 
@@ -499,6 +514,7 @@ BkgWorkerPool::BkgWorkerPool(size_t num_workers) {
 
 void BkgWorkerPool ::schedule_gc(RpdTable *table, uint64_t min_active_scn) {
   if (!table) return;
+
   const uint64_t table_id = table->meta().table_id;
   auto *imcs = ShannonBase::Imcs::Imcs::instance();
   auto exact = imcs->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(table_id);
@@ -511,6 +527,7 @@ void BkgWorkerPool ::schedule_gc(RpdTable *table, uint64_t min_active_scn) {
         auto current =
             ShannonBase::Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(table_id);
         if (!current || current.get() != table.get()) return TaskResult::kCancelled;
+
         table->garbage_collect(min_active_scn);
         return TaskResult::kSuccess;
       },
@@ -519,6 +536,7 @@ void BkgWorkerPool ::schedule_gc(RpdTable *table, uint64_t min_active_scn) {
 
 void BkgWorkerPool ::schedule_compact(RpdTable *table, std::shared_ptr<Imcu> imcu) {
   if (!table || !imcu) return;
+
   const uint64_t table_id = table->meta().table_id;
   auto *imcs = ShannonBase::Imcs::Imcs::instance();
   auto exact = imcs->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(table_id);
@@ -531,6 +549,7 @@ void BkgWorkerPool ::schedule_compact(RpdTable *table, std::shared_ptr<Imcu> imc
         auto current =
             ShannonBase::Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(table_id);
         if (!current || current.get() != table.get()) return TaskResult::kCancelled;
+
         table->compact_imcu(imcu);
         return TaskResult::kSuccess;
       },
@@ -539,6 +558,7 @@ void BkgWorkerPool ::schedule_compact(RpdTable *table, std::shared_ptr<Imcu> imc
 
 void BkgWorkerPool ::schedule_stats_update(RpdTable *table) {
   if (!table) return;
+
   const uint64_t table_id = table->meta().table_id;
   auto *imcs = ShannonBase::Imcs::Imcs::instance();
   auto exact = imcs->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(table_id);
@@ -551,6 +571,7 @@ void BkgWorkerPool ::schedule_stats_update(RpdTable *table) {
         auto current =
             ShannonBase::Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(table_id);
         if (!current || current.get() != table.get()) return TaskResult::kCancelled;
+
         table->update_statistics();
         return TaskResult::kSuccess;
       },
@@ -673,8 +694,10 @@ void BkgWorkerPool::shutdown(ShutdownMode mode) {
 
   for (auto &worker : m_workers) {
     if (!worker.joinable()) continue;
+
     (worker.get_id() != std::this_thread::get_id()) ? worker.join() : worker.detach();
   }
+
   m_workers.clear();
 
   {

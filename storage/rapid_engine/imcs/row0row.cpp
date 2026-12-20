@@ -88,6 +88,7 @@ RowBuffer::ColumnValue &RowBuffer::ColumnValue::operator=(const ColumnValue &oth
       owned_buffer.reset();
     }
   }
+
   return *this;
 }
 
@@ -102,6 +103,7 @@ RowBuffer::ColumnValue &RowBuffer::ColumnValue::operator=(ColumnValue &&other) n
     other.data = nullptr;
     other.length = 0;
   }
+
   return *this;
 }
 
@@ -119,6 +121,7 @@ void RowBuffer::set_column_zero_copy(uint32 col_idx, const uchar *data, size_t l
 
 void RowBuffer::set_column_copy(uint32 col_idx, const uchar *data, size_t length, enum_field_types type) {
   if (col_idx >= m_num_columns) return;
+
   ColumnValue &col = m_columns[col_idx];
   col.length = length;
   col.type = type;
@@ -148,6 +151,7 @@ void RowBuffer::clear() {
     col.flags.is_null = 1;
     col.owned_buffer.reset();
   }
+
   m_is_all_zero_copy = true;
 }
 
@@ -188,6 +192,7 @@ RowBuffer::FieldDataInfo RowBuffer::extract_field_data(const Rapid_load_context 
           resolved_off_page = true;
         }
       }
+
       if (!resolved_off_page && context != nullptr && context->m_detached_row_image) {
         // No captured bytes for an off-page column of a detached row image.
         // The in-row pointer below points into a blob heap that died with the
@@ -216,11 +221,13 @@ RowBuffer::FieldDataInfo RowBuffer::extract_field_data(const Rapid_load_context 
             data_len = uint4korr(base_ptr);
             break;
         }
+
         uchar *blob_ptr{nullptr};
         std::memcpy(&blob_ptr, base_ptr + pack_len, sizeof(uchar *));
         info.data_ptr = blob_ptr;
         info.data_len = data_len;
       }
+
       break;
     }
     case MYSQL_TYPE_VARCHAR:
@@ -236,6 +243,7 @@ RowBuffer::FieldDataInfo RowBuffer::extract_field_data(const Rapid_load_context 
       break;
     }
   }
+
   return info;
 }
 
@@ -252,6 +260,7 @@ int RowBuffer::copy_from_mysql_fields(const Rapid_load_context *context, uchar *
     // bytes for it, which used to leave the in-row pointer as the only source.
     // That pointer belongs to a blob heap freed with the capturing statement.
     if (fld == nullptr || fld->is_flag_set(NOT_SECONDARY_FLAG)) continue;
+
     auto info = extract_field_data(context, fld, idx, rowdata, col_offsets, null_byte_offsets, null_bitmasks,
                                    use_offpage_data1);
     if (info.unresolved_off_page) {
@@ -259,6 +268,7 @@ int RowBuffer::copy_from_mysql_fields(const Rapid_load_context *context, uchar *
                "Rapid change propagation received a row image whose out-of-line column data was not captured");
       return HA_ERR_GENERIC;
     }
+
     if (info.is_null)
       set_column_null(idx);
     else  // Copy mode (safe)
@@ -281,6 +291,7 @@ int RowBuffer::zero_copy_from_mysql_fields(const Rapid_load_context *context, uc
     // bytes for it, which used to leave the in-row pointer as the only source.
     // That pointer belongs to a blob heap freed with the capturing statement.
     if (fld == nullptr || fld->is_flag_set(NOT_SECONDARY_FLAG)) continue;
+
     auto info = extract_field_data(context, fld, idx, rowdata, col_offsets, null_byte_offsets, null_bitmasks,
                                    use_offpage_data1);
     if (info.unresolved_off_page) {
@@ -288,11 +299,13 @@ int RowBuffer::zero_copy_from_mysql_fields(const Rapid_load_context *context, uc
                "Rapid change propagation received a row image whose out-of-line column data was not captured");
       return HA_ERR_GENERIC;
     }
+
     if (info.is_null)
       set_column_null(idx);
     else  // Zero-copy mode (references caller's buffer directly)
       set_column_zero_copy(idx, info.data_ptr, info.data_len, fld->type());
   }
+
   return ShannonBase::SHANNON_SUCCESS;
 }
 

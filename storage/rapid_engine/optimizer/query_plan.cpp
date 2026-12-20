@@ -948,11 +948,13 @@ std::string MaterializeDerived::ToString(int indent) const {
 
 AccessPath *RefLookup::ToAccessPath(THD *thd) {
   if (original_path == nullptr) return nullptr;
+
   auto *path = new (thd->mem_root) AccessPath(*original_path);
   path->iterator = nullptr;
   path->secondary_engine_data = nullptr;
   path->vectorized = !row_mode && Executor::SelectVectorizedLookup(thd, path, costed_batch_consumer);
   produces_batches = path->vectorized;
+
   PropagateCostAndRows(this, path);
   return path;
 }
@@ -1001,6 +1003,7 @@ AccessPath *Stream::ToAccessPath(THD *thd) {
       !row_mode && children[0]->produces_batches &&
       Executor::VectorizedStreamIterator::CanVectorize(source.temp_table_param, source.table, source.provide_rowid);
   produces_batches = path->vectorized;
+
   PropagateCostAndRows(this, path);
   return path;
 }

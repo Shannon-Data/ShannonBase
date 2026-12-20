@@ -91,6 +91,7 @@ int Imcs::initialize() {
   BkgWorkerPool::instance();
 
   DBUG_EXECUTE_IF("rapid_imcs_init_failure", { return HA_ERR_INTERNAL_ERROR; });
+
   return ShannonBase::SHANNON_SUCCESS;
 }
 
@@ -103,6 +104,7 @@ int Imcs::deinitialize() {
     m_rpd_tables.clear();
     m_inited.store(0, std::memory_order_release);
   }
+
   return ShannonBase::SHANNON_SUCCESS;
 }
 
@@ -128,8 +130,9 @@ bool Imcs::is_global_state_empty() const {
 #ifndef NDEBUG
 static void assert_load_holds_mdl(const Rapid_load_context *context) {
   if (context == nullptr || context->m_thd == nullptr) return;
-  assert(context->m_thd->mdl_context.owns_equal_or_stronger_lock(MDL_key::TABLE, context->m_schema_name.c_str(),
-                                                                 context->m_table_name.c_str(), MDL_SHARED_READ));
+
+  ut_a(context->m_thd->mdl_context.owns_equal_or_stronger_lock(MDL_key::TABLE, context->m_schema_name.c_str(),
+                                                               context->m_table_name.c_str(), MDL_SHARED_READ));
 }
 
 #define ASSERT_LOAD_HOLDS_MDL(ctx) assert_load_holds_mdl(ctx)
@@ -181,6 +184,7 @@ static uint64 estimate_table_pool_size(const TABLE *source, size_t rows_per_imcu
     const uint64 measured = (mean_rec_length > innodb_fixed_per_row) ? mean_rec_length - innodb_fixed_per_row : 0;
     varlen_per_row = std::max<uint64>(measured, kVarlenPayloadFallback);
   }
+
   if (cu_slot_per_row == 0 && varlen_per_row == 0) return SHANNON_MIN_TABLE_MEMORY_SIZE;
 
   // The two halves do not scale the same way, and conflating them is what made
@@ -212,6 +216,7 @@ std::shared_ptr<RpdTable> Imcs::get_rpd_table_by_name(const char *db, const char
   // FK prelocking normalizes names when lower_case_table_names=2.
   const auto matches = [&](const auto &table) {
     if (!table) return false;
+
     const auto &meta = table->meta();
     if (lower_case_table_names == 2)
       return !my_strcasecmp(table_alias_charset, meta.db_name.c_str(), db) &&
@@ -222,6 +227,7 @@ std::shared_ptr<RpdTable> Imcs::get_rpd_table_by_name(const char *db, const char
   for (const auto &[id, table] : m_rpd_tables) {
     if (matches(table)) return table;
   }
+
   return nullptr;
 }
 
@@ -252,6 +258,7 @@ int Imcs::create_table_memo(const Rapid_load_context *context, const TABLE *sour
   }
 
   return ShannonBase::SHANNON_SUCCESS;
+
   /* in secondary load phase, the table not loaded into imcs. therefore, it can be seen
      by any transactions. If this table has been loaded into imcs. A new data such as
      insert/update/delete will associated with a SMU items to trace its visibility. Therefore
@@ -316,6 +323,7 @@ int Imcs::load_table(const Rapid_load_context *context, const TABLE *source) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), error);
     return HA_ERR_GENERIC;
   }
+
   return guard_load(context->m_table_id, source->s->db.str, source->s->table_name.str, true,
                     [&] { return load_table_impl(context, source); });
 }
@@ -335,6 +343,7 @@ int Imcs::guard_load(const table_id_t &table_id, const char *schema_name, const 
     if (auto table = get_rpd_table<std::shared_ptr<RpdTable>>(table_id); table && table->recovery_supported()) {
       if (auto *scheduler = Recovery::CheckpointScheduler::global()) scheduler->enqueue(schema_name, table_name);
     }
+
     return rc;
   };
 
@@ -415,6 +424,7 @@ int Imcs::load_innodb(const Rapid_load_context *context, ha_innobase *file) {
                       context->m_schema_name.c_str(), context->m_table_name.c_str());
       return HA_ERR_GENERIC;
     }
+
     rpd_table_ptr = rpd_table_it->second.get();
     // rpd_table_ptr is a raw pointer whose lifetime is guarded by the caller:
     // MDL on the table ensures no concurrent SECONDARY_UNLOAD can erase the
@@ -442,6 +452,7 @@ int Imcs::load_innodb(const Rapid_load_context *context, ha_innobase *file) {
     /*** ha_rnd_next can return RECORD_DELETED for MyISAM when one thread is reading and another deleting
      without locks. Now, do full scan, but multi-thread scan will impl in future. */
     if (tmp == HA_ERR_RECORD_DELETED) continue;  // nothing to load for this slot.
+
     if (tmp == HA_ERR_KEY_NOT_FOUND) break;
 
     if (tmp != ShannonBase::SHANNON_SUCCESS || m_thd->killed) {
@@ -453,8 +464,10 @@ int Imcs::load_innodb(const Rapid_load_context *context, ha_innobase *file) {
         else
           my_error(ER_QUERY_INTERRUPTED, MYF(0));
       }
+
       return HA_ERR_GENERIC;
     }
+
     DBUG_EXECUTE_IF("secondary_engine_rapid_load_table_error", {
       // ER_SECONDARY_ENGINE has ONE placeholder; passing two left the second
       // argument to be read as whatever the format string did not consume.
@@ -477,6 +490,7 @@ int Imcs::load_innodb(const Rapid_load_context *context, ha_innobase *file) {
       shannon_file->ha_rnd_end();
       return HA_ERR_GENERIC;
     }
+
     m_thd->inc_sent_row_count(1);
   }
   // end of load the data from innodb to imcs.
@@ -510,6 +524,7 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
       my_error(ER_NO_SUCH_TABLE, MYF(0), context->m_schema_name.c_str(), context->m_table_name.c_str());
       return HA_ERR_GENERIC;
     }
+
     rpd_table = static_cast<Table *>(m_rpd_tables[table_id].get());
     // Raw pointer lifetime guarded by MDL — see load_innodb() for details.
   }
@@ -546,6 +561,7 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
     my_error(ER_SECONDARY_ENGINE, MYF(0), "Cannot start a Rapid parallel load with an active source scan");
     return HA_ERR_GENERIC;
   }
+
   const int init_error = shannon_file->parallel_scan_init(scan_ctx_guard.ctx, &num_threads, true, max_threads);
   if (init_error) {
     shannon_file->print_error(init_error, MYF(0));
@@ -607,11 +623,13 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
         }
       }
     }
+
     if (!lane->available) {
       lane->imcu = allocated ? rpd_table->append_load_imcu() : rpd_table->locate_imcu(0);
       ++allocated;
       lane->available = capacity;
     }
+
     const size_t count = std::min(requested, lane->available);
     lane->available -= count;
     return std::pair{lane->imcu, count};
@@ -745,8 +763,10 @@ int Imcs::erase_rpd_table(const Rapid_load_context *context, const table_id_t &t
         my_error(ER_NO_SUCH_TABLE, MYF(0), context->m_schema_name.c_str(), context->m_table_name.c_str());
         return HA_ERR_GENERIC;
       }
+
       return ShannonBase::SHANNON_SUCCESS;
     }
+
     victim = std::move(it->second);
     m_rpd_tables.erase(it);
   }

@@ -29,6 +29,7 @@
 #include "storage/rapid_engine/populate/log_binlog_parser.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -73,6 +74,7 @@ int RapidCursor::open() {
 
 int RapidCursor::close() {
   if (m_inited.load(std::memory_order_acquire)) return end();
+
   reset_index_runtime_state(true);
   clear_start_range();
   clear_end_range();
@@ -89,6 +91,7 @@ int RapidCursor::init() {
 
   m_scan_context->m_trx = ShannonBase::Transaction::get_or_create_trx(current_thd);
   if (m_scan_context->m_trx == nullptr) return HA_ERR_GENERIC;
+
   if (m_scan_context->m_trx->begin() != ShannonBase::SHANNON_SUCCESS) return HA_ERR_GENERIC;
 
   m_scan_context->m_extra_info.m_trxid = m_scan_context->m_trx->get_id();
@@ -142,6 +145,7 @@ int RapidCursor::init() {
           my_error(ER_SECONDARY_ENGINE, MYF(0), "CAPTURE synchronization timed out");
           return HA_ERR_GENERIC;
         }
+
         if (current_thd != nullptr && current_thd->killed) return HA_ERR_GENERIC;
 
         // buffer_generation is not optional here. Without it the generation check
@@ -184,6 +188,7 @@ int RapidCursor::init() {
     my_error(ER_SECONDARY_ENGINE, MYF(0), "Rapid table propagation failed; reload required");
     return HA_ERR_GENERIC;
   }
+
   switch_scan_imcus(m_rpd_table);
 
   m_scan_context->m_schema_name = const_cast<char *>(m_data_source->s->db.str);
@@ -225,6 +230,7 @@ int RapidCursor::end() {
   for (auto &imcu : m_scan_imcus) {
     if (imcu) imcu->release_reader();
   }
+
   m_scan_imcus.clear();
 
   m_scan_state.reset();
@@ -256,6 +262,7 @@ void RapidCursor::switch_scan_imcus(RpdTable *new_table) {
   for (auto &imcu : m_scan_imcus) {
     if (imcu) imcu->release_reader();
   }
+
   m_scan_imcus.clear();
 
   m_rpd_table = new_table;
@@ -270,10 +277,12 @@ void RapidCursor::switch_scan_imcus(RpdTable *new_table) {
     size_t acquired{0};
     for (auto &imcu : snapshot) {
       if (!imcu) continue;
+
       if (!imcu->try_acquire_reader()) {
         all_acquired = false;
         break;
       }
+
       ++acquired;
     }
 
@@ -286,10 +295,13 @@ void RapidCursor::switch_scan_imcus(RpdTable *new_table) {
     size_t to_release = acquired;
     for (auto &imcu : snapshot) {
       if (!imcu) continue;
+
       if (to_release == 0) break;
+
       imcu->release_reader();
       --to_release;
     }
+
     std::this_thread::yield();
   }
 }
@@ -468,6 +480,7 @@ int RapidCursor::populate_row_from_chunks(size_t row_idx) {
                                    chunk.nullable(row_idx) ? nullptr : chunk.data(row_idx), chunk.width(), resolve);
     if (store_rc != ShannonBase::SHANNON_SUCCESS) return store_rc;
   }
+
   return ShannonBase::SHANNON_SUCCESS;
 }
 
@@ -499,6 +512,7 @@ std::pair<const uchar *, size_t> RapidCursor::resolve_blob_from_chunk(uint32_t c
 
   for (const auto &imcu : m_scan_imcus) {
     if (!imcu) continue;
+
     const auto start = imcu->get_start_row();
     const auto cap = imcu->get_capacity();
     if (global_row_id < start || global_row_id >= start + cap) continue;
@@ -516,6 +530,7 @@ std::pair<const uchar *, size_t> RapidCursor::resolve_blob_from_chunk(uint32_t c
       if (!pool->copy_data(ref, m_blob_scratch.data(), m_blob_scratch.size(), copied) || copied != ref.length) {
         return {nullptr, 0};
       }
+
       return {m_blob_scratch.data(), copied};
     }
     // Fallback for CU without a varlen pool (should not happen for
@@ -530,16 +545,16 @@ namespace {
 // Rows a batch may still add to every projected chunk. The batch size is a request;
 // the chunk capacity is the limit: the IMCU has already consumed the physical rows
 // when add() refuses, so an unclamped request loses them.
-// `assume_empty` is for callers that clear the target before filling it.
-size_t ChunkRoom(std::pmr::vector<ShannonBase::Executor::ColumnChunk> &chunks, const std::vector<uint32_t> &projection,
-                 bool assume_empty = false) {
+size_t ChunkRoom(std::pmr::vector<ShannonBase::Executor::ColumnChunk> &chunks,
+                 const std::vector<uint32_t> &projection) {
   size_t room = std::numeric_limits<size_t>::max();
   for (uint32_t col : projection) {
     if (col >= chunks.size() || !chunks[col].valid()) return 0;
+
     auto &chunk = chunks[col];
-    const size_t used = assume_empty ? 0 : chunk.size();
-    room = std::min(room, chunk.capacity() > used ? chunk.capacity() - used : 0);
+    room = std::min(room, chunk.remaining());
   }
+
   return room;
 }
 
@@ -627,7 +642,9 @@ int RapidCursor::next(size_t batch_size, std::pmr::vector<ShannonBase::Executor:
     scan_batch_internal(static_cast<size_t>(to_skip), empty_proj, skip_recv);
 
     if (QueryKilled(m_scan_context.get())) return HA_ERR_QUERY_INTERRUPTED;
+
     if (m_rows_skipped < m_scan_offset) return HA_ERR_END_OF_FILE;
+
     if (m_scan_state.exhausted.load(std::memory_order_acquire)) return HA_ERR_END_OF_FILE;
   }
 
@@ -650,6 +667,7 @@ int RapidCursor::next(size_t batch_size, std::pmr::vector<ShannonBase::Executor:
   projection_cols.reserve(col_chunks.size());
   for (size_t col = 0; col < col_chunks.size(); ++col) {
     if (!col_chunks[col].valid() || col_chunks[col].deferred()) continue;
+
     projection_cols.push_back(static_cast<uint32_t>(col));
   }
 
@@ -664,8 +682,10 @@ int RapidCursor::next(size_t batch_size, std::pmr::vector<ShannonBase::Executor:
   // packed; rows that come from an unpacked CU have no code to read.
   if (receiver.can_reduction()) {
     const std::vector<uint32_t> candidates = receiver.reduced_cols;
-    for (uint32_t col : candidates)
+    for (uint32_t col : candidates) {
       if (!column_packed_from(col, m_scan_state.curr_imcu_idx)) receiver.drop_reduction(col);
+    }
+
     receiver.finalize_projection();
   }
 
@@ -675,26 +695,32 @@ int RapidCursor::next(size_t batch_size, std::pmr::vector<ShannonBase::Executor:
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid batch scan overflowed its output chunk");
     return HA_ERR_GENERIC;
   }
+
   if (receiver.reduction_gap) return HA_ERR_GENERIC;
 #ifndef NDEBUG
   if (read_cnt > 0) {
-    for (uint32_t col : projection_cols)
+    for (uint32_t col : projection_cols) {
       if (!col_chunks[col].has_reduction()) ut_a(col_chunks[col].size() == read_cnt);
+    }
   }
 #endif
   if (QueryKilled(m_scan_context.get())) return HA_ERR_QUERY_INTERRUPTED;
+
   if (read_cnt > 0) {
     m_rows_returned += static_cast<ha_rows>(read_cnt);
     return ShannonBase::SHANNON_SUCCESS;
   }
+
   return HA_ERR_END_OF_FILE;
 }
 
 CU *RapidCursor::reduce_column_cu(uint32 col, row_id_t global_rowid) const {
   const size_t per_imcu = rows_per_imcu();
   if (per_imcu == 0) return nullptr;
+
   const size_t imcu_idx = static_cast<size_t>(global_rowid / per_imcu);
   if (imcu_idx >= m_scan_imcus.size() || !m_scan_imcus[imcu_idx]) return nullptr;
+
   CU *cu = m_scan_imcus[imcu_idx]->get_cu(col);
   return (cu != nullptr && cu->is_bitpacked()) ? cu : nullptr;
 }
@@ -704,9 +730,11 @@ size_t RapidCursor::rows_per_imcu() const { return m_rpd_table ? m_rpd_table->me
 bool RapidCursor::column_packed_from(uint32 col, size_t from_imcu) const {
   for (size_t idx = from_imcu; idx < m_scan_imcus.size(); ++idx) {
     if (!m_scan_imcus[idx]) continue;
+
     const CU *cu = m_scan_imcus[idx]->get_cu(col);
     if (cu == nullptr || !cu->is_bitpacked()) return false;
   }
+
   return true;
 }
 
@@ -742,8 +770,12 @@ std::unique_ptr<Executor::Parallel::ParallelSource> RapidCursor::create_parallel
     for (const auto &imcu : m_scan_imcus) {
       if (imcu) row_bound += imcu->get_row_count();
     }
+
     if (row_bound < 2 * Executor::Parallel::ParallelScanState::kClaimRows) return {};
-    if (row_bound > Executor::Parallel::IndexScanSource::kMaxCandidates) return {};
+    const size_t limit = static_cast<uint>(m_active_index) == m_data_source->s->primary_key
+                             ? Executor::Parallel::IndexScanSource::kMaxPrimaryCandidates
+                             : Executor::Parallel::IndexScanSource::kMaxCandidates;
+    if (row_bound > limit) return {};
     auto source = std::make_unique<Executor::Parallel::IndexScanSource>(memory, m_scan_context.get(), m_scan_imcus,
                                                                         m_scan_predicates, fields, index->impl());
     // A concurrent key update publishes the versioned flag before inserting
@@ -760,6 +792,7 @@ std::unique_ptr<Executor::Parallel::ParallelSource> RapidCursor::create_parallel
 int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &chunks,
                                      const std::pmr::vector<uint32_t> &selection) {
   if (!m_scan_context || selection.empty()) return HA_ERR_GENERIC;
+
   std::vector<uint32_t> projection;
   for (size_t col = 0; col < chunks.size(); ++col) {
     if (chunks[col].deferred() && !chunks[col].has_reduction()) projection.push_back(col);
@@ -774,16 +807,19 @@ int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &ch
     auto &chunk = chunks[col];
     if (extent > chunk.capacity() || chunk.width() != m_rpd_table->meta().fields[col].normalized_length)
       return HA_ERR_GENERIC;
+
     chunk.resize(extent);
     std::memset(chunk.mutable_null_mask_data(), 0xff, (extent + 7) / 8);
     chunk.undefer();
   }
+
   const size_t rows_per_imcu = m_rpd_table->meta().rows_per_imcu;
   const std::vector<std::unique_ptr<Predicate>> no_predicates;
   std::vector<uint32_t> offsets;
   size_t start{0};
   while (start < selection.size()) {
     if (selection[start] >= m_batch_row_ids.size()) return HA_ERR_GENERIC;
+
     const size_t imcu_index = m_batch_row_ids[selection[start]] / rows_per_imcu;
     if (imcu_index >= m_scan_imcus.size() || !m_scan_imcus[imcu_index]) return HA_ERR_GENERIC;
 
@@ -792,10 +828,13 @@ int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &ch
     for (; end < selection.size(); ++end) {
       const uint32_t physical = selection[end];
       if (physical >= m_batch_row_ids.size() || (end && physical <= selection[end - 1])) return HA_ERR_GENERIC;
+
       const row_id_t id = m_batch_row_ids[physical];
       if (id / rows_per_imcu != imcu_index) break;
+
       offsets.push_back(id % rows_per_imcu);
     }
+
     size_t received = start;
     bool failed{false};
     const auto collect = [&](row_id_t id, const std::vector<const uchar *> &values) {
@@ -832,6 +871,7 @@ int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &ch
             }
             continue;
           }
+
           std::memcpy(chunk.mutable_data(physical), values[j], chunk.width());
           chunk.mutable_null_mask_data()[physical >> 3] &= ~(uint8_t{1} << (physical & 7));
         }
@@ -842,6 +882,7 @@ int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &ch
     m_scan_imcus[imcu_index]->scan_rows_vectorized(m_scan_context.get(), offsets, no_predicates, projection, collect);
     m_scan_context->rows_returned = returned;
     if (failed || received != end) return HA_ERR_GENERIC;
+
     start = end;
   }
 
@@ -870,6 +911,7 @@ int RapidCursor::rnd_pos(uchar *buff, uchar *pos) {
   const auto &proj = projection_columns();
   const size_t imcu_idx = rowid / rows_per_imcu;
   if (imcu_idx >= m_scan_imcus.size()) return HA_ERR_KEY_NOT_FOUND;
+
   auto imcu = m_scan_imcus[imcu_idx];
   if (!imcu) return HA_ERR_KEY_NOT_FOUND;
 
@@ -884,6 +926,7 @@ int RapidCursor::rnd_pos(uchar *buff, uchar *pos) {
   m_scan_state.commit_batch(1);
   int status = populate_row_from_chunks(0);
   if (status) return HA_ERR_GENERIC;
+
   m_last_returned_rowid = m_batch_row_ids[0];
   m_scan_state.advance_row();
   return ShannonBase::SHANNON_SUCCESS;
@@ -913,6 +956,7 @@ int RapidCursor::index_init(uint keynr, bool sorted) {
     m_active_index = MAX_KEY;
     return ret;
   }
+
   if (m_scan_context) m_scan_context->m_extra_info.m_keynr = m_active_index;
 
   reset_index_runtime_state(false);
@@ -925,6 +969,7 @@ int RapidCursor::index_init(uint keynr, bool sorted) {
     (void)end();
     return HA_ERR_KEY_NOT_FOUND;
   }
+
   return ShannonBase::SHANNON_SUCCESS;
 }
 
@@ -938,6 +983,7 @@ std::vector<uint32_t> RapidCursor::index_projection(const std::vector<uint32_t> 
       if (std::find(result.begin(), result.end(), part.field_index) == result.end()) result.push_back(part.field_index);
     }
   }
+
   return result;
 }
 
@@ -946,9 +992,12 @@ bool RapidCursor::visible_index_key_matches(Imcu *imcu, const std::vector<uint32
                                             size_t key_length) {
   const auto *desc = m_rpd_table->get_art_index_descriptor(static_cast<uint>(m_active_index));
   if (!desc) return false;
+
   const auto *key_index = m_rpd_table->get_index(desc->key_name);
   if (key_index == nullptr) return false;  // fail closed rather than dereference
+
   if (!key_index->has_versioned_keys()) return true;
+
   const auto &meta = m_rpd_table->meta();
   // Each BLOB Field retains its payload pointer until key encoding is done.
   std::vector<std::vector<uchar>> payloads(desc->parts.size());
@@ -956,11 +1005,13 @@ bool RapidCursor::visible_index_key_matches(Imcu *imcu, const std::vector<uint32
     const uint32 col = desc->parts[i].field_index;
     const auto found = std::find(projection.begin(), projection.end(), col);
     if (found == projection.end()) return false;
+
     const uchar *cell = cells[found - projection.begin()];
     const size_t width = meta.fields[col].normalized_length;
     auto resolve = [&]() { return Table::resolve_varlen_cell(imcu, col, cell, width, payloads[i]); };
     if (Table::store_cell_to_field(meta, m_data_source->field[col], col, cell, width, resolve)) return false;
   }
+
   Index::RapidKeyCodec::KeyBuffer visible_key;
   return Index::RapidKeyCodec::EncodeRowKey(*desc, m_data_source->record[0], meta.col_offsets.data(),
                                             meta.null_byte_offsets.data(), meta.null_bitmasks.data(), &visible_key) &&
@@ -977,6 +1028,7 @@ bool MysqlKeyPartMapLength(const ArtIndexDescriptor &index_desc, uint64_t keypar
   while (keypart_map != 0) {
     // MySQL only accepts prefix keypart maps for index_read_map().
     if ((keypart_map & 1ULL) == 0 || part_no >= index_desc.parts.size()) return false;
+
     length += index_desc.parts[part_no].store_length;
     keypart_map >>= 1;
     ++part_no;
@@ -1061,6 +1113,7 @@ int RapidCursor::position_index(const uchar *key, uint key_len, ha_rkey_function
   switch (find_flag) {
     case HA_READ_KEY_EXACT: {  // (=), including a multipart-prefix equality range.
       if (!start_ptr) return HA_ERR_WRONG_COMMAND;
+
       m_index_iter->init_scan(start_ptr, start_len, true, start_ptr, start_len, true);
     } break;
 
@@ -1070,11 +1123,13 @@ int RapidCursor::position_index(const uchar *key, uint key_len, ha_rkey_function
 
     case HA_READ_AFTER_KEY: {  // (>). For a multipart prefix, skip the whole prefix group.
       if (!start_ptr) return HA_ERR_WRONG_COMMAND;
+
       m_index_iter->init_scan(start_ptr, start_len, false, end_ptr, end_len, end_incl);
     } break;
 
     case HA_READ_KEY_OR_PREV: {  // (<=), native ART seek_le().
       if (!start_ptr) return HA_ERR_WRONG_COMMAND;
+
       m_index_iter->init_reverse_scan(nullptr, 0, false, start_ptr, start_len, true);
       *reverse = true;
     } break;
@@ -1148,6 +1203,7 @@ int RapidCursor::index_row_impl(bool reverse) {
   while (!m_index_exhausted) {
     const int rc = index_batch(reverse);
     if (rc != ShannonBase::SHANNON_SUCCESS && rc != HA_ERR_END_OF_FILE) return rc;
+
     if (m_scan_state.batch_size > 0) return ShannonBase::SHANNON_SUCCESS;
   }
 
@@ -1156,11 +1212,12 @@ int RapidCursor::index_row_impl(bool reverse) {
 
 int RapidCursor::index_next(uchar * /*buf*/) {
   if (!m_index_iter) return HA_ERR_INTERNAL_ERROR;
+
   return index_row(/*reverse=*/false);
 }
 
 int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &col_chunks,
-                                  size_t &read_cnt, bool reverse) {
+                                  size_t &read_cnt, bool reverse, bool append) {
   read_cnt = 0;
   if (!m_index_iter) return HA_ERR_INTERNAL_ERROR;
 
@@ -1189,6 +1246,7 @@ int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBas
     static const std::vector<uint32_t> kCountOnly;
     while (m_rows_skipped < m_scan_offset) {
       if (m_index_exhausted) return HA_ERR_END_OF_FILE;
+
       if (QueryKilled(m_scan_context.get())) return HA_ERR_QUERY_INTERRUPTED;
 
       const int rc = index_batch(reverse, static_cast<size_t>(m_scan_offset - m_rows_skipped), &kCountOnly);
@@ -1196,6 +1254,7 @@ int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBas
 
       m_rows_skipped += m_scan_state.batch_size;
     }
+
     m_scan_state.commit_batch(0);
     m_scan_state.row_in_batch = 0;
   }
@@ -1205,6 +1264,7 @@ int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBas
   // return a handful of rows.
   if (m_scan_limit != HA_POS_ERROR) {
     if (m_rows_returned >= m_scan_limit) return HA_ERR_END_OF_FILE;
+
     const ha_rows remaining = m_scan_limit - m_rows_returned;
     if (static_cast<ha_rows>(batch_size) > remaining) batch_size = static_cast<size_t>(remaining);
   }
@@ -1214,6 +1274,9 @@ int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBas
   const auto &batch_proj = projection_columns();
   if (col_chunks.size() != m_col_chunks.size()) return HA_ERR_INTERNAL_ERROR;
 
+  if (!append) {
+    for (auto &chunk : col_chunks) chunk.clear();
+  }
   size_t capacity_rows = batch_size;
   for (uint32_t col : batch_proj) {
     if (col >= col_chunks.size()) return HA_ERR_INTERNAL_ERROR;
@@ -1233,11 +1296,14 @@ int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBas
     // index. Keep filling rather than reporting the scan finished.
     for (;;) {
       if (m_index_exhausted) return HA_ERR_END_OF_FILE;
+
       if (QueryKilled(m_scan_context.get())) return HA_ERR_QUERY_INTERRUPTED;
 
       const int rc = index_batch(reverse, capacity_rows, nullptr, &col_chunks);
       if (rc == ShannonBase::SHANNON_SUCCESS) break;
+
       if (rc != HA_ERR_END_OF_FILE) return rc;
+
       if (m_index_exhausted) return HA_ERR_END_OF_FILE;
     }
   } else {
@@ -1245,6 +1311,7 @@ int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBas
     // over without a copy; only a failed populate can leave that state behind.
     return HA_ERR_INTERNAL_ERROR;
   }
+
   if (m_scan_state.batch_size == 0) return HA_ERR_END_OF_FILE;
 
   // A short batch is normal at the end of the index; only an empty one is EOF.
@@ -1278,7 +1345,9 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
 
   // The batch path materializes straight into the caller's buffers.
   auto &sink = target != nullptr ? *target : m_col_chunks;
-  for (auto &chunk : sink) chunk.clear();
+  if (!target) {
+    for (auto &chunk : sink) chunk.clear();
+  }
   m_batch_row_ids.clear();
   m_scan_state.commit_batch(0);
 
@@ -1289,7 +1358,7 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
   // path gets the size it asked for, capped by kIndexScanMaxBatch and by the sink.
   size_t window =
       max_rows == std::numeric_limits<size_t>::max() ? kIndexScanBatch : std::min(max_rows, kIndexScanMaxBatch);
-  if (!proj.empty()) window = std::min(window, ChunkRoom(sink, proj, /*assume_empty=*/true));
+  if (!proj.empty()) window = std::min(window, ChunkRoom(sink, proj));
   window = std::max<size_t>(window, 1);
 
   // ART key bytes are only read by the versioned-key re-check.
@@ -1320,6 +1389,7 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
         const auto offset = static_cast<uint32_t>(rid % rows_per_imcu);
         while (candidate < run_offsets.size() && run_offsets[candidate] != offset) ++candidate;
         if (candidate == run_offsets.size()) return;
+
         const size_t cand = candidate++;
         if (!need_keys ||
             visible_index_key_matches(run_imcu_ptr, scan_proj, row_data, run_keys[cand].data(), run_keys[cand].size()))
@@ -1343,6 +1413,7 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
         run_imcu_ptr->scan_rows_vectorized(m_scan_context.get(), run_offsets, m_scan_predicates, scan_proj, collector);
       }
     }
+
     run_offsets.clear();
     run_keys.clear();
   };
@@ -1350,14 +1421,27 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
   const uchar *key{nullptr};
   uint32_t key_len{0};
   row_id_t rowid{INVALID_ROW_ID};
-  const size_t fill_rows = window;
-  for (size_t seen = 0; seen < fill_rows; ++seen) {
-    const bool found =
-        reverse ? m_index_iter->prev(&key, &key_len, &rowid) : m_index_iter->next(&key, &key_len, &rowid);
-    if (!found) {
+  // Never hold the tree lock while flushing an IMCU run. Keep each lock
+  // interval bounded even for a long ordered index scan.
+  auto *art = need_keys ? nullptr : dynamic_cast<Index::Art_Iterator *>(m_index_iter.get());
+  std::array<row_id_t, 128> ids;
+  size_t next{0}, available{0};
+  for (size_t seen = 0; seen < window; ++seen) {
+    if (art) {
+      if (next == available) {
+        if (m_index_exhausted) break;
+        const size_t requested = std::min(ids.size(), window - seen);
+        available = art->read_rowids(ids.data(), requested, reverse);
+        next = 0;
+        if (available < requested) m_index_exhausted = true;
+        if (!available) break;
+      }
+      rowid = ids[next++];
+    } else if (!(reverse ? m_index_iter->prev(&key, &key_len, &rowid) : m_index_iter->next(&key, &key_len, &rowid))) {
       m_index_exhausted = true;
       break;
     }
+
     if (rowid == INVALID_ROW_ID) continue;
 
     const size_t imcu_idx = static_cast<size_t>(rowid / rows_per_imcu);
@@ -1366,11 +1450,13 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
       run_imcu = imcu_idx;
       run_imcu_ptr = (imcu_idx < m_scan_imcus.size()) ? m_scan_imcus[imcu_idx].get() : nullptr;
     }
+
     if (run_imcu_ptr != nullptr) {
       run_offsets.push_back(static_cast<uint32_t>(rowid % rows_per_imcu));
       if (need_keys) run_keys.emplace_back(key, key + key_len);
     }
   }
+
   flush_run();
 
   if (receiver.append_failed) {
@@ -1396,17 +1482,21 @@ bool AppendScanColumns(Rapid_scan_context &context, size_t start, const uint16_t
   // Validate the entire projection before writing. Versions need snapshot
   // resolution, and a pooled slot is a reference rather than its payload.
   if (count == 0) return true;
+
   if (context.proj_cus.size() != (projection ? projection->size() : chunks.size())) return false;
+
   const size_t span = offsets ? offsets[count - 1] + 1 : count;
   auto target = [&](size_t i) -> Executor::ColumnChunk & { return chunks[projection ? (*projection)[i] : i]; };
   for (size_t i = 0; i < context.proj_cus.size(); ++i) {
     if (projection && (*projection)[i] >= chunks.size()) return false;
+
     const CU *cu = context.proj_cus[i];
     const auto &chunk = target(i);
     if (!cu || !chunk.valid() || chunk.varlen_capable() || chunk.remaining() < count ||
         chunk.width() != cu->get_normalized_length() || context.proj_null_masks[i] ||
         cu->has_version_in_range(start, span) || (!context.packed_widths[i] && cu->is_bitpacked()))
       return false;
+
     context.row_buffer[i] = context.packed_widths[i] ? context.packed_scratch[i].data() : cu->get_data_address(start);
     if (!context.row_buffer[i]) return false;
   }
@@ -1432,6 +1522,7 @@ bool AppendScanColumns(Rapid_scan_context &context, size_t start, const uint16_t
     std::memset(bits + (first + 7) / 8, 0, (end + 7) / 8 - (first + 7) / 8);
     chunk.resize(end);
   }
+
   return true;
 }
 
@@ -1447,6 +1538,7 @@ size_t RapidCursor::scan_batch_internal(size_t batch_size, const std::vector<uin
     // A selective predicate can walk the whole table inside one batch, so honour
     // KILL / max_execution_time here.
     if (m_scan_context && m_scan_context->m_thd && m_scan_context->m_thd->killed) break;
+
     auto imcu = m_scan_imcus[st.curr_imcu_idx];
     if (!imcu) {
       st.curr_imcu_idx++;
@@ -1478,6 +1570,7 @@ size_t RapidCursor::scan_batch_internal(size_t batch_size, const std::vector<uin
       if constexpr (std::is_same_v<Reciever, ColumnChunkRecv>) {
         return recv.on_batch(imcu->get_start_row(), start, offsets, count);
       }
+
       return false;
     };
     size_t rows_examined = imcu->scan(m_scan_context.get(), st.curr_imcu_offset, physical_range, m_scan_predicates,
@@ -1531,8 +1624,10 @@ ColumnChunkRecv::ColumnChunkRecv(RapidCursor *c, const std::vector<uint32_t> &pr
 
   // A chunk that asked for a reduction carries no values, so the scan must not
   // produce them: leave the column out of the projection the scan walks.
-  for (size_t idx = 0; idx < proj.size(); ++idx)
+  for (size_t idx = 0; idx < proj.size(); ++idx) {
     if (proj[idx] < chunks.size() && chunks[proj[idx]].reduce_mask() != 0) reduced_cols.push_back(proj[idx]);
+  }
+
   finalize_projection();
 }
 
@@ -1547,6 +1642,7 @@ void ColumnChunkRecv::finalize_projection() {
   for (size_t idx = 0; idx < projection_cols.size(); ++idx) {
     const uint32_t col = projection_cols[idx];
     if (std::find(reduced_cols.begin(), reduced_cols.end(), col) != reduced_cols.end()) continue;
+
     effective_proj.push_back(col);
     effective_lengths.push_back(projection_lengths[idx]);
   }
@@ -1556,6 +1652,7 @@ bool ColumnChunkRecv::on_batch(row_id_t base, size_t start, const uint16_t *offs
   if (can_reduction() || append_failed ||
       !AppendScanColumns(*cursor->m_scan_context, start, offsets, count, chunks, &effective_proj))
     return false;
+
   for (size_t i = 0; i < count; ++i) row_ids.push_back(base + start + (offsets ? offsets[i] : i));
   read_cnt += count;
   return true;
@@ -1568,16 +1665,19 @@ void ColumnChunkRecv::on_row(row_id_t rowid, const std::vector<const uchar *> &r
   for (size_t idx = 0; idx < effective_proj.size(); ++idx) {
     const auto col_idx = effective_proj[idx];
     if (col_idx >= chunks.size()) continue;
+
     auto &chunk = chunks[col_idx];
     if (!chunk.valid() || chunk.full()) {
       append_failed = true;
       return;
     }
   }
+
   std::string varlen_scratch;
   for (size_t idx = 0; idx < effective_proj.size(); ++idx) {
     const auto col_idx = effective_proj[idx];
     if (col_idx >= chunks.size()) continue;
+
     auto &chunk = chunks[col_idx];
     const uchar *value = row_data[idx];
     if (chunk.varlen_capable()) {
@@ -1586,18 +1686,23 @@ void ColumnChunkRecv::on_row(row_id_t rowid, const std::vector<const uchar *> &r
           append_failed = true;
           return;
         }
+
         continue;
       }
+
       CU *cu{nullptr};
       if (cursor != nullptr) {
         for (const auto &imcu : cursor->m_scan_imcus) {
           if (!imcu) continue;
+
           const auto start = imcu->get_start_row();
           if (rowid < start || rowid >= start + imcu->get_capacity()) continue;
+
           cu = imcu->get_cu(col_idx);
           break;
         }
       }
+
       const uchar *payload{nullptr};
       size_t payload_len{0};
       if (cu == nullptr || !cu->copy_varlen_cell(value, varlen_scratch, &payload, &payload_len) ||
@@ -1607,6 +1712,7 @@ void ColumnChunkRecv::on_row(row_id_t rowid, const std::vector<const uchar *> &r
       }
       continue;
     }
+
     if (!chunk.add(value, effective_lengths[idx], value == nullptr)) {
       append_failed = true;
       return;
@@ -1621,6 +1727,7 @@ void ColumnChunkRecv::on_row(row_id_t rowid, const std::vector<const uchar *> &r
         reduction_gap = true;
         return;
       }
+
       cached_begin = static_cast<row_id_t>(rowid / per_imcu) * per_imcu;
       cached_end = cached_begin + static_cast<row_id_t>(per_imcu);
       cache_valid = true;
@@ -1633,6 +1740,7 @@ void ColumnChunkRecv::on_row(row_id_t rowid, const std::vector<const uchar *> &r
           reduction_gap = true;
           return;
         }
+
         reduced_cus.push_back(cu);
       }
     }
@@ -1643,6 +1751,7 @@ void ColumnChunkRecv::on_row(row_id_t rowid, const std::vector<const uchar *> &r
         reduction_gap = true;
         return;
       }
+
       ++chunk.mutable_reduction().rows;
     }
   }

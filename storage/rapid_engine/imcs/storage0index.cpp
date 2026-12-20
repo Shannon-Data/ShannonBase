@@ -120,6 +120,7 @@ bool StorageIndex::can_skip_imcu_locked(const std::vector<std::unique_ptr<Predic
       return true;
     }
   }
+
   return false;
 }
 
@@ -163,6 +164,7 @@ bool StorageIndex::can_skip_simple_predicate(const Simple_Predicate *pred) const
   const auto col_type = pred->column_type.load(std::memory_order_acquire);
   const Field *field = pred->field_meta.load(std::memory_order_acquire);
   if (field != nullptr && field->is_unsigned()) return false;
+
   if (pred->value.type == PredicateValueType::STRING || pred->value.type == PredicateValueType::DECIMAL ||
       col_type == MYSQL_TYPE_DECIMAL || col_type == MYSQL_TYPE_NEWDECIMAL || col_type == MYSQL_TYPE_LONGLONG ||
       col_type == MYSQL_TYPE_FLOAT || col_type == MYSQL_TYPE_DOUBLE)
@@ -229,6 +231,7 @@ bool StorageIndex::can_skip_simple_predicate(const Simple_Predicate *pred) const
             break;
           }
         }
+
         if (all_outside) return true;
       } break;
       case PredicateOperator::NOT_IN: {
@@ -297,6 +300,7 @@ bool StorageIndex::can_skip_simple_predicate(const Simple_Predicate *pred) const
             break;
           }
         }
+
         if (all_outside) return true;
       } break;
       case PredicateOperator::LIKE: {
@@ -323,6 +327,7 @@ bool StorageIndex::can_skip_simple_predicate(const Simple_Predicate *pred) const
   } else {
     return false;  // Cannot skip
   }
+
   return false;  // Cannot skip
 }
 
@@ -337,6 +342,7 @@ bool StorageIndex::can_skip_compound_predicate(const Compound_Predicate *pred) c
           return true;  // One false conjunct → entire AND is false
         }
       }
+
       DBUG_PRINT("storage_index", ("AND: no child predicate allows skip, cannot skip"));
       return false;
     } break;
@@ -348,6 +354,7 @@ bool StorageIndex::can_skip_compound_predicate(const Compound_Predicate *pred) c
           return false;
         }
       }
+
       DBUG_PRINT("storage_index", ("OR: all child predicates allow skip, SKIP"));
       return true;
     } break;
@@ -358,6 +365,7 @@ bool StorageIndex::can_skip_compound_predicate(const Compound_Predicate *pred) c
         DBUG_PRINT("storage_index", ("NOT: expected 1 child, got %zu, cannot evaluate", pred->children.size()));
         return false;
       }
+
       bool child_allows_skip [[maybe_unused]] = can_skip_predicate(pred->children[0].get());
       DBUG_PRINT("storage_index", ("NOT: child_allows_skip=%d, conservative: cannot skip", child_allows_skip));
       return false;
@@ -370,12 +378,14 @@ bool StorageIndex::can_skip_compound_predicate(const Compound_Predicate *pred) c
 
 double StorageIndex::estimate_selectivity(const std::vector<Predicate> &predicates) const {
   if (predicates.empty()) return 1.0;
+
   double selectivity{1.0};
 
   for (const auto &pred : predicates) {
     double pred_selectivity = pred.estimate_selectivity(this);
     selectivity *= pred_selectivity;
   }
+
   return std::max(0.0001, std::min(1.0, selectivity));
 }
 
@@ -388,10 +398,12 @@ void StorageIndex::update_string_stats(uint32 col_idx, const std::string &value)
     stats.min_string = value;
     m_dirty.store(true, std::memory_order_relaxed);
   }
+
   if (!stats.has_string_seen || value > stats.max_string) {
     stats.max_string = value;
     m_dirty.store(true, std::memory_order_relaxed);
   }
+
   stats.has_string_seen = true;
 }
 
@@ -427,11 +439,13 @@ bool StorageIndex::serialize(std::ostream &out) const {
     if (min_str_len > 0) {
       out.write(stats.min_string.c_str(), min_str_len);
     }
+
     out.write(reinterpret_cast<const char *>(&max_str_len), sizeof(max_str_len));
     if (max_str_len > 0) {
       out.write(stats.max_string.c_str(), max_str_len);
     }
   }
+
   return out.good();
 }
 
@@ -480,13 +494,16 @@ bool StorageIndex::deserialize(std::istream &in) {
     size_t min_str_len{0}, max_str_len{0};
     in.read(reinterpret_cast<char *>(&min_str_len), sizeof(min_str_len));
     if (!in.good() || min_str_len > kMaxStringStat) return false;
+
     if (min_str_len > 0) {
       stats.min_string.resize(min_str_len);
       in.read(&stats.min_string[0], min_str_len);
       if (!in.good()) return false;
     }
+
     in.read(reinterpret_cast<char *>(&max_str_len), sizeof(max_str_len));
     if (!in.good() || max_str_len > kMaxStringStat) return false;
+
     if (max_str_len > 0) {
       stats.max_string.resize(max_str_len);
       in.read(&stats.max_string[0], max_str_len);
@@ -498,6 +515,7 @@ bool StorageIndex::deserialize(std::istream &in) {
     // serialized, i.e. a format change.
     stats.has_string_seen = (min_str_len > 0 || max_str_len > 0);
   }
+
   return in.good();
 }
 }  // namespace Imcs

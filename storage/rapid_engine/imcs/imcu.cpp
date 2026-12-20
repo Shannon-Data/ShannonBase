@@ -227,6 +227,7 @@ bit_array_t *Imcu::ensure_null_mask(uint32 col_idx) {
 
 void Imcu::add_tombstones_locked(size_t count) {
   if (count == 0) return;
+
   m_header.delete_count.fetch_add(count, std::memory_order_acq_rel);
   const auto rows = m_header.current_rows.load(std::memory_order_acquire);
   if (rows > 0) m_header.delete_ratio = static_cast<double>(m_header.delete_count.load()) / rows;
@@ -321,7 +322,9 @@ size_t Imcu::delete_rows(const Rapid_load_context *context, const std::vector<ro
     candidates.reserve(local_row_ids.size());
     for (row_id_t local_row_id : local_row_ids) {
       if (local_row_id >= m_header.current_rows.load()) continue;
+
       if (m_header.del_mask && Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id)) continue;
+
       candidates.push_back(local_row_id);
     }
   }
@@ -403,10 +406,12 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
         Utils::Util::bit_array_reset(m_header.null_masks[it->col_idx].get(), local_row_id);
       }
     }
+
     if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
     if (!rollback_ok) {
       if (auto *manager = m_owner_table->recovery_manager()) manager->require_recovery();
     }
+
     return rollback_ok;
   };
 
@@ -427,6 +432,7 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
       rollback_applied();
       return update_ret;
     }
+
     applied.push_back({col_idx, was_null});
 
     std::unique_lock header_lock(m_header_mutex);
@@ -509,6 +515,7 @@ void Imcu::evaluate_compound_predicate_vectorized(Rapid_scan_context *context, c
         result.reset();
         break;
       }
+
       const auto &only_child = pred->children[0];
       if (!only_child) {
         result.reset();
@@ -562,6 +569,7 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
       const uchar *null_value{nullptr};
       return simple->evaluate(null_value);
     }
+
     if (cell.slot == nullptr) return TruthValue::UNKNOWN;
 
     auto dict = cu->dictionary();
@@ -577,6 +585,7 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
         str_storage = dict->get(str_id);
         str_val = str_storage;
       }
+
       return simple->evaluate(reinterpret_cast<const uchar *>(str_val.data()), str_val.size());
     }
 
@@ -587,8 +596,10 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
         static const uchar kEmpty{0};
         return simple->evaluate(&kEmpty, 0);
       }
+
       if (ref.is_inline()) {
         if (cu->get_normalized_length() <= sizeof(ref)) return TruthValue::UNKNOWN;
+
         const uchar *inline_data = cell.slot + sizeof(ref);
         return simple->evaluate(inline_data, std::min<size_t>(ref.length, cell.logical_length));
       }
@@ -596,6 +607,7 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
       auto data_guard = cu->resolve_data(ref);
       const uchar *value = data_guard.get();
       if (value == nullptr) return TruthValue::UNKNOWN;
+
       return simple->evaluate(value, cell.logical_length);
     }
 
@@ -609,8 +621,10 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
       for (const auto &child : compound->children) {
         const TruthValue c = evaluate_predicate_truth_at_row(context, child.get(), local_row_id);
         if (c == TruthValue::FALSE_VALUE) return TruthValue::FALSE_VALUE;
+
         if (c == TruthValue::UNKNOWN) result = TruthValue::UNKNOWN;
       }
+
       return result;
     }
     case PredicateOperator::OR: {
@@ -618,12 +632,15 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
       for (const auto &child : compound->children) {
         const TruthValue c = evaluate_predicate_truth_at_row(context, child.get(), local_row_id);
         if (c == TruthValue::TRUE_VALUE) return TruthValue::TRUE_VALUE;
+
         if (c == TruthValue::UNKNOWN) result = TruthValue::UNKNOWN;
       }
+
       return result;
     }
     case PredicateOperator::NOT: {
       if (compound->children.empty()) return TruthValue::FALSE_VALUE;
+
       const TruthValue c = evaluate_predicate_truth_at_row(context, compound->children[0].get(), local_row_id);
       switch (c) {
         case TruthValue::TRUE_VALUE:
@@ -662,6 +679,7 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
       (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
                                      : Utils::Util::bit_array_reset(&result, i);
     }
+
     return;
   }
 
@@ -688,6 +706,7 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
               Utils::Util::bit_array_reset(&result, i);
           }
         }
+
         RAPID_COUNT(query_bitpacked_predicate_rows_total, num_rows);
         return;
       }
@@ -698,6 +717,7 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
       (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
                                      : Utils::Util::bit_array_reset(&result, i);
     }
+
     return;
   }
 
@@ -720,6 +740,7 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
       (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
                                      : Utils::Util::bit_array_reset(&result, i);
     }
+
     return;
   }
 
@@ -745,6 +766,7 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
         Utils::Util::bit_array_reset(&result, i);
         continue;
       }
+
       uint32 str_id{0};
       std::memcpy(&str_id, data_guard.get(), sizeof(str_id));
       if (mask && str_id < mask->size()) {
@@ -752,6 +774,7 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
         (*mask)[str_id] ? Utils::Util::bit_array_set(&result, i) : Utils::Util::bit_array_reset(&result, i);
         continue;
       }
+
       ++scalar_rows;
       std::string_view decoded = dict->get_view(str_id);
       SHANNON_THREAD_LOCAL std::string decode_buf;
@@ -759,17 +782,20 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
         decode_buf = dict->get(str_id);
         decoded = decode_buf;
       }
+
       const uchar *value = reinterpret_cast<const uchar *>(decoded.data());
       const TruthValue tv = pred->evaluate(value, decoded.size());
       (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
                                      : Utils::Util::bit_array_reset(&result, i);
     }
+
     if (pred->has_mysql_like()) {
       RAPID_COUNT(query_like_mask_rows_total, masked_rows);
       RAPID_COUNT(query_like_scalar_rows_total, scalar_rows);
     } else {
       RAPID_COUNT(query_dictionary_predicate_rows_total, masked_rows);
     }
+
     return;
   }
 
@@ -798,6 +824,7 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
       values[i] = data_ptr.get();
     }
   }
+
   const_cast<Simple_Predicate *>(pred)->evaluate(values, num_rows, result);
 }
 
@@ -824,7 +851,9 @@ bool Imcu::is_row_visible(Rapid_scan_context *context, row_id_t local_row_id, Tr
   // An uncommitted delta is decided per row, and a reader without a ReadView has
   // no creator horizon at all: neither case can be judged per chunk.
   if (m_header.txn_journal == nullptr || reader_trx == nullptr) return nullptr;
+
   if (!m_header.txn_journal->is_all_committed()) return nullptr;
+
   if (!reader_trx->has_snapshot()) return nullptr;
 
   return reader_trx->get_snapshot();
@@ -912,6 +941,7 @@ bool Imcu::read_row(Rapid_scan_context *context, row_id_t local_row_id, const st
         decode_buf = dict->get(dict_id);
         decoded = decode_buf;
       }
+
       output.set_column_copy(col_idx, reinterpret_cast<const uchar *>(decoded.data()), decoded.size(), cu->type());
       continue;
     }
@@ -931,6 +961,7 @@ bool Imcu::read_row(Rapid_scan_context *context, row_id_t local_row_id, const st
           output.set_column_null(col_idx);
           continue;
         }
+
         const uchar *inline_data = cell.slot + sizeof(ref);
         output.set_column_copy(col_idx, inline_data, cell.logical_length, cu->type());
         continue;
@@ -942,6 +973,7 @@ bool Imcu::read_row(Rapid_scan_context *context, row_id_t local_row_id, const st
         output.set_column_null(col_idx);
         continue;
       }
+
       output.set_column_copy(col_idx, data_ptr, cell.logical_length, cu->type());
       continue;
     }
@@ -954,6 +986,7 @@ bool Imcu::read_row(Rapid_scan_context *context, row_id_t local_row_id, const st
       output.set_column_zero_copy(col_idx, cell.slot, cell.logical_length, cu->type());
     }
   }
+
   return true;
 }
 
@@ -998,6 +1031,7 @@ void Imcu::update_storage_index() {
 
     Field *source_field = cu->get_source_field();
     if (!source_field) continue;
+
     enum_field_types field_type = cu->type();
     bool is_numeric = is_numeric_type(field_type) || is_temporal_type(field_type) ||
                       (cu->real_type() == MYSQL_TYPE_ENUM || cu->real_type() == MYSQL_TYPE_SET);
@@ -1026,11 +1060,13 @@ void Imcu::update_storage_index() {
         std::array<uchar, 16> slot{};
         const size_t width = cu->get_normalized_length();
         if (width > slot.size() || !cu->decode_packed_slot(row_idx, slot.data())) continue;
+
         if (is_numeric) {
           m_header.storage_index->update(
               col_idx, Utils::Util::get_field_numeric<double>(source_field, slot.data(), nullptr,
                                                               m_owner_table->meta().db_low_byte_first));
         }
+
         continue;
       }
 
@@ -1092,6 +1128,7 @@ void Imcu::update_storage_index() {
       break;
     }
   }
+
   if (!has_history) m_header.storage_index->clear_dirty();
   m_header.last_modified = std::chrono::system_clock::now();
 }
@@ -1153,6 +1190,7 @@ bool Imcu::rollback_transaction(Transaction::ID txn_id) {
       std::unique_lock header_lock(m_header_mutex);
       tombstones = ensure_del_mask_locked();
     }
+
     tombstones_created = m_header.txn_journal->abort_transaction(txn_id, tombstones);
     // Aborted INSERTs leave a tombstone behind, which is exactly what an
     // is_fully_visible() fast path would otherwise mistake for "no deletions".
@@ -1176,6 +1214,7 @@ bool Imcu::rollback_transaction(Transaction::ID txn_id) {
     if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
     increment_version();
   }
+
   return ok;
 }
 
@@ -1191,20 +1230,24 @@ size_t Imcu::garbage_collect(uint64 min_active_scn, uint64_t source_trx_limit) {
     ratio_threshold = cfg.gc_version_ratio_threshold;
   }
   size_t versions = m_header.txn_journal ? m_header.txn_journal->get_entry_count() : 0;
-  for (const auto &[column, cu] : m_column_units)
+  for (const auto &[column, cu] : m_column_units) {
     if (cu) versions += cu->get_version_count(nullptr);
+  }
+
   const size_t rows = get_row_count();
   if (versions < min_versions || (rows && static_cast<double>(versions) / rows < ratio_threshold)) return 0;
 
   const size_t limit = static_cast<size_t>(std::min<ulonglong>(batch_size, SIZE_MAX));
   size_t purged{0};
   if (m_header.txn_journal) purged = m_header.txn_journal->purge(min_active_scn, limit, source_trx_limit);
-  for (auto &[column, cu] : m_column_units)
+  for (auto &[column, cu] : m_column_units) {
     if (cu && purged < limit) purged += cu->purge_versions(nullptr, min_active_scn, limit - purged, source_trx_limit);
+  }
 
   // Reclaimed varlen blocks have a different unit from MVCC versions.
-  for (auto &[column, cu] : m_column_units)
+  for (auto &[column, cu] : m_column_units) {
     if (cu && cu->has_varlen_pool()) cu->get_varlen_pool()->reclaim();
+  }
 
   // UPDATE falls back to canonical slots because the version journal stores slot
   // images, and pack() refuses a column that still has a chain. Losing the last
@@ -1212,9 +1255,11 @@ size_t Imcu::garbage_collect(uint64 min_active_scn, uint64_t source_trx_limit) {
   // pack() is idempotent and re-checks the chain itself.
   if (purged > 0) {
     const size_t live_rows = get_row_count();
-    for (auto &[column, cu] : m_column_units)
+    for (auto &[column, cu] : m_column_units) {
       if (cu && !cu->is_bitpacked()) cu->pack(live_rows);
+    }
   }
+
   m_header.last_gc_time = std::chrono::system_clock::now();
   const auto duration =
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
@@ -1243,13 +1288,16 @@ bool Imcu::repopulate_allowed() const {
 
 bool Imcu::repopulate_allowed_locked() const {
   if (m_active_readers.load(std::memory_order_acquire) != 0) return false;
+
   if (has_uncommitted_changes()) return false;
 
   const auto &coordinator = TransactionCoordinator::instance();
   const auto scn_limit = coordinator.get_gc_safe_scn();
   const auto source_limit = coordinator.get_gc_source_trx_limit();
-  for (const CU *cu : m_cu_array)
+  for (const CU *cu : m_cu_array) {
     if (cu && !cu->versions_reclaimable(scn_limit, source_limit)) return false;
+  }
+
   return true;
 }
 
@@ -1259,6 +1307,7 @@ bool Imcu::copy_base_cell(CU *src, CU *dst, row_id_t local_row_id) {
   if (src->is_bitpacked()) {
     uchar slot[sizeof(int64_t)];
     if (!src->decode_packed_slot(local_row_id, slot)) return false;
+
     return dst->write(nullptr, local_row_id, slot, src->get_normalized_length()) == ShannonBase::SHANNON_SUCCESS;
   }
 
@@ -1266,6 +1315,7 @@ bool Imcu::copy_base_cell(CU *src, CU *dst, row_id_t local_row_id) {
     size_t logical_length{0};
     auto value = src->resolve_data(local_row_id, logical_length);
     if (logical_length != 0 && !value.get()) return false;
+
     const uchar empty{0};
     return dst->write(nullptr, local_row_id, value.get() ? value.get() : &empty, logical_length) ==
            ShannonBase::SHANNON_SUCCESS;
@@ -1297,6 +1347,7 @@ bool Imcu::repopulate() try {
   for (size_t col = 0; col < m_cu_array.size(); ++col) {
     CU *current = m_cu_array[col];
     if (current == nullptr) continue;
+
     const uint32 column_id = m_owner_table->meta().fields[col].field_id;
 
     auto rebuilt =
@@ -1304,13 +1355,17 @@ bool Imcu::repopulate() try {
     // Keep the CU zone map fed but not the table-level HLL/histogram: this pass
     // is the same rows again, not new ones.
     if (!rebuilt->get_data_address(0)) return false;
+
     rebuilt->set_bulk_copy(true);
 
     for (row_id_t row = 0; row < rows; ++row) {
       if (may_skip_deleted && m_header.del_mask && Utils::Util::bit_array_get(m_header.del_mask.get(), row)) continue;
+
       if (is_null(column_id, row)) continue;
+
       if (!copy_base_cell(current, rebuilt.get(), row)) return false;
     }
+
     rebuilt->set_bulk_copy(false);
 
     if (current->is_bitpacked()) rebuilt->pack(rows);
@@ -1319,12 +1374,15 @@ bool Imcu::repopulate() try {
 
   std::unique_lock header_lock(m_header_mutex);
   if (has_active_readers()) return false;
+
   for (size_t col = 0; col < candidates.size(); ++col) {
     if (!candidates[col]) continue;
+
     auto &live = m_column_units.at(m_owner_table->meta().fields[col].field_id);
     live.swap(candidates[col]);
     m_cu_array[col] = live.get();
   }
+
   increment_version();
   if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
   m_header.last_compact_time = std::chrono::system_clock::now();
@@ -1335,7 +1393,7 @@ bool Imcu::repopulate() try {
 }
 
 namespace {
-constexpr uint32_t kImcuMagic = 0x494D4355u;  // "IMCU" (LE)
+constexpr uint32_t kImcuMagic{0x494D4355u};  // "IMCU" (LE)
 constexpr uint16_t kImcuVersion{1u};
 
 // Upper bound for a single serialized CU payload.  CU::deserialize() enforces
@@ -1357,6 +1415,7 @@ struct ByteCursor {
 
   bool read(void *dst, size_t n) {
     if (static_cast<size_t>(end - p) < n) return false;
+
     if (n > 0) std::memcpy(dst, p, n);
     p += n;
     return true;
@@ -1391,20 +1450,27 @@ void write_bit_array(std::ostream &out, const bit_array_t *mask, size_t rows) {
 bool read_bit_array(ByteCursor &cur, std::unique_ptr<bit_array_t> *slot, size_t capacity) {
   uint64_t rows{0}, bytes{0};
   if (!cur.read_pod(rows) || !cur.read_pod(bytes)) return false;
+
   if (rows == 0 && bytes == 0) {
     if (slot) slot->reset();
     return true;
   }
+
   if (slot == nullptr) return false;
+
   if (rows != capacity || bytes != (capacity + 7) / 8) return false;
+
   if (static_cast<size_t>(cur.end - cur.p) < bytes) return false;
+
   if (std::all_of(cur.p, cur.p + bytes, [](char byte) { return byte == 0; })) {
     slot->reset();
     cur.p += bytes;
     return true;
   }
+
   if (!*slot) *slot = std::make_unique<bit_array_t>(capacity);
   if (!(*slot)->data || (*slot)->size != bytes) return false;
+
   return cur.read((*slot)->data, bytes);
 }
 }  // namespace
@@ -1417,6 +1483,7 @@ bool Imcu::write_visibility_masks(std::ostream &out) const {
   for (size_t col = 0; col < m_header.null_masks.size(); ++col) {
     write_bit_array(out, m_header.null_masks[col].get(), get_cu(static_cast<uint32>(col)) ? m_header.capacity : 0);
   }
+
   return out.good();
 }
 
@@ -1449,9 +1516,11 @@ bool Imcu::serialize(std::ostream &out) const {
   for (size_t col = 0; col < m_cu_array.size(); ++col) {
     CU *cu = m_cu_array[col];
     if (!cu) continue;
+
     std::ostringstream cu_buf(std::ios::binary);
     const int rc = cu->serialize(cu_buf, current_rows);
     if (rc != ShannonBase::SHANNON_SUCCESS) return false;
+
     const std::string payload = cu_buf.str();
     write_pod(cus, static_cast<uint32_t>(col));
     write_pod(cus, static_cast<uint64_t>(payload.size()));
@@ -1491,21 +1560,32 @@ bool Imcu::deserialize(std::istream &in) {
   uint8_t reserved[7]{};
 
   if (!cur.read_pod(magic) || magic != kImcuMagic) return false;
+
   if (!cur.read_pod(version) || version != kImcuVersion) return false;
+
   if (!cur.read_pod(flags)) return false;
+
   if (!cur.read_pod(imcu_id) || imcu_id != m_header.imcu_id) return false;
+
   if (!cur.read_pod(start_row)) return false;
+
   if (!cur.read_pod(end_row)) return false;
+
   if (!cur.read_pod(capacity) || capacity != static_cast<uint64_t>(m_header.capacity)) return false;
+
   if (!cur.read_pod(current_rows) || current_rows > capacity) return false;
+
   if (!cur.read_pod(status)) return false;
+
   if (!cur.read(reserved, sizeof(reserved))) return false;
+
   if (end_row < start_row || (end_row - start_row) != capacity) return false;
 
   if (!read_bit_array(cur, &m_header.del_mask, m_header.capacity)) return false;
 
   uint64_t nm_count{0};
   if (!cur.read_pod(nm_count) || nm_count > m_header.null_masks.size()) return false;
+
   for (uint64_t i = 0; i < nm_count; ++i) {
     const bool tracked = get_cu(static_cast<uint32>(i)) != nullptr;
     if (!read_bit_array(cur, tracked ? &m_header.null_masks[i] : nullptr, m_header.capacity)) return false;
@@ -1519,14 +1599,18 @@ bool Imcu::deserialize(std::istream &in) {
     uint64_t payload_size{0};
 
     if (!cur.read_pod(column_id) || !cur.read_pod(payload_size)) return false;
+
     if (payload_size > kMaxImcuCuPayloadSize) return false;
+
     if (static_cast<uint64_t>(cur.end - cur.p) < payload_size) return false;
+
     if (column_id >= m_cu_array.size() || !m_cu_array[column_id]) return false;
 
     MemStreamBuf msb(cur.p, static_cast<size_t>(payload_size));
     std::istream cu_in(&msb);
     const int rc = m_cu_array[column_id]->deserialize(nullptr, cu_in);
     if (rc != ShannonBase::SHANNON_SUCCESS) return false;
+
     cur.p += static_cast<ptrdiff_t>(payload_size);
   }
 
@@ -1617,6 +1701,7 @@ void ImcuPruningAnalyzer::extract_range_conditions(Item *item, std::vector<Range
       while ((child = it++)) {
         extract_range_conditions(child, out);
       }
+
       return;
     }
 
@@ -1635,6 +1720,7 @@ void ImcuPruningAnalyzer::extract_range_conditions(Item *item, std::vector<Range
       if (extract_between_range(static_cast<Item_func_between *>(func), range)) {
         out.push_back(range);
       }
+
       return;
     }
 
@@ -1643,6 +1729,7 @@ void ImcuPruningAnalyzer::extract_range_conditions(Item *item, std::vector<Range
       if (extract_in_range(static_cast<Item_func_in *>(func), range)) {
         out.push_back(range);
       }
+
       return;
     }
 
@@ -1651,6 +1738,7 @@ void ImcuPruningAnalyzer::extract_range_conditions(Item *item, std::vector<Range
       if (extract_null_range(func, range)) {
         out.push_back(range);
       }
+
       return;
     }
 
@@ -1776,6 +1864,7 @@ bool ImcuPruningAnalyzer::extract_between_range(Item_func_between *between, Rang
 
   // Check column
   if (col_item->type() != Item::FIELD_ITEM) return false;
+
   if (!get_column_index(col_item, &range.col_idx, &range.col_type)) {
     return false;
   }
@@ -1810,6 +1899,7 @@ bool ImcuPruningAnalyzer::extract_in_range(Item_func_in *in_func, RangeCondition
 
   // Check column
   if (col_item->type() != Item::FIELD_ITEM) return false;
+
   if (!get_column_index(col_item, &range.col_idx, &range.col_type)) {
     return false;
   }
@@ -1970,6 +2060,7 @@ bool ImcuPruningAnalyzer::extract_numeric_value(Item *item, double *value) {
         *value = std::strtod(str->c_ptr(), &end);
         return (end != str->c_ptr());  // Conversion successful
       }
+
       return false;
     }
     default:

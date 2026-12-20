@@ -1,0 +1,30 @@
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF,cte_max_recursion_depth=16384;
+CREATE TABLE amounts(g INT NOT NULL,id INT NOT NULL,v DECIMAL(15,2) NOT NULL,
+  signed_v INT NOT NULL, PRIMARY KEY(g,id)) SECONDARY_ENGINE=rapid;
+INSERT INTO amounts WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<16384)
+ SELECT (n-1) DIV 4,n,IF(n<=4,50,1),IF(n<=4,50,-1) FROM seq;
+CREATE TABLE accounts(id INT PRIMARY KEY) SECONDARY_ENGINE=rapid;
+INSERT INTO accounts SELECT DISTINCT g FROM amounts;
+ALTER TABLE amounts SECONDARY_LOAD;
+ALTER TABLE accounts SECONDARY_LOAD;
+SET secondary_engine_cost_threshold=0,optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED;
+SET optimizer_trace='enabled=on',optimizer_trace_max_mem_size=4194304;
+# Keep the qualifying group even when the model predicts less than one row.
+SELECT id FROM accounts WHERE id IN
+ (SELECT g FROM amounts GROUP BY g HAVING SUM(v)>180);
+SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_having_sum"[^}]*"rows":[[:space:]]*1[[:space:]]*[}]') AS estimated
+ FROM information_schema.OPTIMIZER_TRACE;
+SELECT g,SUM(v) FROM amounts GROUP BY g HAVING 180<=SUM(v);
+SELECT LOCATE('rapid_having_sum',TRACE)>0 AS reversed_comparison FROM information_schema.OPTIMIZER_TRACE;
+# Signed inputs and sums duplicated by a join do not satisfy the model.
+SELECT g,SUM(signed_v) FROM amounts GROUP BY g HAVING SUM(signed_v)>180;
+SELECT LOCATE('rapid_having_sum',TRACE)=0 AS signed_fallback FROM information_schema.OPTIMIZER_TRACE;
+SELECT g,SUM(v) FROM amounts JOIN accounts ON accounts.id=amounts.g GROUP BY g HAVING SUM(v)>180;
+SELECT LOCATE('rapid_having_sum',TRACE)=0 AS join_fallback FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off',use_secondary_engine=OFF;
+DROP TABLE amounts,accounts;
+--enable_warnings
+--enable_query_log

@@ -71,6 +71,9 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   // replay it with private positions instead of sharing one cursor.
   bool MaterializeInnerBlock();
   bool BindOuter();
+  void StartLookupWindow();
+  VectorizedLookup::ProbeWindow m_window;
+  bool m_window_active{false};
   bool Emit(std::pmr::vector<ColumnChunk> &output, bool complement);
   void FinishProbe();
 
@@ -88,6 +91,7 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   ResMgmt::MemoryBudget::Reservation m_reservation;
   ResMgmt::BoundedMemoryResource m_memory;
   std::pmr::vector<ColumnChunk> m_outer_chunks, m_inner_chunks;
+  std::pmr::vector<uint32_t> m_probe_positions{&m_memory};
   std::shared_ptr<std::pmr::vector<ColumnChunk>> m_inner_block;
   size_t m_inner_block_rows{0};
   size_t m_inner_block_bytes{0};

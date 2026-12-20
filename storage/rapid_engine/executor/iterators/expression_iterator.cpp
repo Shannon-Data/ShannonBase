@@ -46,6 +46,7 @@ bool Rescale(int128_t value, unsigned scale, int128_t *result) {
   while (scale--) {
     if (SHANNON_MUL_OVERFLOW(value, int128_t{10}, &value)) return false;
   }
+
   *result = value;
   return true;
 }
@@ -53,6 +54,7 @@ bool Rescale(int128_t value, unsigned scale, int128_t *result) {
 // Inverse of DecodePackedDecimal128. No Field buffer or decimal text round trip.
 bool EncodeDecimal(int128_t value, unsigned precision, unsigned scale, uchar *output) {
   if (!precision || precision > DECIMAL_MAX_PRECISION || scale > precision || scale > DECIMAL_MAX_SCALE) return false;
+
   constexpr unsigned bytes[] = {0, 1, 1, 2, 2, 3, 3, 4, 4, 4};
   constexpr uint32_t powers[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
   const bool negative = value < 0;
@@ -124,9 +126,11 @@ bool VectorizedExpression::Compile(Item *expression) {
       default:
         break;
     }
+
     if (comparison && func->argument_count() == 2) {
       const auto date_field = [](Item *item) -> Field * {
         if (item == nullptr || item->type() != Item::FIELD_ITEM) return nullptr;
+
         Field *field = down_cast<Item_field *>(item)->field;
         return field != nullptr && field->real_type() == MYSQL_TYPE_NEWDATE && field->pack_length() == 3 ? field
                                                                                                          : nullptr;
@@ -138,6 +142,7 @@ bool VectorizedExpression::Compile(Item *expression) {
       if (left_date != nullptr || right_date != nullptr) {
         if (left_date != nullptr && right_date != nullptr) {
           if (!ShannonBase::Utils::Reserve(m_nodes, 3)) return false;
+
           for (Field *field : {left_date, right_date}) {
             Node node;
             node.op = Op::FIELD;
@@ -145,6 +150,7 @@ bool VectorizedExpression::Compile(Item *expression) {
             node.integer = true;
             m_nodes.push_back(node);
           }
+
           Node cmp;
           cmp.op = op;
           cmp.integer = true;
@@ -181,7 +187,9 @@ bool VectorizedExpression::Compile(Item *expression) {
                   break;
               }
             }
+
             if (!ShannonBase::Utils::Reserve(m_nodes, 3)) return false;
+
             Node field_node;
             field_node.op = Op::FIELD;
             field_node.field = field;
@@ -220,27 +228,33 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
     const bool is_and = cond->functype() == Item_func::COND_AND_FUNC;
     const bool is_or = cond->functype() == Item_func::COND_OR_FUNC;
     if (!is_and && !is_or) return false;
+
     List_iterator<Item> args(*cond->argument_list());
     size_t combined{0};
     bool have{false};
     while (Item *arg = args++) {
       size_t child{0};
       if (!CompileNode(arg, &child, depth + 1)) return false;
+
       if (!have) {
         combined = child;
         have = true;
         continue;
       }
+
       Node logical;
       logical.op = is_and ? Op::AND : Op::OR;
       logical.left = combined;
       logical.right = child;
       logical.integer = true;
       if (!ShannonBase::Utils::Grow(m_nodes, m_nodes.size() + 1)) return false;
+
       combined = m_nodes.size();
       m_nodes.push_back(logical);
     }
+
     if (!have) return false;
+
     *index = combined;
     return true;
   }
@@ -278,9 +292,11 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
       default:
         break;
     }
+
     if (comparison && func->argument_count() == 2) {
       const auto date_field = [](Item *candidate) -> Field * {
         if (candidate == nullptr || candidate->type() != Item::FIELD_ITEM) return nullptr;
+
         Field *field = down_cast<Item_field *>(candidate)->field;
         return field != nullptr && field->real_type() == MYSQL_TYPE_NEWDATE && field->pack_length() == 3 ? field
                                                                                                          : nullptr;
@@ -292,6 +308,7 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
       if (left_date != nullptr || right_date != nullptr) {
         const size_t base = m_nodes.size();
         if (!ShannonBase::Utils::Grow(m_nodes, m_nodes.size() + 3)) return false;
+
         if (left_date != nullptr && right_date != nullptr) {
           for (Field *field : {left_date, right_date}) {
             Node node;
@@ -300,6 +317,7 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
             node.integer = true;
             m_nodes.push_back(node);
           }
+
           Node cmp;
           cmp.op = op;
           cmp.integer = true;
@@ -337,6 +355,7 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
                   break;
               }
             }
+
             Node field_node;
             field_node.op = Op::FIELD;
             field_node.field = field;
@@ -357,6 +376,7 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
             return true;
           }
         }
+
         m_nodes.resize(base);
       }
     }
@@ -418,6 +438,7 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
         !Utils::DecodePackedDecimal128(packed, decimal_bin_size(precision, node.scale), precision, node.scale,
                                        &node.constant.number))
       return false;
+
     node.constant.is_null = false;
   } else if (item->type() == Item::NULL_ITEM) {
     node.op = Op::CONSTANT;
@@ -533,9 +554,11 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
       }
 
       if (!input || input->width() != node.field->pack_length()) return false;
+
       const bool has_selection = selection != nullptr && !selection->empty();
       const size_t capacity = input->size();
       if (!has_selection && rows > capacity) return false;
+
       const size_t width = input->width();
       const Field *field = node.field;
 
@@ -543,14 +566,17 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
         for (size_t row = 0; row < rows; ++row) {
           const size_t physical = has_selection ? (*selection)[row] : row;
           if (physical >= capacity) return false;
+
           if (input->nullable_fast(physical)) {
             out[row] = 0;
             out_null[row] = 1;
             continue;
           }
+
           out_null[row] = 0;
           if (!decode(input->data_fast(physical), &out[row])) return false;
         }
+
         return true;
       };
 
@@ -604,6 +630,7 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
             ok = decode_rows([&](const uchar *data, int128_t *value) {
               int64_t decoded;
               if (!Utils::DecodePackedDecimal64(data, node.decimal_layout, &decoded)) return false;
+
               *value = decoded;
               return true;
             });
@@ -613,11 +640,14 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
               return Utils::DecodePackedDecimal128(data, width, precision, node.scale, value);
             });
           }
+
           break;
         default:
           return false;
       }
+
       if (!ok) return false;
+
       continue;
     }
 
@@ -655,8 +685,10 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
           }
         }
       }
+
       continue;
     }
+
     const unsigned left_scale = m_nodes[node.left].scale, right_scale = m_nodes[node.right].scale;
     const size_t left_stride = m_nodes[node.left].op == Op::CONSTANT ? 0 : 1;
     const size_t right_stride = m_nodes[node.right].op == Op::CONSTANT ? 0 : 1;
@@ -679,23 +711,29 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
           out_null[row] = 1;
           continue;
         }
-        int128_t a = left[li], b = right[ri], result = 0;
+
+        int128_t a = left[li], b = right[ri], result{0};
         if ((left_factor != 1 && SHANNON_MUL_OVERFLOW(a, left_factor, &a)) ||
             (right_factor != 1 && SHANNON_MUL_OVERFLOW(b, right_factor, &b)))
           return false;
+
         if (!apply(a, b, &result)) return false;
+
         if (node.integer &&
             (result < std::numeric_limits<int64_t>::min() || result > std::numeric_limits<int64_t>::max()))
           return false;
+
         out[row] = result;
         out_null[row] = 0;
       }
+
       return true;
     };
     // Integer-only nodes take a 64-bit overflow check; the rest need int128.
     const auto add_narrow = [](int128_t a, int128_t b, int128_t *r) {
       int64_t v;
       if (SHANNON_ADD_OVERFLOW(static_cast<int64_t>(a), static_cast<int64_t>(b), &v)) return false;
+
       *r = v;
       return true;
     };
@@ -703,6 +741,7 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
     const auto sub_narrow = [](int128_t a, int128_t b, int128_t *r) {
       int64_t v;
       if (SHANNON_SUB_OVERFLOW(static_cast<int64_t>(a), static_cast<int64_t>(b), &v)) return false;
+
       *r = v;
       return true;
     };
@@ -710,6 +749,7 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
     const auto mul_narrow = [](int128_t a, int128_t b, int128_t *r) {
       int64_t v;
       if (SHANNON_MUL_OVERFLOW(static_cast<int64_t>(a), static_cast<int64_t>(b), &v)) return false;
+
       *r = v;
       return true;
     };
@@ -768,8 +808,10 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
       default:
         return false;
     }
+
     if (!ok) return false;
   }
+
   m_rows = rows;
   return true;
 }
@@ -778,43 +820,54 @@ bool VectorizedExpression::Store(ColumnChunk *target, size_t rows) const {
   if (m_nodes.empty() || m_rows != rows || !target || !target->source_field() ||
       target->source_field()->type() != MYSQL_TYPE_NEWDECIMAL)
     return false;
+
   const auto *field = down_cast<Field_new_decimal *>(target->source_field());
   if (field->decimals() != m_nodes.back().scale) return false;
+
   if (rows == 0) return true;
+
   const int128_t *values = m_numbers.data() + (m_nodes.size() - 1) * rows;
   const uint8_t *nulls = m_nulls.data() + (m_nodes.size() - 1) * rows;
   uchar packed[DECIMAL_MAX_FIELD_SIZE];
   for (size_t row = 0; row < rows; ++row) {
     const bool is_null = nulls[row] != 0;
     if (!is_null && !EncodeDecimal(values[row], field->precision, field->decimals(), packed)) return false;
+
     if (!target->add(is_null ? nullptr : packed, is_null ? 0 : target->width(), is_null)) return false;
   }
+
   return true;
 }
 
 bool VectorizedExpression::Matches(size_t row) const {
   if (m_nodes.empty() || row >= m_rows) return false;
+
   const size_t index = (m_nodes.size() - 1) * m_rows + row;
   return m_nulls[index] == 0 && m_numbers[index] != 0;
 }
 
 bool VectorizedExpression::CopyProgram(const VectorizedExpression &source) {
   if (!ShannonBase::Utils::Reserve(m_nodes, source.m_nodes.size())) return false;
+
   m_nodes.assign(source.m_nodes.begin(), source.m_nodes.end());
   return !m_nodes.empty();
 }
 
 bool VectorizedExpression::FieldList(std::vector<Field *> *fields) const {
   if (fields == nullptr) return false;
+
   for (const Node &node : m_nodes) {
     if (node.op != Op::FIELD || node.field == nullptr) continue;
+
     if (std::find(fields->begin(), fields->end(), node.field) == fields->end()) fields->push_back(node.field);
   }
+
   return !fields->empty();
 }
 
 bool VectorizedExpression::Result(size_t row, int128_t *value, bool *is_null, unsigned *scale) const {
   if (m_nodes.empty() || row >= m_rows) return false;
+
   const size_t index = (m_nodes.size() - 1) * m_rows + row;
   *value = m_numbers[index];
   *is_null = m_nulls[index] != 0;
@@ -824,6 +877,7 @@ bool VectorizedExpression::Result(size_t row, int128_t *value, bool *is_null, un
 
 bool VectorizedExpression::GetResultView(const int128_t **values, const uint8_t **nulls, unsigned *scale) const {
   if (m_nodes.empty() || m_rows == 0 || values == nullptr || nulls == nullptr) return false;
+
   const size_t offset = (m_nodes.size() - 1) * m_rows;
   *values = m_numbers.data() + offset;
   *nulls = m_nulls.data() + offset;

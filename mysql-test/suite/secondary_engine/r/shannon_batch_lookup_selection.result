@@ -26,6 +26,15 @@ SET SESSION debug='+d,rapid_force_vectorized_nlj,rapid_force_vectorized_ref,rapi
 # A NULL outer key visits the NULL-key range exactly once.
 # EQ_REF supports repeated keys and cache reuse across scalar boundaries.
 # Reverse prefix reads and early LIMIT preserve index ordering.
+id	COUNT(b.id)	SUM(b.id)
+1	0	NULL
+2	6000	27000000
+3	6000	27000000
+4	1	9003
+5	0	NULL
+6	0	NULL
+batched
+1
 SET SESSION debug='-d,rapid_force_vectorized_nlj,rapid_force_vectorized_ref,rapid_require_batch_lookup';
 # Prepared execution restarts both lookup and selection state.
 PREPARE stmt FROM 'SELECT COUNT(*),SUM(i.v) FROM o STRAIGHT_JOIN i FORCE INDEX(k) ON i.k=o.k AND i.v>o.id';

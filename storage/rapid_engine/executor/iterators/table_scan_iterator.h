@@ -104,11 +104,15 @@ class IndexScanSource final : public ParallelSource {
   /// Upper bound on index candidates one source holds; create_parallel_source()
   /// refuses to build a source above it rather than return an empty result.
   static constexpr size_t kMaxCandidates = size_t{1} << 20;
+  // Clustered runs store a single starting offset. Keep the original
+  // explicit-offset budget even if a primary index is fragmented by DML.
+  static constexpr size_t kMaxPrimaryCandidates = size_t{1} << 23;
 
   struct Run {
     size_t imcu;          // Index into the cursor's IMCU list.
     uint64_t ordinal;     // Index-order position of offsets[begin].
     size_t begin, count;  // Slice of the shared offset array.
+    bool contiguous{true};
   };
 
   // The ART walk runs in the constructor, on the coordinator: it allocates from
@@ -120,8 +124,7 @@ class IndexScanSource final : public ParallelSource {
                   const std::pmr::vector<Field *> &fields, Imcs::Index::ART *index);
 
   size_t MaxThreads() const override {
-    return std::min(m_runs.size(),
-                    (m_offsets.size() + ParallelScanState::kClaimRows - 1) / ParallelScanState::kClaimRows);
+    return std::min(m_runs.size(), (m_max_ordinal + ParallelScanState::kClaimRows) / ParallelScanState::kClaimRows);
   }
 
   void CommitStats() override;

@@ -104,6 +104,14 @@ double JoinReOrder::LookupProbeRows(THD *thd, const AccessPath *outer) {
     }
     path = edge.outer;
   }
+  // A hash join can bind the same composite unique key as EQ_REF. Its
+  // corrected estimate was local to costing, so recover it for downstream
+  // lookups without changing the hypergraph's stored cardinality.
+  if (path->type == AccessPath::HASH_JOIN && path->num_output_rows() > 0) {
+    const double before = path->num_output_rows();
+    const double corrected = RefineHashJoinRows(thd, path);
+    if (corrected > before) return rows * (corrected / before);
+  }
   return rows;
 }
 

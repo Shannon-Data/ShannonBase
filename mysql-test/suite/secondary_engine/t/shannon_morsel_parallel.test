@@ -33,6 +33,8 @@ while ($workers <= 8) {
  --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
  --let $assert_query = SELECT SUM(d*(1-d)),AVG(d*2),COUNT(n*2),SUM(-n),COUNT(s),COUNT(*) FROM t
  --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+ --let $assert_query = SELECT c,AVG(d),SUM(n),COUNT(n),SUM(d),AVG(n),COUNT(*) FROM t WHERE g BETWEEN 51 AND 3127 GROUP BY c
+ --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
  --let $assert_query = SELECT g,SUM(n),SUM(d*2),AVG(d),COUNT(n),COUNT(*) FROM t GROUP BY g
  --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
  --let $assert_query = SELECT s,c,SUM(d),AVG(n*2),COUNT(*) FROM t GROUP BY s,c

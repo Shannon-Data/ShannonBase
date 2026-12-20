@@ -278,7 +278,8 @@ class RapidCursor : public MemoryObject {
   // already materialises a whole vectorised batch in key order; this hands
   // that batch to the caller instead of draining it one row at a time.
   int index_next_batch(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &data, size_t &read_cnt,
-                       bool reverse);
+                       bool reverse, bool append = false);
+  bool index_exhausted() const { return m_index_exhausted; }
 
   // Preserve the start key_range metadata until handler::read_range_first()
   // reaches index_read_map()/index_read(). The key bytes themselves remain

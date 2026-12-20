@@ -56,6 +56,7 @@ void ColumnStatistics::EquiHeightHistogram::build(const std::vector<double> &val
   // 2. Calculate bucket size
   size_t total_rows = sorted_values.size();
   if (m_bucket_count == 0) return;  // contract guard: avoid divide-by-zero.
+
   size_t rows_per_bucket = (total_rows + m_bucket_count - 1) / m_bucket_count;
 
   // 3. Allocate buckets
@@ -75,6 +76,7 @@ void ColumnStatistics::EquiHeightHistogram::build(const std::vector<double> &val
     for (size_t j = i; j < end; j++) {
       distinct.insert(sorted_values[j]);
     }
+
     bucket.distinct_count = distinct.size();
 
     m_buckets.push_back(bucket);
@@ -112,6 +114,7 @@ double ColumnStatistics::EquiHeightHistogram::estimate_selectivity(double lower,
   }
 
   if (total_rows == 0) return 0.0;
+
   return estimated_rows / static_cast<double>(total_rows);
 }
 
@@ -144,6 +147,7 @@ uint64 ColumnStatistics::EquiHeightHistogram::get_total_rows() const {
   for (const auto &bucket : m_buckets) {
     total += bucket.count;
   }
+
   return total;
 }
 
@@ -218,6 +222,7 @@ uint64 ColumnStatistics::HyperLogLog::estimate() const {
 
 void ColumnStatistics::HyperLogLog::merge(const HyperLogLog &other) {
   if (this == &other) return;
+
   for (size_t i = 0; i < NUM_REGISTERS; i++) {
     const uint8_t incoming = other.m_registers[i].load(std::memory_order_relaxed);
     uint8_t current = m_registers[i].load(std::memory_order_relaxed);
@@ -351,9 +356,11 @@ void ColumnStatistics::update(const std::string &value) {
     if (!m_string_stats->has_string_seen || value < m_string_stats->min_string) {
       m_string_stats->min_string = value;
     }
+
     if (!m_string_stats->has_string_seen || value > m_string_stats->max_string) {
       m_string_stats->max_string = value;
     }
+
     m_string_stats->has_string_seen = true;
 
     const size_t len = value.length();
@@ -427,9 +434,11 @@ ColumnStatistics::PlanningSnapshot ColumnStatistics::snapshot_for_costing() cons
 ColumnStatistics::PlanningSnapshot ColumnStatistics::planning_snapshot(RpdTable &table, bool background) const {
   // A partition wrapper does not own the per-partition write counters.
   if (dynamic_cast<PartTable *>(&table)) return snapshot_for_costing();
+
   const auto writes = m_basic_stats.row_count.load(std::memory_order_acquire);
   const auto rows = table.count_total_rows();
   if (rows == writes && writes == m_finalized_rows.load(std::memory_order_acquire)) return snapshot_for_costing();
+
   {
     std::shared_lock lock(m_stats_mutex);
     if (m_live_snapshot && m_live_writes == writes && m_live_snapshot->counters.row_count == rows)
@@ -457,6 +466,7 @@ ColumnStatistics::PlanningSnapshot ColumnStatistics::planning_snapshot(RpdTable 
       histogram->build(samples);
       result.histogram = std::move(histogram);
     }
+
     return publish(std::move(result));
   }
 
@@ -491,13 +501,16 @@ ColumnStatistics::PlanningSnapshot ColumnStatistics::planning_snapshot(RpdTable 
         unpacked.resize(batch * width);
         if (!cu->decode_packed_range(start, batch, unpacked.data(), width)) return {};
       }
+
       for (size_t i = 0; i < batch; ++i) {
         const size_t row = start + i;
         if (imcu->is_physically_deleted(row)) continue;
+
         if (imcu->is_null(m_column_id, row)) {
           fresh.update_null();
           continue;
         }
+
         const uchar *slot = packed ? unpacked.data() + i * width : cu->get_data_address(row);
         if (!slot) return {};
         if (is_string_type()) {
@@ -511,22 +524,25 @@ ColumnStatistics::PlanningSnapshot ColumnStatistics::planning_snapshot(RpdTable 
       }
     }
   }
+
   fresh.finalize();
   return publish(fresh.snapshot_for_costing());
 }
 
 uint64_t ColumnStatistics::non_null_count() const {
   const BasicStatsSnapshot s = snapshot_basic();
-  assert(s.null_count <= s.row_count);
+  ut_a(s.null_count <= s.row_count);
   if (s.null_count > s.row_count) return 0;  // corrupted statistics — treat as unavailable
+
   return s.row_count - s.null_count;
 }
 
 bool ColumnStatistics::try_avg(double *result) const {
-  assert(result != nullptr);
+  ut_a(result != nullptr);
   const BasicStatsSnapshot s = snapshot_basic();
   const uint64_t count = (s.null_count <= s.row_count) ? (s.row_count - s.null_count) : 0;
   if (count == 0) return false;
+
   *result = s.sum / static_cast<double>(count);
   return true;
 }
@@ -542,7 +558,7 @@ void ColumnStatistics::finalize() {
   const uint64 null_count = s.null_count;
   const double sum = s.sum;
 
-  assert(null_count <= row_count);
+  ut_a(null_count <= row_count);
   const uint64 nn_count = (null_count <= row_count) ? (row_count - null_count) : 0;
 
   if (nn_count > 0) {
@@ -619,6 +635,7 @@ double ColumnStatistics::estimate_range_selectivity(double lower, double upper) 
   const double overlap_lower = std::max(lower, min_v);
   const double overlap_upper = std::min(upper, max_v);
   if (overlap_upper <= overlap_lower) return 0.0;
+
   return std::min(1.0, (overlap_upper - overlap_lower) / range);
 }
 
@@ -649,11 +666,14 @@ bool ColumnStatistics::estimate_like_prefix_selectivity(const std::string &prefi
   };
   auto matches = [&](const std::string &value) {
     if (value.size() < prefix.size()) return false;
+
     if (!case_insensitive) return value.compare(0, prefix.size(), prefix) == 0;
+
     for (size_t i = 0; i < prefix.size(); ++i) {
       if (ascii_lower(static_cast<unsigned char>(value[i])) != ascii_lower(static_cast<unsigned char>(prefix[i])))
         return false;
     }
+
     return true;
   };
 
@@ -724,13 +744,16 @@ static bool read_string(std::istream &in, std::string &s) {
   size_t len{0};
   in.read(reinterpret_cast<char *>(&len), sizeof(len));
   if (!in.good()) return false;
+
   if (len > kMaxStatsString) return false;
+
   if (len > 0) {
     s.resize(len);
     in.read(&s[0], static_cast<std::streamsize>(len));
   } else {
     s.clear();
   }
+
   return in.good();
 }
 
@@ -740,11 +763,14 @@ using Utils::write_pod;
 bool ColumnStatistics::serialize(std::ostream &out) const {
   // Header
   if (!write_pod(out, kColStatsMagic)) return false;
+
   if (!write_pod(out, kColStatsVersion)) return false;
 
   // Column identity
   if (!write_pod(out, m_column_id)) return false;
+
   if (!write_string(out, m_column_name)) return false;
+
   if (!write_pod(out, m_column_type)) return false;
 
   // BasicStats: row/null/sum come from one snapshot_basic() call (ordered loads, no lock).
@@ -756,9 +782,13 @@ bool ColumnStatistics::serialize(std::ostream &out) const {
   const double max_v = m_basic_stats.max_value.load(std::memory_order_acquire);
 
   if (!write_pod(out, row_count)) return false;
+
   if (!write_pod(out, null_count)) return false;
+
   if (!write_pod(out, sum)) return false;
+
   if (!write_pod(out, min_v)) return false;
+
   if (!write_pod(out, max_v)) return false;
 
   const double avg = m_basic_stats.avg.load(std::memory_order_acquire);
@@ -769,28 +799,40 @@ bool ColumnStatistics::serialize(std::ostream &out) const {
   const double cardinality = m_basic_stats.cardinality.load(std::memory_order_acquire);
 
   if (!write_pod(out, avg)) return false;
+
   if (!write_pod(out, null_fraction)) return false;
+
   if (!write_pod(out, variance)) return false;
+
   if (!write_pod(out, stddev)) return false;
+
   if (!write_pod(out, distinct_cnt)) return false;
+
   if (!write_pod(out, cardinality)) return false;
 
   // StringStats
   const bool has_str = (m_string_stats != nullptr);
   if (!write_pod(out, has_str)) return false;
+
   if (has_str) {
     std::lock_guard<std::mutex> lk(m_string_mutex);
     if (!write_string(out, m_string_stats->min_string)) return false;
+
     if (!write_string(out, m_string_stats->max_string)) return false;
+
     if (!write_pod(out, m_string_stats->avg_length)) return false;
+
     if (!write_pod(out, m_string_stats->min_length)) return false;
+
     if (!write_pod(out, m_string_stats->max_length)) return false;
+
     if (!write_pod(out, m_string_stats->empty_count)) return false;
   }
 
   // HyperLogLog – always present after construction
   const bool has_hll = (m_hll != nullptr);
   if (!write_pod(out, has_hll)) return false;
+
   if (has_hll) {
     // Registers are atomics now, so read each one and write a plain byte image
     // -- the on-disk format is unchanged. A concurrent add() may land between
@@ -808,14 +850,19 @@ bool ColumnStatistics::serialize(std::ostream &out) const {
     std::shared_lock<std::shared_mutex> lk(m_stats_mutex);
     const bool has_hist = (m_histogram != nullptr);
     if (!write_pod(out, has_hist)) return false;
+
     if (has_hist) {
       const auto &buckets = m_histogram->m_buckets;
       const size_t nbuckets = buckets.size();
       if (!write_pod(out, nbuckets)) return false;
+
       for (const auto &b : buckets) {
         if (!write_pod(out, b.lower_bound)) return false;
+
         if (!write_pod(out, b.upper_bound)) return false;
+
         if (!write_pod(out, b.count)) return false;
+
         if (!write_pod(out, b.distinct_count)) return false;
       }
     }
@@ -823,6 +870,7 @@ bool ColumnStatistics::serialize(std::ostream &out) const {
     // Quantiles
     const bool has_quant = (m_quantiles != nullptr);
     if (!write_pod(out, has_quant)) return false;
+
     if (has_quant) {
       // values[] is double[NUM_QUANTILES + 1]
       out.write(reinterpret_cast<const char *>(m_quantiles->values),
@@ -839,11 +887,14 @@ bool ColumnStatistics::deserialize(std::istream &in) {
   uint32_t magic{0};
   uint16_t version{0};
   if (!read_pod(in, magic) || magic != kColStatsMagic) return false;
+
   if (!read_pod(in, version) || version != kColStatsVersion) return false;
 
   // Column identity
   if (!read_pod(in, m_column_id)) return false;
+
   if (!read_string(in, m_column_name)) return false;
+
   if (!read_pod(in, m_column_type)) return false;
 
   // BasicStats
@@ -852,15 +903,25 @@ bool ColumnStatistics::deserialize(std::istream &in) {
   double avg{0}, null_fraction{0}, variance{0}, stddev{0}, cardinality{0};
 
   if (!read_pod(in, row_count)) return false;
+
   if (!read_pod(in, null_count)) return false;
+
   if (!read_pod(in, sum)) return false;
+
   if (!read_pod(in, min_v)) return false;
+
   if (!read_pod(in, max_v)) return false;
+
   if (!read_pod(in, avg)) return false;
+
   if (!read_pod(in, null_fraction)) return false;
+
   if (!read_pod(in, variance)) return false;
+
   if (!read_pod(in, stddev)) return false;
+
   if (!read_pod(in, distinct_count)) return false;
+
   if (!read_pod(in, cardinality)) return false;
 
   m_basic_stats.row_count.store(row_count, std::memory_order_release);
@@ -878,14 +939,20 @@ bool ColumnStatistics::deserialize(std::istream &in) {
   // StringStats
   bool has_str{false};
   if (!read_pod(in, has_str)) return false;
+
   if (has_str) {
     m_string_stats = std::make_unique<StringStats>();
     std::lock_guard<std::mutex> lk(m_string_mutex);
     if (!read_string(in, m_string_stats->min_string)) return false;
+
     if (!read_string(in, m_string_stats->max_string)) return false;
+
     if (!read_pod(in, m_string_stats->avg_length)) return false;
+
     if (!read_pod(in, m_string_stats->min_length)) return false;
+
     if (!read_pod(in, m_string_stats->max_length)) return false;
+
     if (!read_pod(in, m_string_stats->empty_count)) return false;
 
     // These two runtime fields are derivable from the persisted basic counts
@@ -902,11 +969,13 @@ bool ColumnStatistics::deserialize(std::istream &in) {
   // HyperLogLog
   bool has_hll{false};
   if (!read_pod(in, has_hll)) return false;
+
   if (has_hll) {
     m_hll = std::make_unique<HyperLogLog>();
     std::vector<uint8_t> image(m_hll->m_registers.size());
     in.read(reinterpret_cast<char *>(image.data()), static_cast<std::streamsize>(image.size()));
     if (!in.good()) return false;
+
     for (size_t i = 0; i < image.size(); ++i) m_hll->m_registers[i].store(image[i], std::memory_order_relaxed);
   } else {
     m_hll.reset();
@@ -915,16 +984,22 @@ bool ColumnStatistics::deserialize(std::istream &in) {
   // EquiHeightHistogram
   bool has_hist{false};
   if (!read_pod(in, has_hist)) return false;
+
   if (has_hist) {
     size_t nbuckets{0};
     if (!read_pod(in, nbuckets)) return false;
+
     if (nbuckets > kMaxHistogramBuckets) return false;
+
     m_histogram = std::make_unique<EquiHeightHistogram>(nbuckets);
     m_histogram->m_buckets.resize(nbuckets);
     for (auto &b : m_histogram->m_buckets) {
       if (!read_pod(in, b.lower_bound)) return false;
+
       if (!read_pod(in, b.upper_bound)) return false;
+
       if (!read_pod(in, b.count)) return false;
+
       if (!read_pod(in, b.distinct_count)) return false;
     }
   } else {
@@ -934,6 +1009,7 @@ bool ColumnStatistics::deserialize(std::istream &in) {
   // Quantiles
   bool has_quant{false};
   if (!read_pod(in, has_quant)) return false;
+
   if (has_quant) {
     m_quantiles = std::make_unique<Quantiles>();
     in.read(reinterpret_cast<char *>(m_quantiles->values), static_cast<std::streamsize>(sizeof(m_quantiles->values)));

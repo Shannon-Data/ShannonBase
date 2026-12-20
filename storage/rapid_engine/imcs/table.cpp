@@ -76,6 +76,7 @@ namespace {
 
 bool record_applied_imcu(const Rapid_load_context *context, const std::shared_ptr<Imcu> &imcu) {
   if (!context->m_detached_row_image) return true;
+
   return Populate::SourceTxnTracker::instance().on_imcu_applied(context->m_extra_info.m_trxid, context->m_table_id,
                                                                 imcu);
 }
@@ -129,6 +130,7 @@ Field *ThreadLocalKeyField(Field *field) {
 
   Field *clone = field->clone(&cache.mem_root);
   if (clone == nullptr) return nullptr;
+
   cache.clones.emplace(field, clone);
   return clone;
 }
@@ -191,6 +193,7 @@ void Index::RapidKeyCodec::PatchDetachedOffPagePointers(const Rapid_load_context
 
 bool Index::RapidKeyCodec::IsCollatedTextField(const Field *field) {
   if (field == nullptr) return false;
+
   if (field->real_type() == MYSQL_TYPE_ENUM || field->real_type() == MYSQL_TYPE_SET) return false;
 
   switch (field->type()) {
@@ -209,6 +212,7 @@ bool Index::RapidKeyCodec::IsCollatedTextField(const Field *field) {
 
 bool Index::RapidKeyCodec::IsBlobField(const Field *field) {
   if (field == nullptr) return false;
+
   switch (field->type()) {
     case MYSQL_TYPE_TINY_BLOB:
     case MYSQL_TYPE_MEDIUM_BLOB:
@@ -222,6 +226,7 @@ bool Index::RapidKeyCodec::IsBlobField(const Field *field) {
 
 uint32 Index::RapidKeyCodec::PrefixCharacters(const Field *field, uint16_t part_length) {
   if (field == nullptr || part_length == 0) return 0;
+
   const CHARSET_INFO *cs = field->charset();
   const uint mbmaxlen = (cs != nullptr && cs->mbmaxlen != 0) ? cs->mbmaxlen : 1;
   return std::max<uint32>(1, static_cast<uint32>(part_length / mbmaxlen));
@@ -278,6 +283,7 @@ bool Index::RapidKeyCodec::EncodeSortableValue(const ArtKeyPartDescriptor &part,
       } else {
         Encoder<int8_t>::Encode(numeric(int8_t{}), out->data());
       }
+
       return true;
 
     case MYSQL_TYPE_SHORT:
@@ -288,6 +294,7 @@ bool Index::RapidKeyCodec::EncodeSortableValue(const ArtKeyPartDescriptor &part,
       } else {
         Encoder<int16_t>::Encode(numeric(int16_t{}), out->data());
       }
+
       return true;
 
     case MYSQL_TYPE_LONG:
@@ -298,6 +305,7 @@ bool Index::RapidKeyCodec::EncodeSortableValue(const ArtKeyPartDescriptor &part,
       } else {
         Encoder<int32_t>::Encode(numeric(int32_t{}), out->data());
       }
+
       return true;
 
     case MYSQL_TYPE_LONGLONG:
@@ -308,6 +316,7 @@ bool Index::RapidKeyCodec::EncodeSortableValue(const ArtKeyPartDescriptor &part,
       } else {
         Encoder<int64_t>::Encode(numeric(int64_t{}), out->data());
       }
+
       return true;
 
     case MYSQL_TYPE_FLOAT: {
@@ -386,6 +395,7 @@ bool Index::RapidKeyCodec::CompilePart(ArtKeyPartDescriptor *part, ArtKeyMode *i
         part->encoded_capacity = part->payload_length;
         return true;
       }
+
       break;
     default:
       break;
@@ -400,6 +410,7 @@ bool Index::RapidKeyCodec::CompilePart(ArtKeyPartDescriptor *part, ArtKeyMode *i
 
 void Index::RapidKeyCodec::AppendPart(const KeyBuffer &part_bytes, bool is_null, bool descending, KeyBuffer *out) {
   if (out == nullptr) return;
+
   const size_t begin = out->size();
   const size_t width = 1 + (is_null ? 0 : part_bytes.size() * 2 + 1);
   out->resize(begin + width);
@@ -414,6 +425,7 @@ void Index::RapidKeyCodec::AppendPart(const KeyBuffer &part_bytes, bool is_null,
       *p++ = static_cast<uchar>(0x01 ^ mask);
       *p++ = static_cast<uchar>(b ^ mask);
     }
+
     *p++ = mask;
   }
 }
@@ -897,6 +909,7 @@ int Table::build_index(const ArtIndexDescriptor &index_desc, row_id_t *rowids, u
     if (!lock.owns_lock()) lock.lock();
     if (index.insert(key.data(), key.size(), &rowids[i], sizeof(rowids[i]))) return HA_ERR_INTERNAL_ERROR;
   }
+
   return SHANNON_SUCCESS;
 }
 
@@ -907,6 +920,7 @@ int Table::create_index_memo(const Rapid_load_context *context) {
 
 int Table::rebuild_indexes(const Rapid_load_context *context, TABLE *source) {
   if (source == nullptr) return HA_ERR_GENERIC;
+
   if (m_art_index_descriptors.empty()) return ShannonBase::SHANNON_SUCCESS;
 
   // Every column has to be materialised, not just the indexed ones: a key part
@@ -975,6 +989,7 @@ int Table::rebuild_indexes(const Rapid_load_context *context, TABLE *source) {
                                      return;
                                    }
                                  }
+
                                  ++indexed_rows;
                                });
 
@@ -987,9 +1002,11 @@ int Table::rebuild_indexes(const Rapid_load_context *context, TABLE *source) {
     // and fall back to a reload that builds it properly.
     for (auto &entry : m_indexes) {
       if (!entry.second) continue;
+
       std::lock_guard<std::mutex> idx_lock(*m_index_mutexes.at(entry.first));
       entry.second = std::make_unique<Index::Index<uchar, row_id_t>>(entry.first);
     }
+
     return rc;
   }
 
@@ -1051,6 +1068,7 @@ inline void backoff_for_imcu_pin(unsigned attempt) {
     std::this_thread::yield();
     return;
   }
+
   const unsigned us = std::min(1000u, 50u * (1u + (attempt - 64) / 16u));
   std::this_thread::sleep_for(std::chrono::microseconds(us));
 }
@@ -1062,8 +1080,10 @@ int Table::insert_load_batch(const Rapid_load_context *context, uchar *rows, siz
                              const std::shared_ptr<Imcu> &target) {
   for (unsigned attempt = 0; !target->try_acquire_reader(); ++attempt) {
     if (context->m_thd->killed) return HA_ERR_GENERIC;
+
     backoff_for_imcu_pin(attempt);
   }
+
   auto unpin = create_scope_guard([&] { target->release_reader(); });
   RowBuffer row(m_metadata.num_columns);
   std::vector<row_id_t> rowids(count);
@@ -1072,13 +1092,17 @@ int Table::insert_load_batch(const Rapid_load_context *context, uchar *rows, siz
         row.zero_copy_from_mysql_fields(context, rows + i * stride, m_metadata.fields, m_metadata.col_offsets.data(),
                                         m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data()))
       return HA_ERR_GENERIC;
+
     const auto local = target->insert_row(context, row);
     if (local == INVALID_ROW_ID) return HA_ERR_GENERIC;
+
     rowids[i] = target->get_start_row() + local;
   }
+
   for (const auto &index : m_art_index_descriptors) {
     if (build_index(index, rowids.data(), rows, count, stride)) return HA_ERR_INTERNAL_ERROR;
   }
+
   m_metadata.total_rows.fetch_add(count, std::memory_order_relaxed);
   return SHANNON_SUCCESS;
 }
@@ -1112,6 +1136,7 @@ int Table::insert_row(const Rapid_load_context *context, uchar *rowdata, row_id_
     row_id_t local_row_id = current_imcu->insert_row(context, row_data);
     if (local_row_id == INVALID_ROW_ID) {
       if (!current_imcu->is_full()) return HA_ERR_GENERIC;
+
       continue;
     }
 
@@ -1138,6 +1163,7 @@ int Table::insert_row(const Rapid_load_context *context, uchar *rowdata, row_id_
         index_failed = true;
         break;
       }
+
       built_indexes.push_back(&index_desc);
     }
 
@@ -1147,6 +1173,7 @@ int Table::insert_row(const Rapid_load_context *context, uchar *rowdata, row_id_
       // concurrent insert/lookup on the same key.
       for (const auto *index_desc : built_indexes) {
         if (index_desc == nullptr) continue;
+
         Index::RapidKeyCodec::KeyBuffer key_buffer;
         if (!Index::RapidKeyCodec::EncodeRowKey(*index_desc, rowdata, m_metadata.col_offsets.data(),
                                                 m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data(),
@@ -1165,6 +1192,7 @@ int Table::insert_row(const Rapid_load_context *context, uchar *rowdata, row_id_
         // The propagation caller fences the table after this failed apply.
         current_imcu->rollback_inserted_row(local_row_id);
       }
+
       return HA_ERR_GENERIC;
     }
 
@@ -1177,6 +1205,7 @@ int Table::insert_row(const Rapid_load_context *context, uchar *rowdata, row_id_
     } else {
       m_metadata.update_stat_n_rows();
     }
+
     if (row_id) *row_id = rowid;
     return ShannonBase::SHANNON_SUCCESS;
   }
@@ -1203,6 +1232,7 @@ int Table::delete_row(const Rapid_load_context *context, row_id_t global_row_id)
     imcu->release_reader();
 
     if (error != ShannonBase::SHANNON_SUCCESS) return error;
+
     if (!record_applied_imcu(context, imcu)) return HA_ERR_GENERIC;
 
     // 4. update statistics if delete operation succeeded. A DELETE delivered
@@ -1291,6 +1321,7 @@ int Table::update_row(const Rapid_load_context *context, row_id_t global_row_id,
 
     imcu->release_reader();
     if (ret == ShannonBase::SHANNON_SUCCESS && !record_applied_imcu(context, imcu)) return HA_ERR_GENERIC;
+
     return ret;
   }
 }
@@ -1330,6 +1361,7 @@ row_id_t Table::locate_row(const Rapid_load_context *context, uchar *rowdata) {
       expected.copy_from_mysql_fields(context, rowdata, m_metadata.fields, m_metadata.col_offsets.data(),
                                       m_metadata.null_byte_offsets.data(), m_metadata.null_bitmasks.data()))
     return INVALID_ROW_ID;
+
   Index::Art_Iterator candidates(index_it->second->impl());
   candidates.init_scan(primary_key.data(), primary_key.size(), true, primary_key.data(), primary_key.size(), true);
   const uchar *candidate_key{nullptr};
@@ -1341,10 +1373,13 @@ row_id_t Table::locate_row(const Rapid_load_context *context, uchar *rowdata) {
       continue;
     auto imcu = locate_imcu_by_rowid(rowid);
     if (!imcu) continue;
+
     std::shared_lock mutation_lock(imcu->mutation_mutex());
     const row_id_t local = rowid - imcu->get_start_row();
     if (imcu->is_physically_deleted(local)) continue;
+
     if (!versioned_keys) return rowid;
+
     bool matches{true};
     for (const auto &part : primary_desc->parts) {
       const uint32 col = part.field_index;
@@ -1354,7 +1389,9 @@ row_id_t Table::locate_row(const Rapid_load_context *context, uchar *rowdata) {
         matches = false;
         break;
       }
+
       if (value->flags.is_null) continue;
+
       if (cu->is_bitpacked()) {
         // No slot image to dereference: compare the decoded value.
         std::array<uchar, 16> slot{};
@@ -1363,10 +1400,13 @@ row_id_t Table::locate_row(const Rapid_load_context *context, uchar *rowdata) {
           matches = false;
           break;
         }
+
         matches = value->length == width && (width == 0 || std::memcmp(slot.data(), value->data, width) == 0);
         if (!matches) break;
+
         continue;
       }
+
       const uchar *slot = cu->get_data_address(local);
       auto dict = cu->dictionary();
       if (dict && cu->real_type() != MYSQL_TYPE_ENUM && cu->real_type() != MYSQL_TYPE_SET) {
@@ -1381,15 +1421,19 @@ row_id_t Table::locate_row(const Rapid_load_context *context, uchar *rowdata) {
         matches = length == value->length &&
                   (length == 0 || (data.get() && std::memcmp(data.get(), value->data, length) == 0));
       }
+
       if (!matches) break;
     }
+
     if (matches) return rowid;
   }
+
   return INVALID_ROW_ID;
 }
 
 ColumnStatistics *Table::get_column_stats(uint32 col_idx) const {
   if (col_idx >= m_metadata.fields.size()) return nullptr;
+
   return m_metadata.fields[col_idx].statistics.get();
 }
 
@@ -1404,8 +1448,10 @@ void Table::update_statistics(bool force) {
      * paid every ten minutes for tables nobody had written to. Callers that
      * must rebuild regardless (recovery, after replay) pass force. */
     if (!force && !imcu->statistics_dirty()) continue;
+
     imcu->update_statistics();
   }
+
   for (const auto &col_stat : m_metadata.fields) col_stat.statistics->finalize();
   // The refresh takes its own IMCU snapshot and only holds read locks for
   // one batch at a time. Never hold the table lock while scanning columns.
@@ -1439,6 +1485,7 @@ size_t Table::garbage_collect(uint64 min_active_scn) {
     // this IMCU and start mutating while the purge ran; try_acquire_reader()
     // tests and reserves in one step, and the pin is dropped afterwards.
     if (!imcu->try_acquire_reader()) continue;
+
     auto unpin = create_scope_guard([&] { imcu->release_reader(); });
     {
       std::unique_lock mutation_lock(imcu->mutation_mutex());
@@ -1495,6 +1542,7 @@ size_t Table::compact(double delete_ratio_threshold) {
         new_imcus.push_back(m_imcus[i]);
       }
     }
+
     m_imcus = std::move(new_imcus);
     build_imcu_index();
   }
@@ -1527,6 +1575,7 @@ void Table::compact_imcu(std::shared_ptr<Imcu> imcu) {
         break;
       }
     }
+
     build_imcu_index();
   }
 
@@ -1549,6 +1598,7 @@ int PartTable::register_transaction(Transaction *trx) {
       if (rc != ShannonBase::SHANNON_SUCCESS) return rc;
     }
   }
+
   return ShannonBase::SHANNON_SUCCESS;
 }
 
@@ -1623,6 +1673,7 @@ size_t PartTable::garbage_collect(uint64 min_active_scn) {
   for (const auto &[_, table_ptr] : m_partitions) {
     if (table_ptr) total_freed += table_ptr->garbage_collect(min_active_scn);
   }
+
   return total_freed;
 }
 
@@ -1632,6 +1683,7 @@ size_t PartTable::compact(double delete_ratio_threshold) {
   for (const auto &[_, table_ptr] : m_partitions) {
     if (table_ptr) total_freed += table_ptr->compact(delete_ratio_threshold);
   }
+
   return total_freed;
 }
 

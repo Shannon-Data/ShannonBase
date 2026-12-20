@@ -62,12 +62,14 @@ size_t KeyPartWidth(const Field *field) {
 
   // ENUM and SET are stored as their numeric code, which is already comparable.
   if (Utils::Util::is_enum_or_set(type)) return field->pack_length();
+
   if (field->is_flag_set(BLOB_FLAG) || field->is_array()) return 0;
 
   if (!is_temporal_type(field->type()) && field->result_type() == STRING_RESULT) {
     const CHARSET_INFO *cs = field->charset();
     return cs->coll->strnxfrmlen(cs, field->field_length);
   }
+
   return field->pack_length();
 }
 }  // namespace
@@ -76,9 +78,13 @@ bool VectorizedSortIterator::CanVectorize(const Filesort *filesort, bool unwrap_
                                           table_map tables_to_get_rowid_for) {
   // Lets a test run the same query on MySQL's filesort for comparison.
   DBUG_EXECUTE_IF("rapid_disable_vectorized_sort", { return false; });
+
   if (filesort == nullptr || unwrap_rollup || tables_to_get_rowid_for != 0) return false;
+
   if (filesort->m_force_sort_rowids) return false;
+
   if (filesort->sort_order_length() == 0 || filesort->tables.empty()) return false;
+
   for (uint i = 0; i < filesort->sort_order_length(); ++i) {
     const Item *item = filesort->sortorder[i].item;
     if (item == nullptr) return false;
@@ -95,9 +101,11 @@ bool VectorizedSortIterator::CanVectorize(const Filesort *filesort, bool unwrap_
     if (filesort->m_remove_duplicates && !Utils::Util::is_integer(field->type()) && !is_temporal_type(field->type()) &&
         field->type() != MYSQL_TYPE_NEWDECIMAL)
       return false;
+
     const size_t width = KeyPartWidth(field);
     if (width == 0 || width > kMaxKeyPartBytes) return false;
   }
+
   return true;
 }
 
@@ -134,6 +142,7 @@ bool VectorizedSortIterator::ResetState() {
   std::pmr::vector<size_t>(&m_sort_memory).swap(m_payload_offsets);
   if (!ShannonBase::Utils::Reserve(m_payload_offsets, 1))
     return AllocationError("Rapid sort payload offsets allocation failed");
+
   m_payload_offsets.push_back(0);
   std::pmr::vector<uint32_t>(&m_sort_memory).swap(m_order);
   decltype(m_topn_payload)(&m_sort_memory).swap(m_topn_payload);
@@ -170,6 +179,7 @@ void VectorizedSortIterator::EncodeKey(uchar *to) const {
       const size_t written = kp.field->make_sort_key(to, kp.width);
       if (written < kp.width) memset(to + written, 0, kp.width - written);
     }
+
     to += kp.width;
 
     if (kp.reverse) {
@@ -181,8 +191,11 @@ void VectorizedSortIterator::EncodeKey(uchar *to) const {
 bool VectorizedSortIterator::CanUseTopN() const {
   // The first N input rows can contain fewer than N distinct keys.
   if (m_filesort->m_remove_duplicates) return false;
+
   if (m_limit == HA_POS_ERROR || m_limit > kMaxTopNRows) return false;
+
   if (m_limit == 0) return true;
+
   if (m_tables.has_blob_column()) return false;
 
   const size_t row_upper_bound =
@@ -201,10 +214,12 @@ bool VectorizedSortIterator::SortBuffered() {
   const size_t width = m_key_width;
   const uchar *keys = m_keys.data();
   if (!ShannonBase::Utils::Reserve(m_order, rows)) return AllocationError("Rapid sort order buffer allocation failed");
+
   m_order.resize(rows);
   std::iota(m_order.begin(), m_order.end(), 0u);
   bool radix = m_filesort->m_remove_duplicates && UseRadixForDistinct(rows, width);
   DBUG_EXECUTE_IF("rapid_sort_compare_distinct", { radix = false; });
+
   {
     // At most 8 KiB, charged to the AP grant and released before spill/merge.
     // If the grant cannot fit scratch, retain the comparison-sort path.
@@ -229,6 +244,7 @@ bool VectorizedSortIterator::SortBuffered() {
                               }),
                   m_order.end());
   }
+
   return false;
 }
 
@@ -238,11 +254,13 @@ size_t VectorizedSortIterator::ChunkIndex(const Field *field) const {
   for (const auto &column : m_payload_fields) {
     if (column.field == field) return column.chunk_index;
   }
+
   return SIZE_MAX;
 }
 
 bool VectorizedSortIterator::CanVectorizeBatches(const Filesort *filesort) {
   if (filesort == nullptr) return false;
+
   for (TABLE *table : filesort->tables) {
     // Null-complemented table flags require their own retained representation.
     if (table == nullptr || table->is_nullable() || table->read_set == nullptr) return false;
@@ -252,6 +270,7 @@ bool VectorizedSortIterator::CanVectorizeBatches(const Filesort *filesort) {
 
       Field *field = table->field[i];
       if (field->is_flag_set(NOT_SECONDARY_FLAG) || Utils::Util::is_off_page(field)) return false;
+
       if (Utils::Util::is_string(field->type())) {
         auto *source = Optimizer::Utils::rpd_lookup_func()(table);
         if (source == nullptr || i >= source->meta().fields.size() || !source->meta().fields[i].dictionary)
@@ -261,6 +280,7 @@ bool VectorizedSortIterator::CanVectorizeBatches(const Filesort *filesort) {
       }
     }
   }
+
   return !filesort->tables.empty();
 }
 
@@ -278,6 +298,7 @@ bool VectorizedSortIterator::SetupBatch() {
   for (const auto &input : m_tables.tables()) {
     TABLE *table = input.table;
     if (table->is_nullable()) return false;
+
     if (!ShannonBase::Utils::Reserve(m_batch_dictionaries, index + table->s->fields) ||
         !ShannonBase::Utils::Grow(m_payload_fields, m_payload_fields.size() + input.columns.size())) {
       AllocationError("Rapid sort batch schema allocation failed");
@@ -292,14 +313,17 @@ bool VectorizedSortIterator::SetupBatch() {
       if (Utils::Util::is_string(field->type())) {
         auto dictionary = batch->Dictionary(field);
         if (dictionary == nullptr) return false;
+
         m_batch_dictionaries[index + field->field_index()] = std::move(dictionary);
         image_width = sizeof(uint32_t);
       } else if (image_width != Utils::Util::normalized_length(field)) {
         return false;
       }
+
       m_payload_fields.push_back({field, m_row_width, image_width, index + field->field_index()});
       m_row_width += 1 + image_width;
     }
+
     index += table->s->fields;
   }
 
@@ -316,6 +340,7 @@ bool VectorizedSortIterator::SetupBatch() {
     AllocationError("Rapid sort input descriptors allocation failed");
     return false;
   }
+
   for (const auto &input : m_tables.tables()) {
     TABLE *table = input.table;
     for (uint i = 0; i < table->s->fields; ++i) {
@@ -331,9 +356,11 @@ bool VectorizedSortIterator::SetupBatch() {
         m_chunks.emplace_back(nullptr, 0);
     }
   }
+
   for (const auto &column : m_payload_fields) {
     if (m_chunks[column.chunk_index].width() != column.width) return false;
   }
+
   m_batch_source = batch;
   return true;
 }
@@ -357,12 +384,14 @@ bool VectorizedSortIterator::RestoreDictionaryField(Field *field, uint32_t code)
       AllocationError("Rapid sort dictionary_decode_scratch allocation failed");
       return true;
     }
+
     m_dictionary_decode_scratch.resize(field->field_length + 1);
     const auto length = dictionary->get(code, m_dictionary_decode_scratch.data(), m_dictionary_decode_scratch.size());
     if (!length.has_value()) {
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not decode a dictionary value");
       return true;
     }
+
     value = std::string_view(m_dictionary_decode_scratch.data(), *length);
   }
 
@@ -398,6 +427,7 @@ bool VectorizedSortIterator::EncodeDictionaryVarstringKey(const KeyPart &key_par
       AllocationError("Rapid sort dictionary_decode_scratch allocation failed");
       return true;
     }
+
     m_dictionary_decode_scratch.resize(field->field_length + 1);
     const auto decoded_length =
         dictionary->get(code, m_dictionary_decode_scratch.data(), m_dictionary_decode_scratch.size());
@@ -405,6 +435,7 @@ bool VectorizedSortIterator::EncodeDictionaryVarstringKey(const KeyPart &key_par
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not decode a dictionary key");
       return true;
     }
+
     decoded = std::string_view(m_dictionary_decode_scratch.data(), *decoded_length);
   }
 
@@ -428,6 +459,7 @@ bool VectorizedSortIterator::EncodeBatchKeys(size_t rows) {
     AllocationError("Rapid sort block_keys allocation failed");
     return true;
   }
+
   m_block_keys.resize(rows * width);
 
   size_t offset{0};
@@ -466,8 +498,10 @@ bool VectorizedSortIterator::EncodeBatchKeys(size_t rows) {
               uint32_t code;
               memcpy(&code, from, sizeof(code));
               if (EncodeDictionaryVarstringKey(kp, code, to)) return true;
+
               break;
             }
+
             if (Utils::Util::is_string(type)) {
               uint32_t code;
               memcpy(&code, from, sizeof(code));
@@ -476,16 +510,20 @@ bool VectorizedSortIterator::EncodeBatchKeys(size_t rows) {
               kp.field->set_notnull();
               memcpy(kp.field->field_ptr(), from, kp.field->pack_length());
             }
+
             const size_t written = kp.field->make_sort_key(to, kp.width);
             if (written < kp.width) memset(to + written, 0, kp.width - written);
           }
         }
       }
+
       if (kp.reverse)
         for (uchar *p = start; p < to + kp.width; ++p) *p = static_cast<uchar>(~*p);
     }
+
     offset += kp.width + (kp.maybe_null ? 1 : 0);
   }
+
   return false;
 }
 
@@ -500,12 +538,14 @@ long VectorizedSortIterator::FetchBlock() {
   if (m_batch_source == nullptr) {
     const int err = m_source->Read();
     if (err == -1) return 0;
+
     if (err != 0) return -1;
 
     if (!ShannonBase::Utils::Reserve(m_block_keys, m_key_width)) {
       AllocationError("Rapid sort block_keys allocation failed");
       return -1;
     }
+
     m_block_keys.resize(m_key_width);
     EncodeKey(m_block_keys.data());
     if (m_examined_rows != nullptr) ++*m_examined_rows;
@@ -523,7 +563,9 @@ long VectorizedSortIterator::FetchBlock() {
     return -1;
 
   if (rows == 0) return 0;
+
   if (EncodeBatchKeys(rows)) return -1;
+
   if (m_examined_rows != nullptr) *m_examined_rows += rows;
   return static_cast<long>(rows);
 }
@@ -541,9 +583,11 @@ const uchar *VectorizedSortIterator::BlockPayload(size_t row, size_t *length) {
       return nullptr;
 
     if (pack_rows::StoreFromTableBuffers(m_tables, &m_row_buffer)) return nullptr;
+
     *length = m_row_buffer.length();
     return pointer_cast<const uchar *>(m_row_buffer.ptr());
   }
+
   m_row_image.resize(m_row_width);
   const size_t physical = m_input_selection.empty() ? row : m_input_selection[row];
   for (const PayloadField &pf : m_payload_fields) {
@@ -552,6 +596,7 @@ const uchar *VectorizedSortIterator::BlockPayload(size_t row, size_t *length) {
     to[0] = chunk.nullable_fast(physical) ? 1 : 0;
     if (to[0] == 0) memcpy(to + 1, chunk.data_fast(physical), pf.width);
   }
+
   *length = m_row_width;
   return m_row_image.data();
 }
@@ -578,6 +623,7 @@ bool VectorizedSortIterator::LoadRow(const uchar *row) {
       memcpy(pf.field->field_ptr(), from + 1, pf.width);
     }
   }
+
   return false;
 }
 
@@ -586,13 +632,17 @@ bool VectorizedSortIterator::Sink() {
   for (;;) {
     const long rows = FetchBlock();
     if (rows < 0) return true;
+
     if (rows == 0) break;
+
     total += rows;
     for (long row = 0; row < rows; ++row) {
       if (m_payload_offsets.size() > UINT32_MAX && SpillRun()) return true;
+
       size_t length{0};
       const uchar *payload = BlockPayload(row, &length);
       if (!payload) return true;
+
       const uchar *key = m_block_keys.data() + row * m_key_width;
       // Reserve every replacement buffer before changing any logical row.
       // If the bounded allocator refuses growth, the existing run remains
@@ -600,6 +650,7 @@ bool VectorizedSortIterator::Sink() {
       auto reserve_row = [&]() -> bool {
         auto grow = [](auto &buffer, size_t required) -> bool {
           if (required <= buffer.capacity()) return true;
+
           size_t capacity = buffer.capacity();
           if (capacity <= SIZE_MAX / 2) capacity *= 2;
           return ShannonBase::Utils::Reserve(buffer, std::max(required, capacity));
@@ -615,6 +666,7 @@ bool VectorizedSortIterator::Sink() {
       if (!reserve_row()) {
         if (m_sort_memory.last_failure() == ResMgmt::AllocationFailure::kPoolExhausted)
           return AllocationError("Rapid sort memory pool exhausted");
+
         if (m_payload_offsets.size() <= 1) {
           my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort row exceeds its memory budget");
           return true;
@@ -627,15 +679,18 @@ bool VectorizedSortIterator::Sink() {
           return true;
         }
       }
+
       m_keys.insert(m_keys.end(), key, key + m_key_width);
       m_payload.insert(m_payload.end(), payload, payload + length);
       m_payload_offsets.push_back(m_payload.size());
     }
   }
+
   RapidMonitor::rapid_counter_vectorized_sort_rows(total);
   if (m_spool_run_count != 0) return (m_payload_offsets.size() > 1 && SpillRun()) || StartMerge();
 
   if (SortBuffered()) return true;
+
   return false;
 }
 
@@ -648,6 +703,7 @@ bool VectorizedSortIterator::SinkTopN() {
   if (!ShannonBase::Utils::Reserve(heap, limit) || !ShannonBase::Utils::Reserve(m_keys, limit * width) ||
       !ShannonBase::Utils::Reserve(m_topn_payload, limit) || !ShannonBase::Utils::Reserve(m_order, limit))
     return AllocationError("Rapid sort top-N slots allocation failed");
+
   auto slot_key = [this, width](uint32_t slot) { return m_keys.data() + size_t{slot} * width; };
   auto worse = [&](uint32_t a, uint32_t b) {
     const int c = memcmp(slot_key(a), slot_key(b), width);
@@ -658,6 +714,7 @@ bool VectorizedSortIterator::SinkTopN() {
   for (;;) {
     const long rows = FetchBlock();
     if (rows < 0) return true;
+
     if (rows == 0) break;
 
     total += rows;
@@ -672,6 +729,7 @@ bool VectorizedSortIterator::SinkTopN() {
         m_topn_payload.emplace_back();
       } else {
         if (memcmp(key, slot_key(heap.front()), width) >= 0) continue;
+
         std::pop_heap(heap.begin(), heap.end(), worse);
         slot = heap.back();
         heap.pop_back();
@@ -680,14 +738,17 @@ bool VectorizedSortIterator::SinkTopN() {
       size_t length{0};
       const uchar *payload = BlockPayload(r, &length);
       if (payload == nullptr) return true;
+
       memcpy(m_keys.data() + size_t{slot} * width, key, width);
       if (!ShannonBase::Utils::Reserve(m_topn_payload[slot], length))
         return AllocationError("Rapid sort top-N payload allocation failed");
+
       m_topn_payload[slot].assign(pointer_cast<const char *>(payload), length);
       heap.push_back(slot);
       std::push_heap(heap.begin(), heap.end(), worse);
     }
   }
+
   RapidMonitor::rapid_counter_vectorized_sort_rows(total);
   std::sort(heap.begin(), heap.end(), worse);
   m_order.assign(heap.begin(), heap.end());
@@ -748,6 +809,7 @@ bool VectorizedSortIterator::WriteRunRecord(Run *run, const uchar *key, const uc
   // A run is written and read in separate phases. Reuse its read-ahead
   // buffer to amortize spill admission and space accounting over many rows.
   if (bytes > run->read_buffer.size() - run->read_size && FlushRun(*run)) return true;
+
   if (bytes <= run->read_buffer.size()) {
     uchar *to = run->read_buffer.data() + run->read_size;
     std::memcpy(to, key, m_key_width);
@@ -757,11 +819,13 @@ bool VectorizedSortIterator::WriteRunRecord(Run *run, const uchar *key, const uc
   } else {
     ResMgmt::SpillIoScope io(thd(), run->file->fd());
     if (!io) return true;
+
     if (!run->file->append({{key, m_key_width}, {&packed_length, sizeof(packed_length)}, {payload, length}})) {
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not write its spill file");
       return true;
     }
   }
+
   run->bytes += bytes;
   ++run->remaining;
   return false;
@@ -769,23 +833,28 @@ bool VectorizedSortIterator::WriteRunRecord(Run *run, const uchar *key, const uc
 
 bool VectorizedSortIterator::FlushRun(Run &run) {
   if (!run.read_size) return false;
+
   ResMgmt::SpillIoScope io(thd(), run.file->fd());
   if (!io) return true;
+
   if (!run.file->append(run.read_buffer.data(), run.read_size)) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not write its spill file");
     return true;
   }
+
   run.read_size = 0;
   return false;
 }
 
 bool VectorizedSortIterator::WriteDescriptor(ResMgmt::TempFile &manifest, Run &run) {
   if (FlushRun(run)) return true;
+
   const uint64_t descriptor[] = {run.offset, run.bytes, run.remaining};
   if (!manifest.append(descriptor, sizeof(descriptor))) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not write its run manifest within the spill limit");
     return true;
   }
+
   return false;
 }
 
@@ -794,6 +863,7 @@ bool VectorizedSortIterator::ReadDescriptor(ResMgmt::TempFile &manifest, const S
   if (!manifest.read(descriptor, sizeof(descriptor)) || descriptor[1] > UINT64_MAX - descriptor[0] ||
       descriptor[2] > SIZE_MAX)
     return true;
+
   run->file = file;
   run->offset = run->read_offset = descriptor[0];
   run->bytes = descriptor[1];
@@ -804,6 +874,7 @@ bool VectorizedSortIterator::ReadDescriptor(ResMgmt::TempFile &manifest, const S
 
 bool VectorizedSortIterator::SpillRun() {
   if (SortBuffered()) return true;
+
   if (!m_spool) m_spool = OpenSpill("rapid_sort");
   if (!m_manifest) m_manifest = OpenSpill("rapid_sort_manifest");
   if (!m_spool || !m_manifest) return true;
@@ -827,6 +898,7 @@ bool VectorizedSortIterator::SpillRun() {
   std::pmr::vector<size_t>(&m_sort_memory).swap(m_payload_offsets);
   if (!ShannonBase::Utils::Reserve(m_payload_offsets, 1))
     return AllocationError("Rapid sort payload offsets allocation failed");
+
   m_payload_offsets.push_back(0);
   std::pmr::vector<uint32_t>(&m_sort_memory).swap(m_order);
   return false;
@@ -839,6 +911,7 @@ bool VectorizedSortIterator::ReadRunBytes(Run *run, void *data, size_t length) {
       thd()->send_kill_message();
       return true;
     }
+
     if (run->read_pos == run->read_size) {
       if (run->read_offset >= run->end_offset) return true;
 
@@ -855,12 +928,14 @@ bool VectorizedSortIterator::ReadRunBytes(Run *run, void *data, size_t length) {
       run->read_pos = 0;
       run->read_size = bytes;
     }
+
     const size_t bytes = std::min(length, run->read_size - run->read_pos);
     std::memcpy(out, run->read_buffer.data() + run->read_pos, bytes);
     out += bytes;
     length -= bytes;
     run->read_pos += bytes;
   }
+
   return false;
 }
 
@@ -875,6 +950,7 @@ bool VectorizedSortIterator::AdvanceRun(Run *run) {
   uint32_t length{0};
   if (!ShannonBase::Utils::Reserve(run->key, m_key_width))
     return AllocationError("Rapid sort merge key allocation failed");
+
   run->key.resize(m_key_width);
   if (ReadRunBytes(run, run->key.data(), m_key_width) || ReadRunBytes(run, &length, sizeof(length))) return true;
 
@@ -883,6 +959,7 @@ bool VectorizedSortIterator::AdvanceRun(Run *run) {
 
   if (!ShannonBase::Utils::Reserve(run->payload, length))
     return AllocationError("Rapid sort merge payload allocation failed");
+
   run->payload.resize(length);
   if (ReadRunBytes(run, run->payload.data(), length)) return true;
 
@@ -917,14 +994,18 @@ bool VectorizedSortIterator::MergePass() {
             (winner == count || std::memcmp(inputs[i].key.data(), inputs[winner].key.data(), m_key_width) < 0))
           winner = i;
       }
+
       if (winner == count) break;
+
       Run &input = inputs[winner];
       if (WriteRunRecord(&merged, input.key.data(), pointer_cast<const uchar *>(input.payload.data()),
                          input.payload.size()) ||
           AdvanceRun(&input))
         return true;
     }
+
     if (WriteDescriptor(*manifest, merged)) return true;
+
     ++next_runs;
   }
   // Release the previous pass only after every output run and descriptor was
@@ -963,12 +1044,14 @@ bool VectorizedSortIterator::StartMerge() {
   if (!ShannonBase::Utils::Reserve(m_runs, static_cast<size_t>(m_spool_run_count)) ||
       !ShannonBase::Utils::Reserve(m_merge_heap, static_cast<size_t>(m_spool_run_count)))
     return AllocationError("Rapid sort merge heads allocation failed");
+
   for (size_t i = 0; i < m_spool_run_count; ++i) m_runs.emplace_back(&m_aux_memory);
   for (size_t i = 0; i < m_runs.size(); ++i) {
     if (ReadDescriptor(*m_manifest, m_spool, &m_runs[i]) || AdvanceRun(&m_runs[i])) {
       if (!thd()->is_error()) my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not read its spill file");
       return true;
     }
+
     if (!m_runs[i].key.empty()) m_merge_heap.push_back(i);
   }
 
@@ -1002,6 +1085,7 @@ int VectorizedSortIterator::ReadMerged(const uchar **row) {
       m_merge_heap.push_back(m_last_run);
       std::push_heap(m_merge_heap.begin(), m_merge_heap.end(), later);
     }
+
     m_last_run = SIZE_MAX;
   }
 
@@ -1048,6 +1132,7 @@ bool VectorizedSortIterator::InitImpl() {
 
       if (!ShannonBase::Utils::Grow(m_key_parts, m_key_parts.size() + 1))
         return AllocationError("Rapid sort key descriptors allocation failed");
+
       m_key_parts.push_back(kp);
     }
   }
@@ -1078,6 +1163,7 @@ bool VectorizedSortIterator::InitImpl() {
   if (m_filesort->m_remove_duplicates) {
     if (!ShannonBase::Utils::Reserve(m_distinct_key, m_key_width))
       return AllocationError("Rapid sort distinct key allocation failed");
+
     m_distinct_key.resize(m_key_width);
   }
 
@@ -1103,18 +1189,22 @@ bool VectorizedSortIterator::InitImpl() {
 
 int VectorizedSortIterator::NextPayload(const uchar **row) {
   if (m_emitted >= m_limit) return -1;
+
   for (;;) {
     if (m_filesort->m_remove_duplicates && thd()->killed) {
       thd()->send_kill_message();
       return 1;
     }
+
     const uchar *key;
     if (!m_runs.empty()) {
       const int result = ReadMerged(row);
       if (result != 0) return result;
+
       key = m_runs[m_last_run].key.data();
     } else {
       if (m_next >= m_order.size()) return -1;
+
       const uint32_t index = m_order[m_next++];
       key = m_keys.data() + size_t{index} * m_key_width;
       *row = m_topn_payload.empty() ? m_payload.data() + m_payload_offsets[index]
@@ -1125,9 +1215,11 @@ int VectorizedSortIterator::NextPayload(const uchar **row) {
     // only after deduplication. ReadMerged retains this row until the next call.
     if (m_filesort->m_remove_duplicates) {
       if (m_have_distinct_key && memcmp(key, m_distinct_key.data(), m_key_width) == 0) continue;
+
       memcpy(m_distinct_key.data(), key, m_key_width);
       m_have_distinct_key = true;
     }
+
     ++m_emitted;
     return 0;
   }
@@ -1136,16 +1228,21 @@ int VectorizedSortIterator::NextPayload(const uchar **row) {
 bool VectorizedSortIterator::LoadTailRow() {
   if (!ShannonBase::Utils::Reserve(m_row_image, m_row_width))
     return AllocationError("Rapid sort tail row image allocation failed");
+
   m_row_image.resize(m_row_width);
   for (const auto &field : m_payload_fields) {
     const ColumnChunk *source{nullptr};
-    for (const auto &chunk : m_output_tail)
+    for (const auto &chunk : m_output_tail) {
       if (chunk.valid() && chunk.source_field() == field.field) source = &chunk;
+    }
+
     if (source == nullptr) return true;
+
     uchar *to = m_row_image.data() + field.offset;
     to[0] = source->nullable_fast(m_output_tail_start);
     if (to[0] == 0) memcpy(to + 1, source->data_fast(m_output_tail_start), field.width);
   }
+
   ++m_output_tail_start;
   --m_output_tail_count;
   return LoadRow(m_row_image.data());
@@ -1153,6 +1250,7 @@ bool VectorizedSortIterator::LoadTailRow() {
 
 int VectorizedSortIterator::Read() {
   if (m_output_tail_count != 0) return LoadTailRow() ? 1 : 0;
+
   const uchar *row{nullptr};
   const int result = NextPayload(&row);
   return result == 0 ? (LoadRow(row) ? 1 : 0) : result;
@@ -1178,16 +1276,20 @@ int VectorizedSortIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks,
     AllocationError("Rapid sort output schema allocation failed");
     return 1;
   }
+
   for (const auto &chunk : chunks) {
     const PayloadField *column{nullptr};
     if (chunk.valid()) {
-      for (const auto &field : m_payload_fields)
+      for (const auto &field : m_payload_fields) {
         if (field.field == chunk.source_field()) column = &field;
+      }
+
       if (column == nullptr || column->width != chunk.width()) {
         my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort batch schema does not match retained columns");
         return 1;
       }
     }
+
     m_output_columns.push_back(column);
   }
 
@@ -1196,26 +1298,34 @@ int VectorizedSortIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks,
       thd()->send_kill_message();
       return 1;
     }
+
     if (m_output_tail_count != 0) {
       if (chunks.size() != m_output_tail.size()) return 1;
-      for (size_t i = 0; i < chunks.size(); ++i)
+
+      for (size_t i = 0; i < chunks.size(); ++i) {
         if (chunks[i].valid() && !chunks[i].append_from(m_output_tail[i], m_output_tail_start)) return 1;
+      }
+
       ++m_output_tail_start;
       --m_output_tail_count;
     } else {
       const uchar *row{nullptr};
       const int result = NextPayload(&row);
       if (result != 0) return result == -1 ? HA_ERR_END_OF_FILE : result;
+
       for (size_t i = 0; i < chunks.size(); ++i) {
         auto &chunk = chunks[i];
         if (!chunk.valid()) continue;
+
         const PayloadField *column = m_output_columns[i];
         const uchar *value = row + column->offset;
         if (!chunk.add(value + 1, column->width, value[0] != 0)) return 1;
       }
     }
+
     ++rows;
   }
+
   return 0;
 }
 

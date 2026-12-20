@@ -31,6 +31,7 @@
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
 
 #include <algorithm>
+#include <numeric>
 
 #include "include/my_base.h"
 #include "sql/dd/cache/dictionary_client.h"
@@ -60,6 +61,7 @@ constexpr double kRowsCap{10000.0};
 // A batch of whole kernel blocks leaves no ragged tail block per fetch.
 inline size_t AlignBatchRows(size_t rows) {
   if (rows >= SHANNON_BATCH_NUM) return rows / SHANNON_BATCH_NUM * SHANNON_BATCH_NUM;
+
   return (rows + 3) & ~size_t(3);
 }
 }  // namespace
@@ -125,6 +127,7 @@ size_t VectorizedTableScanIterator::CalculateOptimalBatchSize(double expected_ro
 bool VectorizedTableScanIterator::FieldRequired(uint field_idx) const {
   Field *field = table()->field[field_idx];
   if (field->is_flag_set(NOT_SECONDARY_FLAG)) return false;
+
   if (bitmap_is_set(table()->read_set, field_idx)) return true;
 
   return std::find(m_projected_columns.begin(), m_projected_columns.end(), field_idx) != m_projected_columns.end();
@@ -193,12 +196,14 @@ bool VectorizedTableScanIterator::Init() {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid table metadata disappeared before scan initialization");
     return true;
   }
+
   auto table_id = m_share->m_tableid;
   m_rpd_table = Imcs::Imcs::instance()->get_rpd_table(table_id);
   if (!m_rpd_table) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid in-memory table disappeared before scan initialization");
     return true;
   }
+
   return false;
 }
 
@@ -227,10 +232,12 @@ Imcs::Imcu *VectorizedTableScanIterator::LocateImcuForRow(row_id_t global_row_id
     while (it != m_imcu_snapshot.begin()) {
       --it;
       if (!*it) continue;
+
       const auto start = (*it)->get_start_row();
       const auto cap = (*it)->get_capacity();
       return global_row_id >= start && global_row_id - start < cap ? it->get() : nullptr;
     }
+
     return nullptr;
   };
 
@@ -241,6 +248,7 @@ Imcs::Imcu *VectorizedTableScanIterator::LocateImcuForRow(row_id_t global_row_id
   // Miss (or first call): refresh once. Concurrent population can append IMCUs
   // after Init(), so a stale snapshot must not be treated as authoritative.
   if (m_rpd_table == nullptr) return nullptr;
+
   m_imcu_snapshot = m_rpd_table->get_imcus();
   m_imcu_snapshot_valid = true;
   return find_in_snapshot();
@@ -281,6 +289,7 @@ bool VectorizedTableScanIterator::PreallocateColumnChunks() {
       }
     }
   }
+
   return false;
 }
 
@@ -317,6 +326,7 @@ void VectorizedTableScanIterator::AdaptBatchSize(double batch_ms) {
   // had accumulated, and averaged in batches of the previous size after a resize.
   m_batch_ms_ewma = m_adapt_samples == 0 ? batch_ms : (1.0 - kEwmaAlpha) * m_batch_ms_ewma + kEwmaAlpha * batch_ms;
   if (++m_adapt_samples < kAdaptEvery) return;
+
   m_adapt_samples = 0;
 
   size_t next = m_batch_size;
@@ -325,6 +335,7 @@ void VectorizedTableScanIterator::AdaptBatchSize(double batch_ms) {
   } else if (m_batch_ms_ewma < kFastBatchMs) {
     next = std::min(AlignBatchRows(m_batch_size * 2), m_max_batch_size);
   }
+
   if (next != m_batch_size) {
     m_batch_size = next;
     m_batch_ms_ewma = 0.0;  // the next window must describe the new size
@@ -345,11 +356,13 @@ bool VectorizedTableScanIterator::ProcessStringField(Field *field, const Shannon
       const uchar *payload{nullptr};
       size_t length{0};
       if (!col_chunk.varlen_value(rowid, &payload, &length)) return false;
+
       if (payload == nullptr) {
         field->set_null();
       } else {
         Utils::Util::store_blob_data(field, reinterpret_cast<const char *>(payload), length);
       }
+
       return true;
     }
 
@@ -374,6 +387,7 @@ bool VectorizedTableScanIterator::ProcessStringField(Field *field, const Shannon
           Utils::Util::store_blob_data(field, reinterpret_cast<const char *>(inline_data), ref.length);
         }
       }
+
       return true;
     }
 
@@ -381,6 +395,7 @@ bool VectorizedTableScanIterator::ProcessStringField(Field *field, const Shannon
       field->reset();  // Missing row-to-IMCU mapping — error.
       return true;
     }
+
     row_id_t global_row_id = m_batch_row_ids[rowid];
 
     Imcs::Imcu *imcu = LocateImcuForRow(global_row_id);
@@ -398,6 +413,7 @@ bool VectorizedTableScanIterator::ProcessStringField(Field *field, const Shannon
     } else {
       field->reset();
     }
+
     return true;
   }
 
@@ -411,6 +427,7 @@ bool VectorizedTableScanIterator::ProcessStringField(Field *field, const Shannon
     // A failed decode is not an empty value. Storing "" here handed the query a
     // wrong answer with nothing to show for it.
     if (!len.has_value()) return false;
+
     field->store(m_str_buf.data(), *len, field->charset());
     return true;
   }
@@ -524,6 +541,7 @@ int VectorizedTableScanIterator::ReadNextBatch() {
 
       m_metrics.error_count++;
       if (result == HA_ERR_RECORD_DELETED && !thd()->killed && attempt < kMaxRetries) continue;
+
       return result;
     }
 
@@ -552,9 +570,11 @@ std::shared_ptr<Compress::Dictionary> VectorizedTableScanIterator::Dictionary(co
   if (field == nullptr || field->table != table() || m_rpd_table == nullptr || !Utils::Util::is_string(field->type()) ||
       Utils::Util::is_off_page(field))
     return nullptr;
+
   const uint index = field->field_index();
   const auto &fields = m_rpd_table->meta().fields;
   if (index >= fields.size() || fields[index].normalized_length != sizeof(uint32_t)) return nullptr;
+
   return fields[index].dictionary;
 }
 
@@ -579,14 +599,17 @@ int VectorizedTableScanIterator::ReadScanBatch(std::pmr::vector<ColumnChunk> &co
     const size_t start = pushed ? m_lookahead_start : m_curr_row_in_batch;
     const size_t to_copy = std::min(capacity, pushed ? m_lookahead_count : m_curr_batch_size - start);
     if (col_chunks.size() != buffer.size()) return HA_ERR_GENERIC;
+
     for (size_t ci = 0; ci < col_chunks.size(); ++ci) {
       ColumnChunk &target = col_chunks[ci];
       if (!target.valid()) continue;
+
       const ColumnChunk &source = buffer[ci];
       if (!source.valid() || source.table() != target.table() || source.field_index() != target.field_index() ||
           !target.append_range_from(source, start, to_copy))
         return HA_ERR_GENERIC;
     }
+
     if (pushed) {
       m_lookahead_start += to_copy;
       m_lookahead_count -= to_copy;
@@ -598,6 +621,7 @@ int VectorizedTableScanIterator::ReadScanBatch(std::pmr::vector<ColumnChunk> &co
       m_curr_row_in_batch += to_copy;
       m_batch_exhausted = m_curr_row_in_batch == m_curr_batch_size;
     }
+
     rows_read = to_copy;
     m_operator_stats.rows_in += rows_read;
     m_operator_stats.rows_out += rows_read;
@@ -615,6 +639,7 @@ int VectorizedTableScanIterator::ReadScanBatch(std::pmr::vector<ColumnChunk> &co
 
   for (uint field_idx = 0; field_idx < table()->s->fields; ++field_idx) {
     if (!FieldRequired(field_idx)) continue;
+
     if (!col_chunks[field_idx].valid() || col_chunks[field_idx].table() != table() ||
         col_chunks[field_idx].field_index() != field_idx)
       return HA_ERR_GENERIC;
@@ -635,6 +660,7 @@ int VectorizedTableScanIterator::ReadScanBatch(std::pmr::vector<ColumnChunk> &co
       ++m_operator_stats.batches;
       if (m_examined_rows != nullptr) *m_examined_rows += rows_read;
     }
+
     m_cardinality.Finish(thd(), "scan", m_operator_stats.rows_in);
     return HA_ERR_END_OF_FILE;
   }
@@ -676,6 +702,7 @@ int VectorizedTableScanIterator::ReadPredicateBatch(std::pmr::vector<ColumnChunk
                                                     size_t &rows, const std::pmr::vector<Field *> &fields) {
   rows = 0;
   if (!SupportsLateMaterialization() || chunks.size() != table()->s->fields) return HA_ERR_WRONG_COMMAND;
+
   if (m_eof_reached) return HA_ERR_END_OF_FILE;
 
   // The chunk vector is the projection: condition columns are read now, the rest
@@ -684,8 +711,10 @@ int VectorizedTableScanIterator::ReadPredicateBatch(std::pmr::vector<ColumnChunk
     ColumnChunk &chunk = chunks[col];
     Field *field = chunk.source_field();
     if (field == nullptr || field->table != table()) continue;
+
     if (std::find(fields.begin(), fields.end(), field) != fields.end()) {
       if (!chunk.valid()) return HA_ERR_GENERIC;
+
       chunk.undefer();
     } else {
       chunk.defer();
@@ -698,6 +727,7 @@ int VectorizedTableScanIterator::ReadPredicateBatch(std::pmr::vector<ColumnChunk
     for (ColumnChunk &chunk : chunks) chunk.undefer();
     return result;
   }
+
   if (result == HA_ERR_END_OF_FILE) m_eof_reached = true;
   m_operator_stats.rows_in += rows;
   m_operator_stats.rows_out += rows;
@@ -708,6 +738,7 @@ int VectorizedTableScanIterator::ReadPredicateBatch(std::pmr::vector<ColumnChunk
   if (rows) {
     DEBUG_SYNC(thd(), "rapid_late_predicate_batch");
   }
+
   return result;
 }
 
@@ -723,17 +754,22 @@ int VectorizedTableScanIterator::ReadFilteredBatch(std::pmr::vector<ColumnChunk>
                                                    void *owner, RuntimeFilter filter,
                                                    const std::vector<std::unique_ptr<Imcs::Predicate>> *join_range) {
   if (!SupportsRuntimeFilter() || filter == nullptr || capacity == 0) return HA_ERR_GENERIC;
+
   for (;;) {
     const int result = ReadScanBatch(chunks, capacity, rows_read, join_range);
     if (result != 0 && result != HA_ERR_END_OF_FILE) return result;
+
     const size_t input_rows = rows_read;
     selection.clear();
     if (!Utils::Reserve(selection, input_rows)) return HA_ERR_OUT_OF_MEM;
+
     for (size_t row = 0; row < input_rows; ++row) {
       const int keep = filter(owner, chunks, row);
       if (keep < 0) return HA_ERR_GENERIC;
+
       if (keep) selection.push_back(static_cast<uint32_t>(row));
     }
+
     rows_read = selection.size();
     if (rows_read == input_rows) selection.clear();  // Identity selection.
     m_operator_stats.rows_out -= input_rows - rows_read;
@@ -746,7 +782,7 @@ int VectorizedTableScanIterator::ReadFilteredBatch(std::pmr::vector<ColumnChunk>
 
 bool VectorizedTableScanIterator::PushbackBatchTail(const std::pmr::vector<ColumnChunk> &chunks, size_t from_row,
                                                     size_t total_rows) {
-  assert(from_row <= total_rows);
+  ut_a(from_row <= total_rows);
   if (from_row < total_rows) m_cardinality.Invalidate();
   // Unlike VectorizedFilterIterator/VectorizedHashJoinIterator, this call site doesn't track
   // bytes_copied for pushback (matches pre-existing behavior).
@@ -774,10 +810,13 @@ ScanInputs MakeScanInputs(const Rapid_scan_context *snapshot, const std::vector<
     inputs.table_name = snapshot->m_table_name;
     inputs.owner_thd = snapshot->m_thd;
   }
+
   inputs.imcus = imcus;
   inputs.predicates.reserve(predicates.size());
-  for (const auto &predicate : predicates)
+  for (const auto &predicate : predicates) {
     if (predicate) inputs.predicates.push_back(predicate->clone());
+  }
+
   return inputs;
 }
 }  // namespace
@@ -804,6 +843,7 @@ TableScanSource::TableScanSource(ResMgmt::BoundedMemoryResource *memory, const R
       ordinal += rows;
     }
   }
+
   m_max_ordinal = ordinal ? ordinal - 1 : 0;
 
   // Bound the storage scratch from the projection and predicate shape instead of
@@ -812,12 +852,15 @@ TableScanSource::TableScanSource(ResMgmt::BoundedMemoryResource *memory, const R
   for (auto *field : fields) projected_width += Utils::Util::normalized_length(field);
   for (const auto &imcu : m_inputs.imcus) {
     if (!imcu) continue;
+
     for (size_t col = 0; col < imcu->get_column_count(); ++col) {
       const auto *cu = imcu->get_cu(col);
       if (cu && cu->field()) max_width = std::max<size_t>(max_width, cu->field()->pack_length());
     }
+
     break;  // Every IMCU shares the table schema.
   }
+
   const auto visit = [&](const auto &self, const Imcs::Predicate *pred, size_t level) -> void {
     depth = std::max(depth, level);
     if (pred && pred->is_compound())
@@ -862,16 +905,20 @@ class TableScanSource::LocalState final : public LocalSourceState {
 
   ParallelResultType GetData(ExecutionContext &context, DataChunk &chunk) override {
     if (context.Cancelled()) return ParallelResultType::kFinished;
+
     if (!chunk.Prepare(m_source->m_fields, ParallelSource::kBatchRows)) {
       context.Fail();
       return ParallelResultType::kFinished;
     }
+
     constexpr size_t capacity{ParallelSource::kBatchRows};
     chunk.ordinals.reserve(capacity);
     for (;;) {
       if (context.Cancelled()) return ParallelResultType::kFinished;
+
       if (!m_has_range) {
         if (!m_source->m_queue.NextTask(&m_range)) return ParallelResultType::kFinished;
+
         m_offset = 0;
         m_has_range = true;
         m_context.rows_returned = 0;
@@ -883,10 +930,12 @@ class TableScanSource::LocalState final : public LocalSourceState {
           continue;
         }
       }
+
       if (m_offset >= m_range.count) {
         m_has_range = false;
         continue;
       }
+
       auto &imcu = m_source->m_inputs.imcus[m_range.partition];
       bool failed{false};
       const size_t count = std::min(capacity, m_range.count - m_offset);
@@ -898,6 +947,7 @@ class TableScanSource::LocalState final : public LocalSourceState {
           &m_context, m_range.begin + slice_offset, count, m_source->m_inputs.predicates, m_source->m_projection,
           [&](row_id_t id, const std::vector<const uchar *> &values) {
             if (failed) return;
+
             for (size_t col = 0; col < chunk.columns.size(); ++col) {
               const uchar *value = values[col];
               if (!chunk.columns[col].varlen_capable()) {
@@ -905,15 +955,19 @@ class TableScanSource::LocalState final : public LocalSourceState {
                   failed = true;
                   return;
                 }
+
                 continue;
               }
+
               if (value == nullptr) {
                 if (!chunk.columns[col].add_varlen(nullptr, 0, true)) {
                   failed = true;
                   return;
                 }
+
                 continue;
               }
+
               Imcs::CU *cu = imcu->get_cu(m_source->m_fields[col]->field_index());
               const uchar *payload{nullptr};
               size_t payload_len{0};
@@ -923,12 +977,14 @@ class TableScanSource::LocalState final : public LocalSourceState {
                 return;
               }
             }
+
             chunk.ordinals.push_back(m_source->m_ordinal_bases[m_range.partition] + id - imcu->get_start_row());
           },
           SIZE_MAX,
           [&](size_t start, const uint16_t *offsets, size_t rows) {
             if (failed || !Imcs::AppendScanColumns(m_context, start, offsets, rows, chunk.columns, nullptr))
               return false;
+
             const uint64_t base = m_source->m_ordinal_bases[m_range.partition] + start;
             for (size_t i = 0; i < rows; ++i) chunk.ordinals.push_back(base + (offsets ? offsets[i] : i));
             return true;
@@ -939,8 +995,10 @@ class TableScanSource::LocalState final : public LocalSourceState {
         context.Fail();
         return ParallelResultType::kFinished;
       }
+
       m_offset += count;
       if (chunk.ordinals.empty()) continue;
+
       chunk.rows = chunk.ordinals.size();
       return ParallelResultType::kHaveMoreOutput;
     }
@@ -978,12 +1036,15 @@ IndexScanSource::IndexScanSource(ResMgmt::BoundedMemoryResource *memory, const R
 
   for (const auto &imcu : m_inputs.imcus) {
     if (!imcu) continue;
+
     for (size_t col = 0; col < imcu->get_column_count(); ++col) {
       const auto *cu = imcu->get_cu(col);
       if (cu && cu->field()) max_width = std::max<size_t>(max_width, cu->field()->pack_length());
     }
+
     break;  // Every IMCU shares the table schema.
   }
+
   const auto visit = [&](const auto &self, const Imcs::Predicate *pred, size_t level) -> void {
     depth = std::max(depth, level);
     if (pred && pred->is_compound())
@@ -1022,33 +1083,44 @@ void IndexScanSource::Collect(Imcs::Index::ART *index) {
     m_collect_failed = true;
     return;
   }
+
   for (size_t idx = 0; idx < m_inputs.imcus.size(); ++idx) {
     const auto &imcu = m_inputs.imcus[idx];
     if (!imcu) continue;
+
     const row_id_t start = imcu->get_start_row();
     ranges.push_back({start, start + imcu->get_row_count(), idx});
   }
+
   std::sort(ranges.begin(), ranges.end(), [](const ImcuRange &a, const ImcuRange &b) { return a.start < b.start; });
 
   Imcs::Index::Art_Iterator walk(index);
   walk.init_scan(nullptr, 0, true, nullptr, 0, false);
-  const uchar *key{nullptr};
-  uint32_t key_len{0};
-  row_id_t rowid{INVALID_ROW_ID};
+  row_id_t ids[128];
+  size_t next{0}, available{0};
   size_t current_imcu = std::numeric_limits<size_t>::max();
   uint64_t ordinal{0};
   const ImcuRange *range{nullptr};
-  while (walk.next(&key, &key_len, &rowid)) {
+  for (;;) {
+    if (next == available) {
+      available = walk.read_rowids(ids, std::size(ids), false);
+      if (!available) break;
+      next = 0;
+    }
+    const row_id_t rowid = ids[next++];
     if (rowid == INVALID_ROW_ID) continue;
     // A killed coordinator abandons the walk without paying for the rest of the
     // index; the caller then falls through to the serial path.
     if (m_inputs.owner_thd && m_inputs.owner_thd->killed) return;
+
     if (range == nullptr || rowid < range->start || rowid >= range->end) {
       const auto it = std::upper_bound(ranges.begin(), ranges.end(), rowid,
                                        [](row_id_t id, const ImcuRange &candidate) { return id < candidate.start; });
       if (it == ranges.begin()) continue;
+
       const ImcuRange *previous = &*(it - 1);
       if (rowid < previous->start || rowid >= previous->end) continue;
+
       range = previous;
     }
     // A clustered walk can stay inside one IMCU for tens of thousands of
@@ -1057,16 +1129,29 @@ void IndexScanSource::Collect(Imcs::Index::ART *index) {
       current_imcu = range->index;
       runs.push_back({current_imcu, ordinal, offsets.size(), 0});
     }
-    offsets.push_back(static_cast<uint32_t>(rowid - range->start));
-    ++runs.back().count;
+
+    Run &run = runs.back();
+    const auto offset = static_cast<uint32_t>(rowid - range->start);
+    if (run.count && run.contiguous && offset != offsets[run.begin] + run.count) {
+      // A gap or duplicate invalidates just this run, including its prefix.
+      run.contiguous = false;
+      for (size_t i = 1; i < run.count; ++i) offsets.push_back(offsets[run.begin] + i);
+    }
+    if (!run.count || !run.contiguous) offsets.push_back(offset);
+    ++run.count;
     ++ordinal;
-    if (ordinal > kMaxCandidates) {
+    if (offsets.size() > kMaxCandidates) {
+      m_collect_failed = true;
+      return;
+    }
+    if (ordinal > kMaxPrimaryCandidates) {
       // An empty run list would look exactly like an empty index: every worker
       // would report success and the rows would be lost.
       m_overflow = true;
       return;
     }
   }
+
   m_offsets = std::move(offsets);
   m_runs = std::move(runs);
   m_max_ordinal = ordinal ? ordinal - 1 : 0;
@@ -1075,9 +1160,10 @@ void IndexScanSource::Collect(Imcs::Index::ART *index) {
 void IndexScanSource::CommitStats() {
   THD *thd = m_inputs.owner_thd;
   if (!thd || !thd->opt_trace.is_started()) return;
+
   Opt_trace_object wrapper(&thd->opt_trace);
   Opt_trace_object trace(&thd->opt_trace, "rapid_parallel_index_scan");
-  trace.add("candidates", static_cast<ulonglong>(m_offsets.size())).add("runs", static_cast<ulonglong>(m_runs.size()));
+  trace.add("candidates", static_cast<ulonglong>(m_max_ordinal + 1)).add("runs", static_cast<ulonglong>(m_runs.size()));
 }
 
 class IndexScanSource::LocalState final : public LocalSourceState {
@@ -1096,105 +1182,145 @@ class IndexScanSource::LocalState final : public LocalSourceState {
 
   ParallelResultType GetData(ExecutionContext &context, DataChunk &chunk) override {
     if (context.Cancelled()) return ParallelResultType::kFinished;
+
     if (!m_checked_flags) {
       m_checked_flags = true;
       if (m_source->m_collect_failed) {
         context.RequestSerialRetry();
         return ParallelResultType::kFinished;
       }
+
       if (m_source->m_overflow) {
         context.Fail();
         return ParallelResultType::kFinished;
       }
+
       if (m_source->m_runs.empty()) return ParallelResultType::kFinished;
     }
+
     if (!chunk.Prepare(m_source->m_fields, ParallelSource::kBatchRows)) {
       context.Fail();
       return ParallelResultType::kFinished;
     }
+
     constexpr size_t capacity{ParallelSource::kBatchRows};
     chunk.ordinals.reserve(capacity);
     for (;;) {
       if (context.Cancelled()) return ParallelResultType::kFinished;
+
       if (!m_has_run) {
         const size_t run_index = m_source->m_next_run.fetch_add(1, std::memory_order_relaxed);
         if (run_index >= m_source->m_runs.size()) return ParallelResultType::kFinished;
+
         const Run &run = m_source->m_runs[run_index];
         if (run.imcu >= m_source->m_inputs.imcus.size()) {
           context.Fail();
           return ParallelResultType::kFinished;
         }
+
         if (!m_source->m_inputs.imcus[run.imcu]) continue;
+
         m_run_index = run_index;
         m_offset = 0;
         m_has_run = true;
         m_context.rows_returned = 0;
       }
+
       const Run &run = m_source->m_runs[m_run_index];
       if (m_offset >= run.count) {
         m_has_run = false;
         continue;
       }
+
       const auto &imcu = m_source->m_inputs.imcus[run.imcu];
       const size_t slice_offset = m_offset;
       const size_t count = std::min(capacity, run.count - slice_offset);
       // scan_rows_vectorized() reports rows in the order their offsets were
       // given, so a single cursor over the run maps every callback back to the
       // ordinal that candidate had in index order.
-      const uint32_t *offsets = m_source->m_offsets.data() + run.begin + slice_offset;
+      const uint32_t *base = m_source->m_offsets.data() + run.begin;
+      if (run.contiguous) {
+        m_gather.resize(count);
+        std::iota(m_gather.begin(), m_gather.end(), *base + slice_offset);
+      } else {
+        m_gather.assign(base + slice_offset, base + slice_offset + count);
+      }
+      const uint32_t *offsets = m_gather.data();
       size_t next_candidate{0};
       bool failed{false};
       std::string varlen_scratch;
-      m_gather.assign(offsets, offsets + count);
-      imcu->scan_rows_vectorized(
-          &m_context, m_gather, m_source->m_inputs.predicates, m_source->m_projection,
-          [&](row_id_t id, const std::vector<const uchar *> &values) {
-            if (failed) return;
-            const row_id_t start = imcu->get_start_row();
-            if (id < start) {
+      const auto collect = [&](row_id_t id, const std::vector<const uchar *> &values) {
+        if (failed) return;
+
+        const row_id_t start = imcu->get_start_row();
+        if (id < start) {
+          failed = true;
+          return;
+        }
+
+        const uint32_t offset_in_imcu = static_cast<uint32_t>(id - start);
+        while (next_candidate < count && offsets[next_candidate] != offset_in_imcu) ++next_candidate;
+        if (next_candidate == count) {
+          failed = true;
+          return;
+        }
+
+        for (size_t col = 0; col < chunk.columns.size(); ++col) {
+          const uchar *value = values[col];
+          if (!chunk.columns[col].varlen_capable()) {
+            if (!chunk.columns[col].add(value, value ? chunk.columns[col].width() : 0, value == nullptr)) {
               failed = true;
               return;
             }
-            const uint32_t offset_in_imcu = static_cast<uint32_t>(id - start);
-            while (next_candidate < count && offsets[next_candidate] != offset_in_imcu) ++next_candidate;
-            if (next_candidate == count) {
+
+            continue;
+          }
+
+          if (value == nullptr) {
+            if (!chunk.columns[col].add_varlen(nullptr, 0, true)) {
               failed = true;
               return;
             }
-            for (size_t col = 0; col < chunk.columns.size(); ++col) {
-              const uchar *value = values[col];
-              if (!chunk.columns[col].varlen_capable()) {
-                if (!chunk.columns[col].add(value, value ? chunk.columns[col].width() : 0, value == nullptr)) {
-                  failed = true;
-                  return;
-                }
-                continue;
-              }
-              if (value == nullptr) {
-                if (!chunk.columns[col].add_varlen(nullptr, 0, true)) {
-                  failed = true;
-                  return;
-                }
-                continue;
-              }
-              Imcs::CU *cu = imcu->get_cu(m_source->m_fields[col]->field_index());
-              const uchar *payload{nullptr};
-              size_t payload_len{0};
-              if (cu == nullptr || !cu->copy_varlen_cell(value, varlen_scratch, &payload, &payload_len) ||
-                  !chunk.columns[col].add_varlen(payload, payload_len, false)) {
-                failed = true;
-                return;
-              }
-            }
-            chunk.ordinals.push_back(run.ordinal + slice_offset + next_candidate);
-            ++next_candidate;
-          });
+
+            continue;
+          }
+
+          Imcs::CU *cu = imcu->get_cu(m_source->m_fields[col]->field_index());
+          const uchar *payload{nullptr};
+          size_t payload_len{0};
+          if (cu == nullptr || !cu->copy_varlen_cell(value, varlen_scratch, &payload, &payload_len) ||
+              !chunk.columns[col].add_varlen(payload, payload_len, false)) {
+            failed = true;
+            return;
+          }
+        }
+
+        chunk.ordinals.push_back(run.ordinal + slice_offset + next_candidate);
+        ++next_candidate;
+      };
+      if (run.contiguous) {
+        imcu->scan(&m_context, *offsets, count, m_source->m_inputs.predicates, m_source->m_projection, collect,
+                   SIZE_MAX, [&](size_t start, const uint16_t *selected, size_t rows) {
+                     if (failed || !Imcs::AppendScanColumns(m_context, start, selected, rows, chunk.columns, nullptr))
+                       return false;
+                     for (size_t i = 0; i < rows; ++i) {
+                       next_candidate = start - *offsets + (selected ? selected[i] : i) + 1;
+                       chunk.ordinals.push_back(run.ordinal + slice_offset + next_candidate - 1);
+                     }
+                     return true;
+                   });
+      } else {
+        imcu->scan_rows_vectorized(&m_context, m_gather, m_source->m_inputs.predicates, m_source->m_projection,
+                                   collect);
+      }
       if (failed) {
         context.Fail();
         return ParallelResultType::kFinished;
       }
+
       m_offset += count;
       if (chunk.ordinals.empty()) continue;
+
       chunk.rows = chunk.ordinals.size();
       return ParallelResultType::kHaveMoreOutput;
     }

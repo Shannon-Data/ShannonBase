@@ -36,6 +36,7 @@
 #include <memory_resource>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <vector>
 
 #include "sql/iterators/basic_row_iterators.h"
@@ -248,6 +249,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
     size_t probe_rows{0};
     size_t build_batches{0};
     size_t probe_batches{0};
+    size_t parallel_probe_batches{0};
     size_t output_rows{0};
     size_t output_row_materializations{0};
     size_t hash_slots_visited{0};
@@ -405,6 +407,11 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   std::pmr::vector<uint64_t> m_probe_direct_hashes{&m_aux_memory};
   std::pmr::vector<uint8_t> m_probe_direct_states{&m_aux_memory};
   bool m_probe_direct_prepared{false};
+  int ProbeDirectBatch();
+  std::optional<ResMgmt::WorkGovernor::WorkerLease> m_probe_lease;
+  std::optional<Parallel::WorkerTeam> m_probe_team;
+  std::pmr::vector<size_t> m_probe_matches{&m_aux_memory};
+  bool m_probe_matches_ready{false}, m_probe_fanout{false};
 
   bool ResolveBufferedKey();
   JoinKeyResult BuildBufferedKey(bool build, const std::pmr::vector<ColumnChunk> &columns, size_t row_idx);
@@ -442,8 +449,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   BatchReadable *ResolveBatchInput(unique_ptr_destroy_only<RowIterator> &input,
                                    const pack_rows::TableCollection &tables) const;
   bool RestoreColumn(const ColumnChunk &chunk, size_t row, bool row_image);
-  bool CopyBatchColumns(const std::pmr::vector<ColumnChunk> &source, size_t rows,
-                        std::pmr::vector<ColumnChunk> &destination, const std::pmr::vector<uint32_t> &selection);
+  bool CopyBatchColumns(std::pmr::vector<ColumnChunk> &source, size_t rows, std::pmr::vector<ColumnChunk> &destination,
+                        const std::pmr::vector<uint32_t> &selection);
   bool EnsureBuildCapacity(size_t required_rows);
 
   // The Rapid hash join is deliberately no-spill when probe ordering is part of the physical contract. Keep all

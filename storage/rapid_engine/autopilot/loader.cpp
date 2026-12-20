@@ -680,22 +680,27 @@ static void self_load_coordinator_main() {
   while (SelfLoadManager::m_worker_state.load() == loader_state_t::LOADER_STATE_RUN) {
     {
       std::unique_lock<std::mutex> lock(SelfLoadManager::m_worker_mutex);
-      // Park between cycles while automatic selection is disabled. Recovery
-      // and engine shutdown must both be able to wake the coordinator.
-      SelfLoadManager::m_worker_cv.wait(lock, [] {
-        return ShannonBase::shannon_rpd_engine_cfg.self_load_enabled || SelfLoadManager::m_reload_pending.load() ||
-               SelfLoadManager::m_worker_state.load() == loader_state_t::LOADER_STATE_EXIT;
-      });
+      const auto idle = [] {
+        return !ShannonBase::shannon_rpd_engine_cfg.self_load_enabled && !SelfLoadManager::m_reload_pending.load();
+      };
       auto timeout =
           std::chrono::seconds(std::min<uint64_t>(60, ShannonBase::shannon_rpd_engine_cfg.self_load_interval_sec));
+
       DBUG_EXECUTE_IF("rapid_reload_test_tick", { timeout = std::chrono::seconds(1); });
       DBUG_EXECUTE_IF("rapid_self_load_test_tick", { timeout = std::chrono::seconds(1); });
+
       if (!(first_cycle && SelfLoadManager::m_reload_pending.load()))
         SelfLoadManager::m_worker_cv.wait_for(lock, timeout, [&]() {
           auto state = SelfLoadManager::m_worker_state.load();
-          return state == loader_state_t::LOADER_STATE_EXIT ||
+          return state == loader_state_t::LOADER_STATE_EXIT || idle() ||
                  observed_generation != SelfLoadManager::m_reload_generation;
         });
+      // Publish retirement under the same mutex as enable and reload
+      // requests, after the prior cycle has released its MDL and THD state.
+      if (idle()) {
+        SelfLoadManager::m_worker_state.store(loader_state_t::LOADER_STATE_EXIT);
+        break;
+      }
       observed_generation = SelfLoadManager::m_reload_generation;
       first_cycle = false;
     }
@@ -725,18 +730,7 @@ static void self_load_coordinator_main() {
     if (SelfLoadManager::m_reload_pending.exchange(false) && self_load_inst->reconcile_propagation_state())
       SelfLoadManager::m_reload_pending.store(true);
 
-    if (!self_load_selection_enabled()) {
-      bool exit_worker{false};
-      {
-        std::lock_guard<std::mutex> lock(SelfLoadManager::m_worker_mutex);
-        if (!ShannonBase::shannon_rpd_engine_cfg.self_load_enabled && !SelfLoadManager::m_reload_pending.load()) {
-          SelfLoadManager::m_worker_state.store(loader_state_t::LOADER_STATE_EXIT);
-          exit_worker = true;
-        }
-      }
-      if (exit_worker) break;
-      continue;
-    }
+    if (!self_load_selection_enabled()) continue;
 
     const auto now = std::chrono::steady_clock::now();
     auto selection_interval = std::chrono::seconds(ShannonBase::shannon_rpd_engine_cfg.self_load_interval_sec);
@@ -786,11 +780,13 @@ void SelfLoadManager::stop_self_load_worker() {
   }
   m_worker_cv.notify_all();
   if (m_worker_started) srv_threads.m_rapid_self_load_cordinator.wait();
+
   m_worker_started = false;
 }
 
 bool SelfLoadManager::is_system_quiet() {
   DBUG_EXECUTE_IF("rapid_reload_test_idle", { return true; });
+
   auto now = std::chrono::system_clock::now();
   auto quiet_threshold = now - std::chrono::minutes(QUERY_QUIET_MINUTES);
 
@@ -867,6 +863,7 @@ bool SelfLoadManager::reconcile_propagation_state() {
       Ed_connection connection(current_thd);
       LEX_STRING sql{statement.data(), statement.size()};
       if (!connection.execute_direct(sql)) return true;
+
       sql_print_warning("Rapid automatic OOM reload failed for %s.%s: %s", entry.schema_name.c_str(),
                         entry.table_name.c_str(), connection.get_last_error());
       return false;
@@ -874,6 +871,7 @@ bool SelfLoadManager::reconcile_propagation_state() {
     // Execute the normal SQL paths, including table locks and partition load
     // handling. A failed load remains eligible for the next idle check.
     if (entry.state == table_access_stats_t::LOADED && !execute(" SECONDARY_UNLOAD")) continue;
+
     if (!execute(" SECONDARY_LOAD")) {
       RpdMirror::Registry::mark_stale(entry.tid, stale_reason_t::ERROR_CLUSTER_OOM);
       continue;
@@ -937,6 +935,7 @@ void SelfLoadManager::unload_cold_tables() {
   auto now = std::chrono::system_clock::now();
   auto cold_threshold = now - std::chrono::hours(COLD_TABLE_DAYS * 24);
   std::vector<std::string> tables_to_unload;
+
   RpdMirror::Registry::for_each([&](const std::string &full_name, TableInfo &table_info) {
     std::shared_lock stats_lock(table_info.stats.stats_mutex);
     if (table_info.load_status() == load_status_t::STALE_RPDGSTABSTATE) return;
@@ -1079,12 +1078,14 @@ bool SelfLoadManager::can_load_table(uint64_t table_size) {
 int SelfLoadManager::perform_self_load(const std::string &schema, const std::string &table) {
   if (Service::RecoveryFramework::instance().restart_in_progress()) return HA_ERR_GENERIC;
   if (ShannonBase::shannon_loaded_tables->get(schema, table)) return SHANNON_SUCCESS;
+
   // Automatic self-load must not bypass a restart recovery failure that
   // requires an explicit SECONDARY_LOAD. Check before memory eviction or MDL.
   auto *scheduler = Recovery::CheckpointScheduler::global();
   auto *recovery = scheduler ? scheduler->recovery_manager() : nullptr;
   auto manager = recovery ? recovery->table_manager(schema, table) : nullptr;
   if (manager && (manager->recovery_required() || manager->recovery_tainted())) return HA_ERR_GENERIC;
+
   auto table_info = RpdMirror::Registry::find(schema + "." + table);
   if (!table_info) return HA_ERR_GENERIC;
 

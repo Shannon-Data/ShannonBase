@@ -61,12 +61,14 @@ bool VectorizedMaterializeIterator::CanVectorize(const AccessPath *path) {
 
   for (uint i = 0; i < table->s->fields; ++i) {
     if (!bitmap_is_set(table->read_set, i)) continue;
+
     const Field *field = table->field[i];
     // Temp-table strings have no immutable IMCS dictionary, so they stay on the SQL path.
     if (Utils::Util::is_off_page(field) || Utils::Util::is_string(field->type()) ||
         Utils::Util::normalized_length(field) != field->pack_length())
       return false;
   }
+
   return true;
 }
 
@@ -105,6 +107,7 @@ bool VectorizedMaterializeIterator::WriteBlock() {
       return Error("Rapid materialization spool descriptor allocation failed");
 
     if (!owner->file.valid()) return Error("Rapid materialization could not create its column spool");
+
     m_file = std::shared_ptr<ResMgmt::TempFile>(owner, &owner->file);
   }
 
@@ -122,11 +125,13 @@ bool VectorizedMaterializeIterator::WriteBlock() {
     const uint8_t *nulls = column.null_mask_data();
     if (null_bytes != 0 && !m_file->append(nulls, null_bytes))
       return Error("Rapid materialization column null write failed");
+
     if (width != 0 && !m_file->append(column.data_fast(0), m_rows * width))
       return Error("Rapid materialization column write failed");
 
     column.clear();
   }
+
   m_rows = 0;
   return false;
 }
@@ -141,6 +146,7 @@ bool VectorizedMaterializeIterator::InitImpl() {
       m_rows = 0;
       if (m_file->rewind()) return Error("Rapid materialization cache rewind failed");
     }
+
     return false;
   }
 
@@ -153,12 +159,14 @@ bool VectorizedMaterializeIterator::InitImpl() {
   m_rows = m_position = m_total = m_emitted = m_tail_start = m_tail_count = 0;
 
   if (!m_reservation) return Error("Rapid materialization memory reservation exhausted");
+
   if (m_source->Init()) return true;
 
   // Row width decides both the batch size and the retained block bound.
   size_t width{0};
   for (uint i = 0; i < m_table->s->fields; ++i) {
     if (!bitmap_is_set(m_table->read_set, i)) continue;
+
     width += m_table->field[i]->pack_length() + 1;
   }
 
@@ -168,6 +176,7 @@ bool VectorizedMaterializeIterator::InitImpl() {
   // Leave room for growth overlap, input chunks and lookahead.
   m_max_rows = std::min<size_t>(UINT32_MAX, m_reservation.bytes() / (8 * width));
   DBUG_EXECUTE_IF("rapid_materialize_tiny_cache", { m_max_rows = std::min<size_t>(m_max_rows, 8); });
+
   m_batch_capacity = std::min(m_max_rows, SelectBatchRows(width, m_reservation.bytes(), 8));
 
   if (m_batch_capacity == 0) return Error("Rapid materialization batch exceeds its memory budget");
@@ -195,11 +204,13 @@ bool VectorizedMaterializeIterator::InitImpl() {
       if (m_input.back().failed()) return Error("Rapid materialization could not allocate an input chunk");
     }
   }
+
   for (;;) {
     if (thd()->killed) {
       thd()->send_kill_message();
       return true;
     }
+
     if (m_total >= m_limit) break;
 
     // Grow the retained block within the reservation, then spool a full block.
@@ -209,6 +220,7 @@ bool VectorizedMaterializeIterator::InitImpl() {
         for (auto &column : *m_columns) {
           if (column.valid() && !column.grow(next)) return Error("Rapid materialization column growth failed");
         }
+
         capacity = next;
       } else if (WriteBlock())
         return true;
@@ -223,11 +235,14 @@ bool VectorizedMaterializeIterator::InitImpl() {
 
       for (size_t i = 0; i < m_columns->size(); ++i) {
         if (!(*m_columns)[i].valid()) continue;
+
         if (m_input_selection.empty()) {
           if (!(*m_columns)[i].append_range_from(m_input[i], 0, rows))
             return Error("Rapid materialization batch append failed");
+
           continue;
         }
+
         for (size_t row = 0; row < rows; ++row) {
           const size_t physical = m_input_selection[row];
           if (!(*m_columns)[i].append_from(m_input[i], physical))
@@ -239,27 +254,34 @@ bool VectorizedMaterializeIterator::InitImpl() {
       m_total += rows;
 
       if (result == HA_ERR_END_OF_FILE) break;
+
       if (rows == 0) return Error("Rapid materialization input batch made no progress");
+
       continue;
     }
 
     const int result = m_source->Read();
     if (result == -1) break;
+
     if (result != 0) return true;
 
     for (auto &column : *m_columns) {
       if (!column.valid()) continue;
+
       Field *field = column.source_field();
       const bool is_null = field->is_null();
       if (!column.add(is_null ? nullptr : field->field_ptr(), is_null ? 0 : field->pack_length(), is_null))
         return Error("Rapid materialization could not retain a column");
     }
+
     ++m_rows;
     ++m_total;
   }
+
   if (m_file) {
     if (WriteBlock() || m_file->rewind()) return Error("Rapid materialization could not rewind its column spool");
   }
+
   m_query_id = thd()->query_id;
   m_ready = true;
   return false;
@@ -267,11 +289,14 @@ bool VectorizedMaterializeIterator::InitImpl() {
 
 int VectorizedMaterializeIterator::EnsureBlock() {
   if (m_position < m_rows) return 0;
+
   if (m_emitted >= m_total) return -1;
+
   if (!m_file) return Error("Rapid materialization lost its retained columns");
 
   ResMgmt::SpillIoScope io(thd(), m_file->fd());
   if (!io) return 1;
+
   uint32_t rows{0};
   if (!m_file->read(&rows, sizeof(rows)) || rows == 0 || rows > m_max_rows)
     return Error("Rapid materialization spool header is invalid");
@@ -279,19 +304,25 @@ int VectorizedMaterializeIterator::EnsureBlock() {
   const size_t null_bytes = (rows + 7) / 8;
   for (auto &column : *m_columns) {
     if (!column.valid()) continue;
+
     column.clear();
     if (column.capacity() < rows && !column.grow(rows))
       return Error("Rapid materialization spool column growth failed");
+
     const size_t width = column.width();
     uint8_t *nulls = column.mutable_null_mask_data();
     if (null_bytes != 0 && nulls == nullptr) return Error("Rapid materialization spool null mask missing");
+
     if (null_bytes != 0 && !m_file->read(nulls, null_bytes))
       return Error("Rapid materialization spool column is truncated");
+
     if (null_bytes != 0 && (rows & 7) != 0) nulls[null_bytes - 1] &= static_cast<uint8_t>((1u << (rows & 7)) - 1);
     if (width != 0 && !m_file->read(column.mutable_data_base(), rows * width))
       return Error("Rapid materialization spool column is truncated");
+
     column.resize(rows);
   }
+
   m_rows = rows;
   m_position = 0;
   return 0;
@@ -310,6 +341,7 @@ bool VectorizedMaterializeIterator::Restore(const std::pmr::vector<ColumnChunk> 
       memcpy(field->field_ptr(), column.data_fast(row), field->pack_length());
     }
   }
+
   return false;
 }
 
@@ -322,6 +354,7 @@ int VectorizedMaterializeIterator::Read() {
 
   const int result = EnsureBlock();
   if (result != 0) return result;
+
   Restore(*m_columns, m_position++);
   ++m_emitted;
   return 0;
@@ -352,14 +385,17 @@ int VectorizedMaterializeIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chun
     } else {
       const int result = EnsureBlock();
       if (result != 0) return result == -1 ? HA_ERR_END_OF_FILE : result;
+
       position = m_position;
       available = m_rows > m_position ? m_rows - m_position : 0;
     }
+
     if (available == 0) {
       if (from_tail) {
         m_tail_start = m_tail_count = 0;
         continue;
       }
+
       return HA_ERR_END_OF_FILE;
     }
 
@@ -374,7 +410,9 @@ int VectorizedMaterializeIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chun
           break;
         }
       }
+
       if (column == nullptr) return Error("Rapid materialization batch replay failed");
+
       if (!target.append_range_from(*column, position, take)) {
         for (size_t r = 0; r < take; ++r) {
           if (!target.append_from(*column, position + r)) return Error("Rapid materialization batch replay failed");
@@ -390,8 +428,10 @@ int VectorizedMaterializeIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chun
       m_position += take;
       m_emitted += take;
     }
+
     rows += take;
   }
+
   return 0;
 }
 
@@ -416,21 +456,27 @@ class MaterializedSource::LocalState final : public LocalSourceState {
 
   ParallelResultType GetData(ExecutionContext &context, DataChunk &chunk) override {
     if (context.Cancelled()) return ParallelResultType::kFinished;
+
     if (!chunk.Prepare(m_source->m_fields, ParallelSource::kBatchRows)) {
       context.Fail();
       return ParallelResultType::kFinished;
     }
+
     for (;;) {
       if (context.Cancelled()) return ParallelResultType::kFinished;
+
       if (!m_has_range) {
         if (!m_source->m_queue.NextTask(&m_range)) return ParallelResultType::kFinished;
+
         m_offset = 0;
         m_has_range = true;
       }
+
       if (m_offset >= m_range.count) {
         m_has_range = false;
         continue;
       }
+
       const size_t count = std::min(ParallelSource::kBatchRows, m_range.count - m_offset);
       const size_t begin = m_range.begin + m_offset;
       for (size_t col = 0; col < chunk.columns.size(); ++col) {
@@ -441,6 +487,7 @@ class MaterializedSource::LocalState final : public LocalSourceState {
           return ParallelResultType::kFinished;
         }
       }
+
       for (size_t i = 0; i < count; ++i) chunk.ordinals.push_back(begin + i);
       chunk.rows = count;
       m_offset += count;
@@ -464,6 +511,7 @@ std::unique_ptr<LocalSourceState> MaterializedSource::CreateLocalState(Execution
       return nullptr;
     }
   }
+
   return std::make_unique<LocalState>(this);
 }
 }  // namespace Parallel
