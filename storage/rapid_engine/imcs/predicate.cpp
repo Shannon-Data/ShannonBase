@@ -30,8 +30,12 @@
 #include "storage/rapid_engine/imcs/predicate.h"
 
 #include "mysql/strings/m_ctype.h"
+#include "scope_guard.h"
 #include "sql-common/my_decimal.h"  // my_decimal_cmp / str2my_decimal
+
 #include "sql/field.h"
+#include "sql/item.h"
+#include "sql/item_func.h"
 #include "sql/strfunc.h"
 #include "sql_string.h"  // StringBuffer
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
@@ -178,7 +182,7 @@ void NormalizeEnumPredicateValue(const Field *field, PredicateValue *predicate_v
     // SET is a comma-separated list of members that packs into a bitmask, not
     // a single ordinal, so it needs find_set() rather than find_type2() --
     // the same primitive Field_set::store() itself uses.
-    const char *err_pos = nullptr;
+    const char *err_pos{nullptr};
     uint err_len{0};
     bool set_warning{false};
     const ulonglong bitmask =
@@ -234,6 +238,171 @@ PredicateValue PredicateValue::from_decimal(const my_decimal *dec) {
   StringBuffer<DECIMAL_MAX_STR_LENGTH + 1> str_buf;
   if (my_decimal2string(E_DEC_FATAL_ERROR, dec, &str_buf) != E_DEC_OK) return null_value();
   return PredicateValue(std::string(str_buf.ptr(), str_buf.length()), PredicateValueType::DECIMAL);
+}
+
+/** Build a PredicateValue from a constant Item. */
+namespace {
+/** A DECIMAL constant as a PredicateValue, keeping the item's own exact digits
+  rather than the column's. */
+PredicateValue DecimalItemValue(Item *item) {
+  my_decimal dec_buf;
+  return PredicateValue::from_decimal(item->val_decimal(&dec_buf));
+}
+}  // namespace
+
+PredicateValue PredicateValue::build_from_item(const THD *thd, const Item *item, enum_field_types target_type,
+                                               const Field *target_field) {
+  (void)thd;
+  // Test SQL NULL before Field conversion: val_str(NULL) writes nothing and
+  // otherwise leaves the previous row's bytes looking like a valid bound.
+  if (!item || target_type == MYSQL_TYPE_NULL || !item->const_item() || const_cast<Item *>(item)->is_null())
+    return PredicateValue::null_value();
+
+  if (target_type != MYSQL_TYPE_NULL && target_field) {
+    Field *mutable_target_field = const_cast<Field *>(target_field);
+    Item_result item_result_type = item->result_type();
+    Item_result target_result_type;
+
+    if (target_field->real_type() == MYSQL_TYPE_ENUM || target_field->real_type() == MYSQL_TYPE_SET) {
+      target_result_type = INT_RESULT;
+    } else {
+      switch (target_type) {
+        case MYSQL_TYPE_FLOAT:
+        case MYSQL_TYPE_DOUBLE:
+        case MYSQL_TYPE_DECIMAL:
+        case MYSQL_TYPE_NEWDECIMAL:
+          // Decides only whether the constant needs converting; a DECIMAL target
+          // still returns exact digits below.
+          target_result_type = REAL_RESULT;
+          break;
+        case MYSQL_TYPE_VARCHAR:
+        case MYSQL_TYPE_STRING:
+        case MYSQL_TYPE_VAR_STRING:
+          target_result_type = STRING_RESULT;
+          break;
+        default:
+          target_result_type = INT_RESULT;
+      }
+    }
+
+    if (item_result_type !=
+        target_result_type) {  // convert item_type to target_field type. such as datetime op '2022-12-12'
+      type_conversion_status store_result{TYPE_OK};
+      Item *mutable_item = const_cast<Item *>(item);
+      ShannonBase::Utils::ColumnMapGuard write_guard(mutable_target_field->table,
+                                                     ShannonBase::Utils::ColumnMapGuard::TYPE::WRITE);
+      // store() leaves the NULL bit as it found it, so a bit left by the previous
+      // statement's row would make the !is_null() guard below reject a good value.
+      const bool had_null_bit = mutable_target_field->is_nullable() && mutable_target_field->is_null();
+      mutable_target_field->set_notnull();
+      auto restore_null_bit = create_scope_guard([mutable_target_field, had_null_bit]() {
+        if (had_null_bit) mutable_target_field->set_null();
+      });
+
+      switch (item_result_type) {
+        case INT_RESULT:
+          store_result = mutable_target_field->store(mutable_item->val_int(), item->unsigned_flag);
+          break;
+        case REAL_RESULT:
+          store_result = mutable_target_field->store(mutable_item->val_real());
+          break;
+        case STRING_RESULT: {
+          String str_buf;
+          if (String *str = mutable_item->val_str(&str_buf))
+            store_result = mutable_target_field->store(str->ptr(), str->length(), str->charset());
+        } break;
+        case DECIMAL_RESULT: {
+          my_decimal decimal_buf;
+          if (my_decimal *dec = mutable_item->val_decimal(&decimal_buf))
+            store_result = mutable_target_field->store_decimal(dec);
+        } break;
+        default:
+          // ROW_RESULT / INVALID_RESULT have no scalar Field representation.
+          // Decline the conversion rather than aborting the server.
+          return PredicateValue::null_value();
+      }
+      if (store_result == TYPE_OK && !mutable_target_field->is_null()) {
+        if (target_result_type == INT_RESULT) {
+          int64 int_value = mutable_target_field->val_int();
+          return PredicateValue(int_value);
+        }
+        // A DECIMAL target keeps its exact digits whatever the mapping above
+        // chose, so the predicate need not decode each cell to compare.
+        if (target_result_type == DECIMAL_RESULT || target_type == MYSQL_TYPE_NEWDECIMAL ||
+            target_type == MYSQL_TYPE_DECIMAL) {
+          my_decimal dec_buf;
+          return PredicateValue::from_decimal(mutable_target_field->val_decimal(&dec_buf));
+        }
+        if (target_result_type == REAL_RESULT) {
+          double real_value = mutable_target_field->val_real();
+          return PredicateValue(real_value);
+        }
+        if (target_result_type == STRING_RESULT) {
+          String str_buf;
+          String *str = mutable_target_field->val_str(&str_buf);
+          std::string string_value = str ? std::string(str->ptr(), str->length()) : "";
+          return PredicateValue(string_value);
+        }
+      }
+    }
+  }
+
+  switch (item->type()) {
+    case Item::INT_ITEM: {
+      auto *int_item = const_cast<Item_int *>(static_cast<const Item_int *>(item));
+      return PredicateValue(static_cast<int64>(int_item->val_int()));
+    } break;
+    case Item::REAL_ITEM: {
+      auto *float_item = const_cast<Item_float *>(static_cast<const Item_float *>(item));
+      return PredicateValue(float_item->val_real());
+    } break;
+    case Item::DECIMAL_ITEM:
+      return DecimalItemValue(const_cast<Item *>(item));
+    case Item::STRING_ITEM: {
+      auto *string_item = const_cast<Item_string *>(static_cast<const Item_string *>(item));
+      String *str = string_item->val_str(nullptr);
+      return str ? PredicateValue(std::string(str->ptr(), str->length())) : PredicateValue::null_value();
+    } break;
+    case Item::NULL_ITEM:
+      return PredicateValue::null_value();
+      break;
+    case Item::FUNC_ITEM: {
+      // Try to evaluate the function
+      auto *func = const_cast<Item_func *>(static_cast<const Item_func *>(item));
+      if (func->result_type() == INT_RESULT) {
+        return PredicateValue(static_cast<int64>(func->val_int()));
+      } else if (func->result_type() == DECIMAL_RESULT) {
+        return DecimalItemValue(func);
+      } else if (func->result_type() == REAL_RESULT) {
+        return PredicateValue(func->val_real());
+      } else if (func->result_type() == STRING_RESULT) {
+        String str_buf;
+        String *str = func->val_str(&str_buf);
+        if (str) {
+          return PredicateValue(std::string(str->ptr(), str->length()));
+        }
+      }
+      return PredicateValue::null_value();
+    } break;
+    default:
+      // For other types, try generic evaluation
+      if (item->result_type() == INT_RESULT) {
+        return PredicateValue(static_cast<int64>(const_cast<Item *>(item)->val_int()));
+      } else if (item->result_type() == DECIMAL_RESULT) {
+        // Reached by a constant that arrives wrapped -- an Item_cache built for
+        // BETWEEN, say -- which does not match DECIMAL_ITEM above.
+        return DecimalItemValue(const_cast<Item *>(item));
+      } else if (item->result_type() == REAL_RESULT) {
+        return PredicateValue(const_cast<Item *>(item)->val_real());
+      } else if (item->result_type() == STRING_RESULT) {
+        String str_buf;
+        String *str = const_cast<Item *>(item)->val_str(&str_buf);
+        if (str) {
+          return PredicateValue(std::string(str->ptr(), str->length()));
+        }
+      }
+      return PredicateValue::null_value();
+  }
 }
 
 void Simple_Predicate::set_column_name_from_field(const Field *field) {
@@ -448,7 +617,7 @@ bool Simple_Predicate::EvaluateOrderedBatch(const std::vector<const uchar *> &ce
     return true;
   }
 
-  int64_t lower = 0, upper = 0;
+  int64_t lower{0}, upper{0};
   if (!pack(value, lower)) return false;
   if ((m_oper == PredicateOperator::BETWEEN || m_oper == PredicateOperator::NOT_BETWEEN) && !pack(value2, upper))
     return false;
@@ -850,7 +1019,7 @@ namespace {
 // so p <= 15 round-trips through double without changing the comparison result.
 // A null/non-decimal Field is treated as unsafe: without the declared precision
 // there is nothing to prove exactness against.
-constexpr uint kMaxExactDecimalDigitsInDouble = 15;
+constexpr uint kMaxExactDecimalDigitsInDouble{15};
 
 bool DecimalFitsDoubleExactly(const Field *field) {
   if (field == nullptr) return false;
@@ -1253,7 +1422,7 @@ std::optional<std::pair<int64_t, int64_t>> Simple_Predicate::integer_range(int64
     return true;
   };
 
-  int64_t low = 0, high = 0, bound = 0;
+  int64_t low{0}, high{0}, bound{0};
   switch (m_oper) {
     case PredicateOperator::EQUAL:
       if (!as_int(value, bound)) return std::nullopt;
@@ -1283,7 +1452,7 @@ std::optional<std::pair<int64_t, int64_t>> Simple_Predicate::integer_range(int64
       high = domain_max;
       break;
     case PredicateOperator::BETWEEN: {
-      int64_t upper = 0;
+      int64_t upper{0};
       if (!as_int(value, bound) || !as_int(value2, upper)) return std::nullopt;
       low = bound;
       high = upper;  // an inverted BETWEEN is empty by construction
@@ -1429,7 +1598,7 @@ double Simple_Predicate::estimate_selectivity(const StorageIndex *storage_index)
     } break;
     case PredicateOperator::NOT_BETWEEN: {
       // Complement of BETWEEN
-      double between_sel = 0.0;
+      double between_sel{0.0};
 
       double low = value.as_double();
       double high = value2.as_double();
@@ -1613,7 +1782,7 @@ PredicateValue Simple_Predicate::extract_value(const uchar *data, bool low_order
 TruthValue Compound_Predicate::evaluate(const uchar *&input_value) const {
   switch (m_oper) {
     case PredicateOperator::AND: {
-      TruthValue result = TruthValue::TRUE_VALUE;
+      TruthValue result{TruthValue::TRUE_VALUE};
       for (const auto &child : children) {
         const TruthValue c = child->evaluate(input_value);
         if (c == TruthValue::FALSE_VALUE) return TruthValue::FALSE_VALUE;  // Short-circuit
@@ -1622,7 +1791,7 @@ TruthValue Compound_Predicate::evaluate(const uchar *&input_value) const {
       return result;
     }
     case PredicateOperator::OR: {
-      TruthValue result = TruthValue::FALSE_VALUE;
+      TruthValue result{TruthValue::FALSE_VALUE};
       for (const auto &child : children) {
         const TruthValue c = child->evaluate(input_value);
         if (c == TruthValue::TRUE_VALUE) return TruthValue::TRUE_VALUE;  // Short-circuit
@@ -1778,7 +1947,7 @@ double Compound_Predicate::estimate_selectivity(const StorageIndex *storage_inde
   switch (m_oper) {
     case PredicateOperator::AND: {
       // AND: Multiply selectivities
-      double selectivity = 1.0;
+      double selectivity{1.0};
       for (const auto &child : children) {
         selectivity *= child->estimate_selectivity(storage_index);
       }
@@ -1786,7 +1955,7 @@ double Compound_Predicate::estimate_selectivity(const StorageIndex *storage_inde
     } break;
     case PredicateOperator::OR: {
       // OR: 1 - (1-s1) * (1-s2) * ...
-      double prob_none = 1.0;
+      double prob_none{1.0};
       for (const auto &child : children) {
         double s = child->estimate_selectivity(storage_index);
         prob_none *= (1.0 - s);

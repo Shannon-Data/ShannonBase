@@ -30,7 +30,7 @@
 #include <sys/types.h>
 
 void get_intel_cache_size() {
-  size_t l1icache = 0, l1dcache = 0, l2cache = 0, l3cache = 0;
+  size_t l1icache{0}, l1dcache{0}, l2cache{0}, l3cache{0};
   size_t len = sizeof(l1icache);
 
   // l1-instr

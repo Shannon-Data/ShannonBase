@@ -42,7 +42,7 @@ class RowImageBufferPool {
     if (bytes > kMaxBuffer) return std::shared_ptr<Buffer>(new (std::nothrow) unsigned char[bytes]);
     thread_local std::shared_ptr<RowImageBufferPool> pool(new (std::nothrow) RowImageBufferPool());
     if (!pool) return std::shared_ptr<Buffer>(new (std::nothrow) unsigned char[bytes]);
-    size_t capacity = 256;
+    size_t capacity{256};
     while (capacity < bytes) capacity *= 2;
     // Reused bytes are not zeroed: callers must initialize and track the valid length.
     auto buffer = pool->take(capacity);

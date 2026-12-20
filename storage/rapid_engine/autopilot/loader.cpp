@@ -268,7 +268,7 @@ void refresh_propagation_health(std::vector<std::pair<std::string, std::string>>
     auto table_info = Registry::find(probe.full_name);
     if (!table_info) continue;
 
-    bool report_stale = false;
+    bool report_stale{false};
     table_info->with_meta([&](rpd_table_meta_info_t &meta) {
       if (broken) {
         meta.load_status = load_status_t::STALE_RPDGSTABSTATE;
@@ -630,6 +630,11 @@ void SelfLoadManager::update_table_stats(THD *thd, Table_ref *table_lists, Selec
   return;
 }
 
+static bool self_load_selection_enabled() {
+  std::lock_guard<std::mutex> lock(SelfLoadManager::m_worker_mutex);
+  return ShannonBase::shannon_rpd_engine_cfg.self_load_enabled;
+}
+
 static void self_load_coordinator_main() {
 #ifdef SHANNON_POSIX_PLATFORM  // here we
   pthread_setname_np(pthread_self(), "self_load_coordinator");
@@ -675,6 +680,12 @@ static void self_load_coordinator_main() {
   while (SelfLoadManager::m_worker_state.load() == loader_state_t::LOADER_STATE_RUN) {
     {
       std::unique_lock<std::mutex> lock(SelfLoadManager::m_worker_mutex);
+      // Park between cycles while automatic selection is disabled. Recovery
+      // and engine shutdown must both be able to wake the coordinator.
+      SelfLoadManager::m_worker_cv.wait(lock, [] {
+        return ShannonBase::shannon_rpd_engine_cfg.self_load_enabled || SelfLoadManager::m_reload_pending.load() ||
+               SelfLoadManager::m_worker_state.load() == loader_state_t::LOADER_STATE_EXIT;
+      });
       auto timeout =
           std::chrono::seconds(std::min<uint64_t>(60, ShannonBase::shannon_rpd_engine_cfg.self_load_interval_sec));
       DBUG_EXECUTE_IF("rapid_reload_test_tick", { timeout = std::chrono::seconds(1); });
@@ -713,15 +724,26 @@ static void self_load_coordinator_main() {
 
     if (SelfLoadManager::m_reload_pending.exchange(false) && self_load_inst->reconcile_propagation_state())
       SelfLoadManager::m_reload_pending.store(true);
-    if (!ShannonBase::shannon_rpd_engine_cfg.self_load_enabled) {
-      if (SelfLoadManager::m_reload_pending.load()) continue;
-      break;
+
+    if (!self_load_selection_enabled()) {
+      bool exit_worker{false};
+      {
+        std::lock_guard<std::mutex> lock(SelfLoadManager::m_worker_mutex);
+        if (!ShannonBase::shannon_rpd_engine_cfg.self_load_enabled && !SelfLoadManager::m_reload_pending.load()) {
+          SelfLoadManager::m_worker_state.store(loader_state_t::LOADER_STATE_EXIT);
+          exit_worker = true;
+        }
+      }
+      if (exit_worker) break;
+      continue;
     }
 
     const auto now = std::chrono::steady_clock::now();
     auto selection_interval = std::chrono::seconds(ShannonBase::shannon_rpd_engine_cfg.self_load_interval_sec);
+
     DBUG_EXECUTE_IF("rapid_self_load_test_tick", { selection_interval = std::chrono::seconds(1); });
     if (now - last_selection < selection_interval) continue;
+
     last_selection = now;
     if (!ShannonBase::shannon_rpd_engine_cfg.self_load_skip_quiet_check && !self_load_inst->is_system_quiet()) continue;
     self_load_inst->run_self_load_algorithm();
@@ -812,6 +834,7 @@ bool SelfLoadManager::reconcile_propagation_state() {
 
   if (!has_oom()) return false;
   if (!is_system_quiet()) return true;
+
   RpdMirror::refresh_propagation_health(nullptr);
   for (const auto &entry : RpdMirror::Registry::snapshot()) {
     if (entry.meta_info.load_status != load_status_t::STALE_RPDGSTABSTATE ||
@@ -868,7 +891,7 @@ bool SelfLoadManager::reconcile_propagation_state() {
 
 void SelfLoadManager::run_self_load_algorithm() {
   // Optional table selection does not control the separate OOM recovery check.
-  if (!ShannonBase::shannon_rpd_engine_cfg.self_load_enabled) return;
+  if (!self_load_selection_enabled()) return;
 
   // step 1: decay the importance.
   decay_importance();
@@ -943,10 +966,12 @@ void SelfLoadManager::run_load_unload_algorithm() {
 
   RpdMirror::Registry::for_each([&](const std::string &full_name, TableInfo &table_info) {
     if (table_info.excluded_from_self_load || table_info.load_status() == load_status_t::STALE_RPDGSTABSTATE) return;
+
     const auto status = table_info.load_status();
     if (status == load_status_t::LOADING_RPDGSTABSTATE || status == load_status_t::UNLOADING_RPDGSTABSTATE ||
         status == load_status_t::INRECOVERY_RPDGSTABSTATE)
       return;
+
     std::unique_lock stats_lock(table_info.stats.stats_mutex);
     if (table_info.stats.state == table_access_stats_t::NOT_LOADED && table_info.stats.importance.load() > 0.0) {
       LoadCandidate candidate;
@@ -968,7 +993,8 @@ void SelfLoadManager::run_load_unload_algorithm() {
 
   while (!load_queue.empty() && current_memory < memory_threshold) {
     // Check for shutdown signal before processing each table
-    if (SelfLoadManager::m_worker_state.load() == loader_state_t::LOADER_STATE_EXIT) return;
+    if (SelfLoadManager::m_worker_state.load() == loader_state_t::LOADER_STATE_EXIT || !self_load_selection_enabled())
+      return;
 
     auto load_candidate = load_queue.top();
     load_queue.pop();
@@ -1093,8 +1119,10 @@ int SelfLoadManager::perform_self_load(const std::string &schema, const std::str
 
   Populate::Populator::LoadState propagation;
   if (Populate::Populator::prepare_load(current_thd, source_table, propagation)) return HA_ERR_GENERIC;
+
   DBUG_SIGNAL_WAIT_FOR(current_thd, "rapid_pause_self_load_fenced", "rapid_self_load_fenced",
                        "rapid_self_load_continue");
+
   context.m_table = source_table;
   context.m_table_id = source_table->file->get_table_id();
   ha_rows num_rows{0};
@@ -1109,8 +1137,10 @@ int SelfLoadManager::perform_self_load(const std::string &schema, const std::str
   });
 
 #ifndef NDEBUG
-  bool injected_load_failure = false;
+  bool injected_load_failure{false};
+
   DBUG_EXECUTE_IF("secondary_engine_rapid_self_load_error", { injected_load_failure = true; });
+
   if (injected_load_failure) {
     result = HA_ERR_GENERIC;
   } else
@@ -1186,8 +1216,10 @@ int SelfLoadManager::perform_self_unload(const std::string &schema, const std::s
   // left exactly as it was: still loaded, still readable, and its access stats
   // must not be flipped to NOT_LOADED.
 #ifndef NDEBUG
-  bool injected_unload_failure = false;
+  bool injected_unload_failure{false};
+
   DBUG_EXECUTE_IF("secondary_engine_rapid_self_unload_error", { injected_unload_failure = true; });
+
   if (injected_unload_failure) return HA_ERR_GENERIC;
 #endif
 

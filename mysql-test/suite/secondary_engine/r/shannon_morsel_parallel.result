@@ -1,7 +1,8 @@
 CREATE DATABASE rapid_parallel;
 USE rapid_parallel;
-SELECT @@session.rapid_parallel_workers;
-@@session.rapid_parallel_workers
+SELECT @@session.rapid_parallel_workers = @@global.rapid_parallel_workers
+AND @@session.rapid_parallel_workers BETWEEN 2 AND 1024 AS valid_default;
+valid_default
 1
 SET use_secondary_engine=OFF;
 SET cte_max_recursion_depth=70000;

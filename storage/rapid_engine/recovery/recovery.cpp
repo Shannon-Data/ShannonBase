@@ -154,7 +154,7 @@ bool RecoveryManager::load_from_snapshots(const std::string &db, const std::stri
   }
 
   // recover() validates and loads the entire native column generation.
-  size_t restored_snapshots = 0;
+  size_t restored_snapshots{0};
   const int recover_error = mgr->recover(imcu_ptrs, restored_generation, &restored_snapshots);
 
   if (recover_error != 0) {
@@ -282,7 +282,7 @@ size_t RecoveryManager::revoke_all_on_disk() {
     std::lock_guard lk(m_pending_mutex);
     for (const auto &[key, names] : m_pending) tables.push_back(names);
   }
-  size_t revoked = 0;
+  size_t revoked{0};
   for (const auto &[db, tbl] : tables) {
     if (get_table_mgr(db, tbl)->revoke_fast_recovery()) {
       ++revoked;
@@ -373,14 +373,14 @@ void CheckpointScheduler::do_ondemand_checkpoints() {
     // Partitioned tables do not participate: see RpdTable::recovery_supported().
     if (!rpd_table->recovery_supported()) continue;
 
-    uint64_t scn = 0;
+    uint64_t scn{0};
     rpd_table->foreach_imcu([&scn](Imcs::Imcu *imcu) {
       if (imcu) scn = std::max(scn, imcu->get_max_scn());
     });
     auto imcus = rpd_table->get_imcus();
     if (imcus.empty()) continue;
     // checkpoint() snapshots the whole table into one generation; trigger once.
-    bool deferred = false;
+    bool deferred{false};
     if (!m_mgr->checkpoint_imcu(db, tbl, imcus.front().get(), scn, &deferred) && !deferred) {
       std::string log_msg = "CheckpointScheduler: on-demand checkpoint failed " + db + "." + tbl;
       LogErr(WARNING_LEVEL, ER_LOG_PRINTF_MSG, log_msg.c_str());
@@ -406,7 +406,7 @@ void CheckpointScheduler::do_periodic_checkpoint() {
     const auto db = rpd_table->meta().db_name;
     const auto tbl = rpd_table->meta().table_name;
 
-    uint64_t scn = 0;
+    uint64_t scn{0};
     rpd_table->foreach_imcu([&scn](Imcs::Imcu *imcu) {
       if (imcu) scn = std::max(scn, imcu->get_max_scn());
     });

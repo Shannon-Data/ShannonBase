@@ -37,7 +37,7 @@ namespace Compress {
 class BitPackedColumn {
  public:
   /// Widest domain this codec packs; wider ones keep their native slot.
-  static constexpr uint8_t kMaxWidth = 32;
+  static constexpr uint8_t kMaxWidth{32};
 
   /// Bytes needed to hold `rows` codes of `width` bits.
   static size_t BytesFor(size_t rows, uint8_t width);

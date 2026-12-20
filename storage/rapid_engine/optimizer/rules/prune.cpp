@@ -214,8 +214,8 @@ void StorageIndexPrune::collect_scan_predicates(PlanNode *node,
       for (auto *pred : current_predicates) {
         auto referenced = get_referenced_tables(pred);
 
-        bool all_in_left = true;
-        bool all_in_right = true;
+        bool all_in_left{true};
+        bool all_in_right{true};
 
         for (const auto &table : referenced) {
           if (left_tables.find(table) == left_tables.end()) {
@@ -286,8 +286,8 @@ bool StorageIndexPrune::is_storage_index_candidate(Item *pred, Imcs::RpdTable *r
           // Simple comparison: col OP value
           Item **args = func->arguments();
           // Check if one side is a field and the other is a constant
-          Item_field *field_item = nullptr;
-          Item *value_item = nullptr;
+          Item_field *field_item{nullptr};
+          Item *value_item{nullptr};
           if (args[0]->type() == Item::FIELD_ITEM && args[1]->const_item()) {
             field_item = static_cast<Item_field *>(args[0]);
             value_item = args[1];
@@ -463,8 +463,8 @@ void StorageIndexPrune::estimate_pruning_benefit(ScanTable *scan, const std::vec
   if (total_imcus == 0) return;  // No IMCUs to prune
 
   // Calculate combined selectivity of all predicates
-  double combined_selectivity = 1.0;
-  double imcu_skip_ratio = 0.0;  // Fraction of IMCUs we can skip
+  double combined_selectivity{1.0};
+  double imcu_skip_ratio{0.0};  // Fraction of IMCUs we can skip
   for (auto *pred : predicates) {
     // Row-level selectivity (how many rows pass the predicate)
     double row_selectivity = estimate_predicate_selectivity(pred, scan->rpd_table);
@@ -492,9 +492,9 @@ void StorageIndexPrune::estimate_pruning_benefit(ScanTable *scan, const std::vec
   double original_cost = scan->cost;
 
   // Cost breakdown assumptions:
-  constexpr double HEADER_SCAN_COST_RATIO = 0.02;  // 2% - scan IMCU metadata
-  constexpr double IMCU_READ_COST_RATIO = 0.68;    // 68% - read IMCU data from disk/memory
-  constexpr double ROW_PROCESS_COST_RATIO = 0.30;  // 30% - decompress and process rows
+  constexpr double HEADER_SCAN_COST_RATIO{0.02};  // 2% - scan IMCU metadata
+  constexpr double IMCU_READ_COST_RATIO{0.68};    // 68% - read IMCU data from disk/memory
+  constexpr double ROW_PROCESS_COST_RATIO{0.30};  // 30% - decompress and process rows
 
   double header_scan_cost = original_cost * HEADER_SCAN_COST_RATIO;
   double imcu_read_cost = original_cost * IMCU_READ_COST_RATIO * (1.0 - imcu_skip_ratio);
@@ -572,7 +572,7 @@ double StorageIndexPrune::estimate_predicate_selectivity(Item *pred, Imcs::RpdTa
       auto *cond = static_cast<Item_cond *>(pred);
       if (cond->functype() == Item_func::COND_AND_FUNC) {
         // AND: multiply selectivities (independence assumption)
-        double sel = 1.0;
+        double sel{1.0};
         List_iterator<Item> li(*cond->argument_list());
         Item *item;
         while ((item = li++)) {
@@ -581,7 +581,7 @@ double StorageIndexPrune::estimate_predicate_selectivity(Item *pred, Imcs::RpdTa
         return sel;
       } else if (cond->functype() == Item_func::COND_OR_FUNC) {
         // OR: 1 - ∏(1 - sel_i)
-        double complement = 1.0;
+        double complement{1.0};
         List_iterator<Item> li(*cond->argument_list());
         Item *item;
         while ((item = li++)) {
@@ -668,7 +668,7 @@ double StorageIndexPrune::estimate_imcu_skip_ratio(Item *pred, Imcs::RpdTable *r
       auto *cond = static_cast<Item_cond *>(pred);
       if (cond->functype() == Item_func::COND_AND_FUNC) {
         // AND: Use maximum skip ratio (any predicate can prune)
-        double max_skip = 0.0;
+        double max_skip{0.0};
         List_iterator<Item> li(*cond->argument_list());
         Item *item;
         while ((item = li++)) {
@@ -678,7 +678,7 @@ double StorageIndexPrune::estimate_imcu_skip_ratio(Item *pred, Imcs::RpdTable *r
         return max_skip;
       } else if (cond->functype() == Item_func::COND_OR_FUNC) {
         // OR: Use minimum skip ratio (all predicates must agree to skip)
-        double min_skip = 1.0;
+        double min_skip{1.0};
         List_iterator<Item> li(*cond->argument_list());
         Item *item;
         while ((item = li++)) {
@@ -852,7 +852,7 @@ std::map<std::string, std::set<uint32_t>> ProjectionPruning::collect_referenced_
 
   if (!root) return columns;
 
-  bool sql_bindings = false;
+  bool sql_bindings{false};
   WalkPlan(root.get(), [&](PlanNode *node) {
     sql_bindings = sql_bindings || node->type() == PlanNode::Type::MYSQL_NATIVE ||
                    node->type() == PlanNode::Type::NESTED_LOOP_JOIN || node->type() == PlanNode::Type::REF_LOOKUP ||
@@ -892,7 +892,7 @@ std::map<std::string, std::set<uint32_t>> ProjectionPruning::collect_referenced_
          node->type() == PlanNode::Type::NESTED_LOOP_JOIN)) {
       WalkAccessPaths(node->original_path, nullptr, WalkAccessPathPolicy::ENTIRE_TREE,
                       [&](AccessPath *path, const JOIN *) {
-                        Index_lookup *lookup = nullptr;
+                        Index_lookup *lookup{nullptr};
                         switch (path->type) {
                           case AccessPath::REF:
                             lookup = path->ref().ref;

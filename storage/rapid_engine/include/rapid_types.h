@@ -217,8 +217,8 @@ typedef struct BitArray {
     if (!data || !size) return;
 #if defined(SHANNON_AVX_VECT_SUPPORTED)
     const __m256i all_ones = _mm256_set1_epi8(static_cast<char>(0xFF));
-    const size_t simd_width = 32;  // 256-bit / 8 = 32 bytes
-    size_t i = 0;
+    const size_t simd_width{32};  // 256-bit / 8 = 32 bytes
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i));
       _mm256_storeu_si256(reinterpret_cast<__m256i *>(data + i), _mm256_xor_si256(chunk, all_ones));
@@ -227,16 +227,16 @@ typedef struct BitArray {
 #elif defined(SHANNON_SSE2_VECT_SUPPORTED) || defined(SHANNON_SSE_VECT_SUPPORTED)
     // SSE2: XOR with all-ones via _mm_xor_si128; 16 bytes per register.
     const __m128i all_ones = _mm_set1_epi8(static_cast<char>(0xFF));
-    const size_t simd_width = 16;
-    size_t i = 0;
+    const size_t simd_width{16};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(data + i));
       _mm_storeu_si128(reinterpret_cast<__m128i *>(data + i), _mm_xor_si128(chunk, all_ones));
     }
     for (; i < size; ++i) data[i] ^= 0xFF;
 #elif defined(SHANNON_ARM_VECT_SUPPORTED)
-    const size_t simd_width = 16;
-    size_t i = 0;
+    const size_t simd_width{16};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       uint8x16_t chunk = vld1q_u8(data + i);
       vst1q_u8(data + i, vmvnq_u8(chunk));
@@ -251,8 +251,8 @@ typedef struct BitArray {
   void and_with(const BitArray &other) {
     assert(rows == other.rows);  // [F6]
 #if defined(SHANNON_AVX_VECT_SUPPORTED)
-    const size_t simd_width = 32;
-    size_t i = 0;
+    const size_t simd_width{32};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i));
       __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(other.data + i));
@@ -260,8 +260,8 @@ typedef struct BitArray {
     }
     for (; i < size; ++i) data[i] &= other.data[i];
 #elif defined(SHANNON_SSE2_VECT_SUPPORTED) || defined(SHANNON_SSE_VECT_SUPPORTED)
-    const size_t simd_width = 16;
-    size_t i = 0;
+    const size_t simd_width{16};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(data + i));
       __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(other.data + i));
@@ -269,8 +269,8 @@ typedef struct BitArray {
     }
     for (; i < size; ++i) data[i] &= other.data[i];
 #elif defined(SHANNON_ARM_VECT_SUPPORTED)
-    const size_t simd_width = 16;
-    size_t i = 0;
+    const size_t simd_width{16};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       uint8x16_t a = vld1q_u8(data + i);
       uint8x16_t b = vld1q_u8(other.data + i);
@@ -285,8 +285,8 @@ typedef struct BitArray {
   void or_with(const BitArray &other) {
     assert(rows == other.rows);  // [F6]
 #if defined(SHANNON_AVX_VECT_SUPPORTED)
-    const size_t simd_width = 32;
-    size_t i = 0;
+    const size_t simd_width{32};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i));
       __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(other.data + i));
@@ -295,8 +295,8 @@ typedef struct BitArray {
 
     for (; i < size; ++i) data[i] |= other.data[i];
 #elif defined(SHANNON_SSE2_VECT_SUPPORTED) || defined(SHANNON_SSE_VECT_SUPPORTED)
-    const size_t simd_width = 16;
-    size_t i = 0;
+    const size_t simd_width{16};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(data + i));
       __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(other.data + i));
@@ -304,8 +304,8 @@ typedef struct BitArray {
     }
     for (; i < size; ++i) data[i] |= other.data[i];
 #elif defined(SHANNON_ARM_VECT_SUPPORTED)
-    const size_t simd_width = 16;
-    size_t i = 0;
+    const size_t simd_width{16};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       uint8x16_t a = vld1q_u8(data + i);
       uint8x16_t b = vld1q_u8(other.data + i);
@@ -320,8 +320,8 @@ typedef struct BitArray {
   void xor_with(const BitArray &other) {
     assert(rows == other.rows);  // [F6]
 #if defined(SHANNON_AVX_VECT_SUPPORTED)
-    const size_t simd_width = 32;
-    size_t i = 0;
+    const size_t simd_width{32};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i));
       __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(other.data + i));
@@ -330,8 +330,8 @@ typedef struct BitArray {
 
     for (; i < size; ++i) data[i] ^= other.data[i];
 #elif defined(SHANNON_SSE2_VECT_SUPPORTED) || defined(SHANNON_SSE_VECT_SUPPORTED)
-    const size_t simd_width = 16;
-    size_t i = 0;
+    const size_t simd_width{16};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(data + i));
       __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(other.data + i));
@@ -339,8 +339,8 @@ typedef struct BitArray {
     }
     for (; i < size; ++i) data[i] ^= other.data[i];
 #elif defined(SHANNON_ARM_VECT_SUPPORTED)
-    const size_t simd_width = 16;
-    size_t i = 0;
+    const size_t simd_width{16};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       uint8x16_t a = vld1q_u8(data + i);
       uint8x16_t b = vld1q_u8(other.data + i);
@@ -355,8 +355,8 @@ typedef struct BitArray {
   bool is_all_false() const {
     if (!data || !size) return true;
 #if defined(SHANNON_AVX_VECT_SUPPORTED)
-    const size_t simd_width = 32;
-    size_t i = 0;
+    const size_t simd_width{32};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i));
       if (!_mm256_testz_si256(chunk, chunk)) return false;
@@ -367,8 +367,8 @@ typedef struct BitArray {
     return true;
 #elif defined(SHANNON_SSE2_VECT_SUPPORTED) || defined(SHANNON_SSE_VECT_SUPPORTED)
     // SSE2: compare bytes to zero and check all mask bits.
-    const size_t simd_width = 16;
-    size_t i = 0;
+    const size_t simd_width{16};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(data + i));
       if (_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, _mm_setzero_si128())) != 0xFFFF) return false;
@@ -378,8 +378,8 @@ typedef struct BitArray {
     }
     return true;
 #elif defined(SHANNON_ARM_VECT_SUPPORTED)
-    const size_t simd_width = 16;
-    size_t i = 0;
+    const size_t simd_width{16};
+    size_t i{0};
     for (; i + simd_width <= size; i += simd_width) {
       uint8x16_t chunk = vld1q_u8(data + i);
       if (vmaxvq_u8(chunk) != 0) return false;
@@ -406,8 +406,8 @@ typedef struct BitArray {
 #if defined(SHANNON_AVX_VECT_SUPPORTED)
     {
       const __m256i all_ones = _mm256_set1_epi8(static_cast<char>(0xFF));
-      const size_t simd_width = 32;
-      size_t i = 0;
+      const size_t simd_width{32};
+      size_t i{0};
       for (; i + simd_width <= full_bytes; i += simd_width) {
         __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i));
         __m256i flipped = _mm256_xor_si256(chunk, all_ones);
@@ -421,8 +421,8 @@ typedef struct BitArray {
     {
       // _mm_cmpeq_epi8 + _mm_movemask_epi8: all 16 bytes 0xFF → movemask == 0xFFFF.
       const __m128i all_ones = _mm_set1_epi8(static_cast<char>(0xFF));
-      const size_t simd_width = 16;
-      size_t i = 0;
+      const size_t simd_width{16};
+      size_t i{0};
       for (; i + simd_width <= full_bytes; i += simd_width) {
         __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(data + i));
         // XOR with all-ones: result is 0 iff chunk == 0xFF for every byte.
@@ -435,8 +435,8 @@ typedef struct BitArray {
     }
 #elif defined(SHANNON_ARM_VECT_SUPPORTED)
     {
-      const size_t simd_width = 16;
-      size_t i = 0;
+      const size_t simd_width{16};
+      size_t i{0};
       for (; i + simd_width <= full_bytes; i += simd_width) {
         uint8x16_t chunk = vld1q_u8(data + i);
         if (vminvq_u8(chunk) != 0xFF) return false;
@@ -461,8 +461,8 @@ typedef struct BitArray {
   size_t count_ones() const {
     if (!data) return 0;
 
-    size_t count = 0;
-    size_t i = 0;
+    size_t count{0};
+    size_t i{0};
 #if defined(SHANNON_AVX_VECT_SUPPORTED)
     // Process 8 bytes (64 bits) per __builtin_popcountll call.
     // Unaligned access via uint64_t pointer is safe on x86.
@@ -480,7 +480,7 @@ typedef struct BitArray {
     //  too, but let's keep it simple and consistent.)
 #elif defined(SHANNON_ARM_VECT_SUPPORTED)
     // vcntq_u8: per-byte popcount; vaddlvq_u8: horizontal sum.
-    const size_t simd_width = 16;
+    const size_t simd_width{16};
     for (; i + simd_width <= size; i += simd_width) {
       uint8x16_t v = vld1q_u8(data + i);
       uint8x16_t counts = vcntq_u8(v);

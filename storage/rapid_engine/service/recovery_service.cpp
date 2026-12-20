@@ -105,7 +105,7 @@ SourceValidationResult verify_recovered_rows(THD *thd, TABLE *source, Imcs::Tabl
     auto end_scan = create_scope_guard([&] { source->file->ha_rnd_end(); });
     const auto cancelled = [&] { return thd->killed || std::chrono::steady_clock::now() >= deadline; };
 
-    uint64_t source_rows = 0;
+    uint64_t source_rows{0};
     for (;;) {
       if (cancelled()) return SourceValidationResult::UNAVAILABLE;
       const int rc = source->file->ha_rnd_next(source->record[0]);
@@ -389,7 +389,7 @@ bool RecoveryJob::try_snapshot_recovery(THD *thd) {
   if (!rpd_table) return false;
 
   // Restore committed column state before applying committed source changes.
-  uint64_t generation = 0;
+  uint64_t generation{0};
   if (!mgr->load_from_snapshots(info.schema_name, info.table_name, rpd_table.get(), &generation)) return false;
   Imcs::RecoveryManifest manifest;
   if (table_manager->load_manifest(generation, &manifest) != 0) return false;
@@ -397,7 +397,7 @@ bool RecoveryJob::try_snapshot_recovery(THD *thd) {
   TransactionCoordinator::instance().observe_commit_scn(manifest.persisted_scn);
 
   // Reconnect Field* (cannot be serialised; patch from live TABLE).
-  TABLE *patched_src = nullptr;
+  TABLE *patched_src{nullptr};
   if (!reconstruct_field_pointers(thd, rpd_table.get(), patched_src)) return false;
   Utils::TableGuard patched_guard(thd, patched_src);
 
@@ -500,7 +500,7 @@ bool RecoveryJob::register_in_loaded_tables(THD *thd, TABLE *source, Imcs::RpdTa
   m_share->is_partitioned = info.is_partitioned;
   m_share->m_tableid = source->file->get_table_id();
 
-  bool registered = false;
+  bool registered{false};
   auto rollback_registration = create_scope_guard([&] {
     if (registered) return;
     auto *scheduler = CheckpointScheduler::global();
@@ -691,7 +691,7 @@ void DDWorker::run() {
   {
     const dd::DD_kill_immunizer kill_immunizer(thd);
     std::vector<SecondaryLoadedTable> found;
-    bool incomplete = false;
+    bool incomplete{false};
     int ret = LoadFlagManager::instance().query_loaded_tables(thd, found, &incomplete);
     if (ret == 0 && incomplete)
       LogErr(WARNING_LEVEL, ER_LOG_PRINTF_MSG,
@@ -795,7 +795,7 @@ void RecoveryFramework::dispatch_jobs(const std::vector<SecondaryLoadedTable> &t
 
   // Each job holds a THD, an MDL lock and (on the slow lane) a full primary scan;
   // one thread per table would start thousands at once on a large instance.
-  constexpr size_t kMaxParallelRecoveryJobs = 8;
+  constexpr size_t kMaxParallelRecoveryJobs{8};
 
   auto jobs = std::make_shared<const std::vector<SecondaryLoadedTable>>(tables);
   auto next = std::make_shared<std::atomic<size_t>>(0);
@@ -815,7 +815,7 @@ void RecoveryFramework::dispatch_jobs(const std::vector<SecondaryLoadedTable> &t
         if (index >= jobs->size()) break;
         const auto &tbl = (*jobs)[index];
 #ifndef NDEBUG
-        bool repeat_job = false;
+        bool repeat_job{false};
         {
           // execute() destroys its session and thread-local DBUG state on return.
           // Capture the test request while a valid admin THD owns that state.

@@ -53,7 +53,7 @@ bool prefix_digest(std::istream &in, uint64_t offset, std::string &digest) {
   std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
   if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) return false;
   std::array<char, 64 * 1024> bytes;
-  bool first_chunk = true;
+  bool first_chunk{true};
   while (offset) {
     const auto count = static_cast<size_t>(std::min<uint64_t>(offset, bytes.size()));
     if (!in.read(bytes.data(), count)) return false;
@@ -66,7 +66,7 @@ bool prefix_digest(std::istream &in, uint64_t offset, std::string &digest) {
     offset -= count;
   }
   unsigned char hash[EVP_MAX_MD_SIZE];
-  unsigned length = 0;
+  unsigned length{0};
   if (EVP_DigestFinal_ex(ctx.get(), hash, &length) != 1) return false;
   static const char hex[] = "0123456789abcdef";
   digest.clear();

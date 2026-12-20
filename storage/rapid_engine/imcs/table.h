@@ -514,7 +514,7 @@ class Table : public RpdTable {
       std::shared_lock lock(m_table_mutex);
       snapshot = m_imcus;
     }
-    uint64_t total = 0;
+    uint64_t total{0};
     for (const auto &imcu : snapshot) {
       if (!imcu) continue;
       std::shared_lock mutation_lock(imcu->mutation_mutex());
@@ -535,7 +535,7 @@ class Table : public RpdTable {
       // is_fully_visible() reads the counter that backs del_mask, so like every
       // other del_mask reader it must be read under the header lock.  The lock
       // is released before check_visibility_batch(), which takes it itself.
-      bool fully_visible = false;
+      bool fully_visible{false};
       {
         std::shared_lock lock(imcu->header_mutex());
         fully_visible = imcu->is_fully_visible();
@@ -834,7 +834,7 @@ class PartTable : public Table {
 
   uint64_t count_total_rows() const override {
     std::shared_lock lock(m_partitions_mutex);
-    uint64_t n = 0;
+    uint64_t n{0};
     for (const auto &[_, table_ptr] : m_partitions) {
       if (table_ptr) n += table_ptr->count_total_rows();
     }
@@ -844,7 +844,7 @@ class PartTable : public Table {
   uint64_t count_visible_rows(Rapid_scan_context *context) const override {
     if (context == nullptr) return 0;
     std::shared_lock lock(m_partitions_mutex);
-    uint64_t n = 0;
+    uint64_t n{0};
     for (const auto &[_, table_ptr] : m_partitions) {
       if (table_ptr) n += table_ptr->count_visible_rows(context);
     }
@@ -854,7 +854,7 @@ class PartTable : public Table {
   /** Aggregate total_imcus across all partitions. */
   size_t count_total_imcus() const {
     std::shared_lock lock(m_partitions_mutex);
-    size_t n = 0;
+    size_t n{0};
     for (const auto &[_, table_ptr] : m_partitions) {
       if (table_ptr) n += table_ptr->meta().total_imcus.load(std::memory_order_relaxed);
     }

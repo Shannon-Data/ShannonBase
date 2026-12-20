@@ -130,7 +130,7 @@ int load_index_caches() {
   const rec_t *rec;
   mem_heap_t *heap;
   mtr_t mtr;
-  MDL_ticket *mdl = nullptr;
+  MDL_ticket *mdl{nullptr};
   dict_table_t *dd_indexes;
   THD *thd = current_thd;
   const dict_index_t *index_rec{nullptr};
@@ -145,9 +145,9 @@ int load_index_caches() {
   rec = dd_startscan_system(thd, &mdl, &pcur, &mtr, dd_indexes_name.c_str(), &dd_indexes);
   /* Process each record in the table */
   while (rec) {
-    MDL_ticket *mdl_on_tab = nullptr;
-    dict_table_t *parent = nullptr;
-    MDL_ticket *mdl_on_parent = nullptr;
+    MDL_ticket *mdl_on_tab{nullptr};
+    dict_table_t *parent{nullptr};
+    MDL_ticket *mdl_on_parent{nullptr};
 
     /* Populate a dict_index_t structure with information from
     a INNODB_INDEXES row */
@@ -525,7 +525,7 @@ bool LogParser::rec_to_mysql_format(Rapid_load_context *context, mem_heap_t *hea
                                     const dict_index_t *index, const ulint *offsets, uchar **mysql_rec_out,
                                     size_t *rec_len_out) {
   // 1. calc MySQL record length
-  size_t mysql_rec_len = 0;
+  size_t mysql_rec_len{0};
   for (ulint i = 0; i < index->n_fields; i++) {
     const dict_col_t *col = index->get_col(i);
     mysql_rec_len += col->get_max_size();
@@ -544,7 +544,7 @@ bool LogParser::rec_to_mysql_format(Rapid_load_context *context, mem_heap_t *hea
   if (!prebuilt) return false;
 
   // 4. convert
-  mem_heap_t *blob_heap = nullptr;
+  mem_heap_t *blob_heap{nullptr};
   bool success = row_sel_store_mysql_rec(mysql_rec,  // MySQL format rec
                                          prebuilt,   // prebuilt
                                          rec,        // InnoDB format rec
@@ -948,7 +948,7 @@ byte *LogParser::parse_cur_and_apply_delete_mark_rec(Rapid_load_context *context
     // btr_rec_set_deleted_flag(rec, page_zip, val);
 
     if (!(flags & BTR_KEEP_SYS_FLAG) && real_tb_index) {
-      mem_heap_t *heap = nullptr;
+      mem_heap_t *heap{nullptr};
       ulint offsets_[REC_OFFS_NORMAL_SIZE];
       rec_offs_init(offsets_);
       context->m_extra_info.m_trxid = trx_id;
@@ -1002,7 +1002,7 @@ byte *LogParser::parse_cur_and_apply_delete_rec(Rapid_load_context *context, byt
     page_t *page = ((buf_frame_t *)block->frame);
     ut_ad(!page || page_is_comp(page) == dict_table_is_comp(index->table));
 
-    mem_heap_t *heap = nullptr;
+    mem_heap_t *heap{nullptr};
     ulint offsets_[REC_OFFS_NORMAL_SIZE];
     rec_t *rec = page + offset;
     rec_offs_init(offsets_);
@@ -1059,7 +1059,7 @@ byte *LogParser::parse_cur_and_apply_insert_rec(Rapid_load_context *context,
   byte *buf{nullptr};
   ulint info_and_status_bits = 0; /* remove warning */
   page_cur_t cursor;
-  mem_heap_t *heap = nullptr;
+  mem_heap_t *heap{nullptr};
   ulint offsets_[REC_OFFS_NORMAL_SIZE];
   ulint *offsets = offsets_;
   const dict_index_t *real_tb_index{nullptr};
@@ -2112,11 +2112,11 @@ ulint LogParser::parse_multi_rec(Rapid_load_context *context, byte *ptr, byte *e
   ut_a(end_ptr >= ptr);
   ulint parsed_bytes{0}, n_recs{0};
 
-  space_id_t space_id = 0;
+  space_id_t space_id{0};
   for (;;) {
-    mlog_id_t type = MLOG_BIGGEST_TYPE;
+    mlog_id_t type{MLOG_BIGGEST_TYPE};
     byte *body;
-    page_no_t page_no = 0;
+    page_no_t page_no{0};
 
     ulint len = parse_log_rec(context, &type, ptr, end_ptr, &space_id, &page_no, &body);
     if (len == 0) {

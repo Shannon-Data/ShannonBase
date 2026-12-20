@@ -254,9 +254,9 @@ class RapidCursor : public MemoryObject {
 
   // Gathers the deferred columns for the surviving rows; run before the next read.
   int complete_projection(std::pmr::vector<Executor::ColumnChunk> &chunks, const std::pmr::vector<uint32_t> &selection);
-  std::unique_ptr<Executor::Morsel::ParallelSource> create_parallel_source(ResMgmt::BoundedMemoryResource *memory,
-                                                                           const std::pmr::vector<Field *> &fields,
-                                                                           bool index_reverse = false);
+  std::unique_ptr<Executor::Parallel::ParallelSource> create_parallel_source(ResMgmt::BoundedMemoryResource *memory,
+                                                                             const std::pmr::vector<Field *> &fields,
+                                                                             bool index_reverse = false);
 
   // Random-access / position
   int rnd_pos(uchar *buff, uchar *pos);
@@ -369,8 +369,8 @@ class RapidCursor : public MemoryObject {
   int index_row_impl(bool reverse);
   // Candidate window of the row-at-a-time index path, and the ceiling of the batch
   // path, which otherwise honours the caller's batch size.
-  static constexpr size_t kIndexScanBatch = 512;
-  static constexpr size_t kIndexScanMaxBatch = 4096;
+  static constexpr size_t kIndexScanBatch{512};
+  static constexpr size_t kIndexScanMaxBatch{4096};
 
   int index_row(bool reverse);
 

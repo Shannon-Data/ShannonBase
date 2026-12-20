@@ -90,7 +90,7 @@ struct ByteReader {
   }
 
   bool read_str(std::string &s) {
-    uint32_t len = 0;
+    uint32_t len{0};
     if (!read_pod(len)) return false;
     if (off + len > n) return false;
     s.assign(p + off, len);
@@ -110,7 +110,7 @@ uint64_t fnv1a64(const void *data, size_t len, uint64_t h = 1469598103934665603u
 }
 
 uint64_t compute_schema_fingerprint(const TableMetadata &meta) {
-  uint64_t h = 1469598103934665603ull;
+  uint64_t h{1469598103934665603ull};
   auto feed = [&](const void *p, size_t n) { h = fnv1a64(p, n, h); };
   auto feed_pod = [&](const auto &v) { feed(&v, sizeof(v)); };
   auto feed_str = [&](const std::string &s) {
@@ -192,9 +192,9 @@ bool TablePersistenceManager::reset_epoch() {
 }
 
 namespace {
-constexpr uint32_t TABLE_STATE_MAGIC = 0x53545052u;
-constexpr uint16_t TABLE_STATE_VERSION = 1u;
-constexpr size_t TABLE_STATE_BYTES = 44;
+constexpr uint32_t TABLE_STATE_MAGIC{0x53545052u};
+constexpr uint16_t TABLE_STATE_VERSION{1u};
+constexpr size_t TABLE_STATE_BYTES{44};
 
 bool valid_table_state(const RecoveryTableState &state) {
   if (state.persisted_scn < state.snapshot_scn ||
@@ -266,9 +266,9 @@ int TablePersistenceManager::load_table_state(RecoveryTableState *out) const {
   if (!input.read(bytes, sizeof(bytes)) || input.peek() != std::char_traits<char>::eof() || input.bad())
     return HA_ERR_TABLE_CORRUPT;
   ByteReader reader{bytes, sizeof(bytes)};
-  uint32_t magic = 0, crc = 0;
-  uint16_t version = 0;
-  uint8_t status = 0;
+  uint32_t magic{0}, crc{0};
+  uint16_t version{0};
+  uint8_t status{0};
   if (!reader.read_pod(magic) || !reader.read_pod(version) || magic != TABLE_STATE_MAGIC ||
       version != TABLE_STATE_VERSION || !reader.read_pod(state.table_id) || !reader.read_pod(state.generation) ||
       !reader.read_pod(state.snapshot_scn) || !reader.read_pod(state.persisted_scn) || !reader.read_pod(status) ||
@@ -330,7 +330,7 @@ bool TablePersistenceManager::mark_recovery_taint() noexcept {
 }
 
 bool TablePersistenceManager::recovery_tainted() const {
-  bool tainted = true;
+  bool tainted{true};
   DBUG_EXECUTE_IF("rapid_taint_marker_inspect_error", { return true; });
   tainted = taint_marker_present(recovery_taint_path()) || taint_marker_present(recovery_taint_alt_path());
   if (!tainted) {
@@ -373,7 +373,7 @@ std::vector<uint64_t> TablePersistenceManager::list_manifest_generations() const
   for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
     const std::string stem = it->path().stem().string();  // "checkpoint-N"
     if (stem.rfind("checkpoint-", 0) != 0) continue;
-    uint64_t generation = 0;
+    uint64_t generation{0};
     const char *first = stem.data() + 11;
     const char *last = stem.data() + stem.size();
     const auto parsed = std::from_chars(first, last, generation);
@@ -386,7 +386,7 @@ std::vector<uint64_t> TablePersistenceManager::list_manifest_generations() const
 bool TablePersistenceManager::remove_generation(uint64_t generation) {
   DBUG_EXECUTE_IF("rapid_reset_epoch_remove_generation_fail", { return false; });
   const std::string gen_dir = "checkpoint-" + std::to_string(generation);
-  bool ok = true;
+  bool ok{true};
   const auto snapshot_dir = m_partition_dir / "snapshots" / gen_dir;
   std::error_code ec;
   const bool snapshot_exists = fs::exists(snapshot_dir, ec);
@@ -449,8 +449,8 @@ int TablePersistenceManager::load_manifest(uint64_t generation, RecoveryManifest
   if (!in.read(data.data(), file_size)) return HA_ERR_TABLE_CORRUPT;
 
   ByteReader r{data.data(), data.size()};
-  uint32_t magic = 0;
-  uint16_t ver = 0;
+  uint32_t magic{0};
+  uint16_t ver{0};
   if (!r.read_pod(magic) || magic != MANIFEST_MAGIC) return HA_ERR_TABLE_CORRUPT;
   if (!r.read_pod(ver) || (ver != 2u && ver != MANIFEST_FORMAT_VER)) return HA_ERR_TABLE_CORRUPT;
   if (!r.read_pod(m.table_id)) return HA_ERR_TABLE_CORRUPT;
@@ -463,14 +463,14 @@ int TablePersistenceManager::load_manifest(uint64_t generation, RecoveryManifest
       !m.binlog.valid())
     return HA_ERR_TABLE_CORRUPT;
 
-  uint32_t count = 0;
+  uint32_t count{0};
   if (!r.read_pod(count)) return HA_ERR_TABLE_CORRUPT;
   if (count > (1u << 20)) return HA_ERR_TABLE_CORRUPT;
   m.imcus.reserve(count);
   std::unordered_set<uint32_t> imcu_ids;
   for (uint32_t i = 0; i < count; ++i) {
     ManifestImcuEntry e;
-    uint8_t st = 0;
+    uint8_t st{0};
     if (!r.read_pod(e.imcu_id)) return HA_ERR_TABLE_CORRUPT;
     if (!r.read_pod(st)) return HA_ERR_TABLE_CORRUPT;
     e.state = static_cast<ManifestImcuState>(st);
@@ -490,7 +490,7 @@ int TablePersistenceManager::load_manifest(uint64_t generation, RecoveryManifest
   }
 
   if (r.off + sizeof(uint32_t) != data.size()) return HA_ERR_TABLE_CORRUPT;
-  uint32_t stored_crc = 0;
+  uint32_t stored_crc{0};
   if (!r.read_pod(stored_crc)) return HA_ERR_TABLE_CORRUPT;
   const uint32_t computed_crc = Utils::crc32c_compute(data.data(), r.off - sizeof(uint32_t), 0);
   if (stored_crc != computed_crc) return HA_ERR_TABLE_CORRUPT;
@@ -524,14 +524,14 @@ bool TablePersistenceManager::write_snap_header(std::ostream &out, uint32_t imcu
 
 bool TablePersistenceManager::read_snap_header(std::istream &in, uint32_t &imcu_id, uint32_t &col_count,
                                                uint64_t &snap_lsn) const {
-  uint32_t magic = 0;
-  uint16_t version = 0;
+  uint32_t magic{0};
+  uint16_t version{0};
   if (!read_pod(in, magic) || magic != SNAP_MAGIC) return false;
   if (!read_pod(in, version) || version != SNAP_FORMAT_VER) return false;
   if (!read_pod(in, imcu_id)) return false;
   if (!read_pod(in, col_count)) return false;
   if (!read_pod(in, snap_lsn)) return false;
-  uint64_t ts = 0;
+  uint64_t ts{0};
   if (!read_pod(in, ts)) return false;
   uint8_t reserved[6] = {};
   in.read(reinterpret_cast<char *>(reserved), 6);
@@ -553,8 +553,8 @@ bool TablePersistenceManager::write_imcu_metadata(std::ostream &out, const Imcu 
 }
 
 bool TablePersistenceManager::read_imcu_metadata(std::istream &in, Imcu *imcu) const {
-  uint64_t current_rows = 0, start_row = 0, end_row = 0, capacity = 0;
-  uint8_t status = 0;
+  uint64_t current_rows{0}, start_row{0}, end_row{0}, capacity{0};
+  uint8_t status{0};
   if (!read_pod(in, current_rows)) return false;
   if (!read_pod(in, start_row)) return false;
   if (!read_pod(in, end_row)) return false;
@@ -584,7 +584,7 @@ bool TablePersistenceManager::read_imcu_metadata(std::istream &in, Imcu *imcu) c
 
   std::vector<uint8_t> del_data;
   if (!read_mask(true, del_data)) return false;
-  uint64_t null_mask_count = 0;
+  uint64_t null_mask_count{0};
   if (!read_pod(in, null_mask_count) || null_mask_count != imcu->get_null_masks().size()) return false;
   std::vector<std::vector<uint8_t>> images(null_mask_count);
   for (size_t i = 0; i < images.size(); ++i) {
@@ -632,13 +632,13 @@ bool TablePersistenceManager::serialize_imcu(Imcu *imcu, uint64_t snapshot_seque
   for (uint32_t c = 0; c < col_count; ++c) {
     auto *cu = imcu->get_cu(c);
     if (!cu) {
-      uint64_t sentinel = 0;
+      uint64_t sentinel{0};
       snap.write(reinterpret_cast<const char *>(&sentinel), sizeof(sentinel));
       continue;
     }
 
     auto size_pos = snap.tellp();
-    uint64_t cu_size_placeholder = 0;
+    uint64_t cu_size_placeholder{0};
     snap.write(reinterpret_cast<const char *>(&cu_size_placeholder), sizeof(cu_size_placeholder));
 
     auto data_start = snap.tellp();
@@ -789,7 +789,7 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
     e.snapshot_sequence = boundary;
     std::ifstream input(snap_file, std::ios::binary);
     char buffer[64 * 1024];
-    uint32_t crc = 0;
+    uint32_t crc{0};
     while (input) {
       input.read(buffer, sizeof(buffer));
       const auto bytes = input.gcount();
@@ -839,7 +839,7 @@ bool TablePersistenceManager::checkpoint(Imcu *trigger, uint64_t snapshot_sequen
     return false;
   }
 
-  bool publish_manifest = true;
+  bool publish_manifest{true};
   DBUG_EXECUTE_IF("rapid_checkpoint_publish_error", { publish_manifest = false; });
   if (!publish_manifest || !persist_manifest(manifest)) {
     DBUG_PRINT("cu_recovery", ("checkpoint: manifest persist failed"));
@@ -933,8 +933,8 @@ int TablePersistenceManager::load_snapshot_impl(CU::DictionaryRestoreContext *di
   if (snapshot_size < static_cast<std::streamoff>(SNAP_FILE_HEADER_SIZE)) return HA_ERR_TABLE_CORRUPT;
   snap.seekg(0, std::ios::beg);
 
-  uint32_t snap_imcu_id = 0, col_count = 0;
-  uint64_t snap_lsn = 0;
+  uint32_t snap_imcu_id{0}, col_count{0};
+  uint64_t snap_lsn{0};
   if (!read_snap_header(snap, snap_imcu_id, col_count, snap_lsn)) {
     DBUG_PRINT("cu_recovery", ("snapshot header corrupt: %s", path.string().c_str()));
     return HA_ERR_TABLE_CORRUPT;
@@ -958,7 +958,7 @@ int TablePersistenceManager::load_snapshot_impl(CU::DictionaryRestoreContext *di
   }
 
   for (uint32_t c = 0; c < col_count; ++c) {
-    uint64_t cu_size = 0;
+    uint64_t cu_size{0};
     if (!snap.read(reinterpret_cast<char *>(&cu_size), sizeof(cu_size))) {
       return HA_ERR_TABLE_CORRUPT;  // truncated
     }
@@ -1008,9 +1008,9 @@ int TablePersistenceManager::recover(const std::vector<Imcu *> &imcus, uint64_t 
   // Select the newest generation whose manifest AND referenced snapshot files
   // form a complete, valid checkpoint.  Fall back through older generations on
   // any corruption / missing file — never mix two generations.
-  uint64_t generation = 0;
+  uint64_t generation{0};
   RecoveryManifest manifest;
-  bool has_manifest = false;
+  bool has_manifest{false};
   {
     const auto gens = list_manifest_generations();  // ascending
     for (auto it = gens.rbegin(); it != gens.rend(); ++it) {
@@ -1018,7 +1018,7 @@ int TablePersistenceManager::recover(const std::vector<Imcu *> &imcus, uint64_t 
       if (load_manifest(*it, &candidate) != 0) continue;  // corrupt manifest → try older generation
       if (candidate.generation != *it) continue;
 
-      bool generation_valid = true;
+      bool generation_valid{true};
       for (const auto &e : candidate.imcus) {
         if (e.state != ManifestImcuState::CHECKPOINTED) {
           generation_valid = false;
@@ -1036,7 +1036,7 @@ int TablePersistenceManager::recover(const std::vector<Imcu *> &imcus, uint64_t 
           break;
         }
 
-        uint32_t file_crc = 0;
+        uint32_t file_crc{0};
         char crc_buf[64 * 1024];
         while (snap.good()) {
           snap.read(crc_buf, sizeof(crc_buf));
@@ -1050,8 +1050,8 @@ int TablePersistenceManager::recover(const std::vector<Imcu *> &imcus, uint64_t 
 
         snap.clear();
         snap.seekg(0, std::ios::beg);
-        uint32_t snap_imcu_id = 0, col_count = 0;
-        uint64_t snap_lsn = 0;
+        uint32_t snap_imcu_id{0}, col_count{0};
+        uint64_t snap_lsn{0};
         if (!read_snap_header(snap, snap_imcu_id, col_count, snap_lsn) || snap_imcu_id != e.imcu_id ||
             snap_lsn != e.snapshot_sequence) {
           generation_valid = false;
@@ -1079,8 +1079,8 @@ int TablePersistenceManager::recover(const std::vector<Imcu *> &imcus, uint64_t 
   for (const auto &entry : manifest.imcus)
     if (!requested_ids.count(entry.imcu_id)) return HA_ERR_TABLE_DEF_CHANGED;
   if (has_manifest) {
-    uint64_t current_table_id = 0;
-    uint64_t current_fp = 0;
+    uint64_t current_table_id{0};
+    uint64_t current_fp{0};
     for (Imcu *imcu : imcus) {
       if (imcu && imcu->owner()) {
         current_table_id = imcu->owner()->meta().table_id;
@@ -1102,15 +1102,15 @@ int TablePersistenceManager::recover(const std::vector<Imcu *> &imcus, uint64_t 
   // imcu_id → checkpoint LSN (0 if no snapshot found)
   std::unordered_map<uint32_t, uint64_t> checkpoint_lsn;
   CU::DictionaryRestoreContext dictionaries;
-  bool reuse_dictionary = true;
+  bool reuse_dictionary{true};
   DBUG_EXECUTE_IF("rapid_recovery_repeat_dictionary", { reuse_dictionary = false; });
   const auto load_begin = std::chrono::steady_clock::now();
-  size_t loaded = 0;
+  size_t loaded{0};
 
   for (Imcu *imcu : imcus) {
     if (!imcu) continue;
     uint32_t iid = imcu->get_imcu_id();
-    uint64_t lsn = 0;
+    uint64_t lsn{0};
     const int snap_error =
         load_snapshot_with_dictionary(reuse_dictionary ? &dictionaries : nullptr, imcu, generation, &lsn);
 

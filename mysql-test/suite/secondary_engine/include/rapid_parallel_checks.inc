@@ -127,7 +127,7 @@ if ($parallel_check == 'join_stats') {
 }
 
 if ($parallel_check == 'finalize_admission') {
-  # Hold two builds after their scan threads exit, before finalize starts. Their
+  # Hold two builds at the barrier between scan and finalize. Their
   # leases must still occupy all four slots, so a competing aggregate falls back.
   --disable_query_log
   --disable_result_log

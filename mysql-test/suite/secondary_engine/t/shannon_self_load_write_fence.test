@@ -13,8 +13,9 @@ SET DEBUG_SYNC='now WAIT_FOR rapid_self_load_fenced';
 --connection default
 --let $wait_condition = SELECT COUNT(*)=1 FROM performance_schema.metadata_locks WHERE OBJECT_SCHEMA='test' AND OBJECT_NAME='self_fence' AND LOCK_STATUS='PENDING' AND LOCK_TYPE='SHARED_WRITE'
 --source include/wait_condition.inc
-SET DEBUG_SYNC='now SIGNAL rapid_self_load_continue';
+# Disabling selection must return while the in-flight load still holds MDL.
 SET GLOBAL rapid_self_load_enabled=OFF;
+SET DEBUG_SYNC='now SIGNAL rapid_self_load_continue';
 --connection writer
 --reap
 --connection default

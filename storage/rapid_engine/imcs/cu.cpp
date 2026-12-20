@@ -133,7 +133,7 @@ bool bitpackable_type(enum_field_types type) {
 bool bitpackable_slot_width(size_t width) { return width == 1 || width == 2 || width == 3 || width == 4 || width == 8; }
 
 uint64_t slot_bits(const uchar *slot, size_t width) {
-  uint64_t bits = 0;
+  uint64_t bits{0};
   for (size_t i = 0; i < width; ++i) bits |= static_cast<uint64_t>(slot[i]) << (8 * i);
   return bits;
 }
@@ -352,7 +352,7 @@ bool CU::ColumnVersionManager::get_before_image_for_snapshot(row_id_t local_row_
   const bool use_primary_read_view = sql_reader && table_name != nullptr && reader_trx->has_snapshot();
 
   for (const Column_Version *version = it->second.get(); version != nullptr; version = version->prev.get()) {
-    bool creator_visible = false;
+    bool creator_visible{false};
 
     // InnoDB does not allocate a real trx id for a read-only transaction. Never
     // let the reserved id 0 turn system/load versions into fake "own writes".
@@ -422,7 +422,7 @@ bool CU::ColumnVersionManager::get_value_at_scn(row_id_t local_row_id, uint64_t 
 }
 
 size_t CU::ColumnVersionManager::purge(uint64_t min_active_scn, size_t limit, uint64_t source_trx_limit) {
-  size_t purged = 0;
+  size_t purged{0};
   VersionedRowsLock guard(this);
 
   for (auto it = m_versions.begin(); it != m_versions.end() && purged < limit;) {
@@ -522,7 +522,7 @@ VarlenDataPool::VarlenReadGuard CU::resolve_data(row_id_t local_row_id, size_t &
 
 size_t CU::logical_length_of_inline_slot(const uchar *slot) const {
   if (uses_dictionary_encoding()) {
-    uint32 dict_id = 0;
+    uint32 dict_id{0};
     std::memcpy(&dict_id, slot, sizeof(dict_id));
     // length_of(), not get().size(): resolve_data() calls this for every cell
     // of a dictionary-encoded column, and its one-argument overload then throws
@@ -567,7 +567,7 @@ bool CU::copy_varlen_cell(const uchar *slot, std::string &scratch, const uchar *
   VarlenDataPool::VarlenReference ref{};
   std::memcpy(&ref, slot, std::min(sizeof(ref), width));
   if (ref.length == 0) {
-    static const uchar kEmpty = 0;
+    static const uchar kEmpty{0};
     *data = &kEmpty;
     *length = 0;
     return true;
@@ -640,14 +640,14 @@ uint8_t CU::pack(size_t row_count) {
   // domain would widen it to [0, max] for any column with a large bias (a
   // BIGINT domain near 1e12 became 40 bits and never packed). A NULL cell is
   // never decoded -- the null mask answers for it -- so it needs no code.
-  const bit_array_t *null_mask = nullptr;
+  const bit_array_t *null_mask{nullptr};
   if (m_header.owner_imcu) {
     const auto &null_masks = m_header.owner_imcu->get_null_masks();
     if (m_header.column_id < null_masks.size()) null_mask = null_masks[m_header.column_id].get();
   }
 
-  bool have_value = false;
-  int64_t low = 0, high = 0;
+  bool have_value{false};
+  int64_t low{0}, high{0};
   for (size_t row = 0; row < row_count; ++row) {
     if (null_mask != nullptr && Utils::Util::bit_array_get_fast(null_mask->data, row)) continue;
     const int64_t value = slot_value(m_data.get() + row * width, width);
@@ -699,7 +699,7 @@ void CU::unpack_locked() {
   const size_t width = m_header.field_desc.normalized_length;
   std::vector<uchar> canonical(m_packed_rows * width, 0);
   for (size_t row = 0; row < m_packed_rows; ++row) {
-    int64_t value = 0;
+    int64_t value{0};
     if (!m_packed.GetValue(row, &value)) break;
     bits_to_slot(static_cast<uint64_t>(value), canonical.data() + row * width, width);
   }
@@ -712,7 +712,7 @@ void CU::unpack_locked() {
 
 bool CU::decode_packed_slot(row_id_t local_row_id, uchar *slot) const {
   if (!m_packed.valid() || slot == nullptr || local_row_id >= m_packed_rows) return false;
-  int64_t value = 0;
+  int64_t value{0};
   if (!m_packed.GetValue(local_row_id, &value)) return false;
   bits_to_slot(static_cast<uint64_t>(value), slot, m_header.field_desc.normalized_length);
   return true;
@@ -725,7 +725,7 @@ bool CU::decode_packed_range(size_t row_begin, size_t count, uchar *dst, size_t 
 
   uchar *out = dst;
   for (size_t row = row_begin; row < row_begin + count; ++row, out += stride) {
-    int64_t value = 0;
+    int64_t value{0};
     if (!m_packed.GetValue(row, &value)) return false;
     bits_to_slot(static_cast<uint64_t>(value), out, width);
   }
@@ -744,7 +744,7 @@ bool CU::reduce_packed_row(row_id_t local_row_id, PackedReduction &acc) const {
       return true;
   }
   if (local_row_id >= m_packed_rows) return false;
-  int64_t value = 0;
+  int64_t value{0};
   if (!m_packed.GetValue(local_row_id, &value)) return false;
   acc.add_value(value);
   return true;
@@ -818,7 +818,7 @@ bool CU::get_visible_cell(row_id_t local_row_id, bool current_is_null, Transacti
     std::memcpy(&ref, out.slot, std::min(sizeof(ref), m_header.field_desc.normalized_length));
     out.logical_length = static_cast<size_t>(ref.length);
   } else if (uses_dictionary_encoding()) {
-    uint32 dict_id = 0;
+    uint32 dict_id{0};
     std::memcpy(&dict_id, out.slot, sizeof(dict_id));
     out.logical_length = m_header.field_desc.dictionary->length_of(dict_id);
   } else {
@@ -851,13 +851,13 @@ void CU::commit_transaction(Transaction::ID txn_id, uint64_t commit_scn) {
 
 bool CU::rollback_transaction(Transaction::ID txn_id, std::vector<RollbackCell> &restored_cells) {
   const std::vector<row_id_t> rows = m_version_manager->active_rows(txn_id);
-  bool ok = true;
+  bool ok{true};
 
   // Roll back in reverse creation order so repeated updates to the same cell
   // unwind exactly like an undo stack.
   for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
-    bool is_null = false;
-    size_t logical_length = 0;
+    bool is_null{false};
+    size_t logical_length{0};
     if (rollback_update(*it, txn_id, &is_null, &logical_length) != ShannonBase::SHANNON_SUCCESS) {
       ok = false;
       continue;
@@ -990,7 +990,7 @@ int CU::update(const Rapid_context *context, row_id_t local_row_id, const uchar 
     if (slot_len > 0) std::memcpy(old_slot.data(), current_slot, slot_len);
 
     const bool old_is_null = m_header.owner_imcu->is_null(m_header.column_id, local_row_id);
-    bool retain_old_varlen_ref = false;
+    bool retain_old_varlen_ref{false};
 
     if (!old_is_null) {
       auto src_guard = resolve_data(local_row_id);
@@ -1008,7 +1008,7 @@ int CU::update(const Rapid_context *context, row_id_t local_row_id, const uchar 
           std::memcpy(old_value.data(), src, old_len);
         }
       } else if (uses_dictionary_encoding()) {
-        uint32 dict_id = 0;
+        uint32 dict_id{0};
         std::memcpy(&dict_id, old_slot.data(), sizeof(dict_id));
         auto decode_str = m_header.field_desc.dictionary->get(dict_id);
         old_len = decode_str.length();
@@ -1222,10 +1222,10 @@ int CU::compress() {
 
   CU_CompressAlgo best_algo;
   auto *compressor = select_compressor(&best_algo);
-  constexpr double kThreshold = 0.90;
-  size_t total_compressed = 0;
-  size_t total_original = 0;
-  bool any_compressed = false;
+  constexpr double kThreshold{0.90};
+  size_t total_compressed{0};
+  size_t total_original{0};
+  bool any_compressed{false};
 
   for (size_t si = 0; si < m_num_stripes; ++si) {
     const size_t row_start = si * STRIPE_ROWS;
@@ -1446,9 +1446,9 @@ int CU::serialize_payload(std::ostream &out, size_t snapshot_row_count, bool che
   // be decoded. Treat stripe data as uncompressed; only non-checkpoint snapshots may recompress it.
   bool payload_compressed =
       m_is_compressed.load(std::memory_order_relaxed) && !m_stripes_valid.load(std::memory_order_relaxed);
-  size_t payload_size = 0;
+  size_t payload_size{0};
   std::string temp_compressed;  // non-empty when we just compressed
-  CU_CompressAlgo payload_algo = CU_CompressAlgo::NONE;
+  CU_CompressAlgo payload_algo{CU_CompressAlgo::NONE};
 
   // A packed stream replaces the slot array: the payload is the codes of the
   // rows this snapshot covers, and it is never re-compressed (the stream is
@@ -1487,7 +1487,7 @@ int CU::serialize_payload(std::ostream &out, size_t snapshot_row_count, bool che
   // never carries one; the reader rejects the combination as corruption.
   ut_a(!bitpacked || version_snap.empty());
 
-  uint8_t flags = 0;
+  uint8_t flags{0};
   if (payload_compressed) flags |= CU_FLAG_COMPRESSED;
   if (has_dict) flags |= CU_FLAG_HAS_DICT;
   if (has_versions) flags |= CU_FLAG_HAS_VERSIONS;
@@ -1583,7 +1583,7 @@ int CU::serialize_payload(std::ostream &out, size_t snapshot_row_count, bool che
   // cell so a reconstructed CU does not depend on the old allocator layout.
   // block_id / offset / sizeof(VarlenReference) ABI are all rebuilt on load.
   if (has_varlen) {
-    const bit_array_t *null_mask = nullptr;
+    const bit_array_t *null_mask{nullptr};
     if (m_header.owner_imcu) {
       const auto &null_masks = m_header.owner_imcu->get_null_masks();
       if (m_header.column_id < null_masks.size()) null_mask = null_masks[m_header.column_id].get();
@@ -1596,7 +1596,7 @@ int CU::serialize_payload(std::ostream &out, size_t snapshot_row_count, bool che
       }
       return ref;
     };
-    uint64_t count = 0;
+    uint64_t count{0};
     for (uint64_t row = 0; row < snapshot_row_count; ++row) {
       const auto ref = reference(row);
       if (!ref.is_inline() && ref.length) ++count;
@@ -1605,7 +1605,7 @@ int CU::serialize_payload(std::ostream &out, size_t snapshot_row_count, bool che
     // Stream one logical value at a time rather than retaining the whole CU.
     // Use the same pooled allocation/deleter ownership as CU data.
     ResMgmt::SystemPoolBuffer scratch(nullptr, ResMgmt::SystemPoolDeleter{});
-    size_t capacity = 0;
+    size_t capacity{0};
     for (uint64_t row = 0; row < snapshot_row_count; ++row) {
       const auto ref = reference(row);
       if (ref.is_inline() || !ref.length) continue;
@@ -1616,7 +1616,7 @@ int CU::serialize_payload(std::ostream &out, size_t snapshot_row_count, bool che
         if (!scratch) return HA_ERR_GENERIC;
         capacity = ref.length;
       }
-      size_t length = 0;
+      size_t length{0};
       if (!m_varlen_pool->copy_data(ref, scratch.get(), ref.length, length) || length != ref.length)
         return HA_ERR_GENERIC;
       cs.write_pod(row);
@@ -1654,17 +1654,17 @@ struct CU::DecodedSnapshot {
   };
 
   struct VarlenRecord {
-    uint64_t row_id = 0;
+    uint64_t row_id{0};
     std::vector<uchar> val_data;
   };
 
-  uint8_t flags = 0;
-  uint8_t compression_algorithm = 0;
-  bool bitpacked = false;
-  uint8_t bitpack_width = 0;
-  int64_t bitpack_bias = 0;
-  uint64_t pack_length = 0, slot_width = 0, uncompressed_bytes = 0, row_count = 0, payload_bytes = 0;
-  double min_value = 0, max_value = 0, sum = 0;
+  uint8_t flags{0};
+  uint8_t compression_algorithm{0};
+  bool bitpacked{false};
+  uint8_t bitpack_width{0};
+  int64_t bitpack_bias{0};
+  uint64_t pack_length{0}, slot_width{0}, uncompressed_bytes{0}, row_count{0}, payload_bytes{0};
+  double min_value{0}, max_value{0}, sum{0};
   std::vector<uchar> payload;
   std::vector<std::string> dictionary_entries;
   std::vector<std::pair<uint32_t, std::string>> dictionary_extensions;
@@ -1719,11 +1719,11 @@ int CU::read_snapshot(DictionaryRestoreContext *dictionaries, std::istream &in, 
   constexpr size_t kMaxVarlenValueLen = 64u << 20;  // 64 MiB
 
   // Fixed header
-  uint32_t magic = 0;
-  uint16_t version = 0;
-  uint32_t col_id = 0;
-  uint8_t ftype = 0;
-  uint8_t enc = 0;
+  uint32_t magic{0};
+  uint16_t version{0};
+  uint32_t col_id{0};
+  uint8_t ftype{0};
+  uint8_t enc{0};
   uint8_t reserved[6] = {};
 
   if (!cis.read_pod(magic) || magic != CU_SERIAL_MAGIC) return HA_ERR_GENERIC;
@@ -1799,8 +1799,8 @@ int CU::read_snapshot(DictionaryRestoreContext *dictionaries, std::istream &in, 
 
   // Bit-packed section (optional)
   if (snapshot.bitpacked) {
-    uint8_t bit_width = 0;
-    int64_t bias = 0;
+    uint8_t bit_width{0};
+    int64_t bias{0};
     if (!cis.read_pod(bit_width) || !cis.read_pod(bias)) return HA_ERR_GENERIC;
     if (bit_width == 0 || bit_width > Compress::BitPackedColumn::kMaxWidth) return HA_ERR_GENERIC;
     // The payload must cover exactly the codes of the rows it claims.
@@ -1811,7 +1811,7 @@ int CU::read_snapshot(DictionaryRestoreContext *dictionaries, std::istream &in, 
   }
 
   // Dictionary (optional)
-  bool compare_dictionary = false;
+  bool compare_dictionary{false};
   if (dictionaries && m_header.field_desc.dictionary) {
     {
       std::lock_guard lock(dictionaries->mutex);
@@ -1828,14 +1828,14 @@ int CU::read_snapshot(DictionaryRestoreContext *dictionaries, std::istream &in, 
     }
   }
   if (snapshot.flags & CU_FLAG_HAS_DICT) {
-    uint32_t entry_count = 0;
+    uint32_t entry_count{0};
     if (!cis.read_pod(entry_count)) return HA_ERR_GENERIC;
     if (entry_count > kMaxDictEntries) return HA_ERR_GENERIC;
     if (!compare_dictionary) {
       snapshot.dictionary_entries.resize(entry_count);
     }
     for (uint32_t i = 1; i < entry_count; ++i) {
-      uint64_t vlen = 0;
+      uint64_t vlen{0};
       if (!cis.read_pod(vlen)) return HA_ERR_GENERIC;
       if (vlen > kMaxVarlenValueLen) return HA_ERR_GENERIC;
       if (compare_dictionary) {
@@ -1863,7 +1863,7 @@ int CU::read_snapshot(DictionaryRestoreContext *dictionaries, std::istream &in, 
 
   // Version journal (optional)
   if (snapshot.flags & CU_FLAG_HAS_VERSIONS) {
-    uint64_t vcnt = 0;
+    uint64_t vcnt{0};
     if (!cis.read_pod(vcnt)) return HA_ERR_GENERIC;
     if (vcnt > kMaxVersionEntries) return HA_ERR_GENERIC;
     snapshot.versions.resize(vcnt);
@@ -1881,13 +1881,13 @@ int CU::read_snapshot(DictionaryRestoreContext *dictionaries, std::istream &in, 
   }
 
   if (snapshot.flags & CU_FLAG_HAS_VARLEN) {
-    uint64_t vcnt = 0;
+    uint64_t vcnt{0};
     if (!cis.read_pod(vcnt)) return HA_ERR_GENERIC;
     if (vcnt > kMaxVarlenEntries) return HA_ERR_GENERIC;
     snapshot.varlen_values.resize(vcnt);
     for (auto &vr : snapshot.varlen_values) {
       if (!cis.read_pod(vr.row_id)) return HA_ERR_GENERIC;
-      uint64_t vlen = 0;
+      uint64_t vlen{0};
       if (!cis.read_pod(vlen)) return HA_ERR_GENERIC;
       if (vlen > VarlenDataPool::MAX_VARLEN_VALUE_SIZE) return HA_ERR_GENERIC;
       if (vlen > 0) {
@@ -1898,7 +1898,7 @@ int CU::read_snapshot(DictionaryRestoreContext *dictionaries, std::istream &in, 
   }
 
   // Checksum verification
-  uint32_t stored_crc = 0;
+  uint32_t stored_crc{0};
   if (!in.read(reinterpret_cast<char *>(&stored_crc), sizeof(stored_crc))) return HA_ERR_GENERIC;
 
   if (cis.crc != stored_crc) {
@@ -1985,7 +1985,7 @@ int CU::restore_snapshot(const DecodedSnapshot &snapshot) {
     const uchar *val_ptr = vr.val_len != UNIV_SQL_NULL && !vr.val_data.empty() ? vr.val_data.data() : nullptr;
 
     std::vector<uchar> old_slot(m_header.field_desc.normalized_length, 0);
-    bool owns_varlen_ref = false;
+    bool owns_varlen_ref{false};
 
     if (vr.val_len != UNIV_SQL_NULL) {
       if (m_varlen_pool) {
@@ -1998,7 +1998,7 @@ int CU::restore_snapshot(const DecodedSnapshot &snapshot) {
       } else if (uses_dictionary_encoding()) {
         // Dictionary::store() should never receive a null pointer for a
         // non-NULL logical value, even when that value is the empty string.
-        static const uchar kEmptyValue = 0;
+        static const uchar kEmptyValue{0};
         const uchar *dict_value = val_ptr != nullptr ? val_ptr : &kEmptyValue;
         uint32 dict_id = m_header.field_desc.dictionary->store(dict_value, logical_len, m_header.field_desc.encoding);
         std::memcpy(old_slot.data(), &dict_id, sizeof(dict_id));

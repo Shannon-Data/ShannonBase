@@ -945,32 +945,106 @@ TEST(RapidResourcesTest, ParallelWorkerAdmissionIsGlobalAndNonblockingEvenWhenOf
   EXPECT_EQ(rejected + 1, governor.parallel_snapshot().rejected);
 }
 
-class BudgetParallelSource final : public Executor::Morsel::ParallelSource {
+class BlockedSource final : public Executor::Parallel::ParallelSource {
  public:
-  size_t tasks() const override { return 2; }
-  uint64_t max_ordinal() const override { return 1; }
-  bool ExecuteImpl(THD *, BoundedMemoryResource *memory, const std::atomic<bool> &, const Consumer &) override {
-    // A refusal is a return value, never an exception: the resource records why.
-    return memory->try_allocate(4096) == nullptr;
+  size_t MaxThreads() const override { return 5; }
+  uint64_t MaxOrdinal() const override { return last; }
+
+  std::unique_ptr<Executor::Parallel::LocalSourceState> CreateLocalState(
+      Executor::Parallel::ExecutionContext &) override {
+    return std::make_unique<LocalState>(calls);
   }
+
+  uint64_t last{19999};
+  size_t calls{0};
+
+ private:
+  class LocalState final : public Executor::Parallel::LocalSourceState {
+   public:
+    explicit LocalState(size_t &calls) : m_calls(calls) {}
+    Executor::Parallel::ParallelResultType GetData(Executor::Parallel::ExecutionContext &,
+                                                    Executor::DataChunk &) override {
+      using Executor::Parallel::ParallelResultType;
+      // A second pull without a wake-up would spin on a real blocked source.
+      return ++m_calls == 1 ? ParallelResultType::kBlocked : ParallelResultType::kFinished;
+    }
+
+   private:
+    size_t &m_calls;
+  };
 };
+
+TEST_F(RapidSystemPoolTest, ParallelSourceCapsWorkersByRowsAndClaims) {
+  using Executor::Parallel::WorkersForSource;
+  BlockedSource source;
+  EXPECT_EQ(0U, WorkersForSource(source, 0));
+  EXPECT_EQ(2U, WorkersForSource(source, 2));
+  EXPECT_EQ(4U, WorkersForSource(source, 12));
+  source.last = 8190;
+  EXPECT_EQ(1U, WorkersForSource(source, 12));
+  source.last = 8191;
+  EXPECT_EQ(2U, WorkersForSource(source, 12));
+  source.last = UINT64_MAX;
+  EXPECT_EQ(5U, WorkersForSource(source, 12));
+}
+
+TEST_F(RapidSystemPoolTest, SynchronousSourceDoesNotSpinWhenBlocked) {
+  BlockedSource source;
+  BoundedMemoryResource memory(1024);
+  const std::atomic<bool> cancelled{false};
+  EXPECT_EQ(Executor::Parallel::ParallelResult::kSerialRetry, source.Execute(nullptr, &memory, cancelled, {}));
+  EXPECT_EQ(1U, source.calls);
+}
+
+class BudgetParallelSource final : public Executor::Parallel::ParallelSource {
+ public:
+  size_t MaxThreads() const override { return 2; }
+  uint64_t MaxOrdinal() const override { return 1; }
+  std::unique_ptr<Executor::Parallel::LocalSourceState> CreateLocalState(
+      Executor::Parallel::ExecutionContext &context) override;
+
+ private:
+  class LocalState;
+};
+
+class BudgetParallelSource::LocalState final : public Executor::Parallel::LocalSourceState {
+ public:
+  explicit LocalState(BoundedMemoryResource *memory) : m_memory(memory) {}
+
+  Executor::Parallel::ParallelResultType GetData(Executor::Parallel::ExecutionContext &context,
+                                               Executor::DataChunk &) override {
+    // A refusal is a return value, never an exception: the resource records why.
+    if (m_memory->try_allocate(4096) == nullptr) {
+      context.Fail();
+      return Executor::Parallel::ParallelResultType::kFinished;
+    }
+    return Executor::Parallel::ParallelResultType::kFinished;
+  }
+
+ private:
+  BoundedMemoryResource *m_memory;
+};
+
+std::unique_ptr<Executor::Parallel::LocalSourceState> BudgetParallelSource::CreateLocalState(
+    Executor::Parallel::ExecutionContext &context) {
+  return std::make_unique<LocalState>(context.memory);
+}
+
 TEST_F(RapidSystemPoolTest, ParallelBudgetRefusalRetriesButPoolExhaustionIsFatal) {
+  using Executor::Parallel::ParallelResult;
   std::atomic<bool> cancelled{false};
   BudgetParallelSource source;
   BoundedMemoryResource too_small(1024);
-  EXPECT_TRUE(source.Execute(nullptr, &too_small, cancelled, {}));
-  EXPECT_TRUE(source.needs_serial_retry());
+  EXPECT_EQ(source.Execute(nullptr, &too_small, cancelled, {}), ParallelResult::kSerialRetry);
   EXPECT_EQ(0u, too_small.used());
   BudgetParallelSource stopped;
   cancelled = true;
-  EXPECT_FALSE(stopped.Execute(nullptr, &too_small, cancelled, {}));
-  EXPECT_FALSE(stopped.needs_serial_retry());
+  EXPECT_EQ(stopped.Execute(nullptr, &too_small, cancelled, {}), ParallelResult::kSuccess);
   cancelled = false;
   auto occupied = allocate_system_buffer(system_pool_stats().capacity);
   ASSERT_TRUE(occupied);
   BoundedMemoryResource enough(8192);
   BudgetParallelSource no_pool;
-  EXPECT_TRUE(no_pool.Execute(nullptr, &enough, cancelled, {}));
-  EXPECT_FALSE(no_pool.needs_serial_retry());
+  EXPECT_EQ(no_pool.Execute(nullptr, &enough, cancelled, {}), ParallelResult::kError);
 }
 }  // namespace ShannonBase::ResMgmt

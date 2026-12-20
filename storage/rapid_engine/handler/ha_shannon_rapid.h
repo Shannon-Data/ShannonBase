@@ -261,9 +261,9 @@ class ha_rapid : public handler {
 
   void set_vector_rowid(row_id_t rid);
 
-  std::unique_ptr<Executor::Morsel::ParallelSource> create_parallel_source(ResMgmt::BoundedMemoryResource *memory,
-                                                                           const std::pmr::vector<Field *> &fields,
-                                                                           bool index_reverse = false);
+  std::unique_ptr<Executor::Parallel::ParallelSource> create_parallel_source(ResMgmt::BoundedMemoryResource *memory,
+                                                                             const std::pmr::vector<Field *> &fields,
+                                                                             bool index_reverse = false);
 
   friend class Executor::VectorizedTableScanIterator;
   friend class Executor::VectorizedRecordIterator;

@@ -116,7 +116,7 @@ class VectorizedRemoveDuplicatesIterator final : public RowIterator, public Batc
 
       for (size_t i = 0; i < input_rows; ++i) {
         const bool is_null = key.nullable_fast(i);
-        uint64_t value = 0;
+        uint64_t value{0};
         if (!is_null) std::memcpy(&value, key.data_fast(i), key.width());
         if (m_first || is_null != m_null || value != m_previous) m_selected.push_back(i);
 

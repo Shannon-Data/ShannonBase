@@ -271,8 +271,6 @@ class ColumnChunk {
   inline const uchar *data_fast(size_t index) const { return m_cols_buffer_data + (index * m_field_width); }
 
   bool add(const uchar *data, size_t length, bool null);
-  bool add_batch(const std::vector<std::pair<const uchar *, size_t>> &data_batch, const std::vector<bool> &null_flags);
-
   // Append one row without repeated metadata lookups. Single-consumer only.
   bool append_from(const ColumnChunk &source, size_t source_row);
 
@@ -289,8 +287,6 @@ class ColumnChunk {
   // Off-page columns store their payload in the chunk arena and a slot descriptor in the data buffer.
   bool has_varlen_payloads() const noexcept { return m_varlen_payloads; }
   bool varlen_capable() const noexcept { return m_varlen_capable; }
-  size_t varlen_payload_bytes() const noexcept { return m_payload_size; }
-
   bool add_varlen(const uchar *data, size_t length, bool null);
   bool set_varlen(size_t index, const uchar *data, size_t length, bool null);
   bool varlen_value(size_t row, const uchar **data, size_t *length) const noexcept;
@@ -309,15 +305,6 @@ class ColumnChunk {
 
   inline uint8_t *mutable_null_mask_data() noexcept { return m_null_mask_data; }
   inline const uint8_t *null_mask_data() const noexcept { return m_null_mask_data; }
-
-  // Remove the last row and clear its null bit, or a reused slot would read NULL.
-  inline bool remove() {
-    if (m_current_size == 0) return true;
-    --m_current_size;
-    // Same indexing as bit_array_get_fast(): byte = n >> 3, bit = n & 7.
-    if (m_null_mask_data != nullptr) m_null_mask_data[m_current_size >> 3] &= ~(1 << (m_current_size & 7));
-    return true;
-  }
 
   inline const uchar *data(size_t index) const {
     assert(index < m_current_size);
@@ -339,14 +326,8 @@ class ColumnChunk {
 
   inline size_t width() const { return m_field_width; }
 
-  // Stored bytes per row in the normalized column format.
-  inline size_t projected_width() const noexcept { return m_field_width; }
-
   // Bytes needed by a chunk of `capacity` rows: data, null bitmap, descriptor.
   size_t storage_bytes_for(size_t capacity) const noexcept;
-
-  // Currently allocated capacity in bytes, including the descriptor.
-  size_t memory_bytes() const noexcept;
 
   inline size_t remaining() const { return m_chunk_size - m_current_size; }
 
@@ -394,28 +375,105 @@ class ColumnChunk {
   // the chunk is then invalid, not throwing.
   bool reset(Field *mysql_fld, size_t chunk_size);
 
-  size_t compact();
+  inline ShannonBase::bit_array_t *get_null_mask() const { return m_null_mask.get(); }
 
-  struct MemoryUsage {
-    size_t data_buffer_bytes;
-    size_t null_mask_bytes;
-    size_t total_bytes;
-    double utilization_ratio;
-  };
-
-  MemoryUsage get_memory_usage() const {
-    MemoryUsage usage{};
-    usage.data_buffer_bytes = m_chunk_size * m_field_width;
-    usage.null_mask_bytes = (m_chunk_size + 7) / 8;
-    usage.total_bytes = memory_bytes();
-
-    size_t current = m_current_size;
-    usage.utilization_ratio = m_chunk_size > 0 ? static_cast<double>(current) / m_chunk_size : 0.0;
-
-    return usage;
+  // Sum of the non-null values; T must be arithmetic or my_decimal.
+  template <typename T>
+  T Sum(size_t row_count) const {
+#if defined(SHANNON_VECTORIZE_SUPPORT)
+    if (row_count == 0 || !valid()) return T{};
+    return Utils::SIMD::sum<T>(reinterpret_cast<const T *>(data(0)), get_null_mask()->data, row_count);
+#else
+    return genericSum<T>(row_count);
+#endif
   }
 
-  inline ShannonBase::bit_array_t *get_null_mask() const { return m_null_mask.get(); }
+  // Number of non-null rows in [0, row_count).
+  size_t CountNonNull(size_t row_count) const {
+    if (!get_null_mask()) {
+      return row_count;  // No null mask means all rows are non-null
+    }
+
+    // Use SIMD-optimized popcount if null mask is present
+    return Utils::SIMD::count_non_null(get_null_mask()->data, row_count);
+  }
+
+  // Minimum non-null value.
+  template <typename T>
+  T Min(size_t row_count) const {
+    static_assert(std::is_arithmetic_v<T> || std::is_same_v<std::decay_t<T>, my_decimal>,
+                  "T must be arithmetic or my_decimal type");
+
+#if defined(SHANNON_VECTORIZE_SUPPORT)
+    return Utils::SIMD::min((T *)data(0), get_null_mask()->data, row_count);
+#else
+    return genericMin<T>(row_count);
+#endif
+  }
+
+  // Maximum non-null value.
+  template <typename T>
+  T Max(size_t row_count) const {
+    static_assert(std::is_arithmetic_v<T> || std::is_same_v<std::decay_t<T>, my_decimal>, "T must be arithmetic type");
+
+#if defined(SHANNON_VECTORIZE_SUPPORT)
+    return Utils::SIMD::max((T *)data(0), get_null_mask()->data, row_count);
+#else
+    return genericMax<T>(row_count);
+#endif
+  }
+
+ private:
+  // === Generic fallback implementations (scalar) ===
+  template <typename T>
+  T genericSum(size_t row_count) const {
+    T sum{0};
+    for (size_t i = 0; i < row_count; ++i) {
+      if (!nullable(i)) {
+        const uchar *row_data = data(i);
+        sum += *reinterpret_cast<const T *>(row_data);
+      }
+    }
+    return sum;
+  }
+
+  template <typename T>
+  T genericMin(size_t row_count) const {
+    T min_val = std::numeric_limits<T>::max();
+    bool found{false};
+
+    for (size_t i = 0; i < row_count; ++i) {
+      if (!nullable(i)) {
+        const uchar *row_data = data(i);
+        T val = *reinterpret_cast<const T *>(row_data);
+        if (val < min_val) {
+          min_val = val;
+          found = true;
+        }
+      }
+    }
+
+    return found ? min_val : static_cast<T>(0);
+  }
+
+  template <typename T>
+  T genericMax(size_t row_count) const {
+    T max_val = std::numeric_limits<T>::lowest();
+    bool found{false};
+
+    for (size_t i = 0; i < row_count; ++i) {
+      if (!nullable(i)) {
+        const uchar *row_data = data(i);
+        T val = *reinterpret_cast<const T *>(row_data);
+        if (val > max_val) {
+          max_val = val;
+          found = true;
+        }
+      }
+    }
+
+    return found ? max_val : static_cast<T>(0);
+  }
 
  private:
   bool GatherRows(const uint32_t *selection, size_t count, size_t *bytes_moved);
@@ -518,254 +576,71 @@ class ColumnChunk {
   size_t m_payload_capacity{0};
 };
 
-// ColumnChunkOper works on one ColumnChunk at a time: Sum/CountNonNull/Min/Max
-// reduce it, Filter collects matching row indexes.
-class ColumnChunkOper {
- public:
-  // Constructors / Destructor
-  ColumnChunkOper() = default;
-  ~ColumnChunkOper() = default;
+// Transport batch produced by a parallel source, the analogue of DuckDB's
+// DataChunk. `rows` is the physical row extent in `columns`; `selection` holds
+// physical row indexes (empty means dense); `ordinals` is indexed by physical
+// row and encodes serial input order.
+struct DataChunk {
+  ResMgmt::BoundedMemoryResource *memory{nullptr};
+  std::pmr::vector<ColumnChunk> columns;
+  std::pmr::vector<uint32_t> selection;
+  std::pmr::vector<uint64_t> ordinals;
+  size_t rows{0};
 
-  // Disable copy & move operations
-  ColumnChunkOper(const ColumnChunkOper &) = delete;
-  ColumnChunkOper &operator=(const ColumnChunkOper &) = delete;
-  ColumnChunkOper(ColumnChunkOper &&) = delete;
-  ColumnChunkOper &operator=(ColumnChunkOper &&) = delete;
+  explicit DataChunk(ResMgmt::BoundedMemoryResource *resource = nullptr)
+      : memory(resource), columns(resource), selection(resource), ordinals(resource) {}
 
-  // Sum of the non-null values; T must be arithmetic or my_decimal.
-  template <typename T>
-  static T Sum(const ColumnChunk &chunk, size_t row_count) {
-#if defined(SHANNON_VECTORIZE_SUPPORT)
-    if (row_count == 0 || !chunk.valid()) return T{};
-    return Utils::SIMD::sum<T>(reinterpret_cast<const T *>(chunk.data(0)), chunk.get_null_mask()->data, row_count);
-#else
-    return genericSum<T>(chunk, row_count);
-#endif
+  void Reset() {
+    for (auto &column : columns) column.clear();
+    selection.clear();
+    ordinals.clear();
+    rows = 0;
   }
 
-  // Number of non-null rows in [0, row_count).
-  static size_t CountNonNull(const ColumnChunk &chunk, size_t row_count) {
-    if (!chunk.get_null_mask()) {
-      return row_count;  // No null mask means all rows are non-null
-    }
-
-    // Use SIMD-optimized popcount if null mask is present
-    return Utils::SIMD::count_non_null(chunk.get_null_mask()->data, row_count);
-  }
-
-  // Minimum non-null value.
-  template <typename T>
-  static T Min(const ColumnChunk &chunk, size_t row_count) {
-    static_assert(std::is_arithmetic_v<T> || std::is_same_v<std::decay_t<T>, my_decimal>,
-                  "T must be arithmetic or my_decimal type");
-
-#if defined(SHANNON_VECTORIZE_SUPPORT)
-    return Utils::SIMD::min((T *)chunk.data(0), chunk.get_null_mask()->data, row_count);
-#else
-    return genericMin<T>(chunk, row_count);
-#endif
-  }
-
-  // Maximum non-null value.
-  template <typename T>
-  static T Max(const ColumnChunk &chunk, size_t row_count) {
-    static_assert(std::is_arithmetic_v<T> || std::is_same_v<std::decay_t<T>, my_decimal>, "T must be arithmetic type");
-
-#if defined(SHANNON_VECTORIZE_SUPPORT)
-    return Utils::SIMD::max((T *)chunk.data(0), chunk.get_null_mask()->data, row_count);
-#else
-    return genericMax<T>(chunk, row_count);
-#endif
-  }
-
-  // Collects the row indexes accepted by the raw-pointer predicate.
-  static size_t Filter(const ColumnChunk &chunk, size_t row_count, filter_func_t predicate,
-                       std::vector<size_t> &output_indices) {
-    return genericFilter(chunk, row_count, predicate, output_indices);
-  }
-
-  // Collects the row indexes accepted by the typed predicate (SIMD when possible).
-  template <typename T>
-  static size_t Filter(const ColumnChunk &chunk, size_t row_count, std::function<bool(T)> predicate,
-                       std::vector<size_t> &output_indices) {
-#if defined(SHANNON_VECTORIZE_SUPPORT)
-    return Utils::SIMD::filter((T *)chunk.data(0), chunk.get_null_mask()->data, row_count, predicate, output_indices);
-#else
-    return genericFilter<T>(chunk, row_count, predicate, output_indices);
-#endif
-  }
-
-  /**
-   * @brief Compute the average value (mean) ignoring nulls.
-   */
-  template <typename T>
-  static double Average(const ColumnChunk &chunk, size_t row_count) {
-    static_assert(std::is_arithmetic_v<T>, "T must be arithmetic type");
-
-    T sum = Sum<T>(chunk, row_count);
-    size_t non_null_count = CountNonNull(chunk, row_count);
-
-    if (non_null_count == 0) return 0.0;
-    return static_cast<double>(sum) / non_null_count;
-  }
-
-  /**
-   * @brief Compute sample standard deviation (N-1 denominator).
-   */
-  template <typename T>
-  static double StdDev(const ColumnChunk &chunk, size_t row_count) {
-    static_assert(std::is_arithmetic_v<T>, "T must be arithmetic type");
-
-    double mean = Average<T>(chunk, row_count);
-    double sum_sq = 0.0;
-    size_t count = 0;
-
-    for (size_t i = 0; i < row_count; ++i) {
-      if (!chunk.nullable(i)) {
-        const uchar *row_data = chunk.data(i);
-        T val = *reinterpret_cast<const T *>(row_data);
-        double diff = static_cast<double>(val) - mean;
-        sum_sq += diff * diff;
-        count++;
-      }
-    }
-
-    if (count <= 1) return 0.0;
-    return std::sqrt(sum_sq / (count - 1));
-  }
-
-  /**
-   * @brief Print memory usage statistics for the column.
-   */
-  static void PrintMemoryUsage(const ColumnChunk &chunk) {
-    auto usage = chunk.get_memory_usage();
-    size_t non_null_count = CountNonNull(chunk, chunk.size());
-
-    printf("Memory Usage:\n");
-    printf("  Data Buffer: %zu bytes\n", usage.data_buffer_bytes);
-    printf("  Null Mask: %zu bytes\n", usage.null_mask_bytes);
-    printf("  Total: %zu bytes\n", usage.total_bytes);
-    printf("  Utilization: %.2f%%\n", usage.utilization_ratio * 100);
-    printf("  Non-null Count: %zu\n", non_null_count);
-    printf("  Null Count: %zu\n", chunk.size() - non_null_count);
-  }
-
- private:
-  // === Generic fallback implementations (scalar) ===
-  template <typename T>
-  static T genericSum(const ColumnChunk &chunk, size_t row_count) {
-    T sum = 0;
-    for (size_t i = 0; i < row_count; ++i) {
-      if (!chunk.nullable(i)) {
-        const uchar *row_data = chunk.data(i);
-        sum += *reinterpret_cast<const T *>(row_data);
-      }
-    }
-    return sum;
-  }
-
-  template <typename T>
-  static T genericMin(const ColumnChunk &chunk, size_t row_count) {
-    T min_val = std::numeric_limits<T>::max();
-    bool found = false;
-
-    for (size_t i = 0; i < row_count; ++i) {
-      if (!chunk.nullable(i)) {
-        const uchar *row_data = chunk.data(i);
-        T val = *reinterpret_cast<const T *>(row_data);
-        if (val < min_val) {
-          min_val = val;
-          found = true;
+  // Binds this chunk to `fields` at `capacity` rows and clears it. Existing
+  // columns are reused when the layout already matches; returns false on
+  // allocation failure.
+  bool Prepare(const std::pmr::vector<Field *> &fields, size_t capacity) {
+    bool matches = columns.size() == fields.size();
+    if (matches) {
+      for (size_t i = 0; i < fields.size(); ++i) {
+        if (columns[i].source_field() != fields[i] || columns[i].capacity() < capacity) {
+          matches = false;
+          break;
         }
       }
     }
-
-    return found ? min_val : static_cast<T>(0);
-  }
-
-  template <typename T>
-  static T genericMax(const ColumnChunk &chunk, size_t row_count) {
-    T max_val = std::numeric_limits<T>::lowest();
-    bool found = false;
-
-    for (size_t i = 0; i < row_count; ++i) {
-      if (!chunk.nullable(i)) {
-        const uchar *row_data = chunk.data(i);
-        T val = *reinterpret_cast<const T *>(row_data);
-        if (val > max_val) {
-          max_val = val;
-          found = true;
-        }
+    if (!matches) {
+      columns.clear();
+      if (!ShannonBase::Utils::Reserve(columns, fields.size())) return false;
+      for (Field *field : fields) {
+        columns.emplace_back(field, capacity, memory);
+        if (columns.back().failed()) return false;
       }
     }
-
-    return found ? max_val : static_cast<T>(0);
-  }
-
-  static size_t genericFilter(const ColumnChunk &chunk, size_t row_count, filter_func_t predicate,
-                              std::vector<size_t> &output_indices) {
-    size_t count = 0;
-
-    for (size_t i = 0; i < row_count; ++i) {
-      if (!chunk.nullable(i)) {
-        const uchar *row_data = chunk.data(i);
-        if (predicate(row_data)) {
-          output_indices.push_back(i);
-          count++;
-        }
-      }
-    }
-    return count;
-  }
-
-  template <typename T>
-  static size_t genericFilter(const ColumnChunk &chunk, size_t row_count, std::function<bool(T)> predicate,
-                              std::vector<size_t> &output_indices) {
-    size_t count = 0;
-
-    for (size_t i = 0; i < row_count; ++i) {
-      if (!chunk.nullable(i)) {
-        const uchar *row_data = chunk.data(i);
-        T val = *reinterpret_cast<const T *>(row_data);
-        if (predicate(val)) {
-          output_indices.push_back(i);
-          count++;
-        }
-      }
-    }
-    return count;
+    Reset();
+    return true;
   }
 };
 
+// Explicit `my_decimal` specializations for ColumnChunk's reduction templates.
 template <>
-my_decimal ColumnChunkOper::genericSum<my_decimal>(const ColumnChunk &chunk, size_t row_count);
-template <>
-my_decimal ColumnChunkOper::genericMin<my_decimal>(const ColumnChunk &chunk, size_t row_count);
+my_decimal ColumnChunk::genericSum<my_decimal>(size_t row_count) const;
 
 template <>
-my_decimal ColumnChunkOper::genericMax<my_decimal>(const ColumnChunk &chunk, size_t row_count);
+my_decimal ColumnChunk::genericMin<my_decimal>(size_t row_count) const;
 
 template <>
-size_t ColumnChunkOper::genericFilter<my_decimal>(const ColumnChunk &chunk, size_t row_count,
-                                                  std::function<bool(my_decimal)> predicate,
-                                                  std::vector<size_t> &output_indices);
+my_decimal ColumnChunk::genericMax<my_decimal>(size_t row_count) const;
 
 template <>
-my_decimal ColumnChunkOper::Sum<my_decimal>(const ColumnChunk &chunk, size_t row_count);
+my_decimal ColumnChunk::Sum<my_decimal>(size_t row_count) const;
 
 template <>
-my_decimal ColumnChunkOper::Min<my_decimal>(const ColumnChunk &chunk, size_t row_count);
+my_decimal ColumnChunk::Min<my_decimal>(size_t row_count) const;
 
 template <>
-my_decimal ColumnChunkOper::Max<my_decimal>(const ColumnChunk &chunk, size_t row_count);
-
-template <>
-size_t ColumnChunkOper::Filter<my_decimal>(const ColumnChunk &chunk, size_t row_count,
-                                           std::function<bool(my_decimal)> predicate,
-                                           std::vector<size_t> &output_indices);
-
-template <>
-double ColumnChunkOper::Average<my_decimal>(const ColumnChunk &chunk, size_t row_count);
+my_decimal ColumnChunk::Max<my_decimal>(size_t row_count) const;
 
 // Columnar batch interface; callers probe it with dynamic_cast once in Init().
 class BatchReadable {
@@ -776,10 +651,14 @@ class BatchReadable {
   // expose its dictionary. A row-image batch must return nullptr.
   virtual std::shared_ptr<Compress::Dictionary> Dictionary(const Field *) const { return nullptr; }
 
+  // Capability predicate: true when this operator can expose an immutable
+  // parallel source. Parallelism is a property of the operator, not its name.
+  virtual bool ParallelSource() const { return false; }
+
   // Called before consuming input. Workers may execute this immutable plan,
   // never the RowIterator itself or its TABLE/Item record buffers.
-  virtual std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *,
-                                                                       const std::pmr::vector<Field *> &) {
+  virtual std::unique_ptr<Parallel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *,
+                                                                         const std::pmr::vector<Field *> &) {
     return {};
   }
 
@@ -861,8 +740,10 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
     return source && source->PreservesBatchNullRows();
   }
 
-  std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
-                                                               const std::pmr::vector<Field *> &fields) override;
+  bool ParallelSource() const override { return true; }
+
+  std::unique_ptr<Parallel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
+                                                                 const std::pmr::vector<Field *> &fields) override;
 
   const VectorizedOperatorStats &stats() const { return m_stats; }
 
@@ -900,28 +781,28 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   int ReadBatchViaRows(std::pmr::vector<ColumnChunk> &col_chunks, size_t capacity, size_t &rows_read);
   bool DrainLookahead(std::pmr::vector<ColumnChunk> &col_chunks, size_t capacity, size_t *rows_read);
 
-  // Morsel adapter that re-evaluates this filter's predicates per worker.
-  class FilterParallelSource final : public Morsel::ParallelSource {
+  // Parallel source adapter that re-evaluates this filter's predicates per worker.
+  class FilterSource final : public Parallel::ParallelSource {
    public:
-    explicit FilterParallelSource(ResMgmt::BoundedMemoryResource *memory);
+    explicit FilterSource(ResMgmt::BoundedMemoryResource *memory);
 
     // Compiles the condition into one program per AND conjunct.
     bool Compile(Item *condition);
 
-    // Morsel::ParallelSource interface
-    size_t tasks() const override;
+    size_t MaxThreads() const override;
     void CommitStats() override;
 
-    uint64_t max_ordinal() const override { return child->max_ordinal(); }
+    uint64_t MaxOrdinal() const override { return child->MaxOrdinal(); }
 
-    size_t extra_scratch_bytes() const override;
-    bool needs_serial_retry() const override;
-    bool ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
-                     const Consumer &consume) override;
+    size_t LocalStateBytes() const override;
+    std::unique_ptr<Parallel::LocalSourceState> CreateLocalState(Parallel::ExecutionContext &context) override;
 
-    std::unique_ptr<Morsel::ParallelSource> child;
+    std::unique_ptr<Parallel::ParallelSource> child;
     std::pmr::vector<VectorizedExpression> programs;
-    std::atomic<bool> retry{false};
+    std::pmr::vector<Field *> fields;
+
+   private:
+    class LocalState;
   };
 
   ResMgmt::MemoryBudget::Reservation m_reservation;

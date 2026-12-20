@@ -59,47 +59,70 @@ bool fields_eq(Field *source, Field *target) {
 }  // namespace
 
 namespace detail {
-ProjectionParallelSource::ProjectionParallelSource(ResMgmt::BoundedMemoryResource *memory)
-    : targets(memory), inputs(memory) {}
+ProjectionSource::ProjectionSource(ResMgmt::BoundedMemoryResource *memory) : targets(memory), inputs(memory) {}
 
-size_t ProjectionParallelSource::tasks() const { return child->tasks(); }
+size_t ProjectionSource::MaxThreads() const { return child->MaxThreads(); }
 
-uint64_t ProjectionParallelSource::max_ordinal() const { return child->max_ordinal(); }
+uint64_t ProjectionSource::MaxOrdinal() const { return child->MaxOrdinal(); }
 
-bool ProjectionParallelSource::needs_serial_retry() const {
-  return Morsel::ParallelSource::needs_serial_retry() || child->needs_serial_retry();
-}
+void ProjectionSource::CommitStats() { child->CommitStats(); }
 
-void ProjectionParallelSource::CommitStats() { child->CommitStats(); }
-
-size_t ProjectionParallelSource::extra_scratch_bytes() const {
-  size_t bytes = child->extra_scratch_bytes();
+size_t ProjectionSource::LocalStateBytes() const {
+  size_t bytes = child->LocalStateBytes() + kBatchRows * (sizeof(uint64_t) + sizeof(uint32_t));
   for (Field *field : targets) bytes += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(field) + 1);
   for (size_t i = targets.size(); i < inputs.size(); ++i)
     bytes += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(inputs[i]) + 1);
   return bytes;
 }
 
-bool ProjectionParallelSource::ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory,
-                                           const std::atomic<bool> &cancelled,
-                                           const Morsel::ParallelSource::Consumer &consume) {
-  std::pmr::vector<ColumnChunk> output(memory);
-  output.reserve(targets.size());
-  for (Field *field : targets) {
-    output.emplace_back(field, kBatchRows, memory);
-    if (output.back().failed()) return true;
+class ProjectionSource::LocalState final : public Parallel::LocalSourceState {
+ public:
+  LocalState(ProjectionSource *source, ResMgmt::BoundedMemoryResource *memory,
+             std::unique_ptr<Parallel::LocalSourceState> child)
+      : m_source(source), m_input(memory), m_child(std::move(child)) {}
+
+  Parallel::ParallelResultType GetData(Parallel::ExecutionContext &context, DataChunk &chunk) override {
+    if (context.Cancelled()) return Parallel::ParallelResultType::kFinished;
+    if (!chunk.Prepare(m_source->targets, Parallel::ParallelSource::kBatchRows)) {
+      context.Fail();
+      return Parallel::ParallelResultType::kFinished;
+    }
+    for (;;) {
+      if (context.Cancelled()) return Parallel::ParallelResultType::kFinished;
+      const Parallel::ParallelResultType result = m_child->GetData(context, m_input);
+      if (result != Parallel::ParallelResultType::kHaveMoreOutput) return result;
+      if (m_input.columns.size() != m_source->inputs.size()) {
+        context.Fail();
+        return Parallel::ParallelResultType::kFinished;
+      }
+      // Preserve physical positions so both selection indices and scan ordinals
+      // reach the consumer unchanged. Workers never touch the JOIN's ref slice.
+      for (size_t i = 0; i < chunk.columns.size(); ++i) {
+        if (!chunk.columns[i].append_rows_from(m_input.columns[i], nullptr, m_input.columns[i].size())) {
+          context.Fail();
+          return Parallel::ParallelResultType::kFinished;
+        }
+      }
+      chunk.rows = m_input.rows;
+      chunk.selection.swap(m_input.selection);
+      chunk.ordinals.swap(m_input.ordinals);
+      return Parallel::ParallelResultType::kHaveMoreOutput;
+    }
   }
-  // Preserve physical positions so both selection indices and scan ordinals
-  // reach the consumer unchanged. Workers never touch the JOIN's ref slice.
-  return child->Execute(worker, memory, cancelled,
-                        [&](const auto &columns, size_t rows, const auto &selection, const auto &ordinals) {
-                          if (columns.size() != inputs.size()) return true;
-                          for (size_t i = 0; i < output.size(); ++i) {
-                            output[i].clear();
-                            if (!output[i].append_rows_from(columns[i], nullptr, columns[i].size())) return true;
-                          }
-                          return consume(output, rows, selection, ordinals);
-                        });
+
+ private:
+  ProjectionSource *m_source;
+  DataChunk m_input;
+  std::unique_ptr<Parallel::LocalSourceState> m_child;
+};
+
+std::unique_ptr<Parallel::LocalSourceState> ProjectionSource::CreateLocalState(Parallel::ExecutionContext &context) {
+  auto child_state = child->CreateLocalState(context);
+  if (!child_state) {
+    if (context.Ok()) context.Fail();
+    return nullptr;
+  }
+  return std::make_unique<LocalState>(this, context.memory, std::move(child_state));
 }
 
 bool VectorizedStreamIterator::CanVectorize(const Temp_table_param *param, TABLE *table, bool provide_rowid) {
@@ -237,11 +260,11 @@ bool VectorizedStreamIterator::Init() {
   return false;
 }
 
-std::unique_ptr<Morsel::ParallelSource> VectorizedStreamIterator::CreateParallelSource(
+std::unique_ptr<Parallel::ParallelSource> VectorizedStreamIterator::CreateParallelSource(
     ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields) {
-  if (!m_batch) return {};
+  if (!m_batch || !m_batch->ParallelSource()) return {};
 
-  auto source = std::make_unique<ProjectionParallelSource>(memory);
+  auto source = std::make_unique<ProjectionSource>(memory);
   for (Field *field : fields) {
     const auto binding = std::find_if(m_bindings.begin(), m_bindings.end(),
                                       [field](const Binding &entry) { return entry.target == field; });
@@ -303,7 +326,7 @@ int VectorizedStreamIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, s
   if (result != 0 && result != HA_ERR_END_OF_FILE) return result;
   for (auto &chunk : chunks) {
     if (!chunk.valid()) continue;
-    const Binding *binding = nullptr;
+    const Binding *binding{nullptr};
     // First match, exactly as Dictionary() resolves it.
     for (const auto &candidate : m_bindings) {
       if (candidate.target == chunk.source_field()) {

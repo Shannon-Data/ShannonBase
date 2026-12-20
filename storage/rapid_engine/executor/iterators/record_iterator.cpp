@@ -25,6 +25,7 @@
 */
 #include "storage/rapid_engine/executor/iterators/record_iterator.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "scope_guard.h"
@@ -158,6 +159,7 @@ VectorizedRecordIterator::VectorizedRecordIterator(THD *thd, unique_ptr_destroy_
       m_memory(m_reservation.bytes()),
       m_source(std::move(source)),
       m_scalar_chunks(&m_memory),
+      m_row_nulls(&m_memory),
       m_operator_name(operator_name),
       m_tables(tables, false, 0, ~table_map{0}),
       m_encodings(&m_memory),
@@ -176,6 +178,9 @@ bool VectorizedRecordIterator::Init() {
   m_tail.clear();
   m_tail_nulls.clear();
   m_batch_nulls.clear();
+  m_row_nulls.clear();
+  m_scalar_pos = m_scalar_count = 0;
+  m_scalar_eof = false;
   m_have_resume = m_replayed_row = false;
   if (!m_setup_done) {
     m_can_encode_rows = false;
@@ -390,21 +395,49 @@ int VectorizedRecordIterator::Read() {
 
       if (!ShannonBase::Utils::Reserve(m_scalar_chunks, count)) return BatchError();
 
-      for (const auto &entry : m_tables.tables())
+      // The transport grant can be as small as half a join buffer. Size
+      // prefetch after paying for the chunk descriptors and batch NULL flags.
+      const size_t available = m_memory.limit() - m_memory.used();
+      const size_t headers = m_encodings.size() * sizeof(bit_array_t);
+      size_t row_bytes = sizeof(uint64_t);
+      for (const auto &encoding : m_encodings) row_bytes += Utils::Util::normalized_length(encoding.field) + 1;
+      if (available <= headers) return BatchError();
+      m_batch_capacity = std::min(m_batch_capacity, (available - headers) / row_bytes);
+      if (!m_batch_capacity || !ShannonBase::Utils::Reserve(m_row_nulls, m_batch_capacity)) return BatchError();
+
+      for (const auto &entry : m_tables.tables()) {
         for (uint i = 0; i < entry.table->s->fields; ++i) {
           Field *field = bitmap_is_set(entry.table->read_set, i) ? entry.table->field[i] : nullptr;
-          m_scalar_chunks.emplace_back(field, 1, &m_memory);
+          m_scalar_chunks.emplace_back(field, m_batch_capacity, &m_memory);
           if (m_scalar_chunks.back().failed()) return BatchError();
         }
+      }
     }
 
-    for (auto &chunk : m_scalar_chunks) chunk.clear();
+    if (m_scalar_pos < m_scalar_count) {
+      const size_t row = m_scalar_pos++;
+      if (RestoreRow(m_scalar_chunks, row, m_row_nulls[row])) return BatchError();
+      m_replayed_row = true;
+      return 0;
+    }
+    if (m_scalar_eof) return -1;
 
+    for (auto &chunk : m_scalar_chunks) chunk.clear();
+    m_row_nulls.clear();
     size_t rows{0};
-    const int result = ReadBatch(m_scalar_chunks, 1, rows);
+    const int result = ReadBatch(m_scalar_chunks, m_batch_capacity, rows);
     if (result != 0 && result != HA_ERR_END_OF_FILE) return result;
-    if (rows == 0) return -1;
-    if (RestoreRow(m_scalar_chunks, 0, m_batch_nulls[0])) return BatchError();
+    if (rows == 0) {
+      m_scalar_eof = true;
+      return -1;
+    }
+    if (rows > m_batch_capacity || m_batch_nulls.size() < rows) return BatchError();
+    m_row_nulls.assign(m_batch_nulls.begin(), m_batch_nulls.begin() + rows);
+    m_scalar_pos = 1;
+    m_scalar_count = rows;
+    m_scalar_eof = (result == HA_ERR_END_OF_FILE);
+    if (RestoreRow(m_scalar_chunks, 0, m_row_nulls[0])) return BatchError();
+    m_replayed_row = true;
     return 0;
   }
 
@@ -416,10 +449,6 @@ int VectorizedRecordIterator::Read() {
 int VectorizedRecordIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) {
   rows = 0;
   if (!SupportsBatchRead()) return BatchError();
-  auto report_batches = create_scope_guard([&] {
-    if (rows != 0 && strcmp(m_operator_name, "ref") == 0) RAPID_COUNT(query_vectorized_ref_batch_rows_total, rows);
-  });
-
   if (!capacity) return 0;
   capacity = std::min(capacity, m_batch_capacity);
   m_batch_nulls.clear();
@@ -436,6 +465,34 @@ int VectorizedRecordIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, s
     return 0;
   }
 
+  // A row-mode Read() may have prefetched a batch. If the next consumer uses
+  // the batch API on the same iterator, hand out those buffered rows first so
+  // switching between Read() and ReadBatch() never drops or reorders rows.
+  if (m_scalar_pos < m_scalar_count) {
+    const size_t count = std::min(capacity, m_scalar_count - m_scalar_pos);
+    for (auto &target : chunks) {
+      if (!target.valid()) continue;
+      const auto source = std::find_if(m_scalar_chunks.begin(), m_scalar_chunks.end(), [&](const ColumnChunk &chunk) {
+        return chunk.valid() && chunk.source_field() == target.source_field();
+      });
+      if (source == m_scalar_chunks.end() || !target.append_range_from(*source, m_scalar_pos, count))
+        return BatchError();
+    }
+    const auto first = m_row_nulls.begin() + m_scalar_pos;
+    m_batch_nulls.assign(first, first + count);
+    m_scalar_pos += count;
+    rows = count;
+    m_replayed_row = true;
+    ++m_stats.batches;
+    return m_scalar_pos == m_scalar_count && m_scalar_eof ? HA_ERR_END_OF_FILE : 0;
+  }
+  if (m_scalar_eof) return HA_ERR_END_OF_FILE;
+
+  // Replayed rows were counted when they first came from the source.
+  auto report_batches = create_scope_guard([&] {
+    if (rows != 0 && strcmp(m_operator_name, "ref") == 0) RAPID_COUNT(query_vectorized_ref_batch_rows_total, rows);
+  });
+
   if (m_batch_source) {
     const int result = m_batch_source->ReadBatch(chunks, capacity, rows);
     if (result != 0 && result != HA_ERR_END_OF_FILE) {
@@ -444,8 +501,8 @@ int VectorizedRecordIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, s
     }
 
     for (size_t row = 0; row < rows; ++row) {
-      uint64_t flags = 0;
-      size_t index = 0;
+      uint64_t flags{0};
+      size_t index{0};
       for (const auto &entry : m_tables.tables()) {
         if (m_batch_source->BatchNullRow(entry.table, row)) flags |= uint64_t{1} << index;
         ++index;
@@ -669,9 +726,9 @@ bool VectorizedLookup::SaveCache(const std::pmr::vector<ColumnChunk> &chunks) {
 
 unique_ptr_destroy_only<RowIterator> CreateVectorizedLookup(THD *thd, unique_ptr_destroy_only<RowIterator> native,
                                                             AccessPath *path, ha_rows *examined) {
-  TABLE *table = nullptr;
-  Index_lookup *ref = nullptr;
-  bool reverse = false;
+  TABLE *table{nullptr};
+  Index_lookup *ref{nullptr};
+  bool reverse{false};
   if (path->type == AccessPath::REF) {
     table = path->ref().table;
     ref = path->ref().ref;

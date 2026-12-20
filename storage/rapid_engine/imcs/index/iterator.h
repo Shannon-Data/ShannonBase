@@ -135,8 +135,8 @@ class Art_Iterator : public Iterator {
   bool step(bool forward, const uchar **key_out, uint32_t *key_len_out, void *value_out) {
     if (!m_art_iter || !m_art_tree || !key_out || !key_len_out || !value_out) return false;
 
-    const uchar *temp_key = nullptr;
-    row_id_t temp_val = 0;
+    const uchar *temp_key{nullptr};
+    row_id_t temp_val{0};
 
     std::shared_lock lk(m_art_tree->tree_mutex);
     const bool result = forward ? m_art_iter->next(&temp_key, key_len_out, &temp_val)

@@ -732,7 +732,7 @@ RpdTable::RpdTable(const TABLE *&mysql_table, const TableConfig &config)
       std::transform(comment.begin(), comment.end(), comment.begin(), ::toupper);
     }
 
-    Compress::ENCODING_TYPE encoding = Compress::ENCODING_TYPE::NONE;
+    Compress::ENCODING_TYPE encoding{Compress::ENCODING_TYPE::NONE};
     const char *const patt_str = "RAPID_COLUMN\\s*=\\s*ENCODING\\s*=\\s*(SORTED|VARLEN|BITPACK)";
     std::regex column_encoding_patt(patt_str, std::regex_constants::nosubs | std::regex_constants::icase);
 
@@ -1332,7 +1332,7 @@ row_id_t Table::locate_row(const Rapid_load_context *context, uchar *rowdata) {
     return INVALID_ROW_ID;
   Index::Art_Iterator candidates(index_it->second->impl());
   candidates.init_scan(primary_key.data(), primary_key.size(), true, primary_key.data(), primary_key.size(), true);
-  const uchar *candidate_key = nullptr;
+  const uchar *candidate_key{nullptr};
   uint32_t candidate_length{0};
   row_id_t rowid{INVALID_ROW_ID};
   while (candidates.next(&candidate_key, &candidate_length, &rowid)) {

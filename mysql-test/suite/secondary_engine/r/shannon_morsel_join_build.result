@@ -5,8 +5,8 @@ SET cte_max_recursion_depth=140000;
 CREATE TABLE b(id INT PRIMARY KEY,k INT,k2 INT,g INT,v DECIMAL(12,2),s VARCHAR(12)) SECONDARY_ENGINE=rapid;
 CREATE TABLE p(id INT PRIMARY KEY,k INT,k2 INT,g INT,v BIGINT) SECONDARY_ENGINE=rapid;
 INSERT INTO p WITH RECURSIVE seq AS (SELECT 1 n UNION ALL SELECT n+1 FROM seq WHERE n<140000)
-SELECT n,IF(MOD(n,23)=0,NULL,MOD(n,20000)),MOD(n,3),MOD(n,9),n-70000 FROM seq;
-INSERT INTO b SELECT id,IF(MOD(id,17)=0,NULL,MOD(id,20000)),k2,MOD(id,5),
+SELECT n,IF(MOD(n,23)=0,NULL,MOD(n,20000)-10000),MOD(n,3)-1,MOD(n,9),n-70000 FROM seq;
+INSERT INTO b SELECT id,IF(MOD(id,17)=0,NULL,MOD(id,20000)-10000),k2,MOD(id,5),
 IF(MOD(id,11)=0,NULL,(id-35000)*1.25),IF(MOD(id,13)=0,NULL,CONCAT('v',MOD(id,97))) FROM p WHERE id<=70000;
 ANALYZE TABLE b,p;
 Table	Op	Msg_type	Msg_text
@@ -39,6 +39,9 @@ SET debug='+d,rapid_parallel_join_finalize_failure';
 SELECT SUM(b.v),COUNT(*) FROM p JOIN b ON p.k=b.k AND p.k2=b.k2;
 ERROR HY000: Rapid injected parallel join finalize failure
 SET debug='-d,rapid_parallel_join_finalize_failure';
+# One worker can claim the entire build and still reach parallel finalize.
+SELECT SUM(b.v),COUNT(*) FROM p JOIN b ON p.k=b.k AND p.k2=b.k2;
+ERROR HY000: Rapid injected parallel join finalize failure
 # Prepared executions rebuild or reuse a complete immutable build only.
 PREPARE stmt FROM 'SELECT SUM(b.v),COUNT(*) FROM p JOIN b ON p.k=b.k AND p.k2=b.k2';
 EXECUTE stmt;

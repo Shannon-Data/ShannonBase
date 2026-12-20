@@ -27,9 +27,9 @@
 #include <gtest/gtest.h>
 #include <memory_resource>
 #include <random>
-#include "storage/rapid_engine/optimizer/runtime_bloom_filter.h"
+#include "storage/rapid_engine/executor/iterators/hash_join_iterator.h"
 
-using ShannonBase::Optimizer::Utils::RuntimeBloomFilter;
+using ShannonBase::Executor::RuntimeBloomFilter;
 
 TEST(RapidBloomFilter, DisabledAndBudgetFailureNeverReject) {
   RuntimeBloomFilter filter(std::pmr::new_delete_resource());
@@ -78,7 +78,7 @@ TEST(RapidBloomFilter, AllocationFailureIsOptional) {
 }
 
 TEST(RapidBloomPolicy, EffectiveResourcesAndQueuedWorkReduceAllowance) {
-  using ShannonBase::Optimizer::Utils::RuntimeBloomPolicy;
+  using ShannonBase::Executor::RuntimeBloomPolicy;
   constexpr size_t mib = 1024 * 1024;
   const auto idle = RuntimeBloomPolicy::choose(64 * mib, 16 * mib, 512 * mib, 32 * mib, 64 * mib, 1, false);
   const auto busy = RuntimeBloomPolicy::choose(64 * mib, 16 * mib, 512 * mib, 32 * mib, 64 * mib, 8, true);
@@ -95,7 +95,7 @@ TEST(RapidBloomPolicy, EffectiveResourcesAndQueuedWorkReduceAllowance) {
 }
 
 TEST(RapidBloomPolicy, ScanPlacementRecoversWithHysteresis) {
-  using ShannonBase::Optimizer::Utils::RuntimeBloomPolicy;
+  using ShannonBase::Executor::RuntimeBloomPolicy;
   const auto choose = RuntimeBloomPolicy::scan_pushdown_after_sample;
   EXPECT_TRUE(choose(true, 0, 0));
   EXPECT_FALSE(choose(false, 0, 0));

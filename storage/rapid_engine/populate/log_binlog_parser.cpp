@@ -91,7 +91,7 @@ bool covered(const Position &floor, const std::string &file, uint64_t offset) {
   if (file == floor.file) return offset <= floor.offset;
 
   const auto sequence = [](const std::string &name) {
-    uint64_t value = 0;
+    uint64_t value{0};
     const auto dot = name.rfind('.');
     if (dot != std::string::npos) std::from_chars(name.data() + dot + 1, name.data() + name.size(), value);
     return value;
@@ -283,11 +283,11 @@ bool BinlogParser::read_batch(THD *thd, const std::vector<BinlogTableBinding> &b
 
   std::unordered_map<uint64_t, Map> maps;
   BinlogTransaction transaction;
-  size_t transaction_bytes = 0, batch_bytes = 0;
+  size_t transaction_bytes{0}, batch_bytes{0};
   size_t budget = std::min<size_t>(shannon_rpd_engine_cfg.pop_buff_sz_max, 64ULL * 1024 * 1024);
   DBUG_EXECUTE_IF("rapid_committed_small_budget", { budget = 1024 * 1024; });
-  bool in_payload = false;
-  uint64_t scanned = 0;
+  bool in_payload{false};
+  uint64_t scanned{0};
   for (auto &[file, input] : inputs) {
     auto &reader = *input;
     uint64_t previous_offset = reader.position();
@@ -317,14 +317,14 @@ bool BinlogParser::read_batch(THD *thd, const std::vector<BinlogTableBinding> &b
       previous_offset = end_offset;
       if (last && end_offset > committed_end.offset) return false;
 
-      bool terminal = false;
+      bool terminal{false};
       switch (event->get_type_code()) {
         case TRANSACTION_PAYLOAD_EVENT:
           in_payload = true;
           break;
         case TABLE_MAP_EVENT: {
           auto map = std::static_pointer_cast<Table_map_log_event>(event);
-          const BinlogTableBinding *binding = nullptr;
+          const BinlogTableBinding *binding{nullptr};
           for (const auto &candidate : bindings)
             if (std::strcmp(map->get_db_name(), candidate.table->s->db.str) == 0 &&
                 std::strcmp(map->get_table_name(), candidate.table->s->table_name.str) == 0) {
@@ -502,7 +502,7 @@ CommitPosition commit_position(const char *file, uint64_t offset) noexcept {
   const char *suffix = std::strrchr(file, '.');
   if (!suffix || !*++suffix) return {};
 
-  uint64_t sequence = 0;
+  uint64_t sequence{0};
   for (; *suffix; ++suffix) {
     if (*suffix < '0' || *suffix > '9') return {};
 
@@ -630,7 +630,7 @@ TABLE *open_decode_table(THD *thd, const Loaded &entry) {
   const char *name = strmake_root(thd->mem_root, entry.table.c_str(), entry.table.size());
   auto *ref = new (thd->mem_root) Table_ref(db, name, TL_READ);
   MDL_REQUEST_INIT(&ref->mdl_request, MDL_key::TABLE, db, name, MDL_SHARED, MDL_TRANSACTION);
-  uint count = 0;
+  uint count{0};
   if (open_tables(thd, &ref, &count, MYSQL_OPEN_GET_NEW_TABLE | MYSQL_OPEN_IGNORE_FLUSH | MYSQL_OPEN_FORCE_SHARED_MDL))
     return nullptr;
 
@@ -710,11 +710,11 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
   thd->variables.lock_wait_timeout = 1;
   thd->variables.use_secondary_engine = SECONDARY_ENGINE_OFF;
   std::vector<BinlogTableBinding> bindings;
-  bool retry = false;
+  bool retry{false};
   for (const auto &entry : catalog) {
     TABLE *source = open_decode_table(thd, entry);
     if (!source) {
-      bool expired = false;
+      bool expired{false};
       {
         std::lock_guard lock(consumer.mutex);
         auto found = consumer.loaded.find(entry.id);
@@ -738,7 +738,7 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
       if (found != consumer.loaded.end() && found->second.generation == entry.generation)
         found->second.open_failed_since = {};
     }
-    bool source_matches = false;
+    bool source_matches{false};
     try {
       source_matches = source->file->get_table_id() == entry.id && BinlogParser::supports(source) &&
                        schema_signature(source) == entry.schema;
@@ -763,7 +763,7 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
   }
   std::vector<BinlogTransaction> batch;
   Position assembled;
-  const char *failure_reason = nullptr;
+  const char *failure_reason{nullptr};
   Position committed_end;
   try {
     committed_end = position(target, prefix);
@@ -779,7 +779,7 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
   // Stamp a bounded batch, enqueue it in source order, and wait once per
   // table. All versions remain behind the publication fence until every
   // participant has applied its entire portion.
-  uint64_t last_scn = 0;
+  uint64_t last_scn{0};
   std::vector<table_id_t> touched;
   for (auto &transaction : batch) {
     const uint64_t scn = TransactionCoordinator::instance().allocate_scn();
@@ -836,7 +836,7 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
     return old != catalog.end() && now != consumer.loaded.end() && old->generation == now->second.generation;
   };
 
-  bool fenced = true;
+  bool fenced{true};
   auto finish_publish = [&] {
     std::lock_guard lock(consumer.mutex);
     std::erase_if(touched, [&](table_id_t id) { return !current_entry(id); });
@@ -858,13 +858,13 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
 
   const auto stall_timeout = std::chrono::milliseconds(shannon_rpd_engine_cfg.query_sync_timeout_ms);
   auto last_progress = Clock::now();
-  bool success = true;
+  bool success{true};
 
   for (auto &transaction : batch) {
     for (auto &record : transaction.changes) {
       if (!record.m_commit_scn) continue;
       int result;
-      uint64_t progress = 0;
+      uint64_t progress{0};
       while ((result = enqueue_current(record)) == static_cast<int>(PROPAGATION_FAILED::BUFFER_FULL)) {
         if (consumer.stop.load()) return nullptr;
 

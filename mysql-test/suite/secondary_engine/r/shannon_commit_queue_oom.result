@@ -1,3 +1,4 @@
+# restart: --rapid_reload_on_restart=ON
 CALL mtr.add_suppression('Rapid transaction callback failed; affected loaded tables require reload');
 CREATE DATABASE sh_commit_queue;
 USE sh_commit_queue;

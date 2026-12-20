@@ -221,7 +221,7 @@ bool StorageIndex::can_skip_simple_predicate(const Simple_Predicate *pred) const
       } break;
       case PredicateOperator::IN: {
         // col IN (val1, val2, val3, ...) : Can skip if all values in the IN list are outside [min, max]
-        bool all_outside = true;
+        bool all_outside{true};
         for (const auto &val : pred->value_list) {
           double target = val.as_double();
           if (target >= min_val && target <= max_val) {
@@ -289,7 +289,7 @@ bool StorageIndex::can_skip_simple_predicate(const Simple_Predicate *pred) const
         if (min_str >= lower && max_str <= upper) return true;
       } break;
       case PredicateOperator::IN: {
-        bool all_outside = true;
+        bool all_outside{true};
         for (const auto &val : pred->value_list) {
           const std::string &target = val.as_string();
           if (target >= min_str && target <= max_str) {
@@ -370,7 +370,7 @@ bool StorageIndex::can_skip_compound_predicate(const Compound_Predicate *pred) c
 
 double StorageIndex::estimate_selectivity(const std::vector<Predicate> &predicates) const {
   if (predicates.empty()) return 1.0;
-  double selectivity = 1.0;
+  double selectivity{1.0};
 
   for (const auto &pred : predicates) {
     double pred_selectivity = pred.estimate_selectivity(this);
@@ -439,7 +439,7 @@ bool StorageIndex::deserialize(std::istream &in) {
   // Unused today: the snapshot path rebuilds the zone map instead of restoring
   // it. Validate before allocating anyway, so the first caller does not inherit
   // a resize() sized straight from a truncated file.
-  constexpr size_t kMaxColumns = 4096;  // MAX_FIELDS
+  constexpr size_t kMaxColumns{4096};  // MAX_FIELDS
   constexpr size_t kMaxStringStat = 64 * 1024;
 
   std::unique_lock lock(m_mutex);

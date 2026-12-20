@@ -134,11 +134,11 @@ FROM information_schema.OPTIMIZER_TRACE;
 parallel_capable	blocked_by	candidates	reasons	as_expected
 no	plan_shape	["aggregate"]	["unsupported_aggregate"]	1
 #
-# A materialized derived table blocks the aggregate reading from it.
+# A materialized derived table can feed the aggregate in batches.
 #
-SET @parallel_capable='no', @parallel_blocked_by='plan_shape',
+SET @parallel_capable='yes', @parallel_blocked_by='absent',
 @parallel_operators='["aggregate","materialized_derived"]',
-@parallel_reasons='["materialized_derived","materialized_derived"]';
+@parallel_reasons='["batch_pipeline","batch_pipeline"]';
 SET SESSION optimizer_trace='enabled=on,one_line=off';
 SELECT SUM(x.s) FROM (SELECT g, SUM(n) s FROM t GROUP BY g) x;
 SUM(x.s)
@@ -167,14 +167,13 @@ AS reasons,
 @parallel_ok AS as_expected
 FROM information_schema.OPTIMIZER_TRACE;
 parallel_capable	blocked_by	candidates	reasons	as_expected
-no	plan_shape	["aggregate", "materialized_derived"]	["materialized_derived", "materialized_derived"]	1
+yes	absent	["aggregate", "materialized_derived"]	["batch_pipeline", "batch_pipeline"]	1
 #
-# A nested loop join blocks the pipeline above it, and the leaf left on
-# the native executor is reported on its own.
+# The native leaf blocks both the nested loop join and the aggregate.
 #
 SET @parallel_capable='no', @parallel_blocked_by='plan_shape',
 @parallel_operators='["aggregate","nested_loop_join","mysql_native"]',
-@parallel_reasons='["nested_loop_join","nested_loop_join","mysql_native_island"]';
+@parallel_reasons='["mysql_native_island","mysql_native_island","mysql_native_island"]';
 SET optimizer_switch='hypergraph_optimizer=off,block_nested_loop=off';
 SET SESSION optimizer_trace='enabled=on,one_line=off';
 SELECT SUM(t.n) FROM t, dim WHERE t.id < dim.k;
@@ -204,7 +203,7 @@ AS reasons,
 @parallel_ok AS as_expected
 FROM information_schema.OPTIMIZER_TRACE;
 parallel_capable	blocked_by	candidates	reasons	as_expected
-no	plan_shape	["aggregate", "nested_loop_join", "mysql_native"]	["nested_loop_join", "nested_loop_join", "mysql_native_island"]	1
+no	plan_shape	["aggregate", "nested_loop_join", "mysql_native"]	["mysql_native_island", "mysql_native_island", "mysql_native_island"]	1
 SET optimizer_switch='hypergraph_optimizer=on';
 #
 # Without the secondary engine there is no Rapid plan, so no section.

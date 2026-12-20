@@ -38,7 +38,7 @@ uint8_t BitPackedColumn::WidthFor(int64_t min_value, int64_t max_value) {
   const uint64_t span = static_cast<uint64_t>(max_value) - static_cast<uint64_t>(min_value);
   if (span == 0) return 1;
 
-  uint8_t bits = 0;
+  uint8_t bits{0};
   for (uint64_t v = span; v != 0; v >>= 1) ++bits;
   return bits > kMaxWidth ? 0 : bits;
 }
@@ -62,8 +62,8 @@ bool BitPackedColumn::GetCode(size_t row, uint64_t *code) const {
   size_t byte = bit >> 3;
   unsigned shift = static_cast<unsigned>(bit & 7u);
   unsigned left = m_width;
-  uint64_t value = 0;
-  unsigned done = 0;
+  uint64_t value{0};
+  unsigned done{0};
   while (left > 0) {
     const unsigned take = std::min<unsigned>(left, 8u - shift);
     const uint8_t mask = static_cast<uint8_t>((1u << take) - 1u);
@@ -85,7 +85,7 @@ bool BitPackedColumn::SetCode(size_t row, uint64_t code) {
   size_t byte = bit >> 3;
   unsigned shift = static_cast<unsigned>(bit & 7u);
   unsigned left = m_width;
-  unsigned done = 0;
+  unsigned done{0};
   while (left > 0) {
     const unsigned take = std::min<unsigned>(left, 8u - shift);
     const uint8_t mask = static_cast<uint8_t>(((1u << take) - 1u) << shift);
@@ -100,7 +100,7 @@ bool BitPackedColumn::SetCode(size_t row, uint64_t code) {
 }
 
 bool BitPackedColumn::GetValue(size_t row, int64_t *value) const {
-  uint64_t code = 0;
+  uint64_t code{0};
   if (value == nullptr || !GetCode(row, &code)) return false;
   // The bias is the column minimum, so code + bias cannot leave int64.
   *value = static_cast<int64_t>(code) + m_bias;
@@ -139,13 +139,13 @@ bool BitPackedColumn::MatchValueRange(size_t row_begin, size_t count, int64_t lo
     const size_t step = m_width / 8;
     for (size_t i = 0; i < rows; ++i) {
       const uint8_t *src = m_buffer + byte + i * step;
-      uint64_t code = 0;
+      uint64_t code{0};
       if (m_width == 16) {
-        uint16_t word = 0;
+        uint16_t word{0};
         std::memcpy(&word, src, sizeof(word));
         code = word;
       } else {
-        uint32_t word = 0;
+        uint32_t word{0};
         std::memcpy(&word, src, sizeof(word));
         code = word;
       }
@@ -155,7 +155,7 @@ bool BitPackedColumn::MatchValueRange(size_t row_begin, size_t count, int64_t lo
   }
 
   for (size_t i = 0; i < rows; ++i) {
-    uint64_t code = 0;
+    uint64_t code{0};
     if (!GetCode(row_begin + i, &code)) return false;
     set_if_match(i, code);
   }

@@ -474,8 +474,8 @@ int RapidCursor::populate_row_from_chunks(size_t row_idx) {
 std::pair<const uchar *, size_t> RapidCursor::resolve_blob_from_chunk(uint32_t col_idx, size_t row_in_batch) {
   const auto &chunk = m_col_chunks[col_idx];
   if (chunk.has_varlen_payloads()) {
-    const uchar *payload = nullptr;
-    size_t length = 0;
+    const uchar *payload{nullptr};
+    size_t length{0};
     if (!chunk.varlen_value(row_in_batch, &payload, &length)) return {nullptr, 0};
     return {payload, length};
   }
@@ -710,7 +710,7 @@ bool RapidCursor::column_packed_from(uint32 col, size_t from_imcu) const {
   return true;
 }
 
-std::unique_ptr<Executor::Morsel::ParallelSource> RapidCursor::create_parallel_source(
+std::unique_ptr<Executor::Parallel::ParallelSource> RapidCursor::create_parallel_source(
     ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields, bool index_reverse) {
   if (!m_scan_context || m_scan_limit != HA_POS_ERROR || m_scan_offset != 0 || m_data_source->part_info) return {};
   for (Field *field : fields) {
@@ -735,25 +735,26 @@ std::unique_ptr<Executor::Morsel::ParallelSource> RapidCursor::create_parallel_s
     const auto *key_index = m_rpd_table->get_index(desc->key_name);
     if (key_index == nullptr || key_index->has_versioned_keys()) return {};
 
-    // Only a row bound is computed here. The candidate walk itself moved into
-    // the source, so a caller that abandons the parallel phase never pays for a
-    // full index traversal.
+    // Gate on the row bound before paying for the ART walk the source runs in
+    // its constructor; a caller must not pay to enumerate an index it will not
+    // split, and more candidates than the source can hold fall back to serial.
     size_t row_bound{0};
     for (const auto &imcu : m_scan_imcus) {
       if (imcu) row_bound += imcu->get_row_count();
     }
-    if (row_bound < 2 * Executor::Morsel::ParallelQueue::kClaimRows) return {};
-    // Collect() cannot hold more candidates than this; past it the source used to
-    // return an empty result instead of falling back to the serial path.
-    if (row_bound > Executor::Morsel::ParallelIndexScan::kMaxCandidates) return {};
-    return std::make_unique<Executor::Morsel::ParallelIndexScan>(
-        memory, m_scan_context.get(), m_scan_imcus, m_scan_predicates, fields,
-        static_cast<uint32_t>(m_rpd_table->meta().rows_per_imcu), index->impl(), row_bound);
+    if (row_bound < 2 * Executor::Parallel::ParallelScanState::kClaimRows) return {};
+    if (row_bound > Executor::Parallel::IndexScanSource::kMaxCandidates) return {};
+    auto source = std::make_unique<Executor::Parallel::IndexScanSource>(memory, m_scan_context.get(), m_scan_imcus,
+                                                                        m_scan_predicates, fields, index->impl());
+    // A concurrent key update publishes the versioned flag before inserting
+    // its new ART entry. Discard a walk that could contain both versions.
+    if (key_index->has_versioned_keys() || source->MaxThreads() < 2) return {};
+    return source;
   }
 
   if (m_scan_state.curr_row_idx.load(std::memory_order_acquire) != 0) return {};
-  return std::make_unique<Executor::Morsel::ParallelScan>(memory, m_scan_context.get(), m_scan_imcus, m_scan_predicates,
-                                                          fields, m_use_storage_index);
+  return std::make_unique<Executor::Parallel::TableScanSource>(memory, m_scan_context.get(), m_scan_imcus,
+                                                               m_scan_predicates, fields, m_use_storage_index);
 }
 
 int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &chunks,
@@ -822,8 +823,8 @@ int RapidCursor::complete_projection(std::pmr::vector<Executor::ColumnChunk> &ch
         if (values[j]) {
           if (chunk.varlen_capable()) {
             CU *cu = m_scan_imcus[imcu_index]->get_cu(projection[j]);
-            const uchar *payload = nullptr;
-            size_t payload_len = 0;
+            const uchar *payload{nullptr};
+            size_t payload_len{0};
             if (cu == nullptr || !cu->copy_varlen_cell(values[j], varlen_scratch, &payload, &payload_len) ||
                 !chunk.set_varlen(physical, payload, payload_len, false)) {
               failed = true;
@@ -1028,7 +1029,7 @@ int RapidCursor::position_index(const uchar *key, uint key_len, ha_rkey_function
   const uchar *start_ptr = m_key.empty() ? nullptr : m_key.data();
   const uint start_len = static_cast<uint>(m_key.size());
 
-  const uchar *end_ptr = nullptr;
+  const uchar *end_ptr{nullptr};
   uint end_len{0};
   bool end_incl{false};
   m_end_key.clear();
@@ -1310,7 +1311,7 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
   run_keys.clear();
   run_offsets.reserve(window);
   size_t run_imcu = std::numeric_limits<size_t>::max();
-  Imcu *run_imcu_ptr = nullptr;
+  Imcu *run_imcu_ptr{nullptr};
 
   auto flush_run = [&]() {
     if (!run_offsets.empty() && run_imcu_ptr != nullptr) {
@@ -1346,9 +1347,9 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
     run_keys.clear();
   };
 
-  const uchar *key = nullptr;
+  const uchar *key{nullptr};
   uint32_t key_len{0};
-  row_id_t rowid = INVALID_ROW_ID;
+  row_id_t rowid{INVALID_ROW_ID};
   const size_t fill_rows = window;
   for (size_t seen = 0; seen < fill_rows; ++seen) {
     const bool found =
@@ -1587,7 +1588,7 @@ void ColumnChunkRecv::on_row(row_id_t rowid, const std::vector<const uchar *> &r
         }
         continue;
       }
-      CU *cu = nullptr;
+      CU *cu{nullptr};
       if (cursor != nullptr) {
         for (const auto &imcu : cursor->m_scan_imcus) {
           if (!imcu) continue;
@@ -1597,8 +1598,8 @@ void ColumnChunkRecv::on_row(row_id_t rowid, const std::vector<const uchar *> &r
           break;
         }
       }
-      const uchar *payload = nullptr;
-      size_t payload_len = 0;
+      const uchar *payload{nullptr};
+      size_t payload_len{0};
       if (cu == nullptr || !cu->copy_varlen_cell(value, varlen_scratch, &payload, &payload_len) ||
           !chunk.add_varlen(payload, payload_len, false)) {
         append_failed = true;

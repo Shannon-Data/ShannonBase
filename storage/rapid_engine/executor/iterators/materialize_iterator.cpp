@@ -77,7 +77,7 @@ VectorizedMaterializeIterator::VectorizedMaterializeIterator(THD *thd, unique_pt
       m_memory(m_reservation.bytes()),
       m_source(std::move(source)),
       m_table(table),
-      m_columns(&m_memory),
+      m_columns(std::make_shared<std::pmr::vector<ColumnChunk>>(&m_memory)),
       m_tail(&m_memory),
       m_input(&m_memory),
       m_limit(limit) {}
@@ -115,7 +115,7 @@ bool VectorizedMaterializeIterator::WriteBlock() {
   if (!m_file->append(&count, sizeof(count))) return Error("Rapid materialization spool write failed");
 
   const size_t null_bytes = (m_rows + 7) / 8;
-  for (auto &column : m_columns) {
+  for (auto &column : *m_columns) {
     if (!column.valid()) continue;
 
     const size_t width = column.width();
@@ -146,7 +146,7 @@ bool VectorizedMaterializeIterator::InitImpl() {
 
   m_ready = false;
   m_file.reset();
-  m_columns.clear();
+  m_columns->clear();
   m_tail.clear();
   m_input.clear();
   m_input_selection.clear();
@@ -173,13 +173,13 @@ bool VectorizedMaterializeIterator::InitImpl() {
   if (m_batch_capacity == 0) return Error("Rapid materialization batch exceeds its memory budget");
 
   size_t capacity = m_batch_capacity;
-  if (!ShannonBase::Utils::Reserve(m_columns, m_table->s->fields))
+  if (!ShannonBase::Utils::Reserve(*m_columns, m_table->s->fields))
     return Error("Rapid materialization column descriptors allocation failed");
 
   for (uint i = 0; i < m_table->s->fields; ++i) {
-    m_columns.emplace_back(bitmap_is_set(m_table->read_set, i) ? m_table->field[i] : nullptr,
-                           bitmap_is_set(m_table->read_set, i) ? capacity : 0, &m_memory);
-    if (m_columns.back().failed()) return Error("Rapid materialization could not retain a column");
+    m_columns->emplace_back(bitmap_is_set(m_table->read_set, i) ? m_table->field[i] : nullptr,
+                            bitmap_is_set(m_table->read_set, i) ? capacity : 0, &m_memory);
+    if (m_columns->back().failed()) return Error("Rapid materialization could not retain a column");
   }
 
   // Batch input fills the retained columns directly; row input reads records.
@@ -206,7 +206,7 @@ bool VectorizedMaterializeIterator::InitImpl() {
     if (m_rows == capacity) {
       if (capacity < m_max_rows) {
         const size_t next = std::min(m_max_rows, capacity * 2);
-        for (auto &column : m_columns) {
+        for (auto &column : *m_columns) {
           if (column.valid() && !column.grow(next)) return Error("Rapid materialization column growth failed");
         }
         capacity = next;
@@ -221,16 +221,16 @@ bool VectorizedMaterializeIterator::InitImpl() {
       const int result = batch->ReadSelectedBatch(m_input, requested, rows, m_input_selection);
       if (result != 0 && result != HA_ERR_END_OF_FILE) return true;
 
-      for (size_t i = 0; i < m_columns.size(); ++i) {
-        if (!m_columns[i].valid()) continue;
+      for (size_t i = 0; i < m_columns->size(); ++i) {
+        if (!(*m_columns)[i].valid()) continue;
         if (m_input_selection.empty()) {
-          if (!m_columns[i].append_range_from(m_input[i], 0, rows))
+          if (!(*m_columns)[i].append_range_from(m_input[i], 0, rows))
             return Error("Rapid materialization batch append failed");
           continue;
         }
         for (size_t row = 0; row < rows; ++row) {
           const size_t physical = m_input_selection[row];
-          if (!m_columns[i].append_from(m_input[i], physical))
+          if (!(*m_columns)[i].append_from(m_input[i], physical))
             return Error("Rapid materialization batch append failed");
         }
       }
@@ -247,7 +247,7 @@ bool VectorizedMaterializeIterator::InitImpl() {
     if (result == -1) break;
     if (result != 0) return true;
 
-    for (auto &column : m_columns) {
+    for (auto &column : *m_columns) {
       if (!column.valid()) continue;
       Field *field = column.source_field();
       const bool is_null = field->is_null();
@@ -277,7 +277,7 @@ int VectorizedMaterializeIterator::EnsureBlock() {
     return Error("Rapid materialization spool header is invalid");
 
   const size_t null_bytes = (rows + 7) / 8;
-  for (auto &column : m_columns) {
+  for (auto &column : *m_columns) {
     if (!column.valid()) continue;
     column.clear();
     if (column.capacity() < rows && !column.grow(rows))
@@ -322,7 +322,7 @@ int VectorizedMaterializeIterator::Read() {
 
   const int result = EnsureBlock();
   if (result != 0) return result;
-  Restore(m_columns, m_position++);
+  Restore(*m_columns, m_position++);
   ++m_emitted;
   return 0;
 }
@@ -341,9 +341,9 @@ int VectorizedMaterializeIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chun
     }
 
     // Rows pushed back by a child are served before the resident block.
-    const auto *source = &m_columns;
+    const auto *source = m_columns.get();
     size_t position = m_position;
-    size_t available = 0;
+    size_t available{0};
     bool from_tail = m_tail_count != 0;
     if (from_tail) {
       source = &m_tail;
@@ -367,7 +367,7 @@ int VectorizedMaterializeIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chun
     for (auto &target : chunks) {
       if (!target.valid()) continue;
 
-      const ColumnChunk *column = nullptr;
+      const ColumnChunk *column{nullptr};
       for (const auto &candidate : *source) {
         if (candidate.valid() && candidate.source_field() == target.source_field()) {
           column = &candidate;
@@ -400,54 +400,73 @@ bool VectorizedMaterializeIterator::PushbackBatchTail(const std::pmr::vector<Col
   return PushbackBatchTailShared(chunks, from, total, &m_tail, &m_tail_start, &m_tail_count, nullptr, &m_memory);
 }
 
-std::unique_ptr<Morsel::ParallelSource> VectorizedMaterializeIterator::CreateParallelSource(
+std::unique_ptr<Parallel::ParallelSource> VectorizedMaterializeIterator::CreateParallelSource(
     ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields) {
   // Only the resident block is safe to hand out: a spool file is positioned by the
   // coordinator's cursor, and the tail holds rows already served to it.
   if (!m_ready || m_file || m_tail_count != 0 || m_position != 0 || m_emitted != 0 || fields.empty()) return {};
   if (m_rows != m_total) return {};
-  return std::make_unique<Morsel::MaterializedSource>(memory, m_columns, m_total, fields);
+  return std::make_unique<Parallel::MaterializedSource>(memory, m_columns, m_total, fields);
 }
 
-namespace Morsel {
-bool MaterializedSource::ExecuteImpl(THD *, ResMgmt::BoundedMemoryResource *memory, const std::atomic<bool> &cancelled,
-                                     const Consumer &consume) {
-  constexpr size_t capacity = kBatchRows;
-  // One chunk per requested field, bound to the resident column holding it; a
-  // field with no resident column means the caller wants something this block
-  // does not own, so refuse rather than emit a partial row.
-  std::pmr::vector<ColumnChunk> chunks(memory);
-  std::pmr::vector<const ColumnChunk *> columns(memory);
-  std::pmr::vector<uint32_t> selection(memory);
-  std::pmr::vector<uint64_t> ordinals(memory);
-  if (!ShannonBase::Utils::Reserve(chunks, m_fields.size()) || !ShannonBase::Utils::Reserve(columns, m_fields.size()) ||
-      !ShannonBase::Utils::Reserve(ordinals, capacity))
-    return true;
-  for (Field *field : m_fields) {
-    const ColumnChunk *column = Find(field);
-    if (column == nullptr) return true;
-    chunks.emplace_back(field, capacity, memory);
-    if (chunks.back().failed() || chunks.back().width() != column->width()) return true;
-    columns.push_back(column);
-  }
+namespace Parallel {
+class MaterializedSource::LocalState final : public LocalSourceState {
+ public:
+  explicit LocalState(MaterializedSource *source) : m_source(source) {}
 
-  Task parallel;
-  while (!cancelled.load(std::memory_order_acquire) && m_queue.Claim(&parallel)) {
-    for (size_t offset = 0; offset < parallel.count; offset += capacity) {
-      if (cancelled.load(std::memory_order_acquire)) return false;
-      for (auto &chunk : chunks) chunk.clear();
-      ordinals.clear();
-      const size_t begin = parallel.begin + offset;
-      const size_t count = std::min(capacity, parallel.count - offset);
-      for (size_t col = 0; col < chunks.size(); ++col)
-        if (!chunks[col].append_range_from(*columns[col], begin, count)) return true;
-      for (size_t i = 0; i < count; ++i) ordinals.push_back(begin + i);
-      if (consume(chunks, count, selection, ordinals)) return true;
+  ParallelResultType GetData(ExecutionContext &context, DataChunk &chunk) override {
+    if (context.Cancelled()) return ParallelResultType::kFinished;
+    if (!chunk.Prepare(m_source->m_fields, ParallelSource::kBatchRows)) {
+      context.Fail();
+      return ParallelResultType::kFinished;
+    }
+    for (;;) {
+      if (context.Cancelled()) return ParallelResultType::kFinished;
+      if (!m_has_range) {
+        if (!m_source->m_queue.NextTask(&m_range)) return ParallelResultType::kFinished;
+        m_offset = 0;
+        m_has_range = true;
+      }
+      if (m_offset >= m_range.count) {
+        m_has_range = false;
+        continue;
+      }
+      const size_t count = std::min(ParallelSource::kBatchRows, m_range.count - m_offset);
+      const size_t begin = m_range.begin + m_offset;
+      for (size_t col = 0; col < chunk.columns.size(); ++col) {
+        const ColumnChunk *column = m_source->Find(m_source->m_fields[col]);
+        if (column == nullptr || chunk.columns[col].width() != column->width() ||
+            !chunk.columns[col].append_range_from(*column, begin, count)) {
+          context.Fail();
+          return ParallelResultType::kFinished;
+        }
+      }
+      for (size_t i = 0; i < count; ++i) chunk.ordinals.push_back(begin + i);
+      chunk.rows = count;
+      m_offset += count;
+      return ParallelResultType::kHaveMoreOutput;
     }
   }
-  return false;
+
+ private:
+  MaterializedSource *m_source;
+  MorselRange m_range;
+  size_t m_offset{0};
+  bool m_has_range{false};
+};
+
+std::unique_ptr<LocalSourceState> MaterializedSource::CreateLocalState(ExecutionContext &context) {
+  for (Field *field : m_fields) {
+    if (Find(field) == nullptr) {
+      // A field with no resident column means the caller wants something this
+      // block does not own, so refuse rather than emit a partial row.
+      context.Fail();
+      return nullptr;
+    }
+  }
+  return std::make_unique<LocalState>(this);
 }
-}  // namespace Morsel
+}  // namespace Parallel
 
 }  // namespace Executor
 }  // namespace ShannonBase

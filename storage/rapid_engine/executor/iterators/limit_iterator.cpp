@@ -87,7 +87,7 @@ bool VectorizedLimitIterator::Init() {
   if (!m_batch) return m_native.Init();
 
   if (m_offset) {
-    size_t columns = 0;
+    size_t columns{0};
     for (const auto &entry : m_tables.tables()) columns += entry.table->s->fields;
 
     if (!ShannonBase::Utils::Reserve(m_discard, columns)) return Error();

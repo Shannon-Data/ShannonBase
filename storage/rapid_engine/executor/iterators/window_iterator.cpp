@@ -375,8 +375,8 @@ bool VectorizedWindowIterator::CanVectorize(const Temp_table_param *param) {
   // frames: the ROWS ... CURRENT ROW frame clears needs_buffering() above.
   if (!IsSupportedFrame(w->frame())) return false;
 
-  const TABLE *out_table = nullptr;
-  bool saw_window_function = false;
+  const TABLE *out_table{nullptr};
+  bool saw_window_function{false};
 
   for (const Func_ptr &func : *param->items_to_copy) {
     if (!func.should_copy(CFT_WF)) continue;
@@ -705,7 +705,7 @@ void VectorizedWindowIterator::EraseArgPrefix(size_t count) {
   if (count == 0) return;
   for (ArgColumn &col : m_arg_columns) {
     assert(count <= col.rows);
-    size_t removed_nulls = 0;
+    size_t removed_nulls{0};
     for (size_t i = 0; i < count; ++i) {
       if (GetNullBit(col.null_bits, i)) ++removed_nulls;
     }
@@ -1165,7 +1165,7 @@ int VectorizedWindowIterator::EmitRow() {
     if (row > 0) ++m_emit_group;
   }
 
-  size_t result_index = 0;
+  size_t result_index{0};
   switch (m_granularity) {
     case Granularity::kPerRow:
       result_index = row;
@@ -1197,7 +1197,7 @@ void VectorizedWindowIterator::ErasePrefix(size_t rows) {
   if (rows == 0) return;
   assert(rows <= m_rows);
 
-  size_t results_consumed = 0;
+  size_t results_consumed{0};
   switch (m_granularity) {
     case Granularity::kPerRow:
       results_consumed = rows;

@@ -559,7 +559,7 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
     }
 
     if (cell.is_null) {
-      const uchar *null_value = nullptr;
+      const uchar *null_value{nullptr};
       return simple->evaluate(null_value);
     }
     if (cell.slot == nullptr) return TruthValue::UNKNOWN;
@@ -584,7 +584,7 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
       VarlenDataPool::VarlenReference ref{};
       std::memcpy(&ref, cell.slot, std::min(sizeof(ref), cu->get_normalized_length()));
       if (ref.length == 0) {
-        static const uchar kEmpty = 0;
+        static const uchar kEmpty{0};
         return simple->evaluate(&kEmpty, 0);
       }
       if (ref.is_inline()) {
@@ -605,7 +605,7 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
   const auto *compound = static_cast<const Compound_Predicate *>(pred);
   switch (compound->m_oper) {
     case PredicateOperator::AND: {
-      TruthValue result = TruthValue::TRUE_VALUE;
+      TruthValue result{TruthValue::TRUE_VALUE};
       for (const auto &child : compound->children) {
         const TruthValue c = evaluate_predicate_truth_at_row(context, child.get(), local_row_id);
         if (c == TruthValue::FALSE_VALUE) return TruthValue::FALSE_VALUE;
@@ -614,7 +614,7 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
       return result;
     }
     case PredicateOperator::OR: {
-      TruthValue result = TruthValue::FALSE_VALUE;
+      TruthValue result{TruthValue::FALSE_VALUE};
       for (const auto &child : compound->children) {
         const TruthValue c = evaluate_predicate_truth_at_row(context, child.get(), local_row_id);
         if (c == TruthValue::TRUE_VALUE) return TruthValue::TRUE_VALUE;
@@ -707,7 +707,7 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
       const bool is_null = col_id < m_header.null_masks.size() && m_header.null_masks[col_id] &&
                            Utils::Util::bit_array_get(m_header.null_masks[col_id].get(), local_row_id);
       if (is_null) {
-        const uchar *null_value = nullptr;
+        const uchar *null_value{nullptr};
         (pred->evaluate(null_value) == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
                                                                : Utils::Util::bit_array_reset(&result, i);
         continue;
@@ -733,7 +733,7 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
       const bool is_null = col_id < m_header.null_masks.size() && m_header.null_masks[col_id] &&
                            Utils::Util::bit_array_get(m_header.null_masks[col_id].get(), local_row_id);
       if (is_null) {
-        const uchar *null_value = nullptr;
+        const uchar *null_value{nullptr};
         const TruthValue tv = pred->evaluate(null_value);
         (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
                                        : Utils::Util::bit_array_reset(&result, i);
@@ -921,7 +921,7 @@ bool Imcu::read_row(Rapid_scan_context *context, row_id_t local_row_id, const st
       std::memcpy(&ref, cell.slot, std::min(sizeof(ref), cu->get_normalized_length()));
 
       if (ref.length == 0) {
-        static const uchar kEmpty = 0;
+        static const uchar kEmpty{0};
         output.set_column_copy(col_idx, &kEmpty, 0, cu->type());
         continue;
       }
@@ -1144,7 +1144,7 @@ bool Imcu::rollback_transaction(Transaction::ID txn_id) {
   if (m_header.txn_journal) {
     // An aborted DELETE clears a bit, so an existing bitmap must always reach
     // the journal; only an aborted INSERT needs one allocated for it.
-    bit_array_t *tombstones = nullptr;
+    bit_array_t *tombstones{nullptr};
     {
       std::shared_lock header_lock(m_header_mutex);
       tombstones = m_header.del_mask.get();
@@ -1266,7 +1266,7 @@ bool Imcu::copy_base_cell(CU *src, CU *dst, row_id_t local_row_id) {
     size_t logical_length{0};
     auto value = src->resolve_data(local_row_id, logical_length);
     if (logical_length != 0 && !value.get()) return false;
-    const uchar empty = 0;
+    const uchar empty{0};
     return dst->write(nullptr, local_row_id, value.get() ? value.get() : &empty, logical_length) ==
            ShannonBase::SHANNON_SUCCESS;
   }
@@ -1336,7 +1336,7 @@ bool Imcu::repopulate() try {
 
 namespace {
 constexpr uint32_t kImcuMagic = 0x494D4355u;  // "IMCU" (LE)
-constexpr uint16_t kImcuVersion = 1u;
+constexpr uint16_t kImcuVersion{1u};
 
 // Upper bound for a single serialized CU payload.  CU::deserialize() enforces
 // its own tighter per-CU limits; this only guards the local allocation here.

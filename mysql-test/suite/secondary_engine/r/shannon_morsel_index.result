@@ -1,0 +1,38 @@
+CREATE DATABASE rapid_morsel_index;
+USE rapid_morsel_index;
+SET use_secondary_engine=OFF, cte_max_recursion_depth=30000;
+CREATE TABLE by_key(id INT PRIMARY KEY, g INT NOT NULL, n BIGINT, KEY ix(g)) SECONDARY_ENGINE=rapid;
+INSERT INTO by_key WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<20000)
+SELECT n,MOD(n*23,97),IF(n%13=0,NULL,n) FROM seq;
+ALTER TABLE by_key SECONDARY_LOAD;
+SET secondary_engine_cost_threshold=0, rapid_parallel_workers=12;
+SET optimizer_switch='hypergraph_optimizer=on';
+SET optimizer_trace_max_mem_size=4194304;
+SET use_secondary_engine=OFF;
+SET use_secondary_engine=FORCED;
+SELECT COUNT(*) FROM by_key;
+COUNT(*)
+20000
+SET optimizer_trace='enabled=on';
+SET optimizer_trace='enabled=off';
+# A forward scan can split a single IMCU into multiple runs.
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
+(JSON_VALUE(TRACE,'$**.rapid_parallel_index_scan.candidates') = 20000 AND
+JSON_VALUE(TRACE,'$**.rapid_parallel_index_scan.runs') > 1) AS split_when_possible
+FROM information_schema.OPTIMIZER_TRACE;
+split_when_possible
+1
+SET use_secondary_engine=OFF;
+# Changing the indexed key requires serial candidate validation.
+UPDATE by_key SET g=104 WHERE id=1;
+SET use_secondary_engine=FORCED;
+SELECT COUNT(*) FROM by_key;
+COUNT(*)
+20000
+SET optimizer_trace='enabled=on';
+SET optimizer_trace='enabled=off';
+SELECT JSON_EXTRACT(TRACE,'$**.rapid_parallel_index_scan') IS NULL AS serial_fallback
+FROM information_schema.OPTIMIZER_TRACE;
+serial_fallback
+1
+DROP DATABASE rapid_morsel_index;

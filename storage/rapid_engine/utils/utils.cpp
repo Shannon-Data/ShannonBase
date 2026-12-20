@@ -307,7 +307,7 @@ bool Util::update_rpd_meta_info(const ShannonBase::Rapid_load_context *context, 
                                              false);
 
     // Row count first, so the whole finalization is one locked update.
-    uint64 nrows = 0;
+    uint64 nrows{0};
     if (auto *rpd_table = ShannonBase::Imcs::Imcs::instance()->get_rpd_table(context->m_table_id)) {
       nrows = rpd_table->count_total_rows();
     } else {
@@ -436,7 +436,7 @@ void Util::write_trace_reason(THD *thd, const char *text, const char *reason) {
 
 std::vector<std::string> Util::split(const std::string &str, char delimiter) {
   std::vector<std::string> tokens;
-  size_t start = 0;
+  size_t start{0};
   size_t end = str.find(delimiter);
 
   while (end != std::string::npos) {
@@ -490,8 +490,8 @@ bool Util::wait_for_server_bootup(int timeout_seconds) {
 bool Util::wait_for_server_bootup(int timeout_seconds, std::function<bool()> should_stop) {
   DBUG_TRACE;
 
-  static constexpr int kPollIntervalSec = 1;
-  int elapsed_sec = 0;
+  static constexpr int kPollIntervalSec{1};
+  int elapsed_sec{0};
 
   mysql_mutex_lock(&LOCK_server_started);
   // Component readiness is signaled before SERVER_OPERATING, and also on

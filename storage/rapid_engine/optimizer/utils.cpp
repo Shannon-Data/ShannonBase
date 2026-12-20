@@ -63,7 +63,7 @@ ProjectedInputLayout projected_input_layout(const AccessPath *input) {
   ProjectedInputLayout layout;
   if (input == nullptr) return layout;
 
-  table_map visited = 0;
+  table_map visited{0};
   WalkTablesUnderAccessPath(
       const_cast<AccessPath *>(input),
       [&layout, &visited](TABLE *table) {
@@ -133,7 +133,7 @@ table_map get_tablescovered(const AccessPath *path) {
       // is safe to fold into the result here.
       return get_tablescovered(path->materialize().table_path);
     case AccessPath::APPEND: {
-      table_map result = 0;
+      table_map result{0};
       for (const AppendPathParameters &child : *path->append().children) {
         result |= get_tablescovered(child.path);
       }
@@ -159,7 +159,7 @@ table_map get_tablescovered(const AccessPath *path) {
     case AccessPath::DYNAMIC_INDEX_RANGE_SCAN:
       return safe_map(path->dynamic_index_range_scan().table);
     case AccessPath::INDEX_MERGE: {
-      table_map result = 0;
+      table_map result{0};
       for (AccessPath *child : *path->index_merge().children) result |= get_tablescovered(child);
       return result;
     } break;
@@ -169,7 +169,7 @@ table_map get_tablescovered(const AccessPath *path) {
       return result;
     } break;
     case AccessPath::ROWID_UNION: {
-      table_map result = 0;
+      table_map result{0};
       for (AccessPath *child : *path->rowid_union().children) result |= get_tablescovered(child);
       return result;
     } break;
@@ -206,8 +206,8 @@ bool is_provably_inner_join(const PlanNode *join_node) {
   const bool is_hash_join = (join_node->type() == PlanNode::Type::HASH_JOIN);
   if (!is_hash_join && join_node->type() != PlanNode::Type::NESTED_LOOP_JOIN) return false;
 
-  const JoinPredicate *predicate = nullptr;
-  const AccessPath *original_path = nullptr;
+  const JoinPredicate *predicate{nullptr};
+  const AccessPath *original_path{nullptr};
   if (is_hash_join) {
     const auto *hash_join = static_cast<const HashJoin *>(join_node);
     original_path = hash_join->original_path;
@@ -241,7 +241,7 @@ namespace {
  * double holds an integer exactly only up to 2^53 -- 15 full decimal digits --
  * and both sides of a DECIMAL comparison travel through double
  * (Simple_Predicate::extract_value() decodes the column with
- * get_field_numeric<double>(), and extract_value_from_item() stores the
+ * get_field_numeric<double>(), and PredicateValue::build_from_item() stores the
  * constant into the field and reads val_real()). Beyond 15 digits two distinct
  * DECIMALs can land on the same double, which for a row filter means
  * qualifying the wrong rows -- so only a precision that round-trips exactly may
@@ -249,7 +249,7 @@ namespace {
  * decodes through the same double.
  */
 bool decimal_fits_double_exactly(const Field *field) {
-  constexpr uint kMaxExactDecimalDigitsInDouble = 15;
+  constexpr uint kMaxExactDecimalDigitsInDouble{15};
   if (field == nullptr || field->type() != MYSQL_TYPE_NEWDECIMAL) return false;
   return down_cast<const Field_new_decimal *>(field)->precision <= kMaxExactDecimalDigitsInDouble;
 }
@@ -291,8 +291,8 @@ double like_pattern_selectivity(const Item_func *like_func) {
   // in practice matches far less than a prefix does; an anchored pattern is
   // closer to an equality. Neither is derived from statistics -- these are the
   // conventional defaults, and they exist to be less wrong than a flat 0.5.
-  constexpr double kContainsSelectivity = 0.05;
-  constexpr double kAnchoredSelectivity = 0.1;
+  constexpr double kContainsSelectivity{0.05};
+  constexpr double kAnchoredSelectivity{0.1};
 
   if (like_func == nullptr || like_func->argument_count() < 2) return kAnchoredSelectivity;
   Item *pattern_item = const_cast<Item_func *>(like_func)->arguments()[1];
@@ -427,7 +427,7 @@ JoinMultiplicity prove_at_most_one(const PlanNode *child, const std::vector<Item
     if (!(key.flags & HA_NOSAME)) continue;      // not a unique key
     if (key.flags & HA_NULL_PART_KEY) continue;  // SQL allows duplicate NULLs; no true uniqueness guarantee
 
-    bool fully_bound = true;
+    bool fully_bound{true};
     for (uint p = 0; p < key.user_defined_key_parts; ++p) {
       const Field *part_field = key.key_part[p].field;
       if (part_field == nullptr || !equi_key_fields.count(part_field->field_index())) {
@@ -496,7 +496,7 @@ bool has_correlation(const AccessPath *path, const JoinHypergraph &graph, table_
 }
 
 bool has_parameterization(const AccessPath *root) {
-  bool found = false;
+  bool found{false};
   WalkAccessPaths(const_cast<AccessPath *>(root), /*join=*/nullptr, WalkAccessPathPolicy::ENTIRE_TREE,
                   [&found](AccessPath *path, const JOIN *) {
                     if (path->parameter_tables != 0) {

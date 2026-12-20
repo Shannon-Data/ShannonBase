@@ -91,7 +91,7 @@ std::shared_ptr<SystemPoolState> system_pool_state() {
 SystemMemoryLimits system_memory_limits(size_t root_capacity) {
   constexpr size_t granule = 64 * 1024;
   // The system pool keeps one eighth of the root pool.
-  constexpr size_t kPoolShareDivisor = 8;
+  constexpr size_t kPoolShareDivisor{8};
   const size_t capacity = (root_capacity / kPoolShareDivisor / granule) * granule;
   if (capacity < 16 * granule) return {};
   // 1/16 is the per-operator FLOOR, not the grant; operator_memory_limit()
@@ -150,7 +150,7 @@ size_t initial_spill_fanout(double resident_bytes, size_t hash_budget) {
   // Keep existing deliberately tiny-workspace tests deterministic.
   if (budget_pinned_by_debug() || hash_budget == 0 || !std::isfinite(resident_bytes) || resident_bytes <= 0) return 16;
   const double partition_target = static_cast<double>(hash_budget) * 0.75;
-  size_t fanout = 2;
+  size_t fanout{2};
   while (fanout < 16 && resident_bytes / fanout > partition_target) fanout *= 2;
   return fanout;
 }
@@ -262,7 +262,7 @@ size_t MemoryBudget::evict_for(const void *query, const Evictable *requester, si
   }
   // Evict() must not take this mutex: an operator reports its own bytes and
   // releases them through its reservation, which takes the mutex itself.
-  size_t freed = 0;
+  size_t freed{0};
   for (Evictable *victim : victims) {
     freed += victim->Evict(needed - std::min(needed, freed));
     if (freed >= needed) break;
@@ -369,11 +369,11 @@ void PoolMemoryResource::do_deallocate(void *pointer, size_t bytes, size_t align
 }
 
 std::atomic<uint64_t> cpu_restore_failures{0};
-char *tp_resource_group = nullptr;
-char *ap_resource_group = nullptr;
-char *sync_resource_group = nullptr;
-char *maint_resource_group = nullptr;
-char *maint_user_resource_group = nullptr;
+char *tp_resource_group{nullptr};
+char *ap_resource_group{nullptr};
+char *sync_resource_group{nullptr};
+char *maint_resource_group{nullptr};
+char *maint_user_resource_group{nullptr};
 
 WorkGovernor &work_governor() {
   static WorkGovernor governor;
@@ -575,7 +575,7 @@ void auto_thread_callback(const PSI_thread_attrs *notification) {
 
   // Cached connection threads can outlive their PFS instrument. Keep ownership
   // until their OS thread exits, pruning dead identities periodically.
-  static unsigned notifications = 0;
+  static unsigned notifications{0};
   if (++notifications % 64 == 0) {
     for (auto it = auto_bindings.begin(); it != auto_bindings.end();) {
       if (thread_start(it->first) != it->second.start_time)
@@ -640,7 +640,7 @@ class Pins {
   Group *get(const char *name) {
     if (!name || !*name) return nullptr;
 
-    MDL_ticket *ticket = nullptr;
+    MDL_ticket *ticket{nullptr};
     auto *mgr = Manager::instance();
     // Never queue behind ALTER/DROP GROUP while holding a source table MDL.
     MDL_key key;
@@ -674,7 +674,7 @@ bool explicitly_assigned(unsigned long long tid) {
     auto *group = pins.get(name.c_str());
     if (!group) return true;
 
-    bool assigned = false;
+    bool assigned{false};
     group->apply_control_func([&](ulonglong id) {
       PSI_thread_attrs attrs{};
       if (!mgr->get_thread_attributes(&attrs, id) && attrs.m_thread_os_id == tid) assigned = true;
@@ -746,9 +746,9 @@ const char *check_plan(Pins &pins, std::unique_lock<std::mutex> &cpu_lock, unsig
   DIR *tasks = opendir("/proc/self/task");
   if (!tasks) return "Rapid cannot audit source thread CPU coverage";
 
-  const char *error = nullptr;
+  const char *error{nullptr};
   while (auto *entry = readdir(tasks)) {
-    char *end = nullptr;
+    char *end{nullptr};
     const auto tid = std::strtoull(entry->d_name, &end, 10);
     if (!tid || *end || rapid_threads.count(tid)) continue;
 
@@ -974,9 +974,9 @@ static void provision_auto_resources() {
     return;
   }
 
-  bool compatible = true;
+  bool compatible{true};
   while (auto *entry = readdir(tasks)) {
-    char *end = nullptr;
+    char *end{nullptr};
     const auto tid = std::strtoull(entry->d_name, &end, 10);
     if (!tid || *end || rapid_threads.count(tid)) continue;
 
@@ -1056,7 +1056,7 @@ static void provision_auto_resources() {
   auto_native.store(true);
 
   while (auto *entry = readdir(tasks)) {
-    char *end = nullptr;
+    char *end{nullptr};
     const auto tid = std::strtoull(entry->d_name, &end, 10);
     if (!tid || *end || rapid_threads.count(tid)) continue;
 
@@ -1077,7 +1077,7 @@ static void provision_auto_resources() {
     }
 
     auto_bindings[tid] = {current, tp, start};
-    bool denied = false;
+    bool denied{false};
     DBUG_EXECUTE_IF("rapid_auto_bind_denied", {
       denied = true;
       errno = EPERM;

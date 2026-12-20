@@ -38,7 +38,7 @@
 namespace ShannonBase {
 namespace Dpu {
 
-inline constexpr size_t kDefaultDeviceMinRows = 1024;
+inline constexpr size_t kDefaultDeviceMinRows{1024};
 
 // Process-wide gate set only when a usable non-host backend is enabled.
 inline std::atomic<bool> g_device_dispatch_enabled{false};

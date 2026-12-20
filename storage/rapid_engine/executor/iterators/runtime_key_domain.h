@@ -95,7 +95,7 @@ class RuntimeKeyDomain {
       return;
     }
 
-    size_t slots = 16;
+    size_t slots{16};
     const size_t wanted = m_keys.size() * 2;
     while (slots < wanted && slots < kMaxHashSlots) slots <<= 1;
     if (slots < wanted) return;  // large sparse set: keep sorted binary search fallback.

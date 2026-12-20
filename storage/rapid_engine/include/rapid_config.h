@@ -58,8 +58,6 @@ struct SHANNON_ALIGNAS RpdEngineConfig {
 
   // Compression Configuration
   Compress::COMPRESS_LEVEL compression_level{Compress::COMPRESS_LEVEL::DEFAULT};
-  bool enable_dictionary_encoding{true};
-  size_t dictionary_max_size{65536};  // Maximum dictionary entries
 
   // Memory Configuration, in BYTES -- which is what rapid_memory_size_max is
   // declared, stored and displayed in, and what MemoryPool::Config wants. The
@@ -91,10 +89,6 @@ struct SHANNON_ALIGNAS RpdEngineConfig {
   bool self_load_skip_quiet_check{false};
   int self_load_base_relation_fill_percentage{SHANNON_DEFAULT_SELF_LOAD_FILL_PERCENTAGE};  // percentage.
 
-  // Concurrency Configuration
-  size_t max_concurrent_transactions{1000};
-  size_t background_worker_threads{3};
-
   // GC Configuration: hold gc_mutex when reading or updating these fields at runtime.
   std::mutex gc_mutex;
   ulonglong gc_interval_seconds{ShannonBase::SHANNON_DEFAULT_GC_INTERVAL_TIME};  // GC interval (seconds)
@@ -105,27 +99,7 @@ struct SHANNON_ALIGNAS RpdEngineConfig {
                                                                      // SHANNON_DEFAULT_PURGE_EFFICIENCY_THRESHOLD
   ulonglong gc_min_version{SHANNON_DEFAULT_MIN_VERSIONS_FOR_PURGE};  // Minimum version to trigger GC
 
-  // Compaction Configuration
-  double compact_delete_ratio_threshold{0.3};  // Trigger compaction when delete ratio > 30%
-  size_t compact_min_delete_count{10000};      // Minimum delete count to trigger compaction
-  size_t compact_interval_seconds{300};        // Compaction interval (seconds)
-
   ulonglong query_sync_timeout_ms{30000};
-
-  // Query Configuration
-  size_t scan_batch_size{SHANNON_BATCH_NUM};  // Scan batch size
-  bool enable_storage_index{true};            // Enable Storage Index
-  bool enable_predicate_pushdown{true};       // Enable predicate pushdown
-
-  // Statistics Configuration
-  size_t stats_update_interval_seconds{300};  // Statistics update interval (seconds)
-  bool auto_update_stats{true};               // Auto-update statistics
-
-  bool enable_vectorized{true};  // enable vecotrized feature.
-
-  // Debug Configuration
-  bool enable_detailed_logging{false};
-  bool enable_performance_counters{true};
 
   inline static RpdEngineConfig &Configuration() {
     static std::unique_ptr<RpdEngineConfig> instance = std::make_unique<RpdEngineConfig>();

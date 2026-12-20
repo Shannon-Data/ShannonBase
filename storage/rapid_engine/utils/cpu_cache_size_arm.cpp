@@ -34,7 +34,7 @@ void get_arm_cache_size() {
   char path[256];
   char buffer[128];
 
-  int l1_found = 0, l2_found = 0, l3_found = 0;
+  int l1_found{0}, l2_found{0}, l3_found{0};
 
   for (int index = 0; index < 16; ++index) {
     // Check if this cache index exists
@@ -53,7 +53,7 @@ void get_arm_cache_size() {
     snprintf(path, sizeof(path), "%s/index%d/level", base_path, index);
     fp = fopen(path, "r");
     if (!fp) continue;
-    int level = 0;
+    int level{0};
     fscanf(fp, "%d", &level);
     fclose(fp);
 

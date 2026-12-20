@@ -248,7 +248,7 @@ JoinPushKind classify_join_push(const PlanNode *join, bool *preserved_is_left) {
                                ? static_cast<const HashJoin *>(join)->original_path
                                : static_cast<const NestLoopJoin *>(join)->original_path;
   if (path == nullptr) return JoinPushKind::kNone;
-  const JoinPredicate *predicate = nullptr;
+  const JoinPredicate *predicate{nullptr};
   if (path->type == AccessPath::HASH_JOIN)
     predicate = path->hash_join().join_predicate;
   else if (path->type == AccessPath::NESTED_LOOP_JOIN)
@@ -567,7 +567,7 @@ Plan PredicatePushDown::push_into_scan(Plan &scan, std::vector<Item *> &pending_
       scan_node->use_storage_index = true;
 
       // update Cost：due to pushdown.
-      double total_selectivity = 1.0;
+      double total_selectivity{1.0};
       for (const auto &f : pushed_storage_items) {
         total_selectivity *= estimate_selectivity(f, scan_table);
       }
@@ -592,7 +592,7 @@ Plan PredicatePushDown::push_into_scan(Plan &scan, std::vector<Item *> &pending_
   }
   if (!to_filter_node.empty()) {
     Item *combined_cond = ShannonBase::Optimizer::Utils::combine_with_and(to_filter_node);
-    double filter_selectivity = 1.0;
+    double filter_selectivity{1.0};
     for (const auto &f : to_filter_node) {
       filter_selectivity *= estimate_selectivity(f, scan_table);
     }
@@ -785,7 +785,7 @@ double PredicatePushDown::estimate_selectivity(Item *predicate, const TABLE *tab
       auto *cond = static_cast<Item_cond *>(predicate);
       if (cond->functype() == Item_func::COND_AND_FUNC) {
         // AND: Under the assumption of independence, the selection rates are multiplied
-        double sel = 1.0;
+        double sel{1.0};
         List_iterator<Item> li(*cond->argument_list());
         Item *item;
         while ((item = li++)) {
@@ -794,7 +794,7 @@ double PredicatePushDown::estimate_selectivity(Item *predicate, const TABLE *tab
         return sel;
       } else if (cond->functype() == Item_func::COND_OR_FUNC) {
         // OR: 1 - the probability that none of the items will occur
-        double complement = 1.0;
+        double complement{1.0};
         List_iterator<Item> li(*cond->argument_list());
         Item *item;
         while ((item = li++)) {
@@ -848,7 +848,7 @@ double PredicatePushDown::estimate_function_selectivity(Item_func *func) {
 
 double PredicatePushDown::estimate_equality_selectivity(Item_func *eq_func) {
   Item **args = eq_func->arguments();
-  Item_field *field_item = nullptr;
+  Item_field *field_item{nullptr};
 
   // 1. Try to find the field (col = const or const = col)
   if (args[0]->type() == Item::FIELD_ITEM) {
@@ -1175,9 +1175,9 @@ Plan AggregationPushDown::try_push_below_join(Plan agg_node) {
   auto left_tables = get_available_tables(join->children[0]);
   auto right_tables = get_available_tables(join->children[1]);
 
-  bool all_from_left = false;
-  bool all_from_right = false;
-  bool any_group = false, any_agg = false;
+  bool all_from_left{false};
+  bool all_from_right{false};
+  bool any_group{false}, any_agg{false};
 
   // Check GROUP BY columns
   for (auto *group_item : agg->group_by) {
@@ -1268,7 +1268,7 @@ Plan AggregationPushDown::try_push_below_join(Plan agg_node) {
   const bool groups_from_imcs = PlanningStatistics::Groups(current_thd, agg->group_by, rows(join.get()), &ndv_groups);
   if (groups_from_imcs) groups = ndv_groups;
 
-  double input_groups = -1;
+  double input_groups{-1};
   const bool input_groups_from_imcs =
       PlanningStatistics::Groups(current_thd, agg->group_by, rows(join->children[push_side].get()), &ndv_groups);
   if (input_groups_from_imcs) input_groups = ndv_groups;
@@ -1435,7 +1435,7 @@ bool AggregationPushDown::group_by_covers_join_keys(const LocalAgg *agg, const s
       grouped_fields.insert(field_item->field->field_index());
   }
 
-  bool any_key_from_push_table = false;
+  bool any_key_from_push_table{false};
   for (Item *cond : join_conditions) {
     if (!Utils::is_simple_equijoin(cond)) continue;
     auto *func = down_cast<Item_func *>(cond);

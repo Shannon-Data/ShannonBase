@@ -301,7 +301,7 @@ void BkgWorkerPool::enqueue_ready_locked(TaskPtr task) {
 }
 
 bool BkgWorkerPool::remove_queued_task_locked(const TaskPtr &task) {
-  bool removed = false;
+  bool removed{false};
 
   for (auto it = m_ready_queue.begin(); it != m_ready_queue.end();) {
     if (*it == task) {
@@ -484,7 +484,7 @@ BkgWorkerPool::BkgWorkerPool(size_t num_workers) {
   if (num_workers > 0) {
     m_scheduler_thread = std::thread(&BkgWorkerPool::scheduler_loop, this);
 
-    bool expected = false;
+    bool expected{false};
     if (m_auto_thread_running.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
       {
         auto &cfg = ShannonBase::shannon_rpd_engine_cfg;
@@ -643,7 +643,7 @@ void BkgWorkerPool::shutdown_all(bool wait_completion) {
 }
 
 void BkgWorkerPool::shutdown(ShutdownMode mode) {
-  bool expected = false;
+  bool expected{false};
   if (!m_shutdown_started.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
 
   m_auto_thread_running.store(false, std::memory_order_release);

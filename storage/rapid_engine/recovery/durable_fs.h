@@ -267,7 +267,7 @@ class DurableFileSystem {
     int fd = ::open(tmp_path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     if (fd < 0) return false;
 
-    bool ok = false;
+    bool ok{false};
     do {
       if (!durable_detail::write_all(fd, data.data(), data.size())) break;
       if (durable_detail::retry_on_eintr([fd] { return ::fsync(fd); }) != 0) break;

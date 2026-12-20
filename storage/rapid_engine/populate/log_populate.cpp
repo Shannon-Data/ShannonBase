@@ -153,7 +153,7 @@ static inline void DetachPropagationBuffer(const std::shared_ptr<table_pop_buffe
  * eligible for the next coordinator batch and wake the coordinator once.
  */
 static void RequestAllBufferedTablesFlush() {
-  bool any = false;
+  bool any{false};
   for (auto &shard : shannon_pop_shards) {
     std::shared_lock<std::shared_mutex> lk(shard.mutex);
     for (const auto &[table_id, tbuf] : shard.buffers) {
@@ -212,7 +212,7 @@ static void abandon_table_work(table_worker_context *ctx) {
     abandoned.swap(ctx->pending_change_candidates);
     ctx->pending_size.store(0, std::memory_order_release);
   }
-  size_t bytes = 0;
+  size_t bytes{0};
   for (const auto &candidate : abandoned) {
     bytes += candidate.record.payload_bytes();
     SourceTxnTracker::instance().on_change_applied(static_cast<Transaction::ID>(candidate.record.m_source_trx_id),
@@ -294,7 +294,7 @@ bool IsPropagationBroken(table_id_t table_id) noexcept {
 
 size_t get_populator_worker_thread_count() noexcept {
   std::shared_lock<std::shared_mutex> lk(table_workers_mutex);
-  size_t legacy = 0;
+  size_t legacy{0};
   for (const auto &[key, ctx] : table_workers) legacy += !ctx->pooled;
   return legacy + apply_thread_count.load(std::memory_order_acquire);
 }
@@ -328,7 +328,7 @@ ResourceSnapshot resource_snapshot() {
 
 uint64_t get_populator_worker_pending_bytes() noexcept {
   std::shared_lock<std::shared_mutex> lk(table_workers_mutex);
-  uint64_t pending = 0;
+  uint64_t pending{0};
   for (auto &entry : table_workers) pending += entry.second->pending_size.load(std::memory_order_relaxed);
   return pending;
 }
@@ -416,7 +416,7 @@ static void table_worker_func(table_worker_context *ctx) {
   context.m_thd = thd;
 
   while (!ctx->should_stop.load(std::memory_order_acquire)) {
-    bool should_exit = false;
+    bool should_exit{false};
     if (!ctx->pooled) {
       std::unique_lock<std::mutex> lk(ctx->mtx);
       ctx->cv.wait_for(lk, std::chrono::milliseconds(TABLE_WORKER_IDLE_TIMEOUT), [ctx] {
@@ -486,7 +486,7 @@ static void table_worker_func(table_worker_context *ctx) {
       std::lock_guard<std::mutex> lk(ctx->mtx);
       if (ctx->pending_size.load(std::memory_order_acquire) > 0) {
         auto &pending = ctx->pending_change_candidates;
-        size_t count = 0, bytes = 0;
+        size_t count{0}, bytes{0};
         do {
           bytes += pending[count++].record.payload_bytes();
         } while (count < pending.size() && count < 256 && bytes < 1024 * 1024);
@@ -501,8 +501,8 @@ static void table_worker_func(table_worker_context *ctx) {
     if (ctx->buffer && ctx->buffer->broken.load(std::memory_order_acquire)) break;
 
     size_t failed_at = applying.size();
-    uint32_t failed_retry = 0;
-    bool permanent_failure = false;
+    uint32_t failed_retry{0};
+    bool permanent_failure{false};
 
     // Preserve table-local change order.  Once record N fails, N+1 and later
     // records are not allowed to overtake it.
@@ -600,7 +600,7 @@ static void table_worker_func(table_worker_context *ctx) {
     }
 
     if (failed_at < applying.size()) {
-      size_t retry_sz = 0;
+      size_t retry_sz{0};
       for (size_t i = failed_at; i < applying.size(); ++i) retry_sz += applying[i].record.payload_bytes();
 
       {
@@ -642,7 +642,7 @@ static void table_worker_func(table_worker_context *ctx) {
     ctx->pending_size.store(0, std::memory_order_release);
   }
   if (!abandoned.empty()) {
-    size_t abandoned_bytes = 0;
+    size_t abandoned_bytes{0};
     for (const auto &candidate : abandoned) {
       abandoned_bytes += candidate.record.payload_bytes();
       SourceTxnTracker::instance().on_change_applied(static_cast<Transaction::ID>(candidate.record.m_source_trx_id),
@@ -672,13 +672,13 @@ static void shared_apply_worker() {
     // All THD/TABLE cleanup completes before making the table eligible again.
     // A batch-local THD prevents table state from being transferred across workers.
     table_worker_func(ctx.get());
-    bool scheduling_failed = false;
+    bool scheduling_failed{false};
     {
       std::unique_lock lock(table_workers_mutex);
       ctx->running = false;
       if (!apply_stopping && !ctx->should_stop.load() && !ctx->buffer->broken.load() && !ctx->buffer->detached.load() &&
           ctx->pending_size.load() && !ctx->scheduled) {
-        bool force_failure = false;
+        bool force_failure{false};
         DBUG_EXECUTE_IF("rapid_apply_pool_schedule_oom", { force_failure = true; });
         if (!force_failure) {
           apply_ready.push_back(ctx);
@@ -787,7 +787,7 @@ static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
   Utils::BackgroundSession coordinator_session;
 
   // ref: https://dev.mysql.com/doc/heatwave/en/mys-hw-change-propagation.html
-  uint64_t health_tick = 0;
+  uint64_t health_tick{0};
   while (srv_shutdown_state.load(std::memory_order_acquire) == SRV_SHUTDOWN_NONE &&
          shannon_propagation_thread_started.load(std::memory_order_acquire)) {
     if (auto *mgr = ShannonBase::shannon_self_load_mgr_inst; mgr) mgr->dispatch_propagation_reload();
@@ -857,10 +857,10 @@ static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
       std::vector<change_candidate_t> batch_vec;
       batch_vec.reserve(BATCH_PROCESS_NUM);
 
-      bool remaining = false;
+      bool remaining{false};
       if (tbuf->broken.load(std::memory_order_acquire)) continue;
 
-      size_t moved_bytes = 0;
+      size_t moved_bytes{0};
       {
         // Pair ring removal with its accounting transfer against producer's
         // ring insertion + watermark publication. The lock is table-local and
@@ -1236,10 +1236,10 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
   if (tbuf->broken.load(std::memory_order_acquire) || tbuf->detached.load(std::memory_order_acquire))
     return static_cast<int>(PROPAGATION_FAILED::WRITE_REJECTED);
 
-  bool enqueued = false;
-  bool allocation_failed = false;
-  bool crossed_global_buffer = false;
-  bool ring_high_water = false;
+  bool enqueued{false};
+  bool allocation_failed{false};
+  bool crossed_global_buffer{false};
+  bool ring_high_water{false};
   {
     std::unique_lock<std::mutex> enqueue_guard(tbuf->enqueue_mutex);
     if (tbuf->broken.load(std::memory_order_acquire) || tbuf->detached.load(std::memory_order_acquire))
@@ -1249,7 +1249,7 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
     // gets its id while holding the same table-local enqueue lock.
     const uint64_t assigned_change_id = shannon_change_id.fetch_add(1, std::memory_order_relaxed);
     item.change_id = assigned_change_id;
-    bool force_full = false;
+    bool force_full{false};
     DBUG_EXECUTE_IF("rapid_propagation_buffer_full", { force_full = true; });
     const auto cap = shannon_rpd_engine_cfg.pop_buff_sz_max;
     const auto outstanding = tbuf->data_size.load() + tbuf->inflight_size.load();

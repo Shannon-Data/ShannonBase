@@ -8,8 +8,8 @@ SET cte_max_recursion_depth=140000;
 CREATE TABLE b(id INT PRIMARY KEY,k INT,k2 INT,g INT,v DECIMAL(12,2),s VARCHAR(12)) SECONDARY_ENGINE=rapid;
 CREATE TABLE p(id INT PRIMARY KEY,k INT,k2 INT,g INT,v BIGINT) SECONDARY_ENGINE=rapid;
 INSERT INTO p WITH RECURSIVE seq AS (SELECT 1 n UNION ALL SELECT n+1 FROM seq WHERE n<140000)
- SELECT n,IF(MOD(n,23)=0,NULL,MOD(n,20000)),MOD(n,3),MOD(n,9),n-70000 FROM seq;
-INSERT INTO b SELECT id,IF(MOD(id,17)=0,NULL,MOD(id,20000)),k2,MOD(id,5),
+ SELECT n,IF(MOD(n,23)=0,NULL,MOD(n,20000)-10000),MOD(n,3)-1,MOD(n,9),n-70000 FROM seq;
+INSERT INTO b SELECT id,IF(MOD(id,17)=0,NULL,MOD(id,20000)-10000),k2,MOD(id,5),
  IF(MOD(id,11)=0,NULL,(id-35000)*1.25),IF(MOD(id,13)=0,NULL,CONCAT('v',MOD(id,97))) FROM p WHERE id<=70000;
 ANALYZE TABLE b,p;
 ALTER TABLE b SECONDARY_LOAD;
@@ -31,8 +31,16 @@ while ($workers <= 8) {
  --output $MYSQLTEST_VARDIR/log/build_serial.out
  SELECT p.id,b.id,b.s FROM p JOIN b ON p.k=b.k AND p.k2=b.k2 LIMIT 256;
  eval SET rapid_parallel_workers=$workers;
+ # This LIMIT has no parallel aggregate. Build and finalize share one
+ # worker launch, so a second launch in this statement is a regression.
+ --disable_query_log
+ SET DEBUG_SYNC='rapid_parallel_workers_started HIT_LIMIT 2';
+ --enable_query_log
  --output $MYSQLTEST_VARDIR/log/build_parallel.out
  SELECT p.id,b.id,b.s FROM p JOIN b ON p.k=b.k AND p.k2=b.k2 LIMIT 256;
+ --disable_query_log
+ SET DEBUG_SYNC='rapid_parallel_workers_started CLEAR';
+ --enable_query_log
  --diff_files $MYSQLTEST_VARDIR/log/build_serial.out $MYSQLTEST_VARDIR/log/build_parallel.out
  --let $assert_query = SELECT p.g,b.g,SUM(b.v),SUM(p.v),COUNT(b.s),COUNT(*) FROM p JOIN b ON p.k=b.k AND p.k2=b.k2 GROUP BY p.g,b.g
  --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
@@ -65,6 +73,24 @@ SELECT SUM(b.v),COUNT(*) FROM p JOIN b ON p.k=b.k AND p.k2=b.k2;
 SET debug='-d,rapid_parallel_join_finalize_failure';
 --let $assert_query = SELECT SUM(b.v),COUNT(*) FROM p JOIN b ON p.k=b.k AND p.k2=b.k2
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--echo # One worker can claim the entire build and still reach parallel finalize.
+--disable_query_log
+SET rapid_parallel_workers=8;
+SET debug='-d,rapid_parallel_join_test_headroom';
+SET debug='+d,rapid_parallel_join_skew,rapid_parallel_join_finalize_failure';
+--enable_query_log
+--error ER_SECONDARY_ENGINE_PLUGIN
+SELECT SUM(b.v),COUNT(*) FROM p JOIN b ON p.k=b.k AND p.k2=b.k2;
+--disable_query_log
+SET debug='-d,rapid_parallel_join_finalize_failure';
+--enable_query_log
+--let $assert_query = SELECT SUM(b.v),COUNT(*) FROM p JOIN b ON p.k=b.k AND p.k2=b.k2
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET debug='-d,rapid_parallel_join_skew';
+SET debug='+d,rapid_parallel_join_test_headroom';
+SET rapid_parallel_workers=2;
+--enable_query_log
 --echo # Prepared executions rebuild or reuse a complete immutable build only.
 PREPARE stmt FROM 'SELECT SUM(b.v),COUNT(*) FROM p JOIN b ON p.k=b.k AND p.k2=b.k2';
 EXECUTE stmt;

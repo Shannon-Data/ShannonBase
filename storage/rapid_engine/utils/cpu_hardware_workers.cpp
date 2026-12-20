@@ -33,7 +33,7 @@
 
 // Affinity mask first, machine core count second, never zero.
 int main() {
-  unsigned workers = 0;
+  unsigned workers{0};
 
 #ifdef __linux__
   cpu_set_t set;

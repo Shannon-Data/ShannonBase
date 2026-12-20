@@ -119,17 +119,19 @@ class WorkGovernor {
 
   // Native parallel threads have their own process-wide admission limit, even
   // when AP query admission is OFF. Never wait with statement MDL held: a full
-  // worker budget sends the caller back to its serial pipeline.
-  class ParallelLease {
+  // worker budget sends the caller back to its serial pipeline. This is a
+  // Rapid extension with no DuckDB analogue (DuckDB's task scheduler owns the
+  // thread pool); the name makes the admission role explicit.
+  class WorkerLease {
    public:
-    ParallelLease() = default;
+    WorkerLease() = default;
 
-    ~ParallelLease() { reset(); }
+    ~WorkerLease() { reset(); }
 
-    ParallelLease(const ParallelLease &) = delete;
-    ParallelLease &operator=(const ParallelLease &) = delete;
+    WorkerLease(const WorkerLease &) = delete;
+    WorkerLease &operator=(const WorkerLease &) = delete;
 
-    ParallelLease(ParallelLease &&other) noexcept
+    WorkerLease(WorkerLease &&other) noexcept
         : m_owner(std::exchange(other.m_owner, nullptr)), m_count(other.m_count) {}
 
     explicit operator bool() const { return m_owner != nullptr; }
@@ -147,13 +149,13 @@ class WorkGovernor {
    private:
     friend class WorkGovernor;
 
-    ParallelLease(WorkGovernor *owner, size_t count) : m_owner(owner), m_count(count) {}
+    WorkerLease(WorkGovernor *owner, size_t count) : m_owner(owner), m_count(count) {}
 
     WorkGovernor *m_owner{nullptr};
     size_t m_count{0};
   };
 
-  ParallelLease try_acquire_parallel_workers(size_t count) {
+  WorkerLease try_acquire_parallel_workers(size_t count) {
     std::lock_guard lock(m_mutex);
     if (!count || m_stopping) return {};
     // 0 means "as many as this process can run" (see parallel_limit()); using
@@ -167,7 +169,7 @@ class WorkGovernor {
     m_parallel_stats.active += count;
     m_parallel_stats.admitted += count;
     m_parallel_stats.peak = std::max(m_parallel_stats.peak, m_parallel_stats.active);
-    return ParallelLease(this, count);
+    return WorkerLease(this, count);
   }
 
   bool configure_parallel_limit(size_t limit) {
@@ -339,7 +341,7 @@ inline AutoCpuPlan make_auto_cpu_plan(const std::vector<CpuTopologyEntry> &topol
   if (cores.size() < 5) return plan;
   const size_t background = std::max<size_t>(3, cores.size() / 3);
   const size_t tp = cores.size() - background;
-  size_t index = 0;
+  size_t index{0};
   for (const auto &[key, siblings] : cores) {
     const auto role = index < tp                  ? CpuRole::TP
                       : index < cores.size() - 2  ? CpuRole::AP
@@ -824,7 +826,7 @@ class BoundedMemoryResource final : public std::pmr::memory_resource {
       m_budget_refused = true;
       return nullptr;
     }
-    void *pointer = nullptr;
+    void *pointer{nullptr};
     if (m_upstream == &m_pool_memory) {
       pointer = m_pool_memory.try_allocate(bytes, alignment);
     } else {

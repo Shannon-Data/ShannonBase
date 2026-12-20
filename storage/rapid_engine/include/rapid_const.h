@@ -49,11 +49,11 @@ static constexpr char rapid_hton_name[] = "Rapid";
 static constexpr char rapidpart_hton_name[] = "RapidPart";
 
 // the version of shannonbase.
-constexpr uint SHANNONBASE_VERSION = 0x1;
-constexpr uint SHANNON_RPD_VERSION = 0x0001;
+constexpr uint SHANNONBASE_VERSION{0x1};
+constexpr uint SHANNON_RPD_VERSION{0x0001};
 
 // unit of shannonbase.
-constexpr uint64 SHANNON_KB = 1024;
+constexpr uint64 SHANNON_KB{1024};
 constexpr uint64 SHANNON_MB = SHANNON_KB * 1024;
 constexpr uint64 SHANNON_GB = SHANNON_MB * 1024;
 
@@ -61,7 +61,7 @@ constexpr uint64 SHANNON_GB = SHANNON_MB * 1024;
 static constexpr char SHANNON_DATA_AREA_NAME[] = "DATA_AREA";
 static constexpr char SHANNON_META_AREA_NAME[] = "META_DATA_AREA";
 
-constexpr size_t SHANNON_ROWS_IN_CHUNK = 81920;
+constexpr size_t SHANNON_ROWS_IN_CHUNK{81920};
 
 // rapid_memory_size_max is a byte count, following the MySQL convention that
 // innodb_buffer_pool_size and friends set: getopt already understands the K/M/G
@@ -78,7 +78,7 @@ constexpr uint64 SHANNON_DEFAULT_MEMORY_SIZE = 2 * SHANNON_GB;
 // initialize_pools() halves its request until it fits and logs what it settled
 // for, so an absurdly small pool degrades loudly rather than corrupting
 // anything.
-constexpr uint64 SHANNON_MIN_MEMORY_SIZE = 1;
+constexpr uint64 SHANNON_MIN_MEMORY_SIZE{1};
 constexpr uint64 SHANNON_MAX_MEMORY_SIZE = 64 * SHANNON_GB;
 
 // A table's sub-pool is carved out of the pool above in one piece and never
@@ -97,61 +97,61 @@ constexpr uint64 SHANNON_MIN_TABLE_MEMORY_SIZE = 16 * SHANNON_MB;
 
 constexpr uint64 SHANNON_POPULATION_HRESHOLD_SIZE = 64 * SHANNON_MB;
 constexpr uint64 SHANNON_MAX_POPULATION_BUFFER_SIZE = 256 * SHANNON_MB;
-constexpr double SHANNON_TO_MUCH_POP_THRESHOLD_RATIO = 0.85;
-constexpr uint64 SHANNON_POP_BUFF_THRESHOLD_COUNT = 10000;
+constexpr double SHANNON_TO_MUCH_POP_THRESHOLD_RATIO{0.85};
+constexpr uint64 SHANNON_POP_BUFF_THRESHOLD_COUNT{10000};
 
-constexpr uint64 SHANNON_PARALLEL_LOAD_THRESHOLD = 10000;
-constexpr uint64 SHANNON_PARALLEL_PARTTB_THRESHOLD = 32;
+constexpr uint64 SHANNON_PARALLEL_LOAD_THRESHOLD{10000};
+constexpr uint64 SHANNON_PARALLEL_PARTTB_THRESHOLD{32};
 
-constexpr uint64 SHANNON_DEFAULT_SELF_LOAD_INTERVAL = 86400;
-constexpr uint64 SHANNON_DEFAULT_SELF_LOAD_FILL_PERCENTAGE = 70;
+constexpr uint64 SHANNON_DEFAULT_SELF_LOAD_INTERVAL{86400};
+constexpr uint64 SHANNON_DEFAULT_SELF_LOAD_FILL_PERCENTAGE{70};
 
 // rapid_max_purger_timeout is the GC maintenance loop interval in SECONDS (see
 // BkgWorkerPool::auto_maintenance_thread). It bounds how long reclaimable row
 // versions can accumulate before the worker runs another GC pass, and is read
 // as a seconds value -- not a spin-round count. The old value/default of 5000
 // was interpreted as seconds and stalled GC for ~83 minutes.
-constexpr uint64 SHANNON_DEFAULT_MAX_PURGER_TIMEOUT = 30;
-constexpr uint64 SHANNON_MIN_PURGER_TIMEOUT = 1;
-constexpr uint64 SHANNON_MAX_PURGER_TIMEOUT = 3600;
+constexpr uint64 SHANNON_DEFAULT_MAX_PURGER_TIMEOUT{30};
+constexpr uint64 SHANNON_MIN_PURGER_TIMEOUT{1};
+constexpr uint64 SHANNON_MAX_PURGER_TIMEOUT{3600};
 // rapid_purge_batch_size related
-constexpr uint SHANNON_DEFAULT_PURGE_BATCH_SIZE = 64;
-constexpr uint SHANNON_MIN_PURGE_BATCH_SIZE = 1;
-constexpr uint SHANNON_MAX_PURGE_BATCH_SIZE = 65536;
+constexpr uint SHANNON_DEFAULT_PURGE_BATCH_SIZE{64};
+constexpr uint SHANNON_MIN_PURGE_BATCH_SIZE{1};
+constexpr uint SHANNON_MAX_PURGE_BATCH_SIZE{65536};
 // rapid_min_versions_for_purge related
-constexpr uint SHANNON_DEFAULT_MIN_VERSIONS_FOR_PURGE = 10;
+constexpr uint SHANNON_DEFAULT_MIN_VERSIONS_FOR_PURGE{10};
 // rapid_purge_efficiency_threshold
-constexpr double SHANNON_DEFAULT_PURGE_EFFICIENCY_THRESHOLD = 0.1;
+constexpr double SHANNON_DEFAULT_PURGE_EFFICIENCY_THRESHOLD{0.1};
 
-constexpr double SHANNON_HIGH_DELETE_RATIO = 0.3;
-constexpr double SHANNON_MEDIUM_DELETE_RATIO = 0.2;
-constexpr size_t SHANNON_LARGE_DELETE_COUNT = 10000;
+constexpr double SHANNON_HIGH_DELETE_RATIO{0.3};
+constexpr double SHANNON_MEDIUM_DELETE_RATIO{0.2};
+constexpr size_t SHANNON_LARGE_DELETE_COUNT{10000};
 
-constexpr size_t SHANNON_DEFAULT_GC_INTERVAL_SCN = 1000000;
-constexpr size_t SHANNON_DEFAULT_GC_INTERVAL_TIME = 30;
+constexpr size_t SHANNON_DEFAULT_GC_INTERVAL_SCN{1000000};
+constexpr size_t SHANNON_DEFAULT_GC_INTERVAL_TIME{30};
 
-constexpr uint SHANNON_MAX_COLUMNS = 256;
+constexpr uint SHANNON_MAX_COLUMNS{256};
 
-constexpr uint MAX_N_FIELD_PARALLEL = 128;
-constexpr uint DEFAULT_N_FIELD_PARALLEL = 16;
-constexpr uint SHANNON_BATCH_NUM = 1024;
+constexpr uint MAX_N_FIELD_PARALLEL{128};
+constexpr uint DEFAULT_N_FIELD_PARALLEL{16};
+constexpr uint SHANNON_BATCH_NUM{1024};
 
 constexpr char SHANNON_DB_ROW_ID[] = "DB_ROW_ID";
-constexpr size_t SHANNON_DB_ROW_ID_LEN = 9;
-constexpr size_t SHANNON_DATA_DB_ROW_ID_LEN = 6;
+constexpr size_t SHANNON_DB_ROW_ID_LEN{9};
+constexpr size_t SHANNON_DATA_DB_ROW_ID_LEN{6};
 
 constexpr char SHANNON_DB_TRX_ID[] = "DB_TRX_ID";
-constexpr size_t SHANNON_DB_TRX_ID_LEN = 9;
-constexpr size_t SHANNON_DATA_DB_TRX_ID_LEN = 6;
+constexpr size_t SHANNON_DB_TRX_ID_LEN{9};
+constexpr size_t SHANNON_DATA_DB_TRX_ID_LEN{6};
 
 constexpr char SHANNON_DB_ROLL_PTR[] = "DB_ROLL_PTR";
-constexpr size_t SHANNON_DB_ROLL_PTR_LEN = 11;
+constexpr size_t SHANNON_DB_ROLL_PTR_LEN{11};
 
 constexpr char SHANNON_NULL_PLACEHOLDER[] = "NULL";
 constexpr char SHANNON_BLANK_PLACEHOLDER[] = "BLNK";
 
 constexpr char SHANNON_PRIMARY_KEY_NAME[] = "PRIMARY";
-constexpr size_t SHANNON_PRIMARY_KEY_LEN = 7;
+constexpr size_t SHANNON_PRIMARY_KEY_LEN{7};
 
 enum class SYS_FIELD_TYPE_ID { SYS_DB_TRX_ID = 1, SYS_DB_ROW_ID = 2, DB_ROLL_PTR = 3, REGULAR = 0 };
 
@@ -203,10 +203,10 @@ using key_meta_t = std::pair<uint, std::vector<std::string>>;
 
 // optimization factors.
 // read factor.
-constexpr double SHANNON_HD_READ_FACTOR = 0.8f;
-constexpr double SHANNON_RAM_READ_FACTOR = 0.2f;
+constexpr double SHANNON_HD_READ_FACTOR{0.8f};
+constexpr double SHANNON_RAM_READ_FACTOR{0.2f};
 
 // cpu factor.
-constexpr double SHANNON_CPU_FACTOR = 0.05f;
+constexpr double SHANNON_CPU_FACTOR{0.05f};
 }  // namespace ShannonBase
 #endif  //__SHANNONBASE_CONST_H__

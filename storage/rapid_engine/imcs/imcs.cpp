@@ -141,7 +141,7 @@ static uint64 estimate_table_pool_size(const TABLE *source, size_t rows_per_imcu
   // Bytes of variable-length payload assumed per row when InnoDB has no
   // statistics yet. Deliberately modest: the floor below covers small tables,
   // and over-reserving is the failure this estimate exists to avoid.
-  constexpr uint64 kVarlenPayloadFallback = 256;
+  constexpr uint64 kVarlenPayloadFallback{256};
 
   uint64 cu_slot_per_row{0};       // fixed-width CU slot, paid for every column
   uint64 innodb_fixed_per_row{0};  // what those same columns cost inside InnoDB
@@ -406,7 +406,7 @@ int Imcs::load_innodb(const Rapid_load_context *context, ha_innobase *file) {
   int tmp{HA_ERR_GENERIC};
   m_thd->set_sent_row_count(0);
   auto table_id = context->m_table_id;
-  RpdTable *rpd_table_ptr = nullptr;
+  RpdTable *rpd_table_ptr{nullptr};
   {
     std::shared_lock lock(m_table_mutex);
     auto rpd_table_it = m_rpd_tables.find(table_id);
@@ -433,11 +433,11 @@ int Imcs::load_innodb(const Rapid_load_context *context, ha_innobase *file) {
   // reference held across the whole scan. Taking that lock per row would be
   // pure overhead against a counter nobody polls that fast, so the row total
   // is read once and progress is published every kProgressInterval rows.
-  constexpr uint64_t kProgressInterval = 1024;
+  constexpr uint64_t kProgressInterval{1024};
   const uint64_t total_to_load = std::max<uint64_t>(1, table_info->meta_copy().nrows);
   table_info->with_meta([](rpd_table_meta_info_t &meta) { meta.load_status = load_status_t::LOADING_RPDGSTABSTATE; });
 
-  uint64_t rows_seen = 0;
+  uint64_t rows_seen{0};
   while ((tmp = shannon_file->ha_rnd_next(context->m_table->record[0])) != HA_ERR_END_OF_FILE) {
     /*** ha_rnd_next can return RECORD_DELETED for MyISAM when one thread is reading and another deleting
      without locks. Now, do full scan, but multi-thread scan will impl in future. */
@@ -497,7 +497,7 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
   TrxIsolationGuard iso_guard(thd_to_trx(m_thd), trx_t::READ_COMMITTED);
 
   // should be RC isolation level. set_tx_isolation(m_thd, ISO_READ_COMMITTED, true);
-  size_t num_threads = 0;
+  size_t num_threads{0};
   auto max_threads = thd_parallel_read_threads(m_thd);
   int tmp{HA_ERR_GENERIC};
 
@@ -593,7 +593,7 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
   const size_t capacity = rpd_table->meta().rows_per_imcu;
   const size_t estimated_imcus = std::max<size_t>(1, file->stats.records / capacity);
   std::vector<LoadLane> lanes(std::min(num_threads, estimated_imcus));
-  size_t allocated = 0;
+  size_t allocated{0};
   std::mutex lane_mutex;
   auto claim = [&](size_t worker, size_t requested) {
     std::lock_guard lock(lane_mutex);

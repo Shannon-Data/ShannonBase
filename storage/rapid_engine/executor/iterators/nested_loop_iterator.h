@@ -56,8 +56,10 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   // Serves the outer side's parallel runs and replays the inner side from its
   // immutable materialized block. Only an inner join whose inner input is such
   // a block qualifies; everything else stays on the serial rescan path.
-  std::unique_ptr<Morsel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
-                                                               const std::pmr::vector<Field *> &fields) override;
+  bool ParallelSource() const override { return true; }
+
+  std::unique_ptr<Parallel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
+                                                                 const std::pmr::vector<Field *> &fields) override;
 
  private:
   int ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows);
@@ -86,7 +88,7 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   ResMgmt::MemoryBudget::Reservation m_reservation;
   ResMgmt::BoundedMemoryResource m_memory;
   std::pmr::vector<ColumnChunk> m_outer_chunks, m_inner_chunks;
-  std::pmr::vector<ColumnChunk> m_inner_block;
+  std::shared_ptr<std::pmr::vector<ColumnChunk>> m_inner_block;
   size_t m_inner_block_rows{0};
   size_t m_inner_block_bytes{0};
 

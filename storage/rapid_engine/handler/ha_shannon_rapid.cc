@@ -721,9 +721,9 @@ int ha_rapid::rnd_pos(const uchar *key, uint length, bool reverse) {
   return error;
 }
 
-std::unique_ptr<ShannonBase::Executor::Morsel::ParallelSource> ha_rapid::create_parallel_source(
+std::unique_ptr<ShannonBase::Executor::Parallel::ParallelSource> ha_rapid::create_parallel_source(
     ShannonBase::ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields, bool index_reverse) {
-  if (inited != handler::RND || table->part_info) return {};
+  if ((inited != handler::RND && inited != handler::INDEX) || table->part_info) return {};
   return m_cursor->create_parallel_source(memory, fields, index_reverse);
 }
 
@@ -1133,7 +1133,7 @@ void NotifyCreateTable(struct HA_CREATE_INFO *create_info, const char *db, const
   auto is_partitioned{false};
   dd::cache::Dictionary_client *dc = current_thd->dd_client();
   const dd::cache::Dictionary_client::Auto_releaser releaser(dc);
-  const dd::Table *table_obj = nullptr;
+  const dd::Table *table_obj{nullptr};
   if (dc && !dc->acquire(db, table_name, &table_obj) && table_obj)
     is_partitioned = (table_obj->partition_type() != dd::Table::PT_NONE);
 
@@ -1281,8 +1281,11 @@ const char *table_offload_blocker(const LEX *lex) {
     const auto share = ShannonBase::shannon_loaded_tables->get(t->db, t->table_name);
     if (!share) return "table is not loaded in Rapid";
 
-    const auto barrier = ShannonBase::Populate::Populator::request_table_barrier(share->m_tableid);
-    if (barrier.state == ShannonBase::Populate::TablePropagationState::BROKEN) {
+    // Offload arbitration only needs the broken flag. Do not request a
+    // propagation barrier here: the per-cursor snapshot path does that when the
+    // statement actually reaches Rapid execution, avoiding a shard lock and a
+    // query-demand flush trigger for every table while planning.
+    if (ShannonBase::Populate::IsPropagationBroken(share->m_tableid)) {
       if (const char *reason = ShannonBase::Populate::CommittedBinlog::table_failure_reason(share->m_tableid))
         return reason;
       return "table has failed DML propagation and must be reloaded";
@@ -1577,7 +1580,7 @@ static bool ModifyAccessPathCost(THD *thd, const JoinHypergraph &hypergraph, Acc
   ShannonBase::Optimizer::RefinePathRows(thd, hypergraph, path);
   if (thd->is_error()) return true;
 
-  bool rejected = false;
+  bool rejected{false};
   switch (path->type) {
     case AccessPath::TABLE_SCAN:
       rejected = ShannonBase::Optimizer::ModifyTableScanCost(thd, hypergraph, path, rapid_ctx);
@@ -2038,7 +2041,7 @@ static bool rpd_propagation_busy() {
           ShannonBase::Imcs::Imcs::instance()->has_loaded_tables());
 }
 
-static ulong rapid_change_propagation_mode_value = 0;
+static ulong rapid_change_propagation_mode_value{0};
 static const char *rapid_change_propagation_mode_names[] = {"CAPTURE", "COMMITTED_BINLOG", nullptr};
 static TYPELIB rapid_change_propagation_mode_typelib = {array_elements(rapid_change_propagation_mode_names) - 1,
                                                         "rapid_change_propagation_mode_typelib",
@@ -2147,26 +2150,28 @@ static void update_use_dynmaic_offload_enabled(THD *, SYS_VAR *, void *var_ptr, 
 }
 
 static void update_self_load_enabled(THD *, SYS_VAR *, void *var_ptr, const void *save) {
+  using ShannonBase::Autopilot::SelfLoadManager;
   const bool enabled = *static_cast<const bool *>(save);
   bool &current = *static_cast<bool *>(var_ptr);
-  if (current == enabled) return;
-
-  current = enabled;
-  ShannonBase::shannon_rpd_engine_cfg.self_load_enabled = enabled;
+  {
+    std::lock_guard<std::mutex> lock(SelfLoadManager::m_worker_mutex);
+    if (current == enabled) return;
+    current = enabled;
+  }
+  SelfLoadManager::m_worker_cv.notify_all();
 
   auto *&mgr = ShannonBase::shannon_self_load_mgr_inst;
   if (!mgr) mgr = ShannonBase::Autopilot::SelfLoadManager::instance();
   if (!mgr || !mgr->initialized()) return;
 
-  if (enabled || ShannonBase::Autopilot::SelfLoadManager::m_reload_pending.load())
-    mgr->start();
-  else
-    mgr->shutdown();
+  // SET GLOBAL owns LOCK_global_system_variables. A load in progress may
+  // need it for InnoDB THD variables. Only join during engine shutdown.
+  if (enabled || SelfLoadManager::m_reload_pending.load()) mgr->start();
 }
 
 static int check_self_load_interval(THD *thd, SYS_VAR *var, void *save, st_mysql_value *value) {
-  constexpr longlong kMinSeconds = 60;      // one minute
-  constexpr longlong kMaxSeconds = 604800;  // one week
+  constexpr longlong kMinSeconds{60};      // one minute
+  constexpr longlong kMaxSeconds{604800};  // one week
 
   longlong seconds;
   if (value->val_int(value, &seconds)) return 1;  // NULL or non-integer input
@@ -2316,8 +2321,8 @@ static void rpd_purge_efficiency_threshold_update(THD *thd,         /*!< in: thr
                                                                     from check function */
 {
   std::lock_guard<std::mutex> lock(ShannonBase::shannon_rpd_engine_cfg.gc_mutex);
-  constexpr double kMin = 0.1;
-  constexpr double kMax = 1.0;
+  constexpr double kMin{0.1};
+  constexpr double kMax{1.0};
 
   const double requested = *static_cast<const double *>(save);
   const double value = std::clamp(requested, kMin, kMax);
@@ -2359,8 +2364,8 @@ static uint DefaultParallelMaxWorkers() {
 
 // clang-format off
 static uint rapid_parallel_max_workers = DefaultParallelMaxWorkers();
-static bool rapid_dpu_enabled = false;
-static ulonglong rapid_dpu_min_rows = ShannonBase::Dpu::kDefaultDeviceMinRows;
+static bool rapid_dpu_enabled{false};
+static ulonglong rapid_dpu_min_rows{ShannonBase::Dpu::kDefaultDeviceMinRows};
 static MYSQL_SYSVAR_BOOL(dpu_enabled, rapid_dpu_enabled, PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
                         "Allow cost-based device reductions when a usable backend is available",
                         nullptr, nullptr, false);
@@ -2372,9 +2377,9 @@ static MYSQL_SYSVAR_UINT(parallel_max_workers, rapid_parallel_max_workers, PLUGI
                         nullptr, nullptr, DefaultParallelMaxWorkers(), 1, 1024, 0);
 static MYSQL_THDVAR_UINT(parallel_workers, PLUGIN_VAR_RQCMDARG,
                         "Maximum workers per Rapid parallel pipeline; 1 keeps serial execution.",
-                        nullptr, nullptr, 1, 1, 1024, 0);
+                        nullptr, nullptr, SHANNON_HARDWARE_WORKERS, 1, 1024, 0);
 
-unsigned ShannonBase::Executor::Morsel::ParallelWorkers(THD *thd) {
+unsigned ShannonBase::Executor::Parallel::MaxThreads(THD *thd) {
   // The session knob cannot exceed what this machine can actually run, so the
   // trace and every admission decision report the same number.
   const auto &sysvar = MYSQL_SYSVAR_NAME(parallel_workers);
@@ -2541,7 +2546,7 @@ static MYSQL_SYSVAR_ENUM(change_propagation_mode,
 
 // Reserved for a future propagation backend selector. Accepted at startup so
 // existing configurations keep working, but it has no runtime effect.
-static ulong rapid_propagation_mode_value = 0;
+static ulong rapid_propagation_mode_value{0};
 static const char *rapid_propagation_mode_names[] = {"DIRECT_NOTIFICATION", "REDO_LOG_PARSE", "HYBRID", nullptr};
 static TYPELIB rapid_propagation_mode_typelib = {array_elements(rapid_propagation_mode_names) - 1,
                                                  "rapid_propagation_mode_typelib",
@@ -2795,7 +2800,7 @@ static int Shannonbase_Rapid_Init(MYSQL_PLUGIN p) {
   }
 #endif
   device_dispatcher.ConfigureAutomaticPolicy(rapid_dpu_enabled, static_cast<size_t>(rapid_dpu_min_rows));
-  ShannonBase::Executor::Morsel::RegisterParallelThreads();
+  ShannonBase::Executor::Parallel::RegisterParallelThreads();
   ShannonBase::ResMgmt::work_governor().configure_parallel_limit(rapid_parallel_max_workers);
   auto &resource_cfg = ShannonBase::shannon_rpd_engine_cfg;
   resource_cfg.resource_isolation = static_cast<ShannonBase::ResMgmt::IsolationMode>(rapid_resource_mode_value);

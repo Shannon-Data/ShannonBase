@@ -97,9 +97,9 @@ struct ReductionSample {
  * Immutable after startup; no query data is sampled or retained. */
 class ReductionCostModel {
  public:
-  static constexpr size_t kSmallRows = 4096;
+  static constexpr size_t kSmallRows{4096};
   static constexpr size_t kLargeRows = 1U << 20;
-  static constexpr size_t kSelectionStride = 8;
+  static constexpr size_t kSelectionStride{8};
 
   bool Calibrate(KernelId kernel, ElementType type, bool nullable, ReductionSample small_dense,
                  ReductionSample large_dense, ReductionSample small_sparse, ReductionSample large_sparse) {

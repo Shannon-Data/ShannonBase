@@ -53,7 +53,7 @@
 namespace {
 // Per-row cost of the second pass, in bytes: a two-phase read pays off only above
 // a width / (width + cost) survival rate.
-constexpr size_t kLateSecondPassCost = 16;
+constexpr size_t kLateSecondPassCost{16};
 }  // namespace
 
 namespace ShannonBase {
@@ -167,14 +167,6 @@ size_t ColumnChunk::storage_bytes_for(size_t capacity) const noexcept {
   return data_bytes + null_bytes + sizeof(bit_array_t);
 }
 
-size_t ColumnChunk::memory_bytes() const noexcept {
-  const size_t storage = storage_bytes_for(m_chunk_size);
-  if (storage > std::numeric_limits<size_t>::max() - sizeof(*this)) return std::numeric_limits<size_t>::max();
-  const size_t base = storage == 0 ? sizeof(*this) : storage + sizeof(*this);
-  if (m_payload_capacity > std::numeric_limits<size_t>::max() - base) return std::numeric_limits<size_t>::max();
-  return base + m_payload_capacity;
-}
-
 ColumnChunk::PayloadBuffer ColumnChunk::allocate_payload(size_t capacity) {
   PayloadDeleter deleter;
   deleter.memory = m_memory;
@@ -261,7 +253,7 @@ bool ColumnChunk::varlen_value(size_t row, const uchar **data, size_t *length) c
   std::memcpy(&offset, slot, sizeof(offset));
   std::memcpy(&len, slot + sizeof(offset), sizeof(len));
   if (static_cast<size_t>(offset) > m_payload_size || static_cast<size_t>(len) > m_payload_size - offset) return false;
-  static const uchar kEmpty = 0;
+  static const uchar kEmpty{0};
   *data = len == 0 ? &kEmpty : m_payload.get() + offset;
   *length = len;
   return true;
@@ -558,50 +550,13 @@ bool ColumnChunk::add(const uchar *data, size_t length, bool null) {
   return true;
 }
 
-bool ColumnChunk::add_batch(const std::vector<std::pair<const uchar *, size_t>> &data_batch,
-                            const std::vector<bool> &null_flags) {
-  // A chunk whose buffers could not be allocated stays unusable.
-  if ((data_batch.size() != null_flags.size()) || !valid()) return false;
-
-  size_t batch_size = data_batch.size();
-  if (batch_size == 0) return true;
-
-  // Reserve the range [start_idx, start_idx + batch_size). ColumnChunk is single-consumer.
-  size_t start_idx = m_current_size;
-  if (start_idx + batch_size > m_chunk_size) return false;
-  m_current_size = start_idx + batch_size;
-
-  for (size_t i = 0; i < batch_size; ++i) {
-    size_t idx = start_idx + i;
-
-    if (null_flags[i]) {
-      set_null(idx);
-    } else {
-      ShannonBase::Utils::Util::bit_array_reset(m_null_mask.get(), idx);
-      const uchar *src_data = data_batch[i].first;
-      size_t src_length = data_batch[i].second;
-      if (!src_data) {
-        m_current_size = start_idx;
-        return false;
-      }
-
-      const size_t copy_len = std::min(src_length, m_field_width);
-      uchar *dest = m_cols_buffer.get() + (idx * m_field_width);
-      if (copy_len > 0) std::memcpy(dest, src_data, copy_len);
-      if (copy_len < m_field_width) std::memset(dest + copy_len, 0, m_field_width - copy_len);
-    }
-  }
-
-  return true;
-}
-
 bool ColumnChunk::append_from(const ColumnChunk &source, size_t source_row) {
   if (!valid() || !source.valid() || source_row >= source.size()) return false;
   if (source.width() != width() || source.table() != table() || source.field_index() != field_index()) return false;
   const bool is_null = source.nullable_fast(source_row);
   if (source.has_varlen_payloads()) {
-    const uchar *payload = nullptr;
-    size_t length = 0;
+    const uchar *payload{nullptr};
+    size_t length{0};
     if (!source.varlen_value(source_row, &payload, &length)) return false;
     return add_varlen(payload, length, is_null);
   }
@@ -619,8 +574,8 @@ bool ColumnChunk::append_range_from(const ColumnChunk &source, size_t source_row
   if (source.has_varlen_payloads()) {
     for (size_t i = 0; i < count; ++i) {
       const bool is_null = source.nullable_fast(source_row + i);
-      const uchar *payload = nullptr;
-      size_t length = 0;
+      const uchar *payload{nullptr};
+      size_t length{0};
       if (!source.varlen_value(source_row + i, &payload, &length)) return false;
       if (!add_varlen(payload, length, is_null)) return false;
     }
@@ -654,8 +609,8 @@ bool ColumnChunk::append_rows_from(const ColumnChunk &source, const uint32_t *ro
       const size_t source_row = rows ? rows[i] : i;
       if (source_row >= source.size()) return false;
       const bool is_null = source.nullable_fast(source_row);
-      const uchar *payload = nullptr;
-      size_t length = 0;
+      const uchar *payload{nullptr};
+      size_t length{0};
       if (!source.varlen_value(source_row, &payload, &length)) return false;
       if (!add_varlen(payload, length, is_null)) return false;
     }
@@ -688,7 +643,7 @@ bool ColumnChunk::append_rows_from(const ColumnChunk &source, const uint32_t *ro
 
 size_t ColumnChunk::count_non_null(size_t from, size_t count) const {
   if (!valid() || from > size() || count > size() - from) return 0;
-  size_t non_null = 0;
+  size_t non_null{0};
   for (size_t i = 0; i < count; ++i)
     if (!nullable_fast(from + i)) ++non_null;
   return non_null;
@@ -710,7 +665,7 @@ bool ColumnChunk::GatherRows(const uint32_t *selection, size_t count, size_t *by
   }
 
   if (m_varlen_payloads) {
-    size_t payload_used = 0;
+    size_t payload_used{0};
     for (size_t dst = 0; dst < count; ++dst) {
       const size_t src = selection[dst];
       const bool is_null = nullable_fast(src);
@@ -757,31 +712,6 @@ bool ColumnChunk::GatherRows(const uint32_t *selection, size_t count, size_t *by
   }
   m_current_size = count;
   return true;
-}
-
-size_t ColumnChunk::compact() {
-  if (!m_cols_buffer || !m_null_mask) return 0;
-
-  size_t current_size = m_current_size;
-  size_t write_idx = 0;
-
-  for (size_t read_idx = 0; read_idx < current_size; ++read_idx) {
-    if (!nullable(read_idx)) {
-      if (write_idx != read_idx) {
-        std::memcpy(mutable_data(write_idx), data(read_idx), m_field_width);
-      }
-      ++write_idx;
-    }
-  }
-
-  m_current_size = write_idx;
-
-  if (m_null_mask && m_null_mask->data) {
-    const size_t null_mask_size = (m_chunk_size + 7) / 8;
-    std::memset(m_null_mask->data, 0, null_mask_size);
-  }
-
-  return write_idx;
 }
 
 /**
@@ -878,7 +808,7 @@ static void int64_to_my_decimal(int64_t val, uint scale, my_decimal *dec) {
 
 namespace {
 
-constexpr size_t kIntegerSumBatchRows = 4096;
+constexpr size_t kIntegerSumBatchRows{4096};
 
 inline int128_t abs_as_int128(int64_t value) {
   return value < 0 ? -static_cast<int128_t>(value) : static_cast<int128_t>(value);
@@ -900,7 +830,7 @@ my_decimal decimal_from_scaled_int128(int128_t value, unsigned scale) {
   char *end = text + sizeof(text), *cursor = end;
   const bool negative = value < 0;
   uint128_t magnitude = negative ? static_cast<uint128_t>(-(value + 1)) + 1 : static_cast<uint128_t>(value);
-  unsigned digits = 0;
+  unsigned digits{0};
   do {
     if (scale != 0 && digits == scale) *--cursor = '.';
     *--cursor = static_cast<char>('0' + static_cast<int>(magnitude % 10));
@@ -997,9 +927,9 @@ static my_decimal sum_integer_chunk_as_decimal(const ColumnChunk &chunk, size_t 
     if (non_null == 0) continue;
 
     const int64_t *data = reinterpret_cast<const int64_t *>(chunk.data(offset));
-    bool simd_safe = false;
+    bool simd_safe{false};
     if (source_field->is_unsigned()) {
-      uint64_t max_value = 0;
+      uint64_t max_value{0};
       for (size_t row = 0; row < batch_rows; ++row) {
         if (chunk.nullable(offset + row)) continue;
         uint64_t value;
@@ -1037,23 +967,23 @@ static my_decimal sum_integer_chunk_as_decimal(const ColumnChunk &chunk, size_t 
 }
 
 template <>
-my_decimal ColumnChunkOper::genericSum<my_decimal>(const ColumnChunk &chunk, size_t row_count) {
-  return scalar_sum_as_decimal(chunk, row_count);
+my_decimal ColumnChunk::genericSum<my_decimal>(size_t row_count) const {
+  return scalar_sum_as_decimal(*this, row_count);
 }
 
 template <>
-my_decimal ColumnChunkOper::genericMin<my_decimal>(const ColumnChunk &chunk, size_t row_count) {
+my_decimal ColumnChunk::genericMin<my_decimal>(size_t row_count) const {
   my_decimal min_val;
-  bool found = false;
+  bool found{false};
 
-  Field *source_field = chunk.source_field();
+  Field *source_field = this->source_field();
   for (size_t i = 0; i < row_count; ++i) {
-    if (chunk.nullable(i))
+    if (nullable(i))
       source_field->set_null();
     else {
       source_field->set_notnull();
-      const uchar *row_data = chunk.data(i);
-      size_t data_len = chunk.width();
+      const uchar *row_data = data(i);
+      size_t data_len = width();
       source_field->pack(const_cast<uchar *>(source_field->data_ptr()), row_data, data_len);
 
       my_decimal val;
@@ -1072,19 +1002,19 @@ my_decimal ColumnChunkOper::genericMin<my_decimal>(const ColumnChunk &chunk, siz
 }
 
 template <>
-my_decimal ColumnChunkOper::genericMax<my_decimal>(const ColumnChunk &chunk, size_t row_count) {
+my_decimal ColumnChunk::genericMax<my_decimal>(size_t row_count) const {
   my_decimal max_val;
-  bool found = false;
+  bool found{false};
 
-  Field *source_field = chunk.source_field();
+  Field *source_field = this->source_field();
   for (size_t i = 0; i < row_count; ++i) {
     // Skip NULL values, process non-NULL values
-    if (chunk.nullable(i))
+    if (nullable(i))
       source_field->set_null();
     else {
       source_field->set_notnull();
-      const uchar *row_data = chunk.data(i);
-      size_t data_len = chunk.width();
+      const uchar *row_data = data(i);
+      size_t data_len = width();
       source_field->pack(const_cast<uchar *>(source_field->data_ptr()), row_data, data_len);
       my_decimal val;
       source_field->val_decimal(&val);
@@ -1101,87 +1031,53 @@ my_decimal ColumnChunkOper::genericMax<my_decimal>(const ColumnChunk &chunk, siz
   return max_val;
 }
 
+// my_decimal specialization: Sum operation.
 template <>
-size_t ColumnChunkOper::genericFilter<my_decimal>(const ColumnChunk &chunk, size_t row_count,
-                                                  std::function<bool(my_decimal)> predicate,
-                                                  std::vector<size_t> &output_indices) {
-  size_t count = 0;
-  Field *source_field = chunk.source_field();
-
-  for (size_t i = 0; i < row_count; ++i) {
-    // Skip NULL values correctly
-    if (chunk.nullable(i))
-      source_field->set_null();
-    else {
-      source_field->set_notnull();
-      const uchar *row_data = chunk.data(i);
-      size_t data_len = chunk.width();
-      source_field->pack(const_cast<uchar *>(source_field->data_ptr()), row_data, data_len);
-      my_decimal val;
-      source_field->val_decimal(&val);
-
-      if (predicate(val)) {
-        output_indices.push_back(i);
-        count++;
-      }
-    }
-  }
-  return count;
-}
-
-/**
- * @brief my_decimal specialization: Sum operation
- */
-template <>
-my_decimal ColumnChunkOper::Sum<my_decimal>(const ColumnChunk &chunk, size_t row_count) {
-  Field *source_field = chunk.source_field();
+my_decimal ColumnChunk::Sum<my_decimal>(size_t row_count) const {
+  Field *source_field = this->source_field();
   if (source_field != nullptr &&
       (source_field->type() == MYSQL_TYPE_LONG || source_field->type() == MYSQL_TYPE_LONGLONG))
-    return sum_integer_chunk_as_decimal(chunk, row_count);
+    return sum_integer_chunk_as_decimal(*this, row_count);
 
   my_decimal result;
-  if (row_count == 0 || !chunk.valid() || source_field == nullptr) {
+  if (row_count == 0 || !valid() || source_field == nullptr) {
     int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
     return result;
   }
 
   Utils::Decimal64Layout layout;
-  if (fast_decimal_layout(chunk, &layout)) {
-    int128_t sum = 0;
+  if (fast_decimal_layout(*this, &layout)) {
+    int128_t sum{0};
     for (size_t i = 0; i < row_count; ++i) {
-      if (chunk.nullable_fast(i)) continue;
+      if (nullable_fast(i)) continue;
       int64_t value;
-      if (!Utils::DecodePackedDecimal64(chunk.data_fast(i), layout, &value))
-        return genericSum<my_decimal>(chunk, row_count);
+      if (!Utils::DecodePackedDecimal64(data_fast(i), layout, &value)) return genericSum<my_decimal>(row_count);
       sum += value;
     }
     return decimal_from_scaled_int128(sum, get_decimal_scale(source_field));
   }
 
-  return genericSum<my_decimal>(chunk, row_count);
+  return genericSum<my_decimal>(row_count);
 }
 
-/**
- * @brief my_decimal specialization: Min operation
- */
+// my_decimal specialization: Min operation.
 template <>
-my_decimal ColumnChunkOper::Min<my_decimal>(const ColumnChunk &chunk, size_t row_count) {
-  Field *source_field = chunk.source_field();
+my_decimal ColumnChunk::Min<my_decimal>(size_t row_count) const {
+  Field *source_field = this->source_field();
   my_decimal result;
-  if (row_count == 0 || !chunk.valid() || source_field == nullptr) {
+  if (row_count == 0 || !valid() || source_field == nullptr) {
     int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
     return result;
   }
 
   Utils::Decimal64Layout layout;
-  if (fast_decimal_layout(chunk, &layout)) {
-    bool found = false;
-    int64_t best = 0;
+  if (fast_decimal_layout(*this, &layout)) {
+    bool found{false};
+    int64_t best{0};
     for (size_t i = 0; i < row_count; ++i) {
-      if (chunk.nullable_fast(i)) continue;
+      if (nullable_fast(i)) continue;
       int64_t value;
-      if (!Utils::DecodePackedDecimal64(chunk.data_fast(i), layout, &value))
-        return genericMin<my_decimal>(chunk, row_count);
+      if (!Utils::DecodePackedDecimal64(data_fast(i), layout, &value)) return genericMin<my_decimal>(row_count);
       if (!found || value < best) {
         best = value;
         found = true;
@@ -1194,30 +1090,27 @@ my_decimal ColumnChunkOper::Min<my_decimal>(const ColumnChunk &chunk, size_t row
     return result;
   }
 
-  return genericMin<my_decimal>(chunk, row_count);
+  return genericMin<my_decimal>(row_count);
 }
 
-/**
- * @brief my_decimal specialization: Max operation
- */
+// my_decimal specialization: Max operation.
 template <>
-my_decimal ColumnChunkOper::Max<my_decimal>(const ColumnChunk &chunk, size_t row_count) {
-  Field *source_field = chunk.source_field();
+my_decimal ColumnChunk::Max<my_decimal>(size_t row_count) const {
+  Field *source_field = this->source_field();
   my_decimal result;
-  if (row_count == 0 || !chunk.valid() || source_field == nullptr) {
+  if (row_count == 0 || !valid() || source_field == nullptr) {
     int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
     return result;
   }
 
   Utils::Decimal64Layout layout;
-  if (fast_decimal_layout(chunk, &layout)) {
-    bool found = false;
-    int64_t best = 0;
+  if (fast_decimal_layout(*this, &layout)) {
+    bool found{false};
+    int64_t best{0};
     for (size_t i = 0; i < row_count; ++i) {
-      if (chunk.nullable_fast(i)) continue;
+      if (nullable_fast(i)) continue;
       int64_t value;
-      if (!Utils::DecodePackedDecimal64(chunk.data_fast(i), layout, &value))
-        return genericMax<my_decimal>(chunk, row_count);
+      if (!Utils::DecodePackedDecimal64(data_fast(i), layout, &value)) return genericMax<my_decimal>(row_count);
       if (!found || value > best) {
         best = value;
         found = true;
@@ -1230,35 +1123,7 @@ my_decimal ColumnChunkOper::Max<my_decimal>(const ColumnChunk &chunk, size_t row
     return result;
   }
 
-  return genericMax<my_decimal>(chunk, row_count);
-}
-
-/**
- * @brief my_decimal specialization: Filter operation
- */
-template <>
-size_t ColumnChunkOper::Filter<my_decimal>(const ColumnChunk &chunk, size_t row_count,
-                                           std::function<bool(my_decimal)> predicate,
-                                           std::vector<size_t> &output_indices) {
-  // Filter operation for my_decimal is not suitable for direct SIMD, use scalar implementation
-  return genericFilter<my_decimal>(chunk, row_count, predicate, output_indices);
-}
-
-/**
- * @brief my_decimal specialization: Average operation
- */
-template <>
-double ColumnChunkOper::Average<my_decimal>(const ColumnChunk &chunk, size_t row_count) {
-  my_decimal sum = Sum<my_decimal>(chunk, row_count);
-  size_t non_null_count = CountNonNull(chunk, row_count);
-
-  if (non_null_count == 0) return 0.0;
-
-  // Convert my_decimal to double using MySQL API
-  double sum_val = 0.0;
-  decimal2double(&sum, &sum_val);
-
-  return sum_val / non_null_count;
+  return genericMax<my_decimal>(row_count);
 }
 
 VectorizedFilterIterator::VectorizedFilterIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source,
@@ -1285,7 +1150,7 @@ VectorizedFilterIterator::VectorizedFilterIterator(THD *thd, unique_ptr_destroy_
 bool VectorizedFilterIterator::CollectConditionFields() {
   m_condition_fields.clear();
   if (m_condition == nullptr) return false;
-  bool failed = false;
+  bool failed{false};
   WalkItem(m_condition, enum_walk::POSTFIX, [this, &failed](Item *item) -> bool {
     if (item == nullptr || item->type() != Item::FIELD_ITEM) return false;
     Field *field = down_cast<Item_field *>(item)->field;
@@ -1336,7 +1201,7 @@ void VectorizedFilterIterator::CompileDictionaryPredicate(Item *condition, bool 
       return;
   }
   if (match->argument_count() < 2) return;
-  Field *field = nullptr;
+  Field *field{nullptr};
   for (uint i = 0; i < 2; ++i) {
     Item *arg = match->arguments()[i]->real_item();
     if (arg->type() == Item::FIELD_ITEM) field = down_cast<Item_field *>(arg)->field;
@@ -1353,7 +1218,7 @@ void VectorizedFilterIterator::CompileDictionaryPredicate(Item *condition, bool 
 bool VectorizedFilterIterator::EvaluateDictionaryPredicateBatch(const std::pmr::vector<ColumnChunk> &chunks,
                                                                 size_t rows) {
   if (!m_dictionary_predicate) return false;
-  const ColumnChunk *column = nullptr;
+  const ColumnChunk *column{nullptr};
   for (const auto &chunk : chunks)
     if (chunk.valid() && chunk.source_field() == m_dictionary_field) column = &chunk;
   if (!column || column->width() != sizeof(uint32_t)) return false;
@@ -1377,7 +1242,7 @@ bool VectorizedFilterIterator::EvaluateDictionaryPredicateBatch(const std::pmr::
     AllocationError("Rapid dictionary predicate selection allocation failed");
     return false;
   }
-  size_t masked = 0, scalar = 0;
+  size_t masked{0}, scalar{0};
   for (size_t logical = 0; logical < rows; ++logical) {
     const size_t row = m_input_selection.empty() ? logical : m_input_selection[logical];
     if (column->nullable_fast(row)) continue;
@@ -1414,7 +1279,7 @@ bool VectorizedFilterIterator::EvaluateDictionaryPredicateBatch(const std::pmr::
   }
   if (m_dictionary_residual) {
     const size_t candidates = m_selection.size();
-    size_t kept = 0;
+    size_t kept{0};
     for (uint32_t row : m_selection) {
       if (MaterializeConditionRow(chunks, row)) {
         AllocationError("Rapid dictionary predicate could not restore residual fields");
@@ -1438,7 +1303,7 @@ void VectorizedFilterIterator::CompileSimplePredicate() {
   auto *func = down_cast<Item_func *>(m_condition);
   if (func->argument_count() != 2) return;
 
-  SimplePredicateOp op = SimplePredicateOp::NONE;
+  SimplePredicateOp op{SimplePredicateOp::NONE};
   switch (func->functype()) {
     case Item_func::EQ_FUNC:
       op = SimplePredicateOp::EQ;
@@ -1464,9 +1329,9 @@ void VectorizedFilterIterator::CompileSimplePredicate() {
 
   Item *left = func->arguments()[0]->real_item();
   Item *right = func->arguments()[1]->real_item();
-  Item_field *field_item = nullptr;
-  Item *constant = nullptr;
-  bool reversed = false;
+  Item_field *field_item{nullptr};
+  Item *constant{nullptr};
+  bool reversed{false};
   if (left->type() == Item::FIELD_ITEM && right->const_item()) {
     field_item = down_cast<Item_field *>(left);
     constant = right;
@@ -1606,10 +1471,10 @@ bool VectorizedFilterIterator::EvaluateSimplePredicateBatch(const std::pmr::vect
   return true;
 }
 
-VectorizedFilterIterator::FilterParallelSource::FilterParallelSource(ResMgmt::BoundedMemoryResource *memory)
-    : programs(memory) {}
+VectorizedFilterIterator::FilterSource::FilterSource(ResMgmt::BoundedMemoryResource *memory)
+    : programs(memory), fields(memory) {}
 
-bool VectorizedFilterIterator::FilterParallelSource::Compile(Item *condition) {
+bool VectorizedFilterIterator::FilterSource::Compile(Item *condition) {
   if (!condition || condition->is_non_deterministic()) return false;
   if (condition->type() == Item::COND_ITEM &&
       down_cast<Item_cond *>(condition)->functype() == Item_func::COND_AND_FUNC) {
@@ -1621,55 +1486,80 @@ bool VectorizedFilterIterator::FilterParallelSource::Compile(Item *condition) {
   return programs.back().Compile(condition);
 }
 
-size_t VectorizedFilterIterator::FilterParallelSource::tasks() const { return child->tasks(); }
+size_t VectorizedFilterIterator::FilterSource::MaxThreads() const { return child->MaxThreads(); }
 
-void VectorizedFilterIterator::FilterParallelSource::CommitStats() { child->CommitStats(); }
+void VectorizedFilterIterator::FilterSource::CommitStats() { child->CommitStats(); }
 
-size_t VectorizedFilterIterator::FilterParallelSource::extra_scratch_bytes() const {
-  size_t bytes = child->extra_scratch_bytes() + 64 * 1024;
+size_t VectorizedFilterIterator::FilterSource::LocalStateBytes() const {
+  size_t bytes = child->LocalStateBytes() + 64 * 1024;
   for (const auto &program : programs) bytes += program.row_bytes() * 1024 + 4096;
   return bytes;
 }
 
-bool VectorizedFilterIterator::FilterParallelSource::needs_serial_retry() const {
-  return Morsel::ParallelSource::needs_serial_retry() || retry.load() || child->needs_serial_retry();
-}
+class VectorizedFilterIterator::FilterSource::LocalState final : public Parallel::LocalSourceState {
+ public:
+  friend class VectorizedFilterIterator::FilterSource;
 
-bool VectorizedFilterIterator::FilterParallelSource::ExecuteImpl(THD *worker, ResMgmt::BoundedMemoryResource *memory,
-                                                                 const std::atomic<bool> &cancelled,
-                                                                 const Consumer &consume) {
-  std::pmr::vector<VectorizedExpression> expressions(memory);
-  for (const auto &program : programs) {
-    expressions.emplace_back(memory);
-    if (!expressions.back().CopyProgram(program)) return true;
+  explicit LocalState(ResMgmt::BoundedMemoryResource *memory) : m_expressions(memory), m_kept(memory) {}
+
+  Parallel::ParallelResultType GetData(Parallel::ExecutionContext &context, DataChunk &chunk) override {
+    if (context.Cancelled()) return Parallel::ParallelResultType::kFinished;
+    for (;;) {
+      if (context.Cancelled()) return Parallel::ParallelResultType::kFinished;
+      const Parallel::ParallelResultType result = m_child->GetData(context, chunk);
+      if (result != Parallel::ParallelResultType::kHaveMoreOutput) return result;
+      const size_t count = chunk.selection.empty() ? chunk.rows : chunk.selection.size();
+      for (auto &expression : m_expressions) {
+        if (!expression.Evaluate(chunk.columns, count, &chunk.selection)) {
+          context.RequestSerialRetry();
+          return Parallel::ParallelResultType::kFinished;
+        }
+      }
+      m_kept.clear();
+      for (size_t i = 0; i < count; ++i) {
+        bool matches{true};
+        for (const auto &expression : m_expressions) matches &= expression.Matches(i);
+        if (matches) m_kept.push_back(chunk.selection.empty() ? i : chunk.selection[i]);
+      }
+      // An all-rejected batch is not output; pull the next child batch.
+      if (m_kept.empty()) continue;
+      chunk.selection.swap(m_kept);
+      return Parallel::ParallelResultType::kHaveMoreOutput;
+    }
   }
-  std::pmr::vector<uint32_t> kept(memory);
-  return child->Execute(worker, memory, cancelled,
-                        [&](const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
-                            const std::pmr::vector<uint32_t> &selection, const std::pmr::vector<uint64_t> &ordinals) {
-                          const size_t count = selection.empty() ? rows : selection.size();
-                          for (auto &expression : expressions)
-                            if (!expression.Evaluate(chunks, count, &selection)) {
-                              retry.store(true);
-                              return true;
-                            }
-                          kept.clear();
-                          for (size_t i = 0; i < count; ++i) {
-                            bool matches = true;
-                            for (const auto &expression : expressions) matches &= expression.Matches(i);
-                            if (matches) kept.push_back(selection.empty() ? i : selection[i]);
-                          }
-                          return !kept.empty() && consume(chunks, rows, kept, ordinals);
-                        });
+
+ private:
+  std::pmr::vector<VectorizedExpression> m_expressions;
+  std::pmr::vector<uint32_t> m_kept;
+  std::unique_ptr<Parallel::LocalSourceState> m_child;
+};
+
+std::unique_ptr<Parallel::LocalSourceState> VectorizedFilterIterator::FilterSource::CreateLocalState(
+    Parallel::ExecutionContext &context) {
+  auto state = std::make_unique<LocalState>(context.memory);
+  for (const auto &program : programs) {
+    state->m_expressions.emplace_back(context.memory);
+    if (!state->m_expressions.back().CopyProgram(program)) {
+      context.Fail();
+      return nullptr;
+    }
+  }
+  state->m_child = child->CreateLocalState(context);
+  if (!state->m_child) {
+    if (context.Ok()) context.Fail();
+    return nullptr;
+  }
+  return state;
 }
 
-std::unique_ptr<Morsel::ParallelSource> VectorizedFilterIterator::CreateParallelSource(
+std::unique_ptr<Parallel::ParallelSource> VectorizedFilterIterator::CreateParallelSource(
     ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields) {
-  if (!m_batch_source || m_stats.rows_in != 0 || m_lookahead_count != 0) return {};
+  if (!m_batch_source || !m_batch_source->ParallelSource() || m_stats.rows_in != 0 || m_lookahead_count != 0) return {};
   for (auto *field : m_condition_fields)
     if (std::find(fields.begin(), fields.end(), field) == fields.end()) return {};
-  auto source = std::make_unique<FilterParallelSource>(memory);
+  auto source = std::make_unique<FilterSource>(memory);
   if (!source->Compile(m_condition)) return {};
+  source->fields.assign(fields.begin(), fields.end());
   source->child = m_batch_source->CreateParallelSource(memory, fields);
   return source->child ? std::move(source) : nullptr;
 }
@@ -1839,7 +1729,7 @@ bool VectorizedFilterIterator::BuildConditionChunkMap(const std::pmr::vector<Col
     if (found == std::numeric_limits<size_t>::max()) {
       // A parameter from the outer side remains bound in its TABLE buffer.
       // A missing column of a local table is a projection mismatch, not a parameter.
-      bool local = false;
+      bool local{false};
       for (const auto &chunk : chunks) local |= chunk.valid() && chunk.table() == field->table;
       if (local) return false;
       m_condition_chunk_map.push_back(found);
@@ -1932,7 +1822,7 @@ int VectorizedFilterIterator::ReadBatchViaRows(std::pmr::vector<ColumnChunk> &co
       if (!chunk.add(is_null ? nullptr : field->field_ptr(), is_null ? 0 : field->pack_length(), is_null)) return 1;
       if (!is_null) m_stats.bytes_copied += field->pack_length();
     }
-    uint64_t flags = 0;
+    uint64_t flags{0};
     for (size_t bit = 0; bit < m_null_tables.size(); ++bit)
       if (m_null_tables[bit]->has_null_row()) flags |= uint64_t{1} << bit;
     m_batch_nulls.push_back(flags);
@@ -1956,7 +1846,7 @@ int VectorizedFilterIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, s
     m_selection.assign(selection.begin(), selection.end());
     for (auto &chunk : chunks) {
       if (!chunk.valid()) continue;
-      size_t bytes = 0;
+      size_t bytes{0};
       if (!chunk.gather_in_place(m_selection, &bytes)) return 1;
       m_stats.bytes_copied += bytes;
     }
@@ -1976,7 +1866,7 @@ namespace {
 // Rows to observe before deciding whether the two-phase read pays off at all.
 // The size of the columns the first pass skips is measured over this sample and
 // turned into a break-even survival rate in ReadSelectedBatchImpl().
-constexpr size_t kLateDecisionRows = 8192;
+constexpr size_t kLateDecisionRows{8192};
 }  // namespace
 
 bool VectorizedFilterIterator::HasDeferredColumn(const std::pmr::vector<ColumnChunk> &chunks) const {
@@ -1990,7 +1880,7 @@ bool VectorizedFilterIterator::HasDeferredColumn(const std::pmr::vector<ColumnCh
 }
 
 size_t VectorizedFilterIterator::DeferredBytesPerRow(const std::pmr::vector<ColumnChunk> &chunks) {
-  size_t bytes = 0;
+  size_t bytes{0};
   m_late_dictionary_columns = 0;
   for (const auto &chunk : chunks) {
     if (!chunk.valid()) continue;
@@ -2061,7 +1951,7 @@ int VectorizedFilterIterator::ReadSelectedBatchImpl(std::pmr::vector<ColumnChunk
 
   for (;;) {
     for (ColumnChunk &chunk : col_chunks) chunk.clear();
-    size_t input_rows = 0;
+    size_t input_rows{0};
     auto *scan = dynamic_cast<VectorizedTableScanIterator *>(m_batch_source);
     // Two-phase only pays when the predicate rejects most rows and the deferred
     // columns are wide enough to pay for a second pass. The scan cannot see
@@ -2158,7 +2048,7 @@ int VectorizedFilterIterator::ReadSelectedBatchImpl(std::pmr::vector<ColumnChunk
                                    ? physical
                                    : std::lower_bound(m_input_selection.begin(), m_input_selection.end(), physical) -
                                          m_input_selection.begin();
-        uint64_t flags = 0;
+        uint64_t flags{0};
         for (size_t bit = 0; bit < m_null_tables.size(); ++bit)
           if (m_batch_source->BatchNullRow(m_null_tables[bit], logical)) flags |= uint64_t{1} << bit;
         m_batch_nulls.push_back(flags);
@@ -2189,7 +2079,7 @@ bool PushbackBatchTailShared(const std::pmr::vector<ColumnChunk> &chunks, size_t
     std::pmr::vector<ColumnChunk> merged(lookahead_chunks->get_allocator());
     if (!ShannonBase::Utils::Reserve(merged, chunks.size()))
       return AllocationError("Rapid lookahead merged descriptors allocation failed");
-    size_t copied = 0;
+    size_t copied{0};
     for (size_t col = 0; col < chunks.size(); ++col) {
       const ColumnChunk &source = chunks[col];
       const ColumnChunk &old = (*lookahead_chunks)[col];

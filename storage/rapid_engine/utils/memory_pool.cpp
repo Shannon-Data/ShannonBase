@@ -55,7 +55,7 @@ MemoryPool::PoolStats::Snapshot MemoryPool::PoolStats::snapshot() const noexcept
   size_t alloc = allocated_bytes.load(std::memory_order_relaxed);
 
   // Calculate fragmentation ratio: wasted space due to alignment and free blocks
-  double frag_ratio = 0.0;
+  double frag_ratio{0.0};
   if (alloc > 0 && used > 0) {
     frag_ratio = 1.0 - ((double)used / (double)alloc);
   }
@@ -118,7 +118,7 @@ MemoryPool::~MemoryPool() noexcept {
       const size_t subpool_size = m_stats.total_capacity.load(std::memory_order_relaxed);
 
       // Step 1: check
-      size_t remaining_allocs = 0;
+      size_t remaining_allocs{0};
       {
         std::scoped_lock lock(parent->m_alloc_mutex);
         const char *subpool_start = static_cast<const char *>(m_subpool_base);
@@ -280,7 +280,7 @@ bool MemoryPool::expand(size_t additional_size) {
   size_t small_pool_addition = static_cast<size_t>(additional_size * m_config.small_pool_ratio);
   size_t large_pool_addition = additional_size - small_pool_addition;
 
-  bool success = true;
+  bool success{true};
   if (small_pool_addition > 0) success &= expand_subpool(0, small_pool_addition);
 
   if (large_pool_addition > 0) success &= expand_subpool(1, large_pool_addition);
@@ -295,7 +295,7 @@ bool MemoryPool::expand(size_t additional_size) {
 bool MemoryPool::defragment() {
   if (!m_config.auto_defragmentation) return false;
 
-  bool success = true;
+  bool success{true};
   for (size_t i = 0; i < m_subpools.size(); ++i) success &= defragment_subpool(i);
 
   if (success) {
@@ -479,7 +479,7 @@ void MemoryPool::print_stats() const noexcept {
     std::scoped_lock lock(subpool->mutex);
 
     size_t used = subpool->current_offset;
-    size_t free_blocks_size = 0;
+    size_t free_blocks_size{0};
     for (const auto &fb : subpool->free_blocks) {
       free_blocks_size += fb.size;
     }
@@ -511,7 +511,7 @@ void MemoryPool::print_stats() const noexcept {
       std::cout << "║                    Tenant Usage                           ║\n";
       std::cout << "╠═══════════════════════════════════════════════════════════╣\n";
 
-      size_t tenant_count = 0;
+      size_t tenant_count{0};
       for (const auto &[id, tenant] : m_tenants) {
         tenant_count++;
         size_t usage = tenant->current_usage.load(std::memory_order_relaxed);
@@ -903,7 +903,7 @@ void MemoryPool::monitor_loop() {
   SetThreadDescription(GetCurrentThread(), tname);
 #endif
 
-  bool expansion_attempted = false;
+  bool expansion_attempted{false};
   while (!m_shutdown.load(std::memory_order_acquire)) {
     cleanup_expired_children();
 
@@ -961,7 +961,7 @@ void *MemoryPool::aligned_alloc_portable(size_t alignment, size_t size) noexcept
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L) && !defined(SHANNON_MACOS_PLATFORM)
   return std::aligned_alloc(min_alignment, adjusted_size);
 #else
-  void *ptr = nullptr;
+  void *ptr{nullptr};
   if (posix_memalign(&ptr, min_alignment, adjusted_size) != 0) return nullptr;
   return ptr;
 #endif
@@ -977,7 +977,7 @@ void MemoryPool::free_aligned_portable(void *ptr) noexcept {
 
 std::string MemoryPool::format_size(size_t bytes) {
   const char *units[] = {"B", "KB", "MB", "GB", "TB"};
-  int unit = 0;
+  int unit{0};
   double size = static_cast<double>(bytes);
   while (size >= 1024.0 && unit < 4) {
     size /= 1024.0;
