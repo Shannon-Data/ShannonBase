@@ -88,6 +88,7 @@
 #include "sql/dd/types/foreign_key.h"  // dd::Foreign_key::enum_rule
 #include "storage/rapid_engine/autopilot/loader.h"
 #include "storage/rapid_engine/cost/cost.h"
+#include "storage/rapid_engine/executor/iterators/record_iterator.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapidpart.h"
 #include "storage/rapid_engine/imcs/imcs.h"  // IMCS
 #include "storage/rapid_engine/imcs/index/index.h"
@@ -710,9 +711,11 @@ int ha_rapid::rnd_next(std::pmr::vector<ShannonBase::Executor::ColumnChunk> &chu
 }
 
 int ha_rapid::append_index_range(std::pmr::vector<Executor::ColumnChunk> &chunks, size_t capacity, size_t &rows,
-                                 bool &done) {
+                                 bool &done, Executor::IndexProbeWindow &window) {
   if (inited != handler::INDEX || !capacity) return HA_ERR_WRONG_COMMAND;
-  const int error = m_cursor->index_next_batch(capacity, chunks, rows, m_vector_reverse, /*append=*/true);
+  window.extra_seeks = 0;
+  const int error = m_cursor->index_next_batch(capacity, chunks, rows, m_vector_reverse, /*append=*/true, &window);
+  count_batch_rows(table, &System_status_var::ha_read_key_count, window.extra_seeks);
   done = m_cursor->index_exhausted();
 
   if (!error) count_batch_rows(table, &System_status_var::ha_read_next_count, rows);

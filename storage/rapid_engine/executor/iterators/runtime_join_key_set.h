@@ -33,7 +33,7 @@ namespace Executor {
 
 // Exact integer key set populated from a join build side and read by a probe
 // aggregate, so the aggregate only groups keys the outer join can match.
-class RuntimeKeyDomain {
+class RuntimeJoinKeySet {
  public:
   static constexpr size_t kMaxKeys = 1U << 20;
   static constexpr uint64_t kMaxBitsetBits = 4ull * 1024 * 1024;

@@ -3,9 +3,9 @@
 --disable_warnings
 SET use_secondary_engine=OFF,cte_max_recursion_depth=16384;
 CREATE TABLE amounts(g INT NOT NULL,id INT NOT NULL,v DECIMAL(15,2) NOT NULL,
-  signed_v INT NOT NULL, PRIMARY KEY(g,id)) SECONDARY_ENGINE=rapid;
+  signed_v INT NOT NULL, uniform_v INT NOT NULL, PRIMARY KEY(g,id)) SECONDARY_ENGINE=rapid;
 INSERT INTO amounts WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<16384)
- SELECT (n-1) DIV 4,n,IF(n<=4,50,1),IF(n<=4,50,-1) FROM seq;
+ SELECT (n-1) DIV 4,n,IF(n<=4,50,1),IF(n<=4,50,-1),1+n%50 FROM seq;
 CREATE TABLE accounts(id INT PRIMARY KEY) SECONDARY_ENGINE=rapid;
 INSERT INTO accounts SELECT DISTINCT g FROM amounts;
 ALTER TABLE amounts SECONDARY_LOAD;
@@ -19,6 +19,11 @@ SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_having_sum"[^}]*"rows":[
  FROM information_schema.OPTIMIZER_TRACE;
 SELECT g,SUM(v) FROM amounts GROUP BY g HAVING 180<=SUM(v);
 SELECT LOCATE('rapid_having_sum',TRACE)>0 AS reversed_comparison FROM information_schema.OPTIMIZER_TRACE;
+# Four values in [1,50] per group. The old max-only variance predicts
+# about 11 groups. A sampled second moment should give a much smaller tail.
+SELECT g,SUM(uniform_v) FROM amounts GROUP BY g HAVING SUM(uniform_v)>300;
+SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_having_sum"[^}]*"rows":[[:space:]]*[1-6]([.][0-9]+)?[[:space:]]*[}]') AS histogram_tail
+ FROM information_schema.OPTIMIZER_TRACE;
 # Signed inputs and sums duplicated by a join do not satisfy the model.
 SELECT g,SUM(signed_v) FROM amounts GROUP BY g HAVING SUM(signed_v)>180;
 SELECT LOCATE('rapid_having_sum',TRACE)=0 AS signed_fallback FROM information_schema.OPTIMIZER_TRACE;

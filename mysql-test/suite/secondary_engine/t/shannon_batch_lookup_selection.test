@@ -57,7 +57,8 @@ SET optimizer_trace='enabled=on',optimizer_trace_max_mem_size=4194304;
 SELECT a.id,COUNT(b.id),SUM(b.id) FROM probe_keys a LEFT JOIN probe_rows b FORCE INDEX(ix)
  ON a.k=b.k AND b.s NOT LIKE '%skip%' GROUP BY a.id ORDER BY a.id;
 SET optimizer_trace='enabled=off';
-SELECT JSON_VALUE(TRACE,'$**.rapid_lookup_window.keys') = 6 AS batched
+SELECT JSON_VALUE(TRACE,'$**.rapid_lookup_window.keys') = 6 AS batched,
+       REGEXP_LIKE(TRACE,'"rapid_lookup_gather"[^}]*"extra_seeks":[[:space:]]*[1-9]') AS gathered
  FROM information_schema.OPTIMIZER_TRACE;
 SET use_secondary_engine=OFF;
 DROP TABLE probe_keys,probe_rows;

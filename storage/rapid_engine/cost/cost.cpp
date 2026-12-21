@@ -2157,9 +2157,10 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
         std::max(1.0, std::min(estimated_rows, total_rows * RapidCostConstants::kIndexLookupMaxSelectivity));
     double art_range_cost =
         RapidCostConstants::kArtRangeSetupCost + estimated_rows * RapidCostConstants::kArtRangePerRow;
-    // Secondary ART entries can scatter across IMCUs. A primary prefix
-    // generally retrieves a contiguous run in load order.
-    const double gather = key_idx == table->s->primary_key ? 1.0 : RapidCostConstants::kArtBatchFetchFactor;
+    // Repeated secondary probes can jump between IMCUs. A constant
+    // equality opens just one range, and a single IMCU has no such jumps.
+    const bool scattered = path->parameter_tables != 0 && total_imcus > 1 && key_idx != table->s->primary_key;
+    const double gather = scattered ? RapidCostConstants::kArtBatchFetchFactor : 1.0;
     const double row_fetch_cost = estimated_rows * (gather * RapidCostConstants::kVectorCpuPerRow +
                                                     projected_cols * RapidCostConstants::kVectorDecompCostPerCell);
     index_cost = index != nullptr
@@ -2319,6 +2320,7 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
       build_cpu + probe_cpu + output_rows * estimator->cpu_factor() * RapidCostConstants::kHashJoinOutputPerRow;
   bool numeric{true};
   const double build_width = ProjectedJoinWidth(hj.inner, &numeric);
+  const bool string_payload = !numeric;
   ProjectedJoinWidth(hj.outer, &numeric);
   if (hj_expr) {
     for (const auto *condition : hj_expr->equijoin_conditions) {
@@ -2342,14 +2344,26 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
         RapidCostConstants::kHashKeyPerByte * ShannonBase::shannon_rpd_cost_est_instances->cpu_factor();
     join_cost += copy_cost + work.key_bytes * hash_byte_cost;
     build_work_cost += copy_cost + inner_rows * key_width * hash_byte_cost;
+  } else if (build_side_is_a_choice && string_payload) {
+    // A row hash table owns the projected row image, including text from
+    // earlier joins. Price that copy even when the keys themselves are integers.
+    const double copy =
+        inner_rows * build_width * RapidCostConstants::kHashBuildCopyPerByte * estimator->memory_factor();
+    join_cost += copy;
+    build_work_cost += copy;
   }
   const auto spill = EstimateHashSpill(thd, hj.inner, hj.outer, output_rows, key_width);
   const unsigned parallel_workers = Executor::Parallel::MaxThreads(thd);
-  if (parallel_workers > 1) {
-    // Parallel build/probe reduces join work; keep a conservative efficiency cap.
+  if (parallel_workers > 1 && use_columnar_width && !spill.blocking) {
+    // A dependent lookup cannot supply independent probe morsels. The
+    // batch-local probe still pays for serial input and output transport.
+    const AccessPath *source = hj.outer;
+    while (source->type == AccessPath::HASH_JOIN) source = source->hash_join().outer;
     const double worker_factor = 1.0 + (std::min<unsigned>(parallel_workers, 4) - 1) * 0.5;
-    join_cost /= worker_factor;
+    const double probe_work = join_cost - build_work_cost;
     build_work_cost /= worker_factor;
+    join_cost =
+        build_work_cost + (source->type == AccessPath::NESTED_LOOP_JOIN ? probe_work : probe_work / worker_factor);
   }
   double total_cost = outer_cost + inner_cost + join_cost + spill.io_cost;
   path->set_cost(total_cost);

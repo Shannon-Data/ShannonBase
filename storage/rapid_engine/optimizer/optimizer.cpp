@@ -71,7 +71,7 @@
 
 #include "storage/rapid_engine/executor/iterators/aggregate_iterator.h"
 #include "storage/rapid_engine/executor/iterators/materialize_iterator.h"
-#include "storage/rapid_engine/executor/iterators/runtime_key_domain.h"
+#include "storage/rapid_engine/executor/iterators/runtime_join_key_set.h"
 #include "storage/rapid_engine/executor/iterators/sort_iterator.h"
 #include "storage/rapid_engine/executor/iterators/stream_iterator.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
@@ -604,12 +604,15 @@ bool BuildExceedsMemoryBudget(const THD *thd, const AccessPath *build_side) {
 
 // Compare projected build footprints; keep a 2x margin so small sampling
 // differences do not flip join orientation.
-bool OuterIsCheaperBuild(const AccessPath *outer, const AccessPath *inner, double outer_rows) {
+bool OuterIsCheaperBuild(THD *thd, const AccessPath *outer, const AccessPath *inner) {
   if (outer == nullptr || inner == nullptr) return false;
   if (outer->type == AccessPath::STREAM || inner->type == AccessPath::STREAM) return false;
   if (outer->parameter_tables != 0 || inner->parameter_tables != 0) return false;
 
-  const double inner_rows = inner->num_output_rows();
+  // A composite unique-key correction also applies to retained build rows.
+  // Carry it through subsequent one-to-one lookups on either side.
+  const double outer_rows = JoinReOrder::LookupProbeRows(thd, outer);
+  const double inner_rows = JoinReOrder::LookupProbeRows(thd, inner);
   if (!(outer_rows > 0.0) || !(inner_rows > 0.0)) return false;
 
   const double outer_width = Utils::projected_input_layout(outer).row_width;
@@ -794,15 +797,15 @@ static bool SortCoversGroupBy(const Sort *sort, const LocalAgg *aggregate) {
   return order_count == aggregate->group_by.size();
 }
 
-// Push a build-side join key domain into a probe-side materialized aggregate.
-bool AttachKeyDomainPushdown(THD *thd, HashJoin *join) {
+// Push a build-side join key set into a probe-side materialized aggregate.
+bool AttachJoinKeySetPushdown(THD *thd, HashJoin *join) {
   if (thd == nullptr || join == nullptr || join->children.size() < 2 || join->children[0] == nullptr ||
       join->children[1] == nullptr)
     return false;
   auto miss = [&](const char *reason, const char *detail = "") -> bool {
     if (thd->opt_trace.is_started()) {
       Opt_trace_object trace(&thd->opt_trace);
-      trace.add_alnum("decision", "rapid_key_domain_miss").add_alnum("reason", reason);
+      trace.add_alnum("decision", "rapid_join_key_set_miss").add_alnum("reason", reason);
       if (detail != nullptr && detail[0] != '\0') trace.add_utf8("detail", detail);
     }
     return false;
@@ -881,25 +884,25 @@ bool AttachKeyDomainPushdown(THD *thd, HashJoin *join) {
         aggregate->strategy = AggregateStrategy::HASH;
         if (thd->opt_trace.is_started()) {
           Opt_trace_object trace(&thd->opt_trace);
-          trace.add_alnum("decision", "rapid_key_domain_force_hash");
+          trace.add_alnum("decision", "rapid_join_key_set_force_hash");
         }
       } else {
         return miss("aggregate_not_hash");
       }
     }
 
-    auto domain_holder = std::make_shared<Executor::RuntimeKeyDomain>();
-    auto *domain = domain_holder.get();
-    context->RegisterRuntimeKeyDomain(std::move(domain_holder));
+    auto key_set_holder = std::make_shared<Executor::RuntimeJoinKeySet>();
+    auto *key_set = key_set_holder.get();
+    context->RegisterRuntimeJoinKeySet(std::move(key_set_holder));
 
-    aggregate->key_domain = domain;
-    aggregate->key_domain_group_field = group_field;
-    join->key_domain = domain;
-    join->key_domain_capture_field = capture_field;
+    aggregate->key_set = key_set;
+    aggregate->key_set_group_field = group_field;
+    join->key_set = key_set;
+    join->key_set_capture_field = capture_field;
 
     if (thd->opt_trace.is_started()) {
       Opt_trace_object trace(&thd->opt_trace);
-      trace.add_alnum("decision", "rapid_key_domain_pushdown")
+      trace.add_alnum("decision", "rapid_join_key_set_pushdown")
           .add_alnum("group_field", group_field->field_name)
           .add_alnum("capture_field", capture_field->field_name);
     }
@@ -1708,8 +1711,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       }
 
       // Once the outer side is the cheaper build, build there instead of keeping the point lookup.
-      const bool swap_build =
-          nlj.join_type == JoinType::INNER && OuterIsCheaperBuild(nlj.outer, inner_child, raw_outer_rows);
+      const bool swap_build = nlj.join_type == JoinType::INNER && OuterIsCheaperBuild(thd, nlj.outer, inner_child);
       const bool widened_is_ref = lookup_child != nullptr && lookup_child->type == AccessPath::REF;
       const bool oversized_widened_build = nlj.outer != nullptr && inner_child != nullptr &&
                                            inner_child->num_output_rows() > nlj.outer->num_output_rows() * 2.0;
@@ -1910,8 +1912,8 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       const bool group_side_is_inner = can_swap_join_inputs && grouping_tables != 0 &&
                                        (grouping_tables & inner_state.state_map) != 0 &&
                                        (grouping_tables & outer_state.state_map) == 0 && IsGroupingSort(hj.inner, join);
-      const bool build_outer_for_cost = can_swap_join_inputs && !group_side_is_inner &&
-                                        OuterIsCheaperBuild(hj.outer, hj.inner, hj.outer->num_output_rows());
+      const bool build_outer_for_cost =
+          can_swap_join_inputs && !group_side_is_inner && OuterIsCheaperBuild(thd, hj.outer, hj.inner);
       const bool swap_build = group_side_is_inner || build_outer_for_cost;
       node->preserves_probe_order = group_side_is_inner || (!swap_build && IsGroupingSort(hj.outer, join));
       node->allow_spill = BuildExceedsMemoryBudget(thd, swap_build ? hj.outer : hj.inner);
@@ -1945,7 +1947,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       node->join_type = ToJoinType(hj.join_predicate->expr->type);
       node->child_multiplicity[0] = Utils::prove_at_most_one(node->children[0].get(), node->join_conditions);
       node->child_multiplicity[1] = Utils::prove_at_most_one(node->children[1].get(), node->join_conditions);
-      AttachKeyDomainPushdown(thd, node.get());
+      AttachJoinKeySetPushdown(thd, node.get());
 
       if (!post_join_filters.empty()) {
         auto filter = std::make_unique<Filter>();

@@ -198,12 +198,27 @@ double PlanningStatistics::HavingRows(THD *thd, const TABLE *table, Item *condit
 
   // Model group sizes as Poisson and values as independent of the key.
   // For a compound Poisson sum, variance = E[group size] * E[value^2].
-  // With nonnegative inputs, E[value^2] <= max * E[value]. Use that
-  // conservative variance in a normal tail approximation. Avoid fitting
+  // Without a histogram, E[value^2] <= max * E[value]. Avoid fitting
   // the tail when even a single value could meet the threshold.
   const double mean = stats->counters.sum / groups;
-  const double variance = mean * stats->maximum;
+  double variance = mean * stats->maximum;
   if (threshold <= mean || threshold <= stats->maximum || !(variance > 0) || !std::isfinite(variance)) return -1;
+
+  // Approximate the second moment conservatively within each sampled
+  // bucket. Scale by the non-NULL population, not the reservoir size.
+  if (stats->histogram && stats->counters.row_count > stats->counters.null_count) {
+    double squares = 0, samples = 0;
+    for (const auto &bucket : stats->histogram->get_buckets()) {
+      squares += bucket.count * bucket.upper_bound * bucket.upper_bound;
+      samples += bucket.count;
+    }
+    const double values = stats->counters.row_count - stats->counters.null_count;
+    if (samples > 0 && std::isfinite(squares)) {
+      const double moment = squares / samples;
+      const double average = stats->counters.sum / values;
+      if (moment >= average * average) variance = std::min(variance, (values / groups) * moment);
+    }
+  }
   const double tail = 0.5 * std::erfc((threshold - mean) / std::sqrt(2.0 * variance));
   return std::max(1.0, groups * tail);
 }

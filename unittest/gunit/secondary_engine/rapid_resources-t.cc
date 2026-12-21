@@ -501,6 +501,20 @@ class ReclaimingVictim final : public Evictable {
   size_t calls{0}, requested{0};
 };
 
+TEST_F(RapidSystemPoolTest, ConstructorGrowthRespectsPlanningShare) {
+  int query = 0;
+  const size_t floor = system_memory_limits().operation;
+  auto child = reserve_query_memory(&query, QueryMemoryOperator::kHashAggregate, floor);
+  ASSERT_EQ(floor, child.bytes());
+  {
+    PlanningMemoryScope scope(&query, 2 * floor, 2);
+    EXPECT_EQ(floor, grow_query_memory(child, QueryMemoryOperator::kHashAggregate, 2 * floor));
+    auto parent = reserve_query_memory(&query, QueryMemoryOperator::kBatchTransport, floor);
+    EXPECT_EQ(floor, parent.bytes());
+  }
+  EXPECT_EQ(2 * floor, grow_query_memory(child, QueryMemoryOperator::kHashAggregate, 2 * floor));
+}
+
 TEST_F(RapidSystemPoolTest, GrowthEvictsOnlyTheDeficitAndNeverTheRequester) {
   int query = 0;
   const size_t floor = system_memory_limits().operation;

@@ -31,6 +31,7 @@
 #include "scope_guard.h"
 #include "sql/iterators/timing_iterator.h"
 #include "sql/join_optimizer/access_path.h"
+#include "sql/opt_trace.h"
 #include "sql/sql_executor.h"
 #include "sql/sql_opt_exec_shared.h"
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
@@ -697,7 +698,7 @@ int VectorizedLookup::ReadWindow(std::pmr::vector<ColumnChunk> &chunks, size_t c
       return 1;
     }
     if (!window.positioned) {
-      const size_t row = window.selection->empty() ? window.next : (*window.selection)[window.next];
+      const size_t row = window.physical_row();
       if (window.keys->nullable_fast(row)) {
         ++window.next;
         continue;
@@ -708,9 +709,14 @@ int VectorizedLookup::ReadWindow(std::pmr::vector<ColumnChunk> &chunks, size_t c
     }
     size_t found{0};
     bool done{false};
-    const int result = m_handler->append_index_range(chunks, capacity - rows, found, done);
+    const int result = m_handler->append_index_range(chunks, capacity - rows, found, done, window);
     if (result && result != HA_ERR_END_OF_FILE && result != HA_ERR_KEY_NOT_FOUND) return Error(result);
-    positions.insert(positions.end(), found, static_cast<uint32_t>(window.next));
+    if (positions.size() != rows + found) return Error(HA_ERR_INTERNAL_ERROR);
+    if (window.extra_seeks && thd()->opt_trace.is_started()) {
+      Opt_trace_object wrapper(&thd()->opt_trace);
+      Opt_trace_object trace(&thd()->opt_trace, "rapid_lookup_gather");
+      trace.add("extra_seeks", static_cast<ulonglong>(window.extra_seeks)).add("rows", static_cast<ulonglong>(found));
+    }
     rows += found;
     if (done || !found) {
       ++window.next;

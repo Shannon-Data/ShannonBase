@@ -39,6 +39,22 @@ SELECT COUNT(*) AS semi_rows FROM dimension d WHERE EXISTS
  (SELECT 1 FROM detail f IGNORE INDEX(PRIMARY) WHERE f.g=d.id);
 SELECT COUNT(*) AS absent_rows FROM dimension d WHERE NOT EXISTS
  (SELECT 1 FROM detail f IGNORE INDEX(PRIMARY) WHERE f.g=d.id);
+# Both probes consume the same input order. A downstream join can reuse
+# the completed child dispatch even if the next batch has a different size.
+--let $chain = SELECT f.id,d.v,e.v FROM detail f IGNORE INDEX(PRIMARY) JOIN dimension d IGNORE INDEX(PRIMARY) ON d.id=f.id JOIN dimension e IGNORE INDEX(PRIMARY) ON e.id=f.g ORDER BY f.id
+SET use_secondary_engine=OFF;
+--output $MYSQLTEST_VARDIR/tmp/chain_reference.out
+SELECT f.id,d.v,e.v FROM detail f STRAIGHT_JOIN dimension d ON d.id=f.id STRAIGHT_JOIN dimension e ON e.id=f.g ORDER BY f.id;
+SET use_secondary_engine=FORCED,optimizer_trace='enabled=on';
+--output $MYSQLTEST_VARDIR/tmp/chain_rapid.out
+--eval $chain
+SET optimizer_trace='enabled=off';
+--diff_files $MYSQLTEST_VARDIR/tmp/chain_reference.out $MYSQLTEST_VARDIR/tmp/chain_rapid.out
+--remove_file $MYSQLTEST_VARDIR/tmp/chain_reference.out
+--remove_file $MYSQLTEST_VARDIR/tmp/chain_rapid.out
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
+       REGEXP_LIKE(TRACE,'"rapid_direct_probe"[^}]*"reused":[[:space:]]*true') AS reused_team
+ FROM information_schema.OPTIMIZER_TRACE;
 # The join feeds ordered output, with enough probe batches to start a worker team.
 --let $assert_query = SELECT d.id, f.v FROM detail f JOIN dimension d IGNORE INDEX(PRIMARY) ON d.id=f.id ORDER BY f.v,d.id
 --let $assert_ordered = 1
