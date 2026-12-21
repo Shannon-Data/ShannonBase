@@ -42,6 +42,19 @@ bool SelectVectorizedLookup(THD *thd, AccessPath *path, bool costed_batch_consum
 unique_ptr_destroy_only<RowIterator> CreateVectorizedLookup(THD *thd, unique_ptr_destroy_only<RowIterator> native,
                                                             AccessPath *path, ha_rows *examined_rows);
 
+// The owning join keeps these buffers stable until the next Init().
+// Positions identify logical outer rows, even for a selected input batch.
+struct IndexProbeWindow {
+  const ColumnChunk *keys{nullptr};
+  const std::pmr::vector<uint32_t> *selection{nullptr};
+  std::pmr::vector<uint32_t> *positions{nullptr};
+  size_t count{0}, next{0};
+  bool positioned{false};
+  size_t extra_seeks{0};
+
+  size_t physical_row() const { return selection->empty() ? next : (*selection)[next]; }
+};
+
 namespace detail {
 // Non-owning native adapter. The owning batch iterator retains the source.
 // skip_init prevents a second Init() after runtime capability negotiation.
@@ -77,14 +90,7 @@ class VectorizedLookup final : public RowIterator, public BatchReadable {
   bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &chunks, size_t from, size_t total) override;
   int ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) override;
 
-  // The owning join keeps these buffers stable until the next Init().
-  struct ProbeWindow {
-    const ColumnChunk *keys{nullptr};
-    const std::pmr::vector<uint32_t> *selection{nullptr};
-    std::pmr::vector<uint32_t> *positions{nullptr};
-    size_t count{0}, next{0};
-    bool positioned{false};
-  };
+  using ProbeWindow = IndexProbeWindow;
   Field *DirectProbeField() const;
   void StartWindow(ProbeWindow *window) { m_window = window; }
 

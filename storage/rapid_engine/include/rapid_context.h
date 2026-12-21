@@ -187,10 +187,10 @@ class Rapid_execution_context : public Rapid_context {
   Rapid_execution_context() {}
 
   std::shared_ptr<Optimizer::PlanningStatistics> m_planning_statistics;
-  std::vector<std::shared_ptr<void>> m_runtime_key_domains;
+  std::vector<std::shared_ptr<void>> m_runtime_join_key_sets;
 
-  void RegisterRuntimeKeyDomain(std::shared_ptr<void> domain) {
-    if (domain) m_runtime_key_domains.push_back(std::move(domain));
+  void RegisterRuntimeJoinKeySet(std::shared_ptr<void> key_set) {
+    if (key_set) m_runtime_join_key_sets.push_back(std::move(key_set));
   }
 
   ResMgmt::WorkScope m_resource_scope;

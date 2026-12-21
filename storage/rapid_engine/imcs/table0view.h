@@ -46,6 +46,9 @@ class key_range;
 namespace ShannonBase {
 class Rapid_context;
 class Rapid_load_context;
+namespace Executor {
+struct IndexProbeWindow;
+}  // namespace Executor
 class Rapid_scan_context;
 
 namespace Imcs {
@@ -278,7 +281,7 @@ class RapidCursor : public MemoryObject {
   // already materialises a whole vectorised batch in key order; this hands
   // that batch to the caller instead of draining it one row at a time.
   int index_next_batch(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &data, size_t &read_cnt,
-                       bool reverse, bool append = false);
+                       bool reverse, bool append = false, Executor::IndexProbeWindow *probes = nullptr);
   bool index_exhausted() const { return m_index_exhausted; }
 
   // Preserve the start key_range metadata until handler::read_range_first()
@@ -364,7 +367,8 @@ class RapidCursor : public MemoryObject {
 
   int index_batch(bool reverse, size_t max_rows = std::numeric_limits<size_t>::max(),
                   const std::vector<uint32_t> *proj_override = nullptr,
-                  std::pmr::vector<Executor::ColumnChunk> *target = nullptr);
+                  std::pmr::vector<Executor::ColumnChunk> *target = nullptr,
+                  Executor::IndexProbeWindow *probes = nullptr);
   // Pull candidate windows until one holds a surviving row or the ART is
   // exhausted. A window whose candidates are all invisible is not EOF.
   int index_row_impl(bool reverse);

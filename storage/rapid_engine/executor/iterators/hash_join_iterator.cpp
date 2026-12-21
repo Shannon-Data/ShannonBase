@@ -200,8 +200,7 @@ VectorizedHashJoinIterator::VectorizedHashJoinIterator(
     size_t max_memory_available, const std::vector<HashJoinCondition> &join_conditions, bool allow_spill_to_disk,
     JoinType join_type, const Mem_root_array<Item *> &extra_conditions, HashJoinInput first_input,
     bool probe_input_batch_mode, uint64_t *hash_table_generation, double estimated_probe_rows,
-    double estimated_output_rows, bool preserve_probe_order, RuntimeKeyDomain *key_domain,
-    Field *key_domain_capture_field)
+    double estimated_output_rows, bool preserve_probe_order, RuntimeJoinKeySet *key_set, Field *key_set_capture_field)
     : RowIterator(thd),
       // Recursive 16-way partitions need workspace independently of the build
       // buffer. This is a request; global/query/operator caps still take precedence.
@@ -231,8 +230,8 @@ VectorizedHashJoinIterator::VectorizedHashJoinIterator(
       m_last_hash_table_gen(0),
       m_estimated_build_rows(estimated_build_rows),
       m_estimated_probe_rows(estimated_probe_rows) {
-  m_key_domain = key_domain;
-  m_key_domain_capture_field = key_domain_capture_field;
+  m_join_key_set = key_set;
+  m_join_key_set_capture_field = key_set_capture_field;
   if (AllocateJoinAux([&] {
         m_join_conditions.reserve(join_conditions.size());
         for (const auto &condition : join_conditions) m_join_conditions.emplace_back(condition);
@@ -374,7 +373,6 @@ void VectorizedHashJoinIterator::PublishBloomStats() {
 
 bool VectorizedHashJoinIterator::Init() {
   m_probe_team.reset();
-  m_probe_lease.reset();
   m_probe_fanout = false;
   m_evict_requested = false;
   m_build_growth_exhausted = false;
@@ -450,9 +448,9 @@ bool VectorizedHashJoinIterator::Init() {
 
   // Similar to original HashJoinIterator::Init()
   m_build_input->SetNullRowFlag(false);
-  const bool defer_probe_init = m_key_domain != nullptr;
+  const bool defer_probe_init = m_join_key_set != nullptr;
   // A parallel spill can bypass capture on a subsequent initialization.
-  if (defer_probe_init) m_key_domain->Reset();
+  if (defer_probe_init) m_join_key_set->Reset();
 
   // Check for hash table reuse optimization
   if (!defer_probe_init && m_hash_table_gen != nullptr && *m_hash_table_gen == m_last_hash_table_gen &&
@@ -2447,7 +2445,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
   RAPID_COUNT(query_parallel_join_finalize_partitions_total, partitions);
 
   source->CommitStats();
-  CaptureRuntimeKeyDomain(rows);
+  CaptureJoinBuildKeySet(rows);
   BuildRuntimeFilter();
   return 0;
 }
@@ -3092,27 +3090,27 @@ bool VectorizedHashJoinIterator::BuildHashTable() {
   if (m_build_error) return true;
 
   // Tails are construction-only state. Free them before probing.
-  CaptureRuntimeKeyDomain(total_build_rows);
+  CaptureJoinBuildKeySet(total_build_rows);
   BuildRuntimeFilter();
   return false;
 }
 
-void VectorizedHashJoinIterator::CaptureRuntimeKeyDomain(size_t build_rows) {
-  if (m_key_domain == nullptr || m_key_domain_capture_field == nullptr) return;
+void VectorizedHashJoinIterator::CaptureJoinBuildKeySet(size_t build_rows) {
+  if (m_join_key_set == nullptr || m_join_key_set_capture_field == nullptr) return;
   auto note = [&](const char *outcome, size_t keys) {
     if (thd()->opt_trace.is_started()) {
       Opt_trace_object trace(&thd()->opt_trace);
-      trace.add_alnum("decision", "rapid_key_domain_capture").add_alnum("outcome", outcome).add("keys", keys);
+      trace.add_alnum("decision", "rapid_join_key_set_capture").add_alnum("outcome", outcome).add("keys", keys);
     }
   };
 
   if (m_spilled) {
-    m_key_domain->Disable();
+    m_join_key_set->Disable();
     note("spilled", 0);
     return;
   }
 
-  Field *target = m_key_domain_capture_field;
+  Field *target = m_join_key_set_capture_field;
   const char *failure{nullptr};
   auto capture_columns = [&](const std::pmr::vector<ColumnChunk> &columns, size_t rows) {
     const ColumnChunk *chunk{nullptr};
@@ -3127,20 +3125,20 @@ void VectorizedHashJoinIterator::CaptureRuntimeKeyDomain(size_t build_rows) {
 
     if (chunk == nullptr) {
       failure = "capture_chunk_missing";
-      m_key_domain->Disable();
+      m_join_key_set->Disable();
       return false;
     }
 
     if (chunk->width() != sizeof(int32_t) && chunk->width() != sizeof(int64_t)) {
       failure = "capture_chunk_width";
-      m_key_domain->Disable();
+      m_join_key_set->Disable();
       return false;
     }
 
     for (size_t row = 0; row < rows; ++row) {
       if (row >= chunk->size()) {
         failure = "capture_row_overflow";
-        m_key_domain->Disable();
+        m_join_key_set->Disable();
         return false;
       }
 
@@ -3154,7 +3152,7 @@ void VectorizedHashJoinIterator::CaptureRuntimeKeyDomain(size_t build_rows) {
       } else {
         std::memcpy(&key, chunk->data_fast(row), sizeof(key));
       }
-      if (!m_key_domain->Add(key)) {
+      if (!m_join_key_set->Add(key)) {
         failure = "capture_key_limit";
         return false;
       }
@@ -3174,8 +3172,8 @@ void VectorizedHashJoinIterator::CaptureRuntimeKeyDomain(size_t build_rows) {
     note(failure != nullptr ? failure : "capture_failed", 0);
     return;
   }
-  m_key_domain->Finalize();
-  note(m_key_domain->IsDisabled() ? "capture_disabled" : "captured", m_key_domain->size());
+  m_join_key_set->Finalize();
+  note(m_join_key_set->IsDisabled() ? "capture_disabled" : "captured", m_join_key_set->size());
 }
 
 void VectorizedHashJoinIterator::BuildRuntimeFilter() {
@@ -4208,7 +4206,6 @@ int VectorizedHashJoinIterator::ReadProbeBatch() {
     if (result != 0 && result != HA_ERR_END_OF_FILE) return result;
     if (rows == 0) {
       m_probe_team.reset();
-      m_probe_lease.reset();
       return -1;
     }
     if (CopyBatchColumns(m_probe_batch_columns, rows, m_probe_columns, m_probe_selection)) return 1;
@@ -4274,12 +4271,16 @@ int VectorizedHashJoinIterator::ProbeDirectBatch() {
         isolation == ResMgmt::IsolationMode::STRICT_CPU)
       return 0;
 
-    // Two half-windows amortize the barrier without reserving the whole
-    // query's worker allowance for a single join in a left-deep tree.
-    auto lease = ResMgmt::work_governor().try_acquire_parallel_workers(2);
-    if (!lease || !Utils::Reserve(m_probe_matches, window)) return 0;
-    m_probe_lease.emplace(std::move(lease));
-    m_probe_team.emplace(thd(), *m_probe_lease);
+    // ReadSelectedBatch has returned, so a child probe has crossed its
+    // dispatch barrier. Reuse its team without retaining any child buffers.
+    if (!Utils::Reserve(m_probe_matches, window)) return 0;
+    if (auto *child = dynamic_cast<VectorizedHashJoinIterator *>(m_probe_batch_input))
+      m_probe_team = child->m_probe_team;
+    if (!m_probe_team) {
+      auto lease = ResMgmt::work_governor().try_acquire_parallel_workers(2);
+      if (!lease || !Utils::Allocation([&] { m_probe_team = std::make_shared<ProbeTeam>(thd(), std::move(lease)); }))
+        return 0;
+    }
   }
 
   m_probe_matches.resize(m_curr_probe_size);
@@ -4287,7 +4288,8 @@ int VectorizedHashJoinIterator::ProbeDirectBatch() {
     size_t visited{0}, mismatches{0};
     bool multiple{false};
   } counts[2];
-  const auto result = m_probe_team->Run([&](size_t worker, THD *, const std::atomic<bool> &cancelled) -> const char * {
+  const auto result = m_probe_team->workers.Run([&](size_t worker, THD *,
+                                                    const std::atomic<bool> &cancelled) -> const char * {
     auto &stats = counts[worker];
     const size_t end = (worker + 1) * m_curr_probe_size / 2;
     for (size_t row = worker * m_curr_probe_size / 2; row < end && !cancelled.load(std::memory_order_relaxed); ++row) {
@@ -4331,7 +4333,6 @@ int VectorizedHashJoinIterator::ProbeDirectBatch() {
   // resumable slot cursor and avoid speculative work on subsequent batches.
   if (counts[0].multiple || counts[1].multiple) {
     m_probe_team.reset();
-    m_probe_lease.reset();
     m_probe_fanout = true;
     return 0;
   }
@@ -4342,7 +4343,8 @@ int VectorizedHashJoinIterator::ProbeDirectBatch() {
   if (++m_stats.parallel_probe_batches == 1 && thd()->opt_trace.is_started()) {
     Opt_trace_object wrapper(&thd()->opt_trace);
     Opt_trace_object trace(&thd()->opt_trace, "rapid_direct_probe");
-    trace.add("workers", static_cast<ulonglong>(m_probe_lease->size()))
+    trace.add("workers", static_cast<ulonglong>(m_probe_team->lease.size()))
+        .add("reused", m_probe_team.use_count() > 1)
         .add("batch_rows", static_cast<ulonglong>(m_curr_probe_size))
         .add("anti_summary", summary);
   }
@@ -5112,6 +5114,26 @@ int VectorizedHashJoinIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &col
         m_state = State::END_OF_ROWS;
         break;
       }
+    }
+
+    // Drain a prepared selection directly into the gather buffer. Leave
+    // the cursor on the first unconsumed probe for a subsequent row read.
+    if (m_probe_matches_ready && !m_bloom_active) {
+      if (CheckCancelled()) return 1;
+      const size_t room = std::min(kGatherRows, capacity - produced);
+      const size_t first = m_probe_cursor_row;
+      const size_t previous = pending_count;
+      while (m_probe_cursor_row < m_curr_probe_size && pending_count < room) {
+        const size_t row = m_probe_cursor_row++;
+        if (m_anti_summary.empty() && m_probe_direct_states[row] == 2) return 1;
+        const size_t match = m_probe_matches[row];
+        const bool missing = match == kInvalidHashSlot;
+        if (missing == (m_join_type == JoinType::ANTI)) pending[pending_count++] = {missing ? 0 : match, row, missing};
+      }
+      m_stats.probe_rows += m_probe_cursor_row - first;
+      m_stats.output_rows += pending_count - previous;
+      if (pending_count == kGatherRows && !flush_pending()) return 1;
+      continue;
     }
 
     const int result = NextProbeOutput(&out);

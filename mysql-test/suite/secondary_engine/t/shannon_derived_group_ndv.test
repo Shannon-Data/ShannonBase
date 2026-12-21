@@ -37,14 +37,14 @@ SET use_secondary_engine=FORCED,optimizer_trace='enabled=on';
 SELECT d.g AS limited_group FROM
   (SELECT g,COUNT(*) FROM derived_ndv GROUP BY g ORDER BY g LIMIT 10) d
   JOIN domain_keys b ON d.g=b.id;
-SELECT NOT REGEXP_LIKE(TRACE,'rapid_key_domain_pushdown') AND MISSING_BYTES_BEYOND_MAX_MEM_SIZE=0 AS preserved_limit
+SELECT NOT REGEXP_LIKE(TRACE,'rapid_join_key_set_pushdown') AND MISSING_BYTES_BEYOND_MAX_MEM_SIZE=0 AS preserved_limit
 FROM information_schema.OPTIMIZER_TRACE;
 SELECT d.g AS matched_group FROM
   (SELECT g,COUNT(*) FROM derived_ndv GROUP BY g) d
   JOIN domain_keys b ON d.g=b.id ORDER BY d.g;
 # Check execution as well as selection. Each of the two keys occurs twice.
-SELECT REGEXP_LIKE(TRACE,'rapid_key_domain_pushdown') AS pushed,
-       REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_key_domain_filter"[^}]*"rows_after":[[:space:]]*4[[:space:],}]') AS filtered
+SELECT REGEXP_LIKE(TRACE,'rapid_join_key_set_pushdown') AS pushed,
+       REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_join_key_set_filter"[^}]*"rows_after":[[:space:]]*4[[:space:],}]') AS filtered
 FROM information_schema.OPTIMIZER_TRACE;
 SET optimizer_trace='enabled=off',use_secondary_engine=OFF;
 DROP TABLE domain_keys;

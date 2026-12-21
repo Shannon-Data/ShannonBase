@@ -24,6 +24,7 @@
    The fundmental code for imcs.
 */
 #include "storage/rapid_engine/imcs/table0view.h"
+#include "storage/rapid_engine/executor/iterators/record_iterator.h"
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 #include "storage/rapid_engine/populate/log_binlog_parser.h"
@@ -1217,7 +1218,7 @@ int RapidCursor::index_next(uchar * /*buf*/) {
 }
 
 int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBase::Executor::ColumnChunk> &col_chunks,
-                                  size_t &read_cnt, bool reverse, bool append) {
+                                  size_t &read_cnt, bool reverse, bool append, Executor::IndexProbeWindow *probes) {
   read_cnt = 0;
   if (!m_index_iter) return HA_ERR_INTERNAL_ERROR;
 
@@ -1299,7 +1300,7 @@ int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBas
 
       if (QueryKilled(m_scan_context.get())) return HA_ERR_QUERY_INTERRUPTED;
 
-      const int rc = index_batch(reverse, capacity_rows, nullptr, &col_chunks);
+      const int rc = index_batch(reverse, capacity_rows, nullptr, &col_chunks, probes);
       if (rc == ShannonBase::SHANNON_SUCCESS) break;
 
       if (rc != HA_ERR_END_OF_FILE) return rc;
@@ -1334,7 +1335,7 @@ int RapidCursor::index_prev(uchar * /*buf*/) {
 }
 
 int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<uint32_t> *proj_override,
-                             std::pmr::vector<Executor::ColumnChunk> *target) {
+                             std::pmr::vector<Executor::ColumnChunk> *target, Executor::IndexProbeWindow *probes) {
   if (!m_index_iter || !m_scan_context) {
     m_index_exhausted = true;
     return HA_ERR_END_OF_FILE;
@@ -1383,6 +1384,7 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
   Imcu *run_imcu_ptr{nullptr};
 
   auto flush_run = [&]() {
+    const size_t first = m_batch_row_ids.size();
     if (!run_offsets.empty() && run_imcu_ptr != nullptr) {
       size_t candidate{0};
       auto collector = [&](row_id_t rid, const std::vector<const uchar *> &row_data) {
@@ -1414,6 +1416,23 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
       }
     }
 
+    // Visibility and residual predicates may drop candidates. Compact their
+    // outer ordinals in the same order as the accepted row IDs.
+    if (probes && m_batch_row_ids.size() - first != run_offsets.size()) {
+      auto &positions = *probes->positions;
+      const size_t base = positions.size() - run_offsets.size();
+      size_t candidate = 0;
+      for (size_t i = first; i < m_batch_row_ids.size(); ++i) {
+        const auto offset = m_batch_row_ids[i] % rows_per_imcu;
+        while (candidate < run_offsets.size() && run_offsets[candidate] != offset) ++candidate;
+        if (candidate == run_offsets.size()) {
+          receiver.append_failed = true;
+          break;
+        }
+        positions[base + i - first] = positions[base + candidate++];
+      }
+      positions.resize(base + m_batch_row_ids.size() - first);
+    }
     run_offsets.clear();
     run_keys.clear();
   };
@@ -1428,14 +1447,29 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
   size_t next{0}, available{0};
   for (size_t seen = 0; seen < window; ++seen) {
     if (art) {
-      if (next == available) {
-        if (m_index_exhausted) break;
+      // Keep a physical run open across adjacent equality ranges. Only
+      // ordinary ART entries can be combined without retaining per-key images.
+      while (next == available) {
+        if (m_index_exhausted) {
+          if (!probes) break;
+          while (probes->next + 1 < probes->count) {
+            ++probes->next;
+            const size_t row = probes->physical_row();
+            if (probes->keys->nullable_fast(row)) continue;
+            if (QueryKilled(m_scan_context.get())) return HA_ERR_QUERY_INTERRUPTED;
+            const int error = index_seek(probes->keys->data_fast(row), probes->keys->width(), false);
+            if (error) return error;
+            ++probes->extra_seeks;
+            break;
+          }
+          if (m_index_exhausted) break;
+        }
         const size_t requested = std::min(ids.size(), window - seen);
         available = art->read_rowids(ids.data(), requested, reverse);
         next = 0;
         if (available < requested) m_index_exhausted = true;
-        if (!available) break;
       }
+      if (next == available) break;
       rowid = ids[next++];
     } else if (!(reverse ? m_index_iter->prev(&key, &key_len, &rowid) : m_index_iter->next(&key, &key_len, &rowid))) {
       m_index_exhausted = true;
@@ -1453,6 +1487,7 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
 
     if (run_imcu_ptr != nullptr) {
       run_offsets.push_back(static_cast<uint32_t>(rowid % rows_per_imcu));
+      if (probes) probes->positions->push_back(static_cast<uint32_t>(probes->next));
       if (need_keys) run_keys.emplace_back(key, key + key_len);
     }
   }

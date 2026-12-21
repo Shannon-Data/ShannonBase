@@ -80,6 +80,7 @@ class Predicate;
 class ha_rapidpart;
 
 namespace Executor {
+struct IndexProbeWindow;
 class VectorizedTableScanIterator;
 class VectorizedRecordIterator;
 
@@ -252,8 +253,9 @@ class ha_rapid : public handler {
   // Positions an equality prefix without reading a TABLE record.
   int rnd_pos(const uchar *key, uint length, bool reverse);
 
-  // Append one equality range to a lookup window, preserving earlier keys.
-  int append_index_range(std::pmr::vector<Executor::ColumnChunk> &chunks, size_t capacity, size_t &rows, bool &done);
+  // Append equality ranges in outer row order, preserving earlier keys.
+  int append_index_range(std::pmr::vector<Executor::ColumnChunk> &chunks, size_t capacity, size_t &rows, bool &done,
+                         Executor::IndexProbeWindow &window);
 
   // Pulls the next chunk. A non-null `selection` materializes deferred columns instead.
   int rnd_next(std::pmr::vector<Executor::ColumnChunk> &chunks, size_t max_rows, size_t &rows,

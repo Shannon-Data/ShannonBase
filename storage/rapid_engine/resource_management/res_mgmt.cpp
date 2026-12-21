@@ -213,6 +213,9 @@ MemoryBudget::Reservation reserve_query_memory(const void *query, QueryMemoryOpe
 
 size_t grow_query_memory(MemoryBudget::Reservation &grant, QueryMemoryOperator op, size_t want_total,
                          const Evictable *requester) {
+  // A constructor can ask for growth after its initial reservation. Keep
+  // the same share until all siblings and parent iterators have been built.
+  want_total = PlanningMemoryScope::limit_request(grant.query(), want_total);
   const size_t before = grant.bytes();
   if (op == QueryMemoryOperator::kCount || want_total <= before) return before;
   if (budget_pinned_by_debug()) return before;

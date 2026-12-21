@@ -54,7 +54,7 @@ namespace ShannonBase {
 enum class AggregateStrategy : uint8_t;
 
 namespace Executor {
-class RuntimeKeyDomain;
+class RuntimeJoinKeySet;
 }  // namespace Executor
 
 namespace Imcs {
@@ -231,9 +231,9 @@ class HashJoin : public PlanNode {
   // child) is left kUnknown rather than attempting transitive proof.
   std::array<JoinMultiplicity, 2> child_multiplicity{JoinMultiplicity::kUnknown, JoinMultiplicity::kUnknown};
 
-  // Build-side key domain pushed into a probe-side materialized aggregate.
-  Executor::RuntimeKeyDomain *key_domain{nullptr};
-  Field *key_domain_capture_field{nullptr};
+  // Build-side join key set pushed into a probe-side materialized aggregate.
+  Executor::RuntimeJoinKeySet *key_set{nullptr};
+  Field *key_set_capture_field{nullptr};
 
   AccessPath *ToAccessPath(THD *thd) override;
 
@@ -282,8 +282,8 @@ class LocalAgg : public PlanNode {
   bool streaming_over_sorted_hash{false};
 
   // Probe aggregate filters input rows to keys produced by the join build side.
-  Executor::RuntimeKeyDomain *key_domain{nullptr};
-  Field *key_domain_group_field{nullptr};
+  Executor::RuntimeJoinKeySet *key_set{nullptr};
+  Field *key_set_group_field{nullptr};
 
   bool is_global{false};
 

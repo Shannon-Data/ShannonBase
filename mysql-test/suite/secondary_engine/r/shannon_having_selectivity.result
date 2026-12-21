@@ -6,6 +6,9 @@ g	SUM(v)
 0	200.00
 reversed_comparison
 1
+g	SUM(uniform_v)
+histogram_tail
+1
 g	SUM(signed_v)
 0	200
 signed_fallback

@@ -59,8 +59,8 @@ struct RapidScanParameters {
 struct RapidAggregateParameters {
   AggregateStrategy strategy{AggregateStrategy::STREAMING};
   ORDER *hash_output_order{nullptr};
-  Executor::RuntimeKeyDomain *key_domain{nullptr};
-  Field *key_domain_group_field{nullptr};
+  Executor::RuntimeJoinKeySet *key_set{nullptr};
+  Field *key_set_group_field{nullptr};
 };
 
 struct RapidNestedLoopParameters {
@@ -70,8 +70,8 @@ struct RapidNestedLoopParameters {
 
 struct RapidHashJoinParameters {
   bool preserves_probe_order{false};
-  Executor::RuntimeKeyDomain *key_domain{nullptr};
-  Field *key_domain_capture_field{nullptr};
+  Executor::RuntimeJoinKeySet *key_set{nullptr};
+  Field *key_set_capture_field{nullptr};
 };
 }  // namespace Optimizer
 }  // namespace ShannonBase
