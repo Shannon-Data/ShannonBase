@@ -35,6 +35,32 @@ id	COUNT(b.id)	SUM(b.id)
 6	0	NULL
 batched	gathered
 1	1
+outer_rows	matched	total
+257	86	774258
+claimed_ranges	worker_gather
+1	1
+matches	nonnull_s	total
+7453	5654	134288154
+full_gather
+1
+matches	nonnull_s	total
+7453	5654	134288154
+mixed_gather
+1
+matches	nonnull_s	total
+7453	5654	134288154
+cursor_only
+1
+replayed	matched	total
+6256	6086	27774258
+visible_matches
+86
+visible_matches
+86
+snapshot_gather
+1
+visible_matches
+0
 SET SESSION debug='-d,rapid_force_vectorized_nlj,rapid_force_vectorized_ref,rapid_require_batch_lookup';
 # Prepared execution restarts both lookup and selection state.
 PREPARE stmt FROM 'SELECT COUNT(*),SUM(i.v) FROM o STRAIGHT_JOIN i FORCE INDEX(k) ON i.k=o.k AND i.v>o.id';

@@ -407,17 +407,16 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   std::pmr::vector<uint8_t> m_probe_direct_states{&m_aux_memory};
   bool m_probe_direct_prepared{false};
   int ProbeDirectBatch();
-  // Adjacent probe operators run sequentially on the coordinator. Keep
-  // the admission alive until the last consumer has joined the workers.
-  struct ProbeTeam {
-    ProbeTeam(THD *thd, ResMgmt::WorkGovernor::WorkerLease admission)
-        : lease(std::move(admission)), workers(thd, lease) {}
-    ResMgmt::WorkGovernor::WorkerLease lease;
-    Parallel::WorkerTeam workers;
+  // Scalar reads need the global build row. Batch output also uses the
+  // partition-local address resolved by the worker while the slot is hot.
+  struct ProbeMatch {
+    size_t global_row;
+    size_t local_row;
+    const std::pmr::vector<ColumnChunk> *columns;
   };
-  std::shared_ptr<ProbeTeam> m_probe_team;
-  std::pmr::vector<size_t> m_probe_matches{&m_aux_memory};
+  std::pmr::vector<ProbeMatch> m_probe_matches{&m_aux_memory};
   bool m_probe_matches_ready{false}, m_probe_fanout{false};
+  size_t m_probe_output_pos{0};
 
   bool ResolveBufferedKey();
   JoinKeyResult BuildBufferedKey(bool build, const std::pmr::vector<ColumnChunk> &columns, size_t row_idx);

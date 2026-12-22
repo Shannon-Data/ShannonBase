@@ -227,7 +227,9 @@ size_t grow_query_memory(MemoryBudget::Reservation &grant, QueryMemoryOperator o
   // arms the victim's spill flag, so speculative eviction makes an otherwise
   // unconstrained query spill or stop growing simply due to pull order.
   const size_t granted = grant.grow(want_total, one_shot_capacity(*state));
-  if (granted >= want_total) return granted;
+  // Nested-loop gather buffers are optional. Use idle capacity only:
+  // evicting a hash table to cache more probes can force an avoidable spill.
+  if (granted >= want_total || op == QueryMemoryOperator::kNestedLoop) return granted;
   state->budget.evict_for(grant.query(), requester, want_total - granted);
 
   // Read the pool after the eviction pass: it already reflects what the

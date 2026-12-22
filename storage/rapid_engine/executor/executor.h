@@ -27,17 +27,21 @@
 #define __SHANNONBASE_EXECUTOR_H__
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <memory_resource>
+#include <mutex>
 #include <vector>
 
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 class THD;
+class IB_thread;
 
 namespace ShannonBase {
 namespace ResMgmt {
@@ -146,6 +150,19 @@ enum class ParallelResult : uint8_t { kSuccess, kSerialRetry, kError };
 // cannot make progress right now (synchronous Rapid sources never block).
 enum class ParallelResultType : uint8_t { kHaveMoreOutput, kFinished, kBlocked };
 
+// A one-shot completion. The wakeup may arrive before GetData returns,
+// after cancellation, or on an unrelated I/O thread.
+class PipelineEvent {
+ public:
+  void Signal();
+  void Subscribe(std::function<void()> resume);
+
+ private:
+  std::mutex m_mutex;
+  bool m_ready{false};
+  std::vector<std::function<void()>> m_waiters;
+};
+
 // Per-worker execution context, the analogue of DuckDB's ExecutionContext.
 // `result` carries terminal errors or a speculative retry request out of
 // GetData(); cancellation is observed through `cancelled`.
@@ -154,6 +171,12 @@ struct ExecutionContext {
   ResMgmt::BoundedMemoryResource *memory{nullptr};
   const std::atomic<bool> *cancelled{nullptr};
   ParallelResult result{ParallelResult::kSuccess};
+
+  std::shared_ptr<PipelineEvent> blocked{};
+  ParallelResultType BlockOn(std::shared_ptr<PipelineEvent> event) {
+    blocked = std::move(event);
+    return ParallelResultType::kBlocked;
+  }
 
   inline bool Cancelled() const { return cancelled != nullptr && cancelled->load(std::memory_order_acquire); }
   inline bool Ok() const { return result == ParallelResult::kSuccess; }
@@ -259,32 +282,100 @@ inline size_t WorkersForSource(const ParallelSource &source, size_t limit) {
 unsigned MaxThreads(THD *thd);
 void RegisterParallelThreads();
 // Uses the same os_thread_create / IB_thread / internal THD lifecycle as
-// change propagation. Joins every started worker before returning, on all exits.
+// change propagation. The statement joins parked workers at teardown.
 // Only the coordinator raises the statement error.
 enum class ScheduleResult { kSuccess, kRetry, kError };
 using WorkerTask = std::function<const char *(size_t, THD *, const std::atomic<bool> &)>;
 
-// A team belongs to one operator and must not outlive its worker lease.
-// Run waits for the whole phase. Finish also joins workers before publication.
-// Tasks must never wait on locks held by the coordinating statement.
-class WorkerTeam {
+// Each slot owns its continuation. A blocked slot can resume on another
+// worker, so keep mutable state on the slot and never capture a worker THD.
+class PipelineScheduler {
  public:
-  WorkerTeam(THD *coordinator, const ResMgmt::WorkGovernor::WorkerLease &lease);
-  ~WorkerTeam();
-  ScheduleResult Run(const WorkerTask &task);
-  ScheduleResult Finish(const WorkerTask &task);
+  using Task = std::function<ParallelResultType(size_t, ExecutionContext &)>;
+
+  explicit PipelineScheduler(size_t tasks) : m_queue(std::make_shared<Queue>(tasks)) {}
+  ParallelResult Drain(ExecutionContext &context, const Task &task);
 
  private:
-  struct State;
-  std::unique_ptr<State> m_state;
-  ScheduleResult Dispatch(const WorkerTask &task, bool final);
+  struct Queue {
+    explicit Queue(size_t count) : ready(count), pending(count), remaining(count) {
+      for (size_t i = 0; i < count; ++i) ready[i] = i;
+    }
+
+    void Push(size_t slot) {
+      // A slot is either queued, executing or subscribed to one event.
+      ready[(head + pending++) % ready.size()] = slot;
+    }
+
+    void Enqueue(size_t slot) {
+      std::lock_guard lock(mutex);
+      Push(slot);
+      available.notify_one();
+    }
+
+    std::mutex mutex;
+    std::condition_variable available;
+    std::vector<size_t> ready;
+
+    size_t head{0}, pending{0}, remaining{0};
+    ParallelResult result{ParallelResult::kSuccess};
+  };
+  std::shared_ptr<Queue> m_queue;
 };
 
-ScheduleResult ScheduleParallel(THD *coordinator, size_t workers, const WorkerTask &work);
-// Reuse admission across sequential phases. The caller retains the lease until
-// all phases finish; this overload never reacquires slots or returns kRetry.
-ScheduleResult ScheduleParallel(THD *coordinator, const ResMgmt::WorkGovernor::WorkerLease &admission,
-                                const WorkerTask &work);
+// Owns the parked worker threads shared between WorkerScheduler dispatches. One
+// generation runs one WorkerTask across `active` slots; the coordinator waits
+// on done_cv and workers wait on launch_cv between phases.
+class PipelineWorkers {
+ public:
+  PipelineWorkers(THD *owner, size_t count);
+  ~PipelineWorkers();
+
+  void Fail(const char *message, uint code = 0);
+  void Worker(size_t index);
+  void Join();
+
+  THD *const coordinator{nullptr};
+  const size_t workers{0};
+
+  std::unique_ptr<IB_thread[]> threads;
+  size_t started{0}, active{0};
+  bool reuse_traced{false};
+
+  std::atomic<bool> cancelled{false};
+  std::mutex mutex;
+  std::condition_variable launch_cv, done_cv;
+
+  size_t generation{0}, finished{0};
+  bool stopping{false}, final_phase{false};
+  const WorkerTask *task{nullptr};
+  uint error_code{0};
+  std::array<char, 512> error{};
+};
+
+// Admission covers a dispatch. Between pipelines the statement may park
+// the underlying threads. Both Run and Finish wait for all callbacks.
+// Tasks must never wait on locks held by the coordinating statement.
+class WorkerScheduler {
+ public:
+  WorkerScheduler(THD *coordinator, const ResMgmt::WorkGovernor::WorkerLease &lease);
+  ~WorkerScheduler() = default;
+
+  ScheduleResult Run(const WorkerTask &task) { return Dispatch(task, false); }
+  ScheduleResult Finish(const WorkerTask &task) { return Dispatch(task, true); }
+
+  static ScheduleResult ScheduleParallel(THD *coordinator, size_t workers, const WorkerTask &work);
+  // Reuse admission across sequential phases. The caller retains the lease until
+  // all phases finish; this overload never reacquires slots or returns kRetry.
+  static ScheduleResult ScheduleParallel(THD *coordinator, const ResMgmt::WorkGovernor::WorkerLease &admission,
+                                         const WorkerTask &work);
+
+ private:
+  std::shared_ptr<PipelineWorkers> m_state;
+  size_t m_workers{0};
+  bool m_reusable{false};
+  ScheduleResult Dispatch(const WorkerTask &task, bool final);
+};
 }  // namespace Parallel
 }  // namespace Executor
 }  // namespace ShannonBase

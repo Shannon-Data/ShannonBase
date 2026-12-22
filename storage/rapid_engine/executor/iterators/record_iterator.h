@@ -52,6 +52,23 @@ struct IndexProbeWindow {
   bool positioned{false};
   size_t extra_seeks{0};
 
+  // Only publish complete windows. Each key owns a bounded slice until
+  // the coordinator has drained all batches, including partial ranges.
+  static constexpr size_t kRangeRows = 64;
+  struct Range {
+    row_id_t ids[kRangeRows];
+    size_t count;
+    size_t value_offset;
+  };
+  std::pmr::vector<Range> *ranges{nullptr};
+  size_t offset{0};
+  bool clustered{true};
+  // The first bit marks a visible row. The remaining bits mark NULLs
+  // in projection order, followed by the normalized column slots.
+  static constexpr size_t MaskBytes(size_t fields) { return fields / 8 + 1; }
+  const uchar *values{nullptr};
+  size_t stride{0};
+
   size_t physical_row() const { return selection->empty() ? next : (*selection)[next]; }
 };
 
@@ -93,6 +110,8 @@ class VectorizedLookup final : public RowIterator, public BatchReadable {
   using ProbeWindow = IndexProbeWindow;
   Field *DirectProbeField() const;
   void StartWindow(ProbeWindow *window) { m_window = window; }
+  int PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &ranges, std::pmr::vector<uchar> &values,
+                     ResMgmt::BoundedMemoryResource &budget);
 
  private:
   ProbeWindow *m_window{nullptr};

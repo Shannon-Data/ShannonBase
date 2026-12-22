@@ -515,6 +515,23 @@ TEST_F(RapidSystemPoolTest, ConstructorGrowthRespectsPlanningShare) {
   EXPECT_EQ(2 * floor, grow_query_memory(child, QueryMemoryOperator::kHashAggregate, 2 * floor));
 }
 
+TEST_F(RapidSystemPoolTest, LookupGatherUsesOnlySpareQueryMemory) {
+  int query = 0;
+  const size_t floor = system_memory_limits().operation;
+  auto lookup = reserve_query_memory(&query, QueryMemoryOperator::kNestedLoop, floor);
+  auto build = reserve_query_memory(&query, QueryMemoryOperator::kHashJoin, floor);
+  ReclaimingVictim victim(&build);
+  register_evictable(&query, QueryMemoryOperator::kHashJoin, &victim);
+  // The query limit is four floors. Grow into spare space, but leave
+  // the hash build resident even if the next window would use more.
+  EXPECT_EQ(2 * floor, grow_query_memory(lookup, QueryMemoryOperator::kNestedLoop, 2 * floor));
+  EXPECT_EQ(3 * floor, grow_query_memory(lookup, QueryMemoryOperator::kNestedLoop, 4 * floor));
+  EXPECT_EQ(3 * floor, grow_query_memory(lookup, QueryMemoryOperator::kNestedLoop, 4 * floor));
+  EXPECT_EQ(0u, victim.calls);
+  EXPECT_EQ(floor, build.bytes());
+  unregister_evictable(&victim);
+}
+
 TEST_F(RapidSystemPoolTest, GrowthEvictsOnlyTheDeficitAndNeverTheRequester) {
   int query = 0;
   const size_t floor = system_memory_limits().operation;
@@ -966,25 +983,27 @@ class BlockedSource final : public Executor::Parallel::ParallelSource {
 
   std::unique_ptr<Executor::Parallel::LocalSourceState> CreateLocalState(
       Executor::Parallel::ExecutionContext &) override {
-    return std::make_unique<LocalState>(calls);
+    return std::make_unique<LocalState>(*this);
   }
 
   uint64_t last{19999};
   size_t calls{0};
+  std::shared_ptr<Executor::Parallel::PipelineEvent> event;
 
  private:
   class LocalState final : public Executor::Parallel::LocalSourceState {
    public:
-    explicit LocalState(size_t &calls) : m_calls(calls) {}
-    Executor::Parallel::ParallelResultType GetData(Executor::Parallel::ExecutionContext &,
+    explicit LocalState(BlockedSource &source) : m_source(source) {}
+    Executor::Parallel::ParallelResultType GetData(Executor::Parallel::ExecutionContext &context,
                                                     Executor::DataChunk &) override {
       using Executor::Parallel::ParallelResultType;
       // A second pull without a wake-up would spin on a real blocked source.
-      return ++m_calls == 1 ? ParallelResultType::kBlocked : ParallelResultType::kFinished;
+      if (++m_source.calls != 1) return ParallelResultType::kFinished;
+      return m_source.event ? context.BlockOn(m_source.event) : ParallelResultType::kBlocked;
     }
 
    private:
-    size_t &m_calls;
+    BlockedSource &m_source;
   };
 };
 
@@ -1008,6 +1027,83 @@ TEST_F(RapidSystemPoolTest, SynchronousSourceDoesNotSpinWhenBlocked) {
   const std::atomic<bool> cancelled{false};
   EXPECT_EQ(Executor::Parallel::ParallelResult::kSerialRetry, source.Execute(nullptr, &memory, cancelled, {}));
   EXPECT_EQ(1U, source.calls);
+}
+
+TEST_F(RapidSystemPoolTest, SourceResumesAfterCompletion) {
+  BlockedSource source;
+  source.event = std::make_shared<Executor::Parallel::PipelineEvent>();
+  source.event->Signal();
+  BoundedMemoryResource memory(1024);
+  const std::atomic<bool> cancelled{false};
+  EXPECT_EQ(Executor::Parallel::ParallelResult::kSuccess, source.Execute(nullptr, &memory, cancelled, {}));
+  EXPECT_EQ(2U, source.calls);
+}
+
+TEST(RapidPipelineScheduler, RequeuesBlockedTaskBehindRunnableWork) {
+  using namespace Executor::Parallel;
+  PipelineScheduler scheduler(3);
+  ExecutionContext context;
+  auto ready = std::make_shared<PipelineEvent>();
+  std::vector<size_t> order;
+  bool resumed = false;
+  EXPECT_EQ(ParallelResult::kSuccess, scheduler.Drain(context, [&](size_t slot, ExecutionContext &ctx) {
+    order.push_back(slot);
+    if (slot == 0 && !resumed) {
+      resumed = true;
+      return ctx.BlockOn(ready);
+    }
+    if (slot == 1) {
+      ready->Signal();
+      ready->Signal();
+    }
+    return ParallelResultType::kFinished;
+  }));
+  EXPECT_EQ((std::vector<size_t>{0, 1, 2, 0}), order);
+}
+
+TEST(RapidPipelineScheduler, EarlyNotificationAndLateCancellation) {
+  using namespace Executor::Parallel;
+  auto ready = std::make_shared<PipelineEvent>();
+  ready->Signal();
+  std::atomic<bool> cancelled{false};
+  ExecutionContext context{nullptr, nullptr, &cancelled};
+  size_t calls = 0;
+  PipelineScheduler scheduler(1);
+  EXPECT_EQ(ParallelResult::kSuccess, scheduler.Drain(context, [&](size_t, ExecutionContext &ctx) {
+    return ++calls == 1 ? ctx.BlockOn(ready) : ParallelResultType::kFinished;
+  }));
+  EXPECT_EQ(2U, calls);
+
+  auto late = std::make_shared<PipelineEvent>();
+  {
+    PipelineScheduler stopped(1);
+    stopped.Drain(context, [&](size_t, ExecutionContext &ctx) {
+      cancelled = true;
+      return ctx.BlockOn(late);
+    });
+  }
+  late->Signal();  // The cancelled statement has already destroyed its ready queue.
+}
+
+TEST(RapidPipelineScheduler, AsyncCompletionPreservesLocalCursor) {
+  using namespace Executor::Parallel;
+  PipelineScheduler scheduler(2);
+  auto ready = std::make_shared<PipelineEvent>();
+  std::promise<void> waiting;
+  auto start = waiting.get_future();
+  std::thread io([&] {
+    start.wait();
+    ready->Signal();
+  });
+  ExecutionContext context;
+  size_t calls = 0;
+  EXPECT_EQ(ParallelResult::kSuccess, scheduler.Drain(context, [&](size_t slot, ExecutionContext &ctx) {
+    if (slot == 1) waiting.set_value();
+    if (!slot && ++calls == 1) return ctx.BlockOn(ready);
+    return ParallelResultType::kFinished;
+  }));
+  io.join();
+  EXPECT_EQ(2U, calls);
 }
 
 class BudgetParallelSource final : public Executor::Parallel::ParallelSource {

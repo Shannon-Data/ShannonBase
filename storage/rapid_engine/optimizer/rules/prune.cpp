@@ -138,7 +138,7 @@ void StorageIndexPrune::apply(Plan &root) {
         .add("estimated_cost", scan->cost);
   };
 
-  WalkPlan(root.get(), prune_func);
+  QueryPlan::WalkPlan(root.get(), prune_func);
 }
 
 /**
@@ -844,7 +844,7 @@ void ProjectionPruning::apply(Plan &root) {
         .add_alnum("chosen", required_columns == 0 ? "no_field_dependencies" : "required_columns");
   };
 
-  WalkPlan(root.get(), projection_prun_func);
+  QueryPlan::WalkPlan(root.get(), projection_prun_func);
 }
 
 std::map<std::string, std::set<uint32_t>> ProjectionPruning::collect_referenced_columns(Plan &root) {
@@ -853,7 +853,7 @@ std::map<std::string, std::set<uint32_t>> ProjectionPruning::collect_referenced_
   if (!root) return columns;
 
   bool sql_bindings{false};
-  WalkPlan(root.get(), [&](PlanNode *node) {
+  QueryPlan::WalkPlan(root.get(), [&](PlanNode *node) {
     sql_bindings = sql_bindings || node->type() == PlanNode::Type::MYSQL_NATIVE ||
                    node->type() == PlanNode::Type::NESTED_LOOP_JOIN || node->type() == PlanNode::Type::REF_LOOKUP ||
                    node->type() == PlanNode::Type::STREAM || node->type() == PlanNode::Type::MATERIALIZE_DERIVED;
@@ -961,7 +961,7 @@ std::map<std::string, std::set<uint32_t>> ProjectionPruning::collect_referenced_
   };
 
   // Walk the entire plan tree and collect column references
-  WalkPlan(root.get(), collect_ref_columns_func);
+  QueryPlan::WalkPlan(root.get(), collect_ref_columns_func);
   return columns;
 }
 

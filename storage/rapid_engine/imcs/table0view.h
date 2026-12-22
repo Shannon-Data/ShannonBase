@@ -48,6 +48,9 @@ class Rapid_context;
 class Rapid_load_context;
 namespace Executor {
 struct IndexProbeWindow;
+namespace detail {
+class VectorizedLookup;
+}  // namespace detail
 }  // namespace Executor
 class Rapid_scan_context;
 
@@ -143,6 +146,7 @@ struct ColumnChunkRecv : RecieverBase {
 
 class RapidCursor : public MemoryObject {
   friend struct ColumnChunkRecv;
+  friend class Executor::detail::VectorizedLookup;
 
  public:
   // Cursor state is thread-confined: a single consumer owns the cursor at any

@@ -1010,12 +1010,12 @@ AccessPath *Stream::ToAccessPath(THD *thd) {
 
 std::string Stream::ToString(int indent) const { return std::string(indent, ' ') + "→ Stream"; }
 
-void WalkPlan(PlanNode *node, std::function<void(PlanNode *)> cb) {
+void QueryPlan::WalkPlan(PlanNode *node, std::function<void(PlanNode *)> cb) {
   if (!node) return;
 
   cb(node);
   for (auto &child : node->children) {
-    WalkPlan(child.get(), cb);
+    QueryPlan::WalkPlan(child.get(), cb);
   }
 }
 }  // namespace Optimizer

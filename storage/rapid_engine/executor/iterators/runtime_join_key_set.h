@@ -149,6 +149,7 @@ class RuntimeJoinKeySet {
   std::vector<int64_t> m_keys;
   std::vector<uint8_t> m_bitset;
   std::vector<uint32_t> m_hash_slots;
+
   int64_t m_min_key{0};
   int64_t m_max_key{0};
   bool m_finalized{false};

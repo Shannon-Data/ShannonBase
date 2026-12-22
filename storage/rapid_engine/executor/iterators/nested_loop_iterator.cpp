@@ -324,6 +324,7 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
 
       m_inner_active = m_inner_batch->SupportsBatchRead() ? m_inner_batch : nullptr;
       StartLookupWindow();
+      if (thd()->is_error()) return 1;
       m_inner_pos = m_inner_rows = 0;
       m_inner_eof = m_found = false;
       m_probe = true;
@@ -413,7 +414,7 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
 }
 
 void BatchNestedLoop::StartLookupWindow() {
-  m_window_active = false;
+  const bool previous_window = std::exchange(m_window_active, false);
   if (!m_inner_active || m_inner_single_row || m_outer_pos || m_outer_rows < 2 ||
       (m_type != JoinType::INNER && m_type != JoinType::OUTER) || m_inner_tables.tables().size() != 1)
     return;
@@ -427,8 +428,30 @@ void BatchNestedLoop::StartLookupWindow() {
   for (const auto &chunk : m_outer_chunks) {
     if (chunk.source_field() != key || chunk.width() != key->pack_length()) continue;
     if (!Utils::Reserve(m_probe_positions, m_capacity)) return;
+    // Grow only after observing actual fanout. A short grant can still
+    // consume every candidate through the cursor, so do not evict siblings.
+    if (previous_window && m_window.values && m_outer_rows >= m_window.count) {
+      size_t candidates = 0;
+      for (const auto &range : m_lookup_ranges) candidates += range.count;
+      const size_t needed = candidates * m_window.stride;
+      if (needed > m_lookup_values.size()) {
+        const size_t want = m_reservation.bytes() + (needed - m_lookup_values.size());
+        m_memory.set_limit(ResMgmt::grow_query_memory(m_reservation, ResMgmt::QueryMemoryOperator::kNestedLoop, want));
+      }
+    }
     m_window = {&chunk, &m_outer_selection, &m_probe_positions, m_outer_rows};
     lookup->StartWindow(&m_window);
+    // A short first window may have occupied the grant with value copies.
+    // Retire its buffers before admitting a larger set of RowID ranges.
+    if (m_outer_rows > m_lookup_ranges.capacity() && m_lookup_ranges.capacity()) {
+      std::pmr::vector<uchar>(&m_memory).swap(m_lookup_values);
+      std::pmr::vector<IndexProbeWindow::Range>(&m_memory).swap(m_lookup_ranges);
+    }
+    // Preserve headroom for output selection and lookahead.
+    if (m_outer_rows <= m_lookup_ranges.capacity() ||
+        m_outer_rows <= (m_memory.limit() - m_memory.used()) / (2 * sizeof(IndexProbeWindow::Range))) {
+      if (lookup->PrefetchWindow(m_lookup_ranges, m_lookup_values, m_memory)) return;
+    }
     if (thd()->opt_trace.is_started()) {
       Opt_trace_object wrapper(&thd()->opt_trace);
       Opt_trace_object trace(&thd()->opt_trace, "rapid_lookup_window");

@@ -26,6 +26,7 @@
 #include "storage/rapid_engine/executor/iterators/record_iterator.h"
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 #include "scope_guard.h"
@@ -37,7 +38,11 @@
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/cost/cost.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
+#include "storage/rapid_engine/imcs/imcu.h"
+#include "storage/rapid_engine/imcs/index/iterator.h"
+#include "storage/rapid_engine/imcs/index/key_codec.h"
 #include "storage/rapid_engine/imcs/table.h"
+#include "storage/rapid_engine/imcs/table0view.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 #include "storage/rapid_engine/optimizer/utils.h"
 #include "storage/rapid_engine/utils/utils.h"
@@ -686,6 +691,346 @@ Field *VectorizedLookup::DirectProbeField() const {
   return field;
 }
 
+namespace {
+// The coordinator owns the outer batch and the read view. Each worker
+// walks a private ART cursor and publishes only candidate IDs, into the
+// slice belonging to the logical key. Visibility stays in index_batch().
+class LookupSource final : public Parallel::ParallelSource {
+ public:
+  LookupSource(const IndexProbeWindow &window, Imcs::Index::ART *index, const Imcs::ArtIndexDescriptor &descriptor,
+               std::pmr::vector<IndexProbeWindow::Range> &ranges)
+      : m_window(window), m_index(index), m_descriptor(descriptor), m_ranges(ranges) {}
+
+  static constexpr size_t kKeys = 32;
+  size_t MaxThreads() const override { return (m_window.count + kKeys - 1) / kKeys; }
+  uint64_t MaxOrdinal() const override { return m_window.count - 1; }
+  size_t LocalStateBytes() const override { return sizeof(Local) + m_descriptor.max_art_key_length; }
+
+  class Local final : public Parallel::LocalSourceState {
+   public:
+    explicit Local(LookupSource &source) : m_source(source), m_cursor(source.m_index) {}
+    void Assign(size_t slot) { m_begin = slot * kKeys; }
+
+    Parallel::ParallelResultType GetData(Parallel::ExecutionContext &ctx, DataChunk &chunk) override {
+      using Result = Parallel::ParallelResultType;
+      using Codec = Imcs::Index::RapidKeyCodec;
+      const auto &window = m_source.m_window;
+      const size_t begin = m_begin ? *m_begin : m_source.m_next.fetch_add(kKeys, std::memory_order_relaxed);
+      if (begin >= window.count || m_source.retry.load(std::memory_order_relaxed)) return Result::kFinished;
+      const size_t end = std::min(window.count, begin + kKeys);
+      const uint width = window.keys->width();
+      chunk.Reset();
+      for (size_t i = begin; i < end; ++i) {
+        if (ctx.Cancelled()) return Result::kFinished;
+        auto &range = m_source.m_ranges[i];
+        range.count = 0;
+        range.value_offset = SIZE_MAX;  // Row IDs only until the gather owns storage.
+        const size_t row = window.selection->empty() ? i : (*window.selection)[i];
+        if (window.keys->nullable_fast(row)) continue;
+        if (!Codec::EncodeSearchKey(m_source.m_descriptor, window.keys->data_fast(row), width, width, &m_key)) {
+          ctx.RequestSerialRetry();
+          return Result::kFinished;
+        }
+        m_cursor.init_scan(m_key.data(), m_key.size(), true, m_key.data(), m_key.size(), true);
+        range.count = m_cursor.read_rowids(range.ids, std::size(range.ids), false);
+        if (range.count == std::size(range.ids)) {
+          // The range might continue. Replay the unpublished window with
+          // the ordinary resumable cursor rather than truncating a key.
+          m_source.retry.store(true, std::memory_order_relaxed);
+          ctx.RequestSerialRetry();
+          return Result::kFinished;
+        }
+      }
+      chunk.rows = end - begin;
+      return Result::kHaveMoreOutput;
+    }
+
+   private:
+    std::optional<size_t> m_begin;
+    LookupSource &m_source;
+    Imcs::Index::Art_Iterator m_cursor;
+    Imcs::Index::RapidKeyCodec::KeyBuffer m_key;
+  };
+
+  std::unique_ptr<Parallel::LocalSourceState> CreateLocalState(Parallel::ExecutionContext &) override {
+    return std::make_unique<Local>(*this);
+  }
+  std::atomic<bool> retry{false};
+
+ private:
+  const IndexProbeWindow &m_window;
+  Imcs::Index::ART *m_index;
+  const Imcs::ArtIndexDescriptor &m_descriptor;
+  std::pmr::vector<IndexProbeWindow::Range> &m_ranges;
+  std::atomic<size_t> m_next{0};
+};
+
+// Gather tasks may run on a different worker from the ART walk. The
+// cursor's pinned IMCUs and read view outlive the dispatch. Only normalized
+// slot copies leave the IMCU read lock, never pointers to version images.
+class LookupGather {
+ public:
+  using Imcus = std::vector<std::shared_ptr<Imcs::Imcu>>;
+  using Ranges = std::pmr::vector<IndexProbeWindow::Range>;
+
+  LookupGather(THD *worker, const Rapid_scan_context &snapshot) {
+    m_context.m_thd = worker;
+    m_context.m_trx = snapshot.m_trx;
+    m_context.m_extra_info.m_trxid = snapshot.m_extra_info.m_trxid;
+    m_context.m_extra_info.m_scn = snapshot.m_extra_info.m_scn;
+    m_context.m_schema_name = snapshot.m_schema_name;
+    m_context.m_table_name = snapshot.m_table_name;
+    m_context.limit = m_context.rows_returned = 0;
+    // ScratchBytes charges one full claim. Avoid transient double
+    // allocations as this worker picks up progressively larger claims.
+    m_candidates.reserve(kMaxCandidates);
+    m_offsets.reserve(kMaxCandidates);
+  }
+
+  bool Read(size_t slot, Ranges &ranges, const Imcus &imcus, size_t span, const std::vector<uint32_t> &projection,
+            const std::vector<size_t> &widths, std::pmr::vector<uchar> &values, std::atomic<size_t> &used,
+            size_t stride, Parallel::ExecutionContext &ctx) {
+    const size_t first = slot * LookupSource::kKeys;
+    size_t end = std::min(ranges.size(), first + LookupSource::kKeys);
+    size_t count = 0;
+    for (size_t i = first; i < end; ++i) count += ranges[i].count;
+    if (!count) return true;
+
+    // Reserve one disjoint slice per claim. A small grant may fit just
+    // a prefix of the claim. Keep whole keys so the cursor can consume
+    // the remaining RowIDs without replaying any completed gather.
+    const size_t capacity = values.size() / stride;
+    size_t base = used.load(std::memory_order_relaxed);
+    for (;;) {
+      while (base + count > capacity) count -= ranges[--end].count;
+      if (!count) return true;
+      if (used.compare_exchange_weak(base, base + count, std::memory_order_relaxed)) break;
+    }
+
+    // Counting-sort by IMCU. Output addresses preserve logical key order,
+    // including repeated keys and multiple candidates for the same row.
+    m_ends.assign(imcus.size() + 1, 0);
+    for (size_t i = first; i < end; ++i) {
+      const auto &range = ranges[i];
+      for (size_t j = 0; j < range.count; ++j) {
+        const size_t imcu = range.ids[j] / span;
+        if (imcu >= imcus.size() || !imcus[imcu]) return false;
+        ++m_ends[imcu + 1];
+      }
+    }
+    for (size_t i = 1; i < m_ends.size(); ++i) m_ends[i] += m_ends[i - 1];
+    m_candidates.resize(count);
+    for (size_t i = first; i < end; ++i) {
+      auto &range = ranges[i];
+      range.value_offset = base * stride;
+      for (size_t j = 0; j < range.count; ++j) {
+        const auto id = range.ids[j];
+        auto *dest = values.data() + base++ * stride;
+        *dest = 0;
+        m_candidates[m_ends[id / span]++] = {static_cast<uint32_t>(id % span), dest};
+      }
+    }
+
+    size_t begin = 0;
+    for (size_t i = 0; i < imcus.size(); ++i) {
+      if (begin == m_ends[i]) continue;
+      if (ctx.Cancelled()) return false;
+      m_offsets.clear();
+      for (size_t j = begin; j < m_ends[i]; ++j) m_offsets.push_back(m_candidates[j].offset);
+      size_t next = begin;
+      bool valid = true;
+      auto collect = [&](row_id_t id, const std::vector<const uchar *> &cells) {
+        while (next < m_ends[i] && m_candidates[next].offset != id % span) ++next;
+        if (next == m_ends[i]) {
+          valid = false;
+          return;
+        }
+        auto *out = m_candidates[next++].dest;
+        auto *mask = out;
+        const size_t bytes = IndexProbeWindow::MaskBytes(widths.size());
+        std::memset(mask, 0, bytes);
+        mask[0] = 1;
+        out += bytes;
+        for (size_t col = 0; col < widths.size(); ++col) {
+          if (cells[col])
+            std::memcpy(out, cells[col], widths[col]);
+          else
+            mask[(col + 1) / 8] |= 1u << ((col + 1) % 8);
+          out += widths[col];
+        }
+      };
+      imcus[i]->scan_rows_vectorized(&m_context, m_offsets, m_empty, projection, collect);
+      if (!valid) return false;
+      begin = m_ends[i];
+    }
+    return true;
+  }
+
+  static size_t ScratchBytes(size_t imcus, size_t stride) {
+    return kMaxCandidates * (sizeof(Candidate) + sizeof(uint32_t)) + (imcus + 1) * sizeof(size_t) +
+           SHANNON_BATCH_NUM * (stride + sizeof(row_id_t)) + sizeof(LookupGather);
+  }
+
+ private:
+  static constexpr size_t kMaxCandidates = LookupSource::kKeys * IndexProbeWindow::kRangeRows;
+  struct Candidate {
+    uint32_t offset;
+    uchar *dest;
+  };
+  Rapid_scan_context m_context;
+  std::vector<Candidate> m_candidates;
+  std::vector<size_t> m_ends;
+  std::vector<uint32_t> m_offsets;
+  const std::vector<std::unique_ptr<Imcs::Predicate>> m_empty{};
+};
+}  // namespace
+
+int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &ranges, std::pmr::vector<uchar> &values,
+                                     ResMgmt::BoundedMemoryResource &budget) {
+  auto &window = *m_window;
+  if (window.count < 2 * LookupSource::kKeys || m_table->part_info || !m_handler->m_rpd_table) return 0;
+  // Target several claims per worker. A worker per claim makes short
+  // probes contend on the ART shared lock and the launch barrier.
+  const size_t lanes = std::max<size_t>(2, window.count / (4 * LookupSource::kKeys));
+  size_t workers = std::min<size_t>(Parallel::MaxThreads(thd()), lanes);
+  if (workers < 2) return 0;
+  const auto mode = ResMgmt::work_governor().mode();
+  if (mode == ResMgmt::IsolationMode::AUTO || mode == ResMgmt::IsolationMode::STRICT_CPU) return 0;
+  auto *table = m_handler->m_rpd_table;
+  auto *index = table->get_index(m_ref->key);
+  const auto *desc = table->get_art_index_descriptor(m_ref->key);
+  if (!desc || !index || !index->initialized() || !index->impl() || index->has_versioned_keys()) return 0;
+  if (!Utils::Reserve(ranges, window.count)) return 0;
+  ranges.resize(window.count);
+  LookupSource source(window, index->impl(), *desc, ranges);
+  auto *cursor = m_handler->m_cursor.get();
+  const size_t span = table->meta().rows_per_imcu;
+  if (!cursor || !span) return 0;
+  const auto &projection = cursor->projection_columns();
+  const auto &imcus = cursor->m_scan_imcus;
+  size_t stride = IndexProbeWindow::MaskBytes(projection.size());
+  std::vector<size_t> widths;
+  // Off-page payloads require owned varlen storage. Keep the normal
+  // cursor path for those, and for predicates with mutable scan state.
+  bool gather = cursor->m_scan_context && cursor->m_scan_predicates.empty() && !projection.empty();
+  for (uint32_t col : projection) {
+    if (col >= m_table->s->fields || Utils::Util::is_off_page(m_table->field[col])) {
+      gather = false;
+      break;
+    }
+    widths.push_back(table->meta().fields[col].normalized_length);
+    stride += widths.back();
+  }
+
+  const size_t claims = source.MaxThreads();
+  struct Dependency {
+    std::shared_ptr<Parallel::PipelineEvent> ready;
+    bool waiting{false};
+  };
+  std::vector<Dependency> dependencies;
+  ResMgmt::BoundedMemoryResource::Reservation scratch;
+  const size_t per_worker = LookupGather::ScratchBytes(imcus.size(), stride);
+  const size_t fixed = claims * (sizeof(Dependency) + sizeof(Parallel::PipelineEvent) + 128);
+  const size_t headroom = 2 * window.positions->capacity() * sizeof(uint32_t);
+  // The previous window has drained. Count its reusable allocation once,
+  // including when a short initial batch is followed by a larger one.
+  size_t available = budget.limit() - budget.used() + values.capacity();
+  DBUG_EXECUTE_IF("rapid_lookup_no_gather_budget", { available = 0; });
+  const size_t reserved = fixed + headroom;
+  const size_t room = available - std::min(available, reserved);
+  const size_t min_values = IndexProbeWindow::kRangeRows * stride;
+  const size_t affordable = (room - std::min(room, min_values)) / per_worker;
+  if (gather && affordable >= 2) {
+    workers = std::min(workers, affordable);
+    const size_t temporary = fixed + workers * per_worker;
+    size_t bytes = std::min(room - workers * per_worker, window.count * min_values);
+    DBUG_EXECUTE_IF("rapid_lookup_one_range_budget", { bytes = min_values; });
+    // Release before growing: reserve() alone would require both allocations
+    // at peak. Keep the existing buffer when it fits the next dispatch.
+    if (values.capacity() > room - workers * per_worker || values.capacity() < bytes)
+      std::pmr::vector<uchar>(&budget).swap(values);
+    if (scratch.try_acquire(&budget, temporary) && Utils::Reserve(values, bytes))
+      values.resize(bytes);
+    else
+      values.clear();
+    gather = !values.empty() && Utils::Allocation([&] {
+      dependencies.resize(claims);
+      for (auto &dep : dependencies) dep.ready = std::make_shared<Parallel::PipelineEvent>();
+    });
+  } else {
+    gather = false;
+  }
+  std::atomic<size_t> used{0};
+  std::atomic<bool> fallback{false};
+  std::optional<Parallel::PipelineScheduler> scheduler;
+  if (!Utils::Allocation([&] { scheduler.emplace(gather ? claims * 2 : claims); })) return 0;
+  const auto result = Parallel::WorkerScheduler::ScheduleParallel(
+      thd(), workers, [&](size_t, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
+        ResMgmt::BoundedMemoryResource memory(source.LocalStateBytes());
+        Parallel::ExecutionContext context{worker, &memory, &cancelled};
+        DataChunk chunk(&memory);
+        LookupSource::Local local(source);
+        std::optional<LookupGather> reader;
+        const auto scan = scheduler->Drain(context, [&](size_t task, Parallel::ExecutionContext &ctx) {
+          using Result = Parallel::ParallelResultType;
+          const size_t slot = gather ? task / 2 : task;
+          if (gather && task % 2 == 0) {
+            auto &dep = dependencies[slot];
+            if (!std::exchange(dep.waiting, true)) return ctx.BlockOn(dep.ready);
+            if (fallback.load(std::memory_order_relaxed) || source.retry.load(std::memory_order_relaxed))
+              return Result::kFinished;
+            if (!reader) reader.emplace(worker, *cursor->m_scan_context);
+            if (!reader->Read(slot, ranges, imcus, span, projection, widths, values, used, stride, ctx))
+              fallback.store(true, std::memory_order_relaxed);
+            return Result::kFinished;
+          }
+          local.Assign(slot);
+          const auto state = local.GetData(ctx, chunk);
+          if (state == Result::kBlocked) return state;
+          if (gather && ctx.Ok() && !ctx.Cancelled()) dependencies[slot].ready->Signal();
+          return Result::kFinished;
+        });
+        if (scan == Parallel::ParallelResult::kSerialRetry) source.retry.store(true, std::memory_order_relaxed);
+        return scan == Parallel::ParallelResult::kError ? "Rapid parallel lookup failed" : nullptr;
+      });
+  if (result == Parallel::ScheduleResult::kError) return 1;
+  if (result == Parallel::ScheduleResult::kRetry || source.retry || index->has_versioned_keys()) return 0;
+
+  if (gather && !fallback && used.load(std::memory_order_relaxed)) {
+    window.values = values.data();
+    window.stride = stride;
+  }
+  // Sample adjacent key boundaries to choose the gather window in index_batch().
+  size_t adjacent = 0, same = 0;
+  row_id_t last = INVALID_ROW_ID;
+  for (const auto &range : ranges) {
+    if (!range.count) continue;
+    if (last != INVALID_ROW_ID) {
+      ++adjacent;
+      same += last / span == range.ids[0] / span;
+    }
+    last = range.ids[range.count - 1];
+    if (adjacent == LookupSource::kKeys) break;
+  }
+  window.clustered = same * 2 >= adjacent;
+  window.ranges = &ranges;
+  if (thd()->opt_trace.is_started()) {
+    Opt_trace_object wrapper(&thd()->opt_trace);
+    Opt_trace_object trace(&thd()->opt_trace, "rapid_parallel_lookup");
+    size_t candidates = 0;
+    for (const auto &range : ranges) candidates += range.count;
+    const size_t gathered = window.values ? used.load(std::memory_order_relaxed) : 0;
+    trace.add("workers", static_cast<ulonglong>(workers))
+        .add("clustered", window.clustered)
+        .add("parallel_gather", window.values != nullptr)
+        .add("gather_candidates", static_cast<ulonglong>(candidates))
+        .add("gathered_rows", static_cast<ulonglong>(gathered))
+        .add("cursor_rows", static_cast<ulonglong>(candidates - gathered))
+        .add("gather_bytes", static_cast<ulonglong>(gather ? values.size() : 0));
+  }
+  return 0;
+}
+
 int VectorizedLookup::ReadWindow(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) {
   auto &window = *m_window;
   auto &positions = *window.positions;
@@ -703,8 +1048,12 @@ int VectorizedLookup::ReadWindow(std::pmr::vector<ColumnChunk> &chunks, size_t c
         ++window.next;
         continue;
       }
-      const int error = m_handler->rnd_pos(window.keys->data_fast(row), m_ref->key_length, false);
-      if (error) return Error(error);
+      if (!window.ranges) {
+        const int error = m_handler->rnd_pos(window.keys->data_fast(row), m_ref->key_length, false);
+        if (error) return Error(error);
+      } else {
+        ++thd()->status_var.ha_read_key_count;
+      }
       window.positioned = true;
     }
     size_t found{0};
@@ -720,6 +1069,7 @@ int VectorizedLookup::ReadWindow(std::pmr::vector<ColumnChunk> &chunks, size_t c
     rows += found;
     if (done || !found) {
       ++window.next;
+      window.offset = 0;
       window.positioned = false;
     }
     if (m_examined) *m_examined += found;
