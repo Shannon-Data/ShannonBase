@@ -25,6 +25,16 @@ SET optimizer_trace='enabled=on',optimizer_trace_max_mem_size=16777216;
 --enable_result_log
 SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_join_reorder",[[:space:]]*"applied":[[:space:]]*true,[[:space:]]*"first_dimension":[[:space:]]*"e"') AS reordered
 FROM information_schema.OPTIMIZER_TRACE;
+# Cost a materialized probe using its projected temporary table. List e before d
+# so the hypergraph proposes the d-first plan first; the two orders' costs are
+# within its 1% fuzz factor, so proposal order fixes the starting plan on every
+# host CPU.
+--let $derived_query = SELECT /*+ NO_MERGE(f) */ SUM(d.v+e.v) FROM (SELECT a,c FROM fact_j) f JOIN dim_j e IGNORE INDEX (PRIMARY) ON e.id=f.c JOIN tiny_j d IGNORE INDEX (PRIMARY) ON d.id=f.a WHERE d.v BETWEEN 1 AND 5 AND e.id<150 GROUP BY f.a
+--disable_result_log
+--eval $derived_query
+--enable_result_log
+SELECT REGEXP_LIKE(TRACE,'"rapid_join_reorder"[^}]*"derived_probe":[[:space:]]*true') AS derived_reordered
+FROM information_schema.OPTIMIZER_TRACE;
 # The optimizer must not override an explicit order for the same joins.
 --disable_result_log
 SELECT STRAIGHT_JOIN SUM(d.v+e.v) FROM fact_j f
@@ -46,6 +56,8 @@ SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_widen_lookup"[^}]*"do_wi
 FROM information_schema.OPTIMIZER_TRACE;
 SET optimizer_trace='enabled=off',use_secondary_engine=OFF,optimizer_switch='hypergraph_optimizer=off';
 --enable_query_log
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = $derived_query
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 --disable_query_log
 DROP TABLE fact_j,tiny_j,dim_j;

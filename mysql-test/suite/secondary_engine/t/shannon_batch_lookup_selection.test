@@ -50,6 +50,11 @@ SET cte_max_recursion_depth=10000;
 INSERT INTO probe_rows WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<9000)
  SELECT n,1,IF(n%3=0,'skip','take') FROM seq;
 INSERT INTO probe_rows VALUES (9001,2,'skip'),(9002,2,NULL),(9003,3,'take');
+# Keep the average fanout small so the larger outer input still uses REF.
+INSERT INTO probe_rows WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<9000)
+ SELECT n+9003,n+10,'take' FROM seq;
+INSERT INTO probe_rows WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<29)
+ SELECT n+18003,5,IF(n%4=0,NULL,'take') FROM seq;
 ALTER TABLE probe_keys SECONDARY_LOAD;
 ALTER TABLE probe_rows SECONDARY_LOAD;
 SET use_secondary_engine=FORCED,optimizer_switch='hypergraph_optimizer=on';
@@ -61,7 +66,81 @@ SELECT JSON_VALUE(TRACE,'$**.rapid_lookup_window.keys') = 6 AS batched,
        REGEXP_LIKE(TRACE,'"rapid_lookup_gather"[^}]*"extra_seeks":[[:space:]]*[1-9]') AS gathered
  FROM information_schema.OPTIMIZER_TRACE;
 SET use_secondary_engine=OFF;
-DROP TABLE probe_keys,probe_rows;
+# Multiple claims, empty ranges, duplicates and an incomplete last claim.
+CREATE TABLE many_keys(id INT PRIMARY KEY,k INT NOT NULL,skew INT NOT NULL,mid_key INT NOT NULL) SECONDARY_ENGINE=rapid;
+INSERT INTO many_keys WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<257)
+ SELECT n,2+n%3,IF(n=257,1,2+n%3),5 FROM seq;
+ALTER TABLE many_keys SECONDARY_LOAD;
+SET use_secondary_engine=FORCED,rapid_parallel_workers=4,optimizer_trace='enabled=on';
+SELECT COUNT(*) AS outer_rows,COUNT(b.id) AS matched,SUM(b.id) AS total
+ FROM many_keys a LEFT JOIN probe_rows b FORCE INDEX(ix) ON a.k=b.k AND b.s NOT LIKE '%skip%';
+SET optimizer_trace='enabled=off';
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
+ REGEXP_LIKE(TRACE,'"rapid_parallel_lookup"[^}]*"workers":[[:space:]]*[2-9]') AS claimed_ranges,
+ JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
+ REGEXP_LIKE(TRACE,'"rapid_parallel_lookup"[^}]*"parallel_gather":[[:space:]]*true') AS worker_gather
+ FROM information_schema.OPTIMIZER_TRACE;
+# Duplicate probes span several output batches and split a key across reads.
+--let $assert_query = SELECT a.id,b.id,b.s FROM many_keys a LEFT JOIN probe_rows b FORCE INDEX(ix) ON a.mid_key=b.k ORDER BY a.id,b.id
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+# Keep the query and the candidate set fixed while varying the grant.
+# A full buffer holds all 257 x 29 matches. A 64-row buffer holds two
+# whole keys. Without scratch space the cursor consumes every RowID.
+--let $budget_query = SELECT COUNT(b.id) AS matches,COUNT(b.s) AS nonnull_s,SUM(b.id) AS total FROM many_keys a LEFT JOIN probe_rows b FORCE INDEX(ix) ON a.mid_key=b.k
+SET optimizer_trace='enabled=on';
+--eval $budget_query
+SET optimizer_trace='enabled=off';
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
+ (JSON_VALUE(TRACE,'$**.rapid_parallel_lookup.gathered_rows') = 7453 AND
+  JSON_VALUE(TRACE,'$**.rapid_parallel_lookup.cursor_rows') = 0) AS full_gather
+ FROM information_schema.OPTIMIZER_TRACE;
+SET SESSION debug='+d,rapid_lookup_one_range_budget';
+SET optimizer_trace='enabled=on';
+--eval $budget_query
+SET optimizer_trace='enabled=off';
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
+ (JSON_VALUE(TRACE,'$**.rapid_parallel_lookup.gathered_rows') = 58 AND
+  JSON_VALUE(TRACE,'$**.rapid_parallel_lookup.cursor_rows') = 7395) AS mixed_gather
+ FROM information_schema.OPTIMIZER_TRACE;
+SET SESSION debug='-d,rapid_lookup_one_range_budget';
+SET SESSION debug='+d,rapid_lookup_no_gather_budget';
+SET optimizer_trace='enabled=on';
+--eval $budget_query
+SET optimizer_trace='enabled=off';
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
+ (JSON_VALUE(TRACE,'$**.rapid_parallel_lookup.gathered_rows') = 0 AND
+  JSON_VALUE(TRACE,'$**.rapid_parallel_lookup.cursor_rows') = 7453) AS cursor_only
+ FROM information_schema.OPTIMIZER_TRACE;
+SET SESSION debug='-d,rapid_lookup_no_gather_budget';
+# A long range in the last claim must replay the entire unpublished window.
+SELECT COUNT(*) AS replayed,COUNT(b.id) AS matched,SUM(b.id) AS total
+ FROM many_keys a LEFT JOIN probe_rows b FORCE INDEX(ix) ON a.skew=b.k AND b.s NOT LIKE '%skip%';
+# A worker must use the coordinator's RR snapshot after a concurrent
+# non-key update. Wait for publication using a fresh Rapid read.
+--let $read_matches = SELECT COUNT(b.id) AS visible_matches FROM many_keys a LEFT JOIN probe_rows b FORCE INDEX(ix) ON a.k=b.k AND b.s NOT LIKE '%skip%'
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+BEGIN;
+--eval $read_matches
+--connect (lookup_writer,localhost,root,,rapid_batch_lookup)
+SET use_secondary_engine=OFF;
+UPDATE probe_rows SET s='skip' WHERE id=9003;
+SET use_secondary_engine=FORCED;
+--let $wait_condition = SELECT COUNT(*)=1 FROM probe_rows WHERE id=9003 AND s='skip'
+--source include/wait_condition.inc
+--disconnect lookup_writer
+--connection default
+SET optimizer_trace='enabled=on';
+--eval $read_matches
+SET optimizer_trace='enabled=off';
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
+ REGEXP_LIKE(TRACE,'"rapid_parallel_lookup"[^}]*"parallel_gather":[[:space:]]*true') AS snapshot_gather
+ FROM information_schema.OPTIMIZER_TRACE;
+COMMIT;
+--eval $read_matches
+SET use_secondary_engine=OFF,rapid_parallel_workers=DEFAULT;
+DROP TABLE many_keys,probe_keys,probe_rows;
 SET use_secondary_engine=FORCED,optimizer_switch='hypergraph_optimizer=off',cte_max_recursion_depth=DEFAULT;
 --enable_warnings
 --enable_query_log

@@ -29,6 +29,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -504,12 +505,12 @@ class QueryPlan : public MemoryObject {
 
   AccessPath *BuildAccessPath(THD *thd) const { return root ? root->ToAccessPath(thd) : nullptr; }
 
+  static void WalkPlan(PlanNode *node, std::function<void(PlanNode *)> callback);
+
   Plan root;
   double total_cost{0.0};
   std::string plan_id;
 };
-
-void WalkPlan(PlanNode *node, std::function<void(PlanNode *)> callback);
 
 }  // namespace Optimizer
 }  // namespace ShannonBase

@@ -40,9 +40,11 @@
 #include "sql/debug_sync.h"
 #include "sql/item_cmpfunc.h"  //Item_eq_base
 #include "sql/opt_trace.h"
+#include "sql/sql_lex.h"
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
 #include "storage/rapid_engine/imcs/imcs.h"
+#include "storage/rapid_engine/include/rapid_context.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
 #include "storage/rapid_engine/utils/utils.h"
@@ -86,7 +88,7 @@ size_t SaturatingMultiply(size_t left, size_t right) {
 }
 
 size_t InitialJoinBatchRows(const pack_rows::TableCollection &build, const pack_rows::TableCollection &probe,
-                            size_t grant) {
+                            size_t grant, size_t lanes) {
   size_t row_bytes{0};
   for (const auto *tables : {&build, &probe}) {
     for (const auto &table : tables->tables()) {
@@ -97,8 +99,11 @@ size_t InitialJoinBatchRows(const pack_rows::TableCollection &build, const pack_
     }
   }
 
-  return std::max<size_t>(
-      1, std::min(Parallel::ParallelSource::kBatchRows, SelectBatchRows(row_bytes, grant / kInputWorkspaceDivisor)));
+  const size_t workspace = grant / kInputWorkspaceDivisor;
+  const size_t per_lane = std::min(Parallel::ParallelSource::kBatchRows, SelectBatchRows(row_bytes, workspace));
+  // Size for the aggregate cache of the admitted lanes. The exact layouts
+  // (including column headers and null masks) are checked again at Init.
+  return std::max<size_t>(1, std::min({size_t{8192}, per_lane * lanes, workspace / std::max<size_t>(1, row_bytes)}));
 }
 
 // Keep allocation refusal local: iterator callers use status returns, and a
@@ -216,7 +221,9 @@ VectorizedHashJoinIterator::VectorizedHashJoinIterator(
       m_probe_input_tables(probe_input_tables, store_rowids, store_rowids ? tables_to_get_rowid_for : 0, 0),
       m_join_type(join_type),
       m_max_memory_available(RetainedBuildLimit(max_memory_available, m_memory_reservation.bytes())),
-      m_batch_size(InitialJoinBatchRows(m_build_input_tables, m_probe_input_tables, m_memory_reservation.bytes())),
+      m_batch_size(InitialJoinBatchRows(
+          m_build_input_tables, m_probe_input_tables, m_memory_reservation.bytes(),
+          estimated_probe_rows >= Parallel::ParallelScanState::kClaimRows ? Parallel::MaxThreads(thd) : 1)),
       m_allow_spill_to_disk(allow_spill_to_disk),
       m_preserve_probe_order(preserve_probe_order),
       m_probe_input_batch_mode(probe_input_batch_mode),
@@ -372,7 +379,6 @@ void VectorizedHashJoinIterator::PublishBloomStats() {
 }
 
 bool VectorizedHashJoinIterator::Init() {
-  m_probe_team.reset();
   m_probe_fanout = false;
   m_evict_requested = false;
   m_build_growth_exhausted = false;
@@ -2101,7 +2107,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
 
   DEBUG_SYNC(thd(), "rapid_before_parallel_join_build");
 
-  Parallel::WorkerTeam team(thd(), admission);
+  Parallel::WorkerScheduler team(thd(), admission);
   const auto built = team.Run([&](size_t index, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
     RAPID_COUNT(query_parallel_join_build_workers_total, 1);
 
@@ -2580,7 +2586,7 @@ int VectorizedHashJoinIterator::TryBuildParallelSpill() {
   std::atomic<size_t> spilled_rows{0}, spilled_bytes{0}, built_rows{0}, built_batches{0}, direct_rows{0};
   std::atomic<bool> retry{false};
 
-  const auto built = Parallel::ScheduleParallel(
+  const auto built = Parallel::WorkerScheduler::ScheduleParallel(
       thd(), admission, [&](size_t, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
         ResMgmt::BoundedMemoryResource scratch(scratch_bytes);
         std::pmr::string key(&scratch);
@@ -2934,7 +2940,7 @@ int VectorizedHashJoinIterator::TryBuildAntiSummary() {
       return 1;
     }
   } else {
-    const auto result = Parallel::ScheduleParallel(thd(), workers, build);
+    const auto result = Parallel::WorkerScheduler::ScheduleParallel(thd(), workers, build);
     if (result == Parallel::ScheduleResult::kError) return 1;
     if (result == Parallel::ScheduleResult::kRetry) return -1;
   }
@@ -4204,13 +4210,27 @@ int VectorizedHashJoinIterator::ReadProbeBatch() {
     m_probe_batch_filtered = pushdown;
 
     if (result != 0 && result != HA_ERR_END_OF_FILE) return result;
-    if (rows == 0) {
-      m_probe_team.reset();
-      return -1;
-    }
+    if (rows == 0) return -1;
     if (CopyBatchColumns(m_probe_batch_columns, rows, m_probe_columns, m_probe_selection)) return 1;
 
     m_curr_probe_size = rows;
+    // A dependent lookup can return less than a transport window. Assemble
+    // several such batches before launching work, without reading past EOF.
+    if (!pushdown && !m_spilled && m_direct_key && !m_probe_fanout && !m_extra_condition &&
+        m_batch_size > Parallel::ParallelSource::kBatchRows && result == 0) {
+      while (m_curr_probe_size < m_batch_size) {
+        for (auto &chunk : m_probe_batch_columns) chunk.clear();
+        m_probe_selection.clear();
+        rows = 0;
+        const size_t room = m_batch_size - m_curr_probe_size;
+        const int rc = m_probe_batch_input->ReadSelectedBatch(m_probe_batch_columns, room, rows, m_probe_selection);
+        if (rc && rc != HA_ERR_END_OF_FILE) return rc;
+        if (!rows) break;
+        if (rows > room || CopyBatchColumns(m_probe_batch_columns, rows, m_probe_columns, m_probe_selection)) return 1;
+        m_curr_probe_size += rows;
+        if (rc == HA_ERR_END_OF_FILE) break;
+      }
+    }
     ++m_stats.probe_batches;
     if (m_anti_summary.empty()) PrepareProbeDirectKeys();
     return m_probe_fanout ? 0 : ProbeDirectBatch();
@@ -4265,86 +4285,106 @@ int VectorizedHashJoinIterator::ProbeDirectBatch() {
                    m_hash_slots.size() < Parallel::ParallelScanState::kClaimRows || m_hash_table_size == 0))
     return 0;
 
-  if (!m_probe_team) {
-    const auto isolation = ResMgmt::work_governor().mode();
-    if (Parallel::MaxThreads(thd()) < 2 || isolation == ResMgmt::IsolationMode::AUTO ||
-        isolation == ResMgmt::IsolationMode::STRICT_CPU)
-      return 0;
+  const auto isolation = ResMgmt::work_governor().mode();
+  const size_t lanes = std::min<size_t>(Parallel::MaxThreads(thd()), m_curr_probe_size / (window / 2));
+  if (lanes < 2 || isolation == ResMgmt::IsolationMode::AUTO || isolation == ResMgmt::IsolationMode::STRICT_CPU)
+    return 0;
+  if (!Utils::Reserve(m_probe_matches, m_batch_size) || !Utils::Reserve(m_probe_selection, m_batch_size)) return 0;
 
-    // ReadSelectedBatch has returned, so a child probe has crossed its
-    // dispatch barrier. Reuse its team without retaining any child buffers.
-    if (!Utils::Reserve(m_probe_matches, window)) return 0;
-    if (auto *child = dynamic_cast<VectorizedHashJoinIterator *>(m_probe_batch_input))
-      m_probe_team = child->m_probe_team;
-    if (!m_probe_team) {
-      auto lease = ResMgmt::work_governor().try_acquire_parallel_workers(2);
-      if (!lease || !Utils::Allocation([&] { m_probe_team = std::make_shared<ProbeTeam>(thd(), std::move(lease)); }))
-        return 0;
-    }
-  }
-
+  // Release admission at the batch boundary. In particular, a dependent
+  // lookup below this join must be able to claim the next window's lanes.
+  auto lease = ResMgmt::work_governor().try_acquire_parallel_workers(lanes);
+  if (!lease) return 0;
+  auto *context = thd()->opt_trace.is_started() && thd()->lex
+                      ? dynamic_cast<Rapid_execution_context *>(thd()->lex->secondary_engine_execution_context())
+                      : nullptr;
+  std::weak_ptr<Parallel::PipelineWorkers> previous;
+  if (context) previous = context->m_pipeline_workers;
   m_probe_matches.resize(m_curr_probe_size);
-  struct Counts {
-    size_t visited{0}, mismatches{0};
+  m_probe_selection.resize(m_curr_probe_size);
+  struct alignas(64) Counts {
+    size_t visited{0}, mismatches{0}, outputs{0};
     bool multiple{false};
-  } counts[2];
-  const auto result = m_probe_team->workers.Run([&](size_t worker, THD *,
-                                                    const std::atomic<bool> &cancelled) -> const char * {
-    auto &stats = counts[worker];
-    const size_t end = (worker + 1) * m_curr_probe_size / 2;
-    for (size_t row = worker * m_curr_probe_size / 2; row < end && !cancelled.load(std::memory_order_relaxed); ++row) {
-      size_t &match = m_probe_matches[row];
-      match = kInvalidHashSlot;
-      if (summary) {
-        if (AntiSummaryMatches(m_anti_summary, m_probe_columns[m_anti_key], m_probe_columns[m_anti_value], row))
-          match = 0;  // Existence only. No build row is retained.
-        continue;
-      }
-      if (m_probe_direct_states[row]) continue;
+  } counts[SHANNON_HARDWARE_WORKERS];
+  const auto result = Parallel::WorkerScheduler::ScheduleParallel(
+      thd(), lease, [&](size_t worker, THD *, const std::atomic<bool> &cancelled) -> const char * {
+        auto &stats = counts[worker];
+        const size_t begin = worker * m_curr_probe_size / lanes;
+        const size_t end = (worker + 1) * m_curr_probe_size / lanes;
+        for (size_t row = begin; row < end && !cancelled.load(std::memory_order_relaxed); ++row) {
+          size_t &match = m_probe_matches[row].global_row;
+          match = kInvalidHashSlot;
+          if (summary) {
+            if (AntiSummaryMatches(m_anti_summary, m_probe_columns[m_anti_key], m_probe_columns[m_anti_value], row))
+              match = 0;  // Existence only. No build row is retained.
+            continue;
+          }
+          if (m_probe_direct_states[row]) continue;
 
-      const uint64_t hash = m_probe_direct_hashes[row];
-      const Bucket &bucket = m_hash_buckets[hash & (m_hash_table_size - 1)];
-      uint64_t mask = BucketTagMask(bucket, BucketTag(hash));
-      size_t next = bucket.overflow ? bucket.overflow - 1 : kInvalidHashSlot;
-      while (mask || next != kInvalidHashSlot) {
-        const size_t index = mask ? bucket.slot[std::countr_zero(mask)] - 1 : next;
-        const HashSlot &slot = m_hash_slots[index];
-        if (mask)
-          mask &= mask - 1;
-        else
-          next = slot.next;
-        ++stats.visited;
-        if (slot.hash != hash || slot.key_length || slot.key_offset != static_cast<size_t>(m_probe_direct_keys[row])) {
-          ++stats.mismatches;
-          continue;
+          const uint64_t hash = m_probe_direct_hashes[row];
+          const Bucket &bucket = m_hash_buckets[hash & (m_hash_table_size - 1)];
+          uint64_t mask = BucketTagMask(bucket, BucketTag(hash));
+          size_t next = bucket.overflow ? bucket.overflow - 1 : kInvalidHashSlot;
+          while (mask || next != kInvalidHashSlot) {
+            const size_t index = mask ? bucket.slot[std::countr_zero(mask)] - 1 : next;
+            const HashSlot &slot = m_hash_slots[index];
+            if (mask)
+              mask &= mask - 1;
+            else
+              next = slot.next;
+            ++stats.visited;
+            if (slot.hash != hash || slot.key_length ||
+                slot.key_offset != static_cast<size_t>(m_probe_direct_keys[row])) {
+              ++stats.mismatches;
+              continue;
+            }
+            if (match != kInvalidHashSlot) {
+              stats.multiple = true;
+              return nullptr;
+            }
+            match = slot.build_row_idx;
+            if (existence) break;
+          }
         }
-        if (match != kInvalidHashSlot) {
-          stats.multiple = true;
-          return nullptr;
+        // Build the output selection in disjoint slices. Probe ordinals
+        // remain stable across a partial drain and Read/ReadBatch switches.
+        for (size_t row = begin; row < end && !cancelled.load(std::memory_order_relaxed); ++row) {
+          if (!summary && m_probe_direct_states[row] == 2) return "Rapid direct probe key decoding failed";
+          auto &match = m_probe_matches[row];
+          if ((match.global_row == kInvalidHashSlot) != (m_join_type == JoinType::ANTI)) continue;
+          if (m_parallel_build && !existence) {
+            match.local_row = match.global_row;
+            match.columns = &BuildColumns(&match.local_row);
+          }
+          m_probe_selection[begin + stats.outputs++] = static_cast<uint32_t>(row);
         }
-        match = slot.build_row_idx;
-        if (existence) break;
-      }
-    }
-    return nullptr;
-  });
+        return nullptr;
+      });
   if (result != Parallel::ScheduleResult::kSuccess) return 1;
   // Nothing has been published. Replay a fan-out batch with the normal
   // resumable slot cursor and avoid speculative work on subsequent batches.
-  if (counts[0].multiple || counts[1].multiple) {
-    m_probe_team.reset();
+  if (std::any_of(counts, counts + lanes, [](const Counts &stats) { return stats.multiple; })) {
     m_probe_fanout = true;
     return 0;
   }
-  for (const auto &stats : counts) {
+  size_t outputs = 0;
+  for (size_t lane = 0; lane < lanes; ++lane) {
+    const auto &stats = counts[lane];
+    const size_t start = lane * m_curr_probe_size / lanes;
+    if (start != outputs && stats.outputs)
+      std::memmove(m_probe_selection.data() + outputs, m_probe_selection.data() + start,
+                   stats.outputs * sizeof(uint32_t));
+    outputs += stats.outputs;
     m_stats.hash_slots_visited += stats.visited;
     m_stats.hash_key_mismatches += stats.mismatches;
   }
+  m_probe_selection.resize(outputs);
+  m_probe_output_pos = 0;
   if (++m_stats.parallel_probe_batches == 1 && thd()->opt_trace.is_started()) {
     Opt_trace_object wrapper(&thd()->opt_trace);
     Opt_trace_object trace(&thd()->opt_trace, "rapid_direct_probe");
-    trace.add("workers", static_cast<ulonglong>(m_probe_team->lease.size()))
-        .add("reused", m_probe_team.use_count() > 1)
+    trace.add("workers", static_cast<ulonglong>(lanes))
+        .add("reused", context && !previous.expired() && previous.lock() == context->m_pipeline_workers)
         .add("batch_rows", static_cast<ulonglong>(m_curr_probe_size))
         .add("anti_summary", summary);
   }
@@ -4450,7 +4490,7 @@ int VectorizedHashJoinIterator::NextProbeOutput(OutputRow *out) {
         if (!m_probe_direct_states[probe_idx] && !m_probe_batch_filtered)
           RejectRuntimeHash(m_probe_direct_hashes[probe_idx]);
       }
-      const size_t match = m_probe_matches[probe_idx];
+      const size_t match = m_probe_matches[probe_idx].global_row;
       AdvanceProbeRow();
       const bool missing = match == kInvalidHashSlot;
       if (missing != (m_join_type == JoinType::ANTI)) continue;
@@ -5039,10 +5079,15 @@ int VectorizedHashJoinIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &col
 
             const std::pmr::vector<ColumnChunk> *src_cols = m_spilled ? &m_merge_build_row : nullptr;
             size_t src_row = out.build_row_idx;
-            if (!m_spilled)
-              src_cols = &BuildColumns(&src_row);
-            else
+            if (m_spilled) {
               src_row = 0;
+            } else if (m_probe_matches_ready && m_parallel_build && m_join_type == JoinType::INNER) {
+              const auto &match = m_probe_matches[out.probe_row_idx];
+              src_cols = match.columns;
+              src_row = match.local_row;
+            } else {
+              src_cols = &BuildColumns(&src_row);
+            }
 
             if (src_idx >= src_cols->size()) return false;
             const ColumnChunk &src = (*src_cols)[src_idx];
@@ -5123,13 +5168,16 @@ int VectorizedHashJoinIterator::ReadBatchImpl(std::pmr::vector<ColumnChunk> &col
       const size_t room = std::min(kGatherRows, capacity - produced);
       const size_t first = m_probe_cursor_row;
       const size_t previous = pending_count;
-      while (m_probe_cursor_row < m_curr_probe_size && pending_count < room) {
-        const size_t row = m_probe_cursor_row++;
-        if (m_anti_summary.empty() && m_probe_direct_states[row] == 2) return 1;
-        const size_t match = m_probe_matches[row];
+      while (m_probe_output_pos < m_probe_selection.size() && m_probe_selection[m_probe_output_pos] < first)
+        ++m_probe_output_pos;
+      while (m_probe_output_pos < m_probe_selection.size() && pending_count < room) {
+        const size_t row = m_probe_selection[m_probe_output_pos++];
+        const size_t match = m_probe_matches[row].global_row;
         const bool missing = match == kInvalidHashSlot;
-        if (missing == (m_join_type == JoinType::ANTI)) pending[pending_count++] = {missing ? 0 : match, row, missing};
+        pending[pending_count++] = {missing ? 0 : match, row, missing};
+        m_probe_cursor_row = row + 1;
       }
+      if (m_probe_output_pos == m_probe_selection.size()) m_probe_cursor_row = m_curr_probe_size;
       m_stats.probe_rows += m_probe_cursor_row - first;
       m_stats.output_rows += pending_count - previous;
       if (pending_count == kGatherRows && !flush_pending()) return 1;

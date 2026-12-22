@@ -1229,7 +1229,13 @@ int RapidCursor::index_next_batch(size_t batch_size, std::pmr::vector<ShannonBas
   // index_init() binds the iterator but leaves it unpositioned, and an ordered
   // whole-index scan has no key to seek to. Start at the end the direction
   // calls for.
-  if (!m_index_scan_started) {
+  if (probes && probes->ranges) {
+    // The worker positioned its own iterator. Resume from the buffered
+    // ordinal without repeating the seek on the coordinator's ART cursor.
+    m_index_scan_started = true;
+    m_index_exhausted = false;
+    set_scan_limit(HA_POS_ERROR, 0);
+  } else if (!m_index_scan_started) {
     if (reverse)
       m_index_iter->init_reverse_scan(nullptr, 0, false, nullptr, 0, false);
     else
@@ -1365,7 +1371,14 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
   // ART key bytes are only read by the versioned-key re-check.
   const auto *key_desc = m_rpd_table->get_art_index_descriptor(static_cast<uint>(m_active_index));
   const auto *key_index = key_desc != nullptr ? m_rpd_table->get_index(key_desc->key_name) : nullptr;
-  const bool need_keys = key_desc != nullptr && (key_index == nullptr || key_index->has_versioned_keys());
+  // A completed lookup window was checked for versioned keys on both
+  // sides of its ART walk. Later updates cannot change its candidate set.
+  const bool cached = probes && probes->ranges;
+  // A scattered window still amortizes handler setup across keys. Flush
+  // each physical run below but keep filling the same output batch. Use
+  // the smaller index window to bound the random-access working set.
+  if (cached && !probes->clustered) window = std::min(window, kIndexScanBatch);
+  const bool need_keys = !cached && key_desc != nullptr && (key_index == nullptr || key_index->has_versioned_keys());
   // Only versioned ART entries need their key rebuilt from the visible row.
   // Ordinary probes can gather exactly the requested columns (none for OFFSET).
   const auto key_projection = need_keys ? index_projection(proj) : std::vector<uint32_t>{};
@@ -1446,7 +1459,42 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
   std::array<row_id_t, 128> ids;
   size_t next{0}, available{0};
   for (size_t seen = 0; seen < window; ++seen) {
-    if (art) {
+    if (cached) {
+      const auto &ranges = *probes->ranges;
+      while (probes->offset == ranges[probes->next].count) {
+        m_index_exhausted = true;
+        if (probes->next + 1 == probes->count) break;
+        ++probes->next;
+        ++probes->extra_seeks;
+        probes->offset = 0;
+      }
+      const auto &range = ranges[probes->next];
+      if (probes->offset == range.count) break;
+      rowid = range.ids[probes->offset++];
+      m_index_exhausted = probes->offset == range.count;
+      if (probes->values && range.value_offset != SIZE_MAX) {
+        // Worker slices complete out of order. A cursor-only range can
+        // precede a buffered one, including on the same IMCU.
+        if (!run_offsets.empty()) flush_run();
+        // Workers have already resolved visibility and copied each projected
+        // cell under the IMCU read lock. Drain in probe order, even if the
+        // consumer requested only a prefix of this key.
+        const auto *src = probes->values + range.value_offset + (probes->offset - 1) * probes->stride;
+        const auto *mask = src;
+        if (!(mask[0] & 1)) continue;
+        src += Executor::IndexProbeWindow::MaskBytes(proj.size());
+        auto &cells = m_scan_context->row_buffer;
+        cells.resize(proj.size());
+        for (size_t col = 0; col < proj.size(); ++col) {
+          const bool is_null = mask[(col + 1) / 8] & (1u << ((col + 1) % 8));
+          cells[col] = is_null ? nullptr : src;
+          src += receiver.projection_lengths[col];
+        }
+        probes->positions->push_back(static_cast<uint32_t>(probes->next));
+        receiver.on_row(rowid, cells);
+        continue;
+      }
+    } else if (art) {
       // Keep a physical run open across adjacent equality ranges. Only
       // ordinary ART entries can be combined without retaining per-key images.
       while (next == available) {

@@ -433,7 +433,7 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
     return -1;
 
   std::atomic<bool> retry{false};
-  const auto run = Parallel::ScheduleParallel(
+  const auto run = Parallel::WorkerScheduler::ScheduleParallel(
       thd(), workers, [&](size_t index, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
         ResMgmt::BoundedMemoryResource memory(scratch);
         auto &stream = *streams[index];
@@ -6427,7 +6427,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
 
   std::atomic<bool> retry{false};
   std::atomic<uint64_t> input_rows{0}, local_spills{0};
-  const auto run = Parallel::ScheduleParallel(
+  const auto run = Parallel::WorkerScheduler::ScheduleParallel(
       thd(), workers, [&](size_t worker_index, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
         if (inject_failure && worker_index == 0) return "Rapid injected parallel worker failure";
 

@@ -55,6 +55,9 @@ SET optimizer_trace='enabled=off';
 SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
        REGEXP_LIKE(TRACE,'"rapid_direct_probe"[^}]*"reused":[[:space:]]*true') AS reused_team
  FROM information_schema.OPTIMIZER_TRACE;
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 3 OR
+       REGEXP_LIKE(TRACE,'"rapid_direct_probe"[^}]*"workers":[[:space:]]*[34]') AS wide_probe
+ FROM information_schema.OPTIMIZER_TRACE;
 # The join feeds ordered output, with enough probe batches to start a worker team.
 --let $assert_query = SELECT d.id, f.v FROM detail f JOIN dimension d IGNORE INDEX(PRIMARY) ON d.id=f.id ORDER BY f.v,d.id
 --let $assert_ordered = 1

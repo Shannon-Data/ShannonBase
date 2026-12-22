@@ -48,6 +48,9 @@ namespace ShannonBase {
 namespace Optimizer {
 class PlanningStatistics;
 }
+namespace Executor::Parallel {
+class PipelineWorkers;
+}
 class Transaction;
 
 /**
@@ -194,6 +197,8 @@ class Rapid_execution_context : public Rapid_context {
   }
 
   ResMgmt::WorkScope m_resource_scope;
+  // Destroy idle workers before releasing the statement's resource scope.
+  std::shared_ptr<Executor::Parallel::PipelineWorkers> m_pipeline_workers;
   std::shared_ptr<void> m_committed_binlog_pin;
   bool m_committed_binlog_view{false};
   uint64_t m_committed_binlog_scn{0};

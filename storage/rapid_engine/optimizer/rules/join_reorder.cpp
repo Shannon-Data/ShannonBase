@@ -27,6 +27,7 @@
 
 #include "sql/item.h"
 #include "sql/item_cmpfunc.h"
+#include "sql/join_optimizer/materialize_path_parameters.h"
 #include "sql/opt_hints.h"
 #include "sql/opt_trace.h"
 #include "sql/sql_class.h"
@@ -37,6 +38,7 @@
 #include "storage/rapid_engine/optimizer/optimizer.h"
 #include "storage/rapid_engine/optimizer/query_plan.h"
 #include "storage/rapid_engine/optimizer/utils.h"
+#include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
 namespace Optimizer {
@@ -55,10 +57,10 @@ HashJoin *StarEdge(PlanNode *node) {
   if (!node || node->type() != PlanNode::Type::HASH_JOIN || node->children.size() != 2) return nullptr;
   auto *join = static_cast<HashJoin *>(node);
   auto *path = join->original_path;
-  if (!path || path->type != AccessPath::HASH_JOIN || join->allow_spill || join->preserves_probe_order ||
-      join->join_type != JoinType::INNER || path->parameter_tables || path->ordering_state ||
-      join->child_multiplicity[1] != JoinMultiplicity::kAtMostOne || join->join_conditions.size() != 1 ||
-      !Utils::is_simple_equijoin(join->join_conditions.front()))
+  if (!path || path->type != AccessPath::HASH_JOIN || join->key_set || join->allow_spill ||
+      join->preserves_probe_order || join->join_type != JoinType::INNER || path->parameter_tables ||
+      path->ordering_state || join->child_multiplicity[1] != JoinMultiplicity::kAtMostOne ||
+      join->join_conditions.size() != 1 || !Utils::is_simple_equijoin(join->join_conditions.front()))
     return nullptr;
   const auto &hash = path->hash_join();
   if (hash.store_rowids || hash.rewrite_semi_to_inner || !hash.join_predicate) return nullptr;
@@ -136,12 +138,28 @@ void JoinReOrder::apply(Plan &root) {
   if (!upper) return DeclineReorder("upper_join_not_reorderable");
   auto *lower = StarEdge(upper->children[0].get());
   if (!lower) return DeclineReorder("lower_join_not_reorderable");
-  auto *fact = StarScan(lower->children[0].get());
+  PlanNode *fact = lower->children[0].get();
+  TABLE *probe_table = nullptr;
+  if (auto *scan = StarScan(fact)) {
+    probe_table = scan->source_table;
+  } else if (fact && fact->type() == PlanNode::Type::MATERIALIZE_DERIVED) {
+    // Treat the completed derived relation as an opaque probe. Its own
+    // operands and LIMIT stay below the materialization barrier.
+    auto *derived = static_cast<MaterializeDerived *>(fact);
+    const auto *path = derived->original_path;
+    if (!path || path->type != AccessPath::MATERIALIZE || path->parameter_tables || path->ordering_state ||
+        !path->materialize().param || path->materialize().param->rematerialize || path->materialize().param->cte ||
+        derived->has_union || derived->inner_plans.size() != 1)
+      return DeclineReorder("dependent_or_shared_materialization");
+    probe_table = derived->tmp_table;
+  }
+  if (!probe_table || !probe_table->pos_in_table_list || !fact->estimated_rows || fact->estimated_rows == HA_POS_ERROR)
+    return DeclineReorder("probe_not_eligible");
   auto *first = StarScan(lower->children[1].get());
   auto *second = StarScan(upper->children[1].get());
-  if (!fact || !first || !second || !second->prune_predicate) return DeclineReorder("dimension_not_eligible");
-  const auto bindings = [fact](ScanTable *dimension) {
-    return fact->source_table->pos_in_table_list->map() | dimension->source_table->pos_in_table_list->map();
+  if (!first || !second) return DeclineReorder("dimension_not_eligible");
+  const auto bindings = [probe_table](ScanTable *dimension) {
+    return probe_table->pos_in_table_list->map() | dimension->source_table->pos_in_table_list->map();
   };
   if (lower->join_conditions[0]->used_tables() != bindings(first) ||
       upper->join_conditions[0]->used_tables() != bindings(second))
@@ -154,7 +172,9 @@ void JoinReOrder::apply(Plan &root) {
   const double before = fraction(first), after = fraction(second);
   // Scans, dimension builds and final output are common to both orders.
   // Charge the first join's projected intermediate and the next probe.
-  const double fact_width = Utils::projected_input_layout(fact->original_path).row_width;
+  // Price only the columns crossing this join. Walking a materialization's
+  // inputs would charge their unprojected base tables a second time.
+  const double fact_width = ShannonBase::Utils::Util::projected_column_layout(probe_table).row_bytes;
   const auto intermediate_cost = [&](ScanTable *dimension, double fraction) {
     const double width = fact_width + Utils::projected_input_layout(dimension->original_path).row_width;
     return fact->estimated_rows * fraction *
@@ -187,6 +207,8 @@ void JoinReOrder::apply(Plan &root) {
     trace.add_alnum("decision", "rapid_join_reorder")
         .add("applied", true)
         .add_utf8("first_dimension", second->source_table->alias)
+        .add("derived_probe", fact->type() == PlanNode::Type::MATERIALIZE_DERIVED)
+        .add("probe_width", fact_width)
         .add("original_intermediate_cost", original_cost)
         .add("reordered_intermediate_cost", reordered_cost)
         .add("previous_fraction", before)
