@@ -51,6 +51,7 @@ PlanningStatistics *PlanningStatistics::For(THD *thd) {
       return nullptr;
     }
   }
+
   return context->m_planning_statistics.get();
 }
 
@@ -85,6 +86,7 @@ bool PlanningStatistics::Column(THD *thd, const Field *field, ColumnEstimate *re
   const auto non_null = stats->counters.row_count - stats->counters.null_count;
   // NDV zero on a populated non-null column means statistics are unfinished.
   if (non_null && stats->ndv == 0) return false;
+
   *result = {static_cast<double>(stats->counters.row_count), static_cast<double>(stats->ndv),
              static_cast<double>(stats->counters.null_count) / stats->counters.row_count, stats->version};
   return true;
@@ -97,6 +99,7 @@ bool PlanningStatistics::Groups(THD *thd, const std::vector<Item *> &keys, doubl
   for (size_t i = 0; i < keys.size(); ++i) {
     Item *item = keys[i] ? keys[i]->real_item() : nullptr;
     if (!item || item->type() != Item::FIELD_ITEM) return false;
+
     const Field *field = static_cast<Item_field *>(item)->field;
     bool duplicate{false};
     for (size_t j = 0; j < i; ++j) {
@@ -107,6 +110,7 @@ bool PlanningStatistics::Groups(THD *thd, const std::vector<Item *> &keys, doubl
 
     ColumnEstimate column;
     if (!Column(thd, field, &column)) return false;
+
     // Product is an independence estimate, capped by input cardinality. Do
     // not add a sqrt(input) floor that invents groups absent from the keys.
     const double ndv = column.distinct_groups(field->table->is_nullable());
@@ -135,8 +139,10 @@ bool PlanningStatistics::ExtractLikePrefix(Item *condition, const Field **field,
 
   std::string value(pattern->ptr(), pattern->length());
   if (value.back() != '%') return false;
+
   value.pop_back();
   if (value.empty()) return false;
+
   for (char c : value) {
     if (c == '%' || c == '_' || c == '\\') return false;
   }
@@ -166,8 +172,10 @@ bool PlanningStatistics::LikeSelectivity(THD *thd, const Field *field, const std
 double PlanningStatistics::HavingRows(THD *thd, const TABLE *table, Item *condition, double groups) {
   if (!(groups > 1) || !std::isfinite(groups)) return -1;
   if (!condition || condition->type() != Item::FUNC_ITEM) return -1;
+
   auto *cmp = down_cast<Item_func *>(condition);
   if (cmp->argument_count() != 2) return -1;
+
   Item *aggregate = cmp->arguments()[0]->real_item();
   Item *literal = cmp->arguments()[1]->real_item();
   const auto op = cmp->functype();
@@ -175,21 +183,27 @@ double PlanningStatistics::HavingRows(THD *thd, const TABLE *table, Item *condit
     std::swap(aggregate, literal);
   else if (op != Item_func::GT_FUNC && op != Item_func::GE_FUNC)
     return -1;
+
   if (aggregate->type() != Item::SUM_FUNC_ITEM ||
       (literal->type() != Item::INT_ITEM && literal->type() != Item::DECIMAL_ITEM &&
        literal->type() != Item::REAL_ITEM))
     return -1;
+
   auto *sum = down_cast<Item_sum *>(aggregate);
   if (sum->sum_func() != Item_sum::SUM_FUNC || sum->arg_count != 1 || sum->m_is_window_function) return -1;
+
   Item *arg = sum->get_arg(0)->real_item();
   if (arg->type() != Item::FIELD_ITEM) return -1;
+
   const Field *field = down_cast<Item_field *>(arg)->field;
   if (!field || field->table != table || is_temporal_type(field->type()) ||
       (field->result_type() != INT_RESULT && field->result_type() != DECIMAL_RESULT &&
        field->result_type() != REAL_RESULT))
     return -1;
+
   const double threshold = literal->val_real();
   if (!(threshold > 0) || !std::isfinite(threshold)) return -1;
+
   auto *planning = For(thd);
   const auto *stats = planning ? planning->Find(field) : nullptr;
   if (!stats || !stats->ndv || !(stats->minimum >= 0) || !(stats->maximum >= stats->minimum) ||
@@ -219,6 +233,7 @@ double PlanningStatistics::HavingRows(THD *thd, const TABLE *table, Item *condit
       if (moment >= average * average) variance = std::min(variance, (values / groups) * moment);
     }
   }
+
   const double tail = 0.5 * std::erfc((threshold - mean) / std::sqrt(2.0 * variance));
   return std::max(1.0, groups * tail);
 }

@@ -35,7 +35,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
-#include "storage/rapid_engine/include/rapid_change_record.h"
+#include "storage/rapid_engine/populate/log_change_record.h"
 
 namespace ShannonBase {
 // Volatile rendezvous only: no file, append, redo flush or durable commit marker.
@@ -58,12 +58,12 @@ class NotificationTracker {
   }
 
   // Caller holds source MDL excluding writers across load and publication.
-  void initialize(const BinlogPosition &position) {
+  void initialize(const Populate::BinlogPosition &position) {
     std::lock_guard lock(m_mutex);
     if (!disabled() && m_active.empty() && m_pending.empty()) m_position = position;
   }
 
-  void committed(uint64_t transaction, const BinlogPosition &position) {
+  void committed(uint64_t transaction, const Populate::BinlogPosition &position) {
     std::lock_guard lock(m_mutex);
     m_active.erase(transaction);
     if (!position.valid()) {
@@ -100,7 +100,7 @@ class NotificationTracker {
       m_position = position;
   }
 
-  void advance_quiescent(const BinlogPosition &position) {
+  void advance_quiescent(const Populate::BinlogPosition &position) {
     std::lock_guard lock(m_mutex);
     if (!quiescent()) return;
     const auto previous = m_position;
@@ -134,7 +134,7 @@ class NotificationTracker {
     return !disabled() && m_position.valid() && m_last != m_checkpointed;
   }
 
-  BinlogPosition position() const { return m_position; }  // gate held
+  Populate::BinlogPosition position() const { return m_position; }  // gate held
 
   uint64_t sequence() const { return m_last; }
 
@@ -173,7 +173,7 @@ class NotificationTracker {
   std::recursive_mutex m_mutex;
   std::unordered_set<uint64_t> m_pending;
   std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_active;
-  BinlogPosition m_position;
+  Populate::BinlogPosition m_position;
   uint64_t m_last{0}, m_checkpointed{~uint64_t{0}};
   bool m_disabled{false};
 };

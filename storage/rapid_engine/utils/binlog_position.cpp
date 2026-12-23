@@ -84,7 +84,7 @@ bool prefix_digest(const char *path, uint64_t offset, std::string &digest) {
 
 }  // namespace
 
-BinlogPosition BinlogPositionReader::current_position() {
+Populate::BinlogPosition BinlogPositionReader::current_position() {
   // Never force additional source flushes merely to make a Rapid checkpoint.
   if (!mysql_bin_log.is_open() || sync_binlog_period != 1 || srv_flush_log_at_trx_commit != 1) return {};
   LOG_INFO current;
@@ -92,7 +92,7 @@ BinlogPosition BinlogPositionReader::current_position() {
   return {basename(current.log_file_name), static_cast<uint64_t>(current.pos), {}};
 }
 
-bool BinlogPositionReader::certify(BinlogPosition &position) {
+bool BinlogPositionReader::certify(Populate::BinlogPosition &position) {
   if (!position.valid() || !mysql_bin_log.is_open()) return false;
   LOG_INFO info;
   if (mysql_bin_log.find_log_pos(&info, position.file.c_str(), true)) {
@@ -105,11 +105,11 @@ bool BinlogPositionReader::certify(BinlogPosition &position) {
   return prefix_digest(info.log_file_name, position.offset, position.prefix_digest);
 }
 
-bool BinlogPositionReader::certify_stream(std::istream &stream, BinlogPosition &position) {
+bool BinlogPositionReader::certify_stream(std::istream &stream, Populate::BinlogPosition &position) {
   return position.valid() && prefix_digest(stream, position.offset, position.prefix_digest);
 }
 
-bool BinlogPositionReader::certify_file(const char *path, BinlogPosition &position) {
+bool BinlogPositionReader::certify_file(const char *path, Populate::BinlogPosition &position) {
   return position.valid() && prefix_digest(path, position.offset, position.prefix_digest);
 }
 }  // namespace Utils

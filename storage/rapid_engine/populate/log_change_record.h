@@ -28,12 +28,14 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+
 #include "storage/rapid_engine/include/rapid_const.h"
-#include "storage/rapid_engine/include/rapid_propagation_config.h"
 #include "storage/rapid_engine/include/rapid_table_info.h"
+#include "storage/rapid_engine/populate/log_propagation_config.h"
 #include "storage/rapid_engine/utils/row_image_buffer.h"
 
 namespace ShannonBase {
+namespace Populate {
 struct BinlogPosition {
   std::string file;
   uint64_t offset{0};
@@ -89,7 +91,7 @@ typedef struct SHANNON_ALIGNAS change_record_buff_t {
     // has_row_image() rather than thrown, because capture runs inside the SQL
     // layer and must not unwind through it.
     if (s > std::numeric_limits<size_t>::max() / 2) return;
-    m_buff0 = RowImageBufferPool::acquire(2 * s);
+    m_buff0 = ShannonBase::RowImageBufferPool::acquire(2 * s);
     if (!m_buff0) return;
     // Both images share one allocation and lifetime; copies remain detached
     // from TABLE even when the producer thread has already exited.
@@ -157,6 +159,6 @@ struct SHANNON_ALIGNAS ChangeApplyResult {
   // failure that exhausts the retry budget also reuses this reason.
   stale_reason_t stale_reason{stale_reason_t::UNIDENTIFIED_ERROR};
 };
-
+}  // namespace Populate
 }  // namespace ShannonBase
 #endif

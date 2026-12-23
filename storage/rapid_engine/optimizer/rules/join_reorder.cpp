@@ -275,7 +275,7 @@ JoinReOrder::JoinGraph JoinReOrder::build_join_graph(const std::vector<JoinNode>
   graph.num_tables = scans.size();
   graph.edges.resize(graph.num_tables);
 
-  auto *estimator = CostModelServer::Instance(CostEstimator::Type::RPD_ENG);
+  auto *estimator = CostModelServer::Instance(CostEstimator::EngineType::RAPID);
   // Create table info for each scan
   for (size_t i = 0; i < scans.size(); i++) {
     TableInfo info;
@@ -313,7 +313,8 @@ JoinReOrder::JoinGraph JoinReOrder::build_join_graph(const std::vector<JoinNode>
       info.cardinality = scan->estimated_rows;
       info.selectivity = 1.0;
     }
-    info.cost = estimator ? estimator->estimate_scan_cost(info.cardinality, total_imcus)
+    info.cost = estimator ? estimator->cost(CostEstimator::Type::SCAN,
+                                            CostInputs::Cards(info.cardinality, static_cast<ha_rows>(total_imcus)))
                           : static_cast<double>(info.cardinality) * 0.01;
     graph.tables.push_back(info);
   }
@@ -452,7 +453,7 @@ Plan JoinReOrder::reorder_with_dp(const JoinGraph &graph, Plan &root, double bas
       .add("tables", graph.num_tables)
       .add("baseline_cost", baseline_cost)
       .add("required_benefit", REORDER_BENEFIT_THRESHOLD);
-  auto cost_estimator = CostModelServer::Instance(CostEstimator::Type::RPD_ENG);
+  auto cost_estimator = CostModelServer::Instance(CostEstimator::EngineType::RAPID);
   size_t n = graph.num_tables;
   if (n == 0) {
     trace.add_alnum("cause", "no_tables");
@@ -472,7 +473,8 @@ Plan JoinReOrder::reorder_with_dp(const JoinGraph &graph, Plan &root, double bas
       auto *scan = static_cast<ScanTable *>(table_info.scan_node->get());
       imcus = scan->rpd_table ? scan->rpd_table->meta().total_imcus.load() : 0;
     }
-    dp[subset].cost = cost_estimator->estimate_scan_cost(graph.tables[i].cardinality, imcus);
+    dp[subset].cost = cost_estimator->cost(CostEstimator::Type::SCAN,
+                                           CostInputs::Cards(graph.tables[i].cardinality, static_cast<ha_rows>(imcus)));
     dp[subset].cardinality = graph.tables[i].cardinality;
     // Single tables don't need to record left/right_subset
   }
@@ -487,7 +489,8 @@ Plan JoinReOrder::reorder_with_dp(const JoinGraph &graph, Plan &root, double bas
         if (!has_join_edge(left, right, graph)) return;
 
         // Calculate the cost of current partition
-        double join_cost = cost_estimator->estimate_join_cost(dp[left].cardinality, dp[right].cardinality);
+        double join_cost = cost_estimator->cost(CostEstimator::Type::JOIN,
+                                                CostInputs::Cards(dp[left].cardinality, dp[right].cardinality));
         double total_cost = dp[left].cost + dp[right].cost + join_cost;
 
         // Update optimal solution for current subset
@@ -882,8 +885,9 @@ Plan JoinReOrder::reconstruct_greedy_plan(const std::vector<size_t> &order, cons
  * Estimate greedy join cost
  */
 double JoinReOrder::estimate_greedy_join_cost(ha_rows left_card, ha_rows right_card, const JoinGraph &graph) {
-  auto *estimator = CostModelServer::Instance(CostEstimator::Type::RPD_ENG);
-  return estimator ? estimator->estimate_join_cost(left_card, right_card) : static_cast<double>(left_card) + right_card;
+  auto *estimator = CostModelServer::Instance(CostEstimator::EngineType::RAPID);
+  return estimator ? estimator->cost(CostEstimator::Type::JOIN, CostInputs::Cards(left_card, right_card))
+                   : static_cast<double>(left_card) + right_card;
 }
 
 /**

@@ -417,6 +417,82 @@ bool IsGroupingSort(const AccessPath *path, const JOIN *join) {
   return group_item_count == sort_item_count;
 }
 
+// Hash aggregation does not consume group order. MySQL may place the grouping
+// sort below joins (order-preserving nested loops) so a streaming aggregate can
+// read sorted groups; once Rapid chooses a hash aggregate that sort is dead
+// weight, and worse, a parallel pipeline cannot cross it. Drop only a sort
+// whose keys are exactly the GROUP BY keys, and only when a separate top sort
+// must exist for an unconsumed ORDER BY (or when there is no ORDER BY at all).
+bool IsGroupingSortNode(const Sort *sort, const JOIN *join) {
+  if (sort == nullptr || join == nullptr || sort->order == nullptr || sort->remove_duplicates ||
+      sort->limit != HA_POS_ERROR)
+    return false;
+  ORDER *group_order = join->group_list.order;
+  if (group_order == nullptr && join->query_block != nullptr) group_order = join->query_block->group_list.first;
+  if (group_order == nullptr) return false;
+
+  size_t group_count{0};
+  for (ORDER *group = group_order; group != nullptr; group = group->next) {
+    if (group->item == nullptr || *group->item == nullptr) return false;
+    ++group_count;
+    bool found{false};
+    for (ORDER *order = sort->order; order != nullptr; order = order->next) {
+      if (order->item == nullptr || *order->item == nullptr) continue;
+      if ((*group->item)->real_item()->eq((*order->item)->real_item(), /*binary_cmp=*/true)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+
+  size_t sort_count{0};
+  for (ORDER *order = sort->order; order != nullptr; order = order->next) {
+    if (order->item == nullptr || *order->item == nullptr) return false;
+    ++sort_count;
+  }
+  return group_count > 0 && group_count == sort_count;
+}
+
+bool QueryOrderMayDependOnGroupingSort(const JOIN *join) {
+  ORDER *order = join != nullptr && join->query_block != nullptr ? join->query_block->order_list.first : nullptr;
+  if (order == nullptr) return false;
+
+  ORDER *group = join->group_list.order;
+  if (group == nullptr && join->query_block != nullptr) group = join->query_block->group_list.first;
+  if (group == nullptr) return true;
+
+  for (; order != nullptr; order = order->next) {
+    if (order->item == nullptr || *order->item == nullptr) return true;
+    Item *item = (*order->item)->real_item();
+    // An aggregate or computed ORDER BY expression is evaluated above the
+    // aggregate, so a top sort always exists; the grouping sort cannot supply it.
+    if (item->type() != Item::FIELD_ITEM) return false;
+    Field *field = down_cast<Item_field *>(item)->field;
+    bool found{false};
+    for (ORDER *g = group; g != nullptr; g = g->next) {
+      if (g->item == nullptr || *g->item == nullptr) continue;
+      Item *group_item = (*g->item)->real_item();
+      if (group_item->type() == Item::FIELD_ITEM && down_cast<Item_field *>(group_item)->field == field) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+
+std::unique_ptr<PlanNode> DropRedundantGroupingSorts(std::unique_ptr<PlanNode> node, const JOIN *join) {
+  if (!node) return node;
+  for (auto &child : node->children) child = DropRedundantGroupingSorts(std::move(child), join);
+  if (node->type() == PlanNode::Type::SORT && node->children.size() == 1 && node->children[0] != nullptr &&
+      IsGroupingSortNode(static_cast<const Sort *>(node.get()), join)) {
+    return std::move(node->children[0]);
+  }
+  return node;
+}
+
 // Like IsGroupingSort(), but additionally accepts a sort key that is
 // equivalent to a GROUP BY key through one of the join's equijoin conditions.
 // This matters when the NLJ outer side is sorted on the join key of the other
@@ -1003,21 +1079,32 @@ struct ParallelizableContext {
 
 ParallelizableContext ClassifyParallelInput(const PlanNode *node);
 
-// Only an inner nested loop has a parallel source (BatchNestedLoop); OUTER,
-// SEMI and ANTI emit complement or per-probe rows and stay serial.
+bool HasIndexLookupInput(const PlanNode *node) {
+  if (node == nullptr) return false;
+  if (node->type() == PlanNode::Type::REF_LOOKUP) return true;
+  for (const auto &child : node->children)
+    if (HasIndexLookupInput(child.get())) return true;
+  return false;
+}
+
+// Inner nested loops can replay a materialized inner block; a lookup inner
+// also runs parallel for OUTER/SEMI/ANTI, where workers probe their own ART
+// cursors and emit column-level NULL complements instead of shared records.
 bool NestedLoopParallelCapable(const PlanNode *node) {
   const AccessPath *path = node->original_path;
-  return path != nullptr && path->type == AccessPath::NESTED_LOOP_JOIN &&
-         path->nested_loop_join().join_type == JoinType::INNER;
+  if (path == nullptr || path->type != AccessPath::NESTED_LOOP_JOIN) return false;
+  const JoinType type = path->nested_loop_join().join_type;
+  if (type == JoinType::INNER) return true;
+  if (type != JoinType::OUTER && type != JoinType::SEMI && type != JoinType::ANTI) return false;
+  return node->children.size() >= 2 && HasIndexLookupInput(node->children[1].get());
 }
 
 /** Why a subtree cannot feed a batch pipeline; nullptr when it can.
-    Only structural blockers are reported: a non-inner nested loop, a MySQL
-    native island, an index lookup, an ordered deduplication or a union.
-    Scan width/limit, materialization spilling and index metadata are NOT
-    treated as blockers because they are decided per iterator at execution
-    time; a materialized derived table can serve a resident block in parallel
-    and falls back to serial when it spills. */
+    Only structural blockers are reported: an unsupported nested loop, a MySQL
+    native island, an ordered deduplication or a union. Index lookups are
+    handled by the lookup join source; scan width/limit, materialization
+    spilling and index metadata are decided per iterator at execution time
+    and fall back to serial when unsupported. */
 const char *BlockingReason(const PlanNode *node) {
   if (node == nullptr) return nullptr;
   switch (node->type()) {
@@ -1028,8 +1115,6 @@ const char *BlockingReason(const PlanNode *node) {
       return "ordered_deduplication";
     case PlanNode::Type::MYSQL_NATIVE:
       return "mysql_native_island";
-    case PlanNode::Type::REF_LOOKUP:
-      return "index_lookup";
     case PlanNode::Type::UNION:
       return "union";
     default:
@@ -1793,6 +1878,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
           auto nl_node = std::make_unique<NestLoopJoin>();
           nl_node->original_path = path;
           nl_node->source_join_predicate = nlj.join_predicate;
+          nl_node->batch_output_requested = state->batch_requested;
           nl_node->pfs_batch_mode = false;
           nl_node->children.push_back(std::move(outer_state.plan_node));
           nl_node->children.push_back(std::move(inner_state.plan_node));
@@ -2081,6 +2167,8 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
                                         child_state.plan_node->type() == PlanNode::Type::HASH_JOIN &&
                                         !HasUnorderedHashOutput(child_state.plan_node.get());
       const bool use_hash_aggregate = CanUseHashAggregate(join, thd) && !use_sorted_hash_join && !prefer_ordered_scan;
+      if (use_hash_aggregate && child_state.plan_node && !QueryOrderMayDependOnGroupingSort(join))
+        child_state.plan_node = DropRedundantGroupingSorts(std::move(child_state.plan_node), join);
       if (thd->opt_trace.is_started()) {
         Opt_trace_object trace(&thd->opt_trace);
         trace.add_alnum("decision", "rapid_agg_plan")
@@ -2253,6 +2341,8 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
                                         !HasUnorderedHashOutput(child_state.plan_node.get());
       const bool use_hash_aggregate =
           CanUseHashAggregate(join, thd) && !use_sorted_hash_join && !prefer_sorted_dictionary && !prefer_ordered_scan;
+      if (use_hash_aggregate && child_state.plan_node && !QueryOrderMayDependOnGroupingSort(join))
+        child_state.plan_node = DropRedundantGroupingSorts(std::move(child_state.plan_node), join);
       if (thd->opt_trace.is_started()) {
         Opt_trace_object trace(&thd->opt_trace);
         trace.add_alnum("decision", "rapid_agg_plan")
@@ -2462,7 +2552,8 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
 
       TranslateState child_state;
       child_state.batch_requested = Executor::VectorizedSortIterator::CanVectorize(
-          sort_ap.filesort, sort_ap.unwrap_rollup, sort_ap.tables_to_get_rowid_for);
+                                        sort_ap.filesort, sort_ap.unwrap_rollup, sort_ap.tables_to_get_rowid_for) ||
+                                    (state->batch_requested && IsGroupingSort(path, join));
       if (translate_access_path(&child_state, thd, sort_ap.child, join)) {
         return true;
       }

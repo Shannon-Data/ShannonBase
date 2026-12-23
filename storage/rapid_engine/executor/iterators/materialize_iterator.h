@@ -130,7 +130,18 @@ class MaterializedSource final : public ParallelSource, public ReplayableSource 
   std::unique_ptr<LocalSourceState> CreateLocalState(ExecutionContext &context) override;
 
  private:
-  class LocalState;
+  class LocalState final : public LocalSourceState {
+   public:
+    explicit LocalState(MaterializedSource *source) : m_source(source) {}
+
+    ParallelResultType GetData(ExecutionContext &context, DataChunk &chunk) override;
+
+   private:
+    MaterializedSource *m_source;
+    MorselRange m_range;
+    size_t m_offset{0};
+    bool m_has_range{false};
+  };
 
   const ColumnChunk *Find(const Field *field) const {
     for (const auto &candidate : *m_rows)

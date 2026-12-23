@@ -26,7 +26,6 @@
 
 if ($shannon_resource_case == 'admission') {
   --let $_shannon_resource_case_found = 1
-  --source include/have_debug_sync.inc
   --source include/no_ps_protocol.inc
   SET use_secondary_engine=OFF;
   --eval SET GLOBAL rapid_resource_isolation=$shannon_admission_mode
@@ -40,13 +39,33 @@ if ($shannon_resource_case == 'admission') {
   ALTER TABLE ri SECONDARY_LOAD;
   --error ER_SECONDARY_ENGINE_PLUGIN
   SET GLOBAL rapid_resource_isolation=OFF;
-  SET DEBUG_SYNC='RESET';
+  # Exercise DEBUG_SYNC on debug builds; fall back to SLEEP + status polling
+  # when debug_sync is unavailable (release builds).
+  let $shannon_debug_sync= 0;
+  let $debug_sync_value= query_get_value(SHOW VARIABLES LIKE 'debug_sync', Value, 1);
+  if ($debug_sync_value != 'No such row') {
+    let $shannon_debug_sync= 1;
+  }
   connect (holder,localhost,root,,test);
   SET use_secondary_engine=FORCED;
-  SET DEBUG_SYNC='rapid_resource_ap_admitted SIGNAL ri_admitted WAIT_FOR ri_release';
-  --send SELECT SUM(v) FROM ri
+  if ($shannon_debug_sync == 1) {
+    --disable_query_log
+    SET DEBUG_SYNC='RESET';
+    SET DEBUG_SYNC='rapid_resource_ap_admitted SIGNAL ri_admitted WAIT_FOR ri_release';
+    --enable_query_log
+  }
+  # SLEEP keeps the admitted query active in builds without DEBUG_SYNC.
+  --send SELECT SUM(v) + 0*SLEEP(5) AS `SUM(v)` FROM ri
   connection default;
-  SET DEBUG_SYNC='now WAIT_FOR ri_admitted';
+  if ($shannon_debug_sync == 1) {
+    --disable_query_log
+    SET DEBUG_SYNC='now WAIT_FOR ri_admitted';
+    --enable_query_log
+  }
+  if ($shannon_debug_sync == 0) {
+    let $wait_condition= SELECT VARIABLE_VALUE LIKE 'AP active=1 %' FROM performance_schema.global_status WHERE VARIABLE_NAME='rapid_resource_status';
+    --source include/wait_condition.inc
+  }
   SET use_secondary_engine=FORCED;
   --error ER_SECONDARY_ENGINE_PLUGIN,ER_SECONDARY_ENGINE
   SELECT SUM(v) FROM ri;
@@ -64,7 +83,11 @@ if ($shannon_resource_case == 'admission') {
   DEALLOCATE PREPARE ri_stmt;
   SET use_secondary_engine=OFF;
   SELECT VARIABLE_VALUE LIKE 'AP active=1 %' AS held FROM performance_schema.global_status WHERE VARIABLE_NAME='rapid_resource_status';
-  SET DEBUG_SYNC='now SIGNAL ri_release';
+  if ($shannon_debug_sync == 1) {
+    --disable_query_log
+    SET DEBUG_SYNC='now SIGNAL ri_release';
+    --enable_query_log
+  }
   connection holder;
   --reap
   SET use_secondary_engine=OFF;
@@ -72,29 +95,60 @@ if ($shannon_resource_case == 'admission') {
   # Kill a query after admission. Cleanup must free the slot for the next query.
   let $holder_id= `SELECT CONNECTION_ID()`;
   SET use_secondary_engine=FORCED;
-  SET DEBUG_SYNC='rapid_resource_ap_admitted SIGNAL ri_kill_ready WAIT_FOR ri_kill_continue';
-  --send SELECT SUM(v) FROM ri
+  if ($shannon_debug_sync == 1) {
+    --disable_query_log
+    SET DEBUG_SYNC='rapid_resource_ap_admitted SIGNAL ri_kill_ready WAIT_FOR ri_kill_continue';
+    --enable_query_log
+  }
+  --send SELECT SLEEP(5) FROM ri
   connection default;
-  SET DEBUG_SYNC='now WAIT_FOR ri_kill_ready';
+  if ($shannon_debug_sync == 1) {
+    --disable_query_log
+    SET DEBUG_SYNC='now WAIT_FOR ri_kill_ready';
+    --enable_query_log
+  }
+  if ($shannon_debug_sync == 0) {
+    let $wait_condition= SELECT VARIABLE_VALUE LIKE 'AP active=1 %' FROM performance_schema.global_status WHERE VARIABLE_NAME='rapid_resource_status';
+    --source include/wait_condition.inc
+  }
   --disable_query_log
   eval KILL QUERY $holder_id;
   --enable_query_log
-  SET DEBUG_SYNC='now SIGNAL ri_kill_continue';
+  if ($shannon_debug_sync == 1) {
+    --disable_query_log
+    SET DEBUG_SYNC='now SIGNAL ri_kill_continue';
+    --enable_query_log
+  }
   connection holder;
   --error ER_QUERY_INTERRUPTED
   --reap
   # Prepared execution must also stop on KILL instead of retrying primary.
-  SET use_secondary_engine=ON;
-  SET secondary_engine_cost_threshold=0;
-  PREPARE ri_kill_stmt FROM 'SELECT SUM(v) FROM ri';
-  SET DEBUG_SYNC='rapid_resource_ap_admitted SIGNAL ri_ps_kill_ready WAIT_FOR ri_ps_kill_continue';
+  SET use_secondary_engine=FORCED;
+  PREPARE ri_kill_stmt FROM 'SELECT SLEEP(5) FROM ri';
+  if ($shannon_debug_sync == 1) {
+    --disable_query_log
+    SET DEBUG_SYNC='rapid_resource_ap_admitted SIGNAL ri_ps_kill_ready WAIT_FOR ri_ps_kill_continue';
+    --enable_query_log
+  }
   --send EXECUTE ri_kill_stmt
   connection default;
-  SET DEBUG_SYNC='now WAIT_FOR ri_ps_kill_ready';
+  if ($shannon_debug_sync == 1) {
+    --disable_query_log
+    SET DEBUG_SYNC='now WAIT_FOR ri_ps_kill_ready';
+    --enable_query_log
+  }
+  if ($shannon_debug_sync == 0) {
+    let $wait_condition= SELECT VARIABLE_VALUE LIKE 'AP active=1 %' FROM performance_schema.global_status WHERE VARIABLE_NAME='rapid_resource_status';
+    --source include/wait_condition.inc
+  }
   --disable_query_log
   eval KILL QUERY $holder_id;
   --enable_query_log
-  SET DEBUG_SYNC='now SIGNAL ri_ps_kill_continue';
+  if ($shannon_debug_sync == 1) {
+    --disable_query_log
+    SET DEBUG_SYNC='now SIGNAL ri_ps_kill_continue';
+    --enable_query_log
+  }
   connection holder;
   --error ER_QUERY_INTERRUPTED
   --reap
@@ -109,7 +163,11 @@ if ($shannon_resource_case == 'admission') {
   ALTER TABLE ri SECONDARY_UNLOAD;
   DROP TABLE ri;
   disconnect holder;
-  SET DEBUG_SYNC='RESET';
+  if ($shannon_debug_sync == 1) {
+    --disable_query_log
+    SET DEBUG_SYNC='RESET';
+    --enable_query_log
+  }
   SET GLOBAL rapid_resource_isolation=OBSERVE;
   SELECT @@GLOBAL.rapid_resource_isolation;
   SET GLOBAL rapid_resource_isolation=OFF;

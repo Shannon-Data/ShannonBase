@@ -64,11 +64,15 @@
 #include "storage/rapid_engine/trx/transaction.h"  // Transaction, TransactionCoordinator
 #include "storage/rapid_engine/utils/utils.h"      // Util::open_table_by_name
 
-#include "storage/rapid_engine/include/rapid_propagation_config.h"
+#include "storage/rapid_engine/populate/log_propagation_config.h"
 #include "storage/rapid_engine/utils/background_session.h"
 
 namespace ShannonBase {
 namespace Service {
+using Populate::configured_change_propagation_mode;
+using Populate::CopyInfoMode;
+using Populate::propagation_backend_available;
+using Populate::propagation_mode_mutex;
 using Recovery::CheckpointScheduler;
 using Recovery::LoadFlagManager;
 using Recovery::RecoveryManager;

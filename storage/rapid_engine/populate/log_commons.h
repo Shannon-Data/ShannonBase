@@ -122,10 +122,10 @@
 
 #include "my_inttypes.h"
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
-#include "storage/rapid_engine/include/rapid_change_record.h"
 #include "storage/rapid_engine/include/rapid_const.h"       // SHANNON_ALIGNAS
 #include "storage/rapid_engine/include/rapid_table_info.h"  // stale_reason_t
 #include "storage/rapid_engine/populate/log_buffer.h"
+#include "storage/rapid_engine/populate/log_change_record.h"
 
 class THD;
 struct TABLE;
@@ -135,16 +135,6 @@ namespace Populate {
 
 // running flag of pop thread.
 extern std::atomic<bool> shannon_propagation_thread_started;
-
-using ::ShannonBase::change_record_buff;
-using ::ShannonBase::change_record_buff_t;
-using ::ShannonBase::ChangeApplyResult;
-using ::ShannonBase::configured_change_propagation_mode;
-using ::ShannonBase::CopyInfoMode;
-using ::ShannonBase::propagation_backend_available;
-using ::ShannonBase::propagation_mode_mutex;
-using ::ShannonBase::propagation_query_supported;
-using ::ShannonBase::Source;
 
 struct SHANNON_ALIGNAS change_candidate_t {
   uint64_t change_id{0};  // process-local unique id; never overload LSN as identity
