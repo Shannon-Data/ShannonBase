@@ -47,6 +47,7 @@
 #include "storage/rapid_engine/executor/iterators/aggregate_iterator.h"  // HashGroupFixedBytes
 #include "storage/rapid_engine/imcs/table.h"                             // RpdTable
 #include "storage/rapid_engine/optimizer/writable_access_path.inc"       // Rapid Params
+#include "storage/rapid_engine/resource_management/res_mgmt.h"           // system_memory_limits
 #include "storage/rapid_engine/utils/utils.h"                            // hash_aggregate_memory_budget
 
 namespace ShannonBase {
@@ -670,10 +671,15 @@ bool LocalAgg::FitsHashMemoryBudget(THD *thd) const {
 
   const double group_bytes =
       key_bytes + static_cast<double>(Executor::VectorizedAggregateIterator::HashGroupFixedBytes(aggregates.size()));
-  // Large hash aggregates request a larger grant before reading input.
-  // Cost against the floor; actual grants remain subject to query memory limits.
-  const double budget = static_cast<double>(ShannonBase::Utils::Util::hash_aggregate_memory_budget(
-      thd, Executor::VectorizedAggregateIterator::kDefaultHashMemoryLimit));
+  // The operator grows past the initial floor up to the query memory limit
+  // while it runs. Judge resident-group fit against that limit: comparing
+  // against the per-operator floor rejected plans (for example TPC-H Q3 at
+  // SF1) whose groups fit comfortably, forcing the whole query back to a
+  // row-at-a-time native plan.
+  const auto limits = ShannonBase::ResMgmt::system_memory_limits();
+  const double budget = limits.query != 0 ? static_cast<double>(limits.query)
+                                          : static_cast<double>(ShannonBase::Utils::Util::hash_aggregate_memory_budget(
+                                                thd, Executor::VectorizedAggregateIterator::kDefaultHashMemoryLimit));
   return groups * group_bytes <= budget;
 }
 

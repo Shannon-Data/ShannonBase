@@ -750,6 +750,11 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   // ReadSelectedBatch. Correlated/residual filters must rebind each probe.
   BatchReadable *LocalLookupInput(TABLE *table) const;
 
+  // Batch lookup joins compile the condition on the coordinator instead of
+  // re-binding TABLE buffers per probe.
+  Item *condition() const { return m_condition; }
+  BatchReadable *batch_input() const { return m_batch_source; }
+
   const VectorizedOperatorStats &stats() const { return m_stats; }
 
   size_t row_materializations() const { return m_stats.row_materializations; }

@@ -152,7 +152,7 @@ struct RapidCostConstants {
   static constexpr double kHashBuildCopyPerByte{0.00001};
   static constexpr double kHashKeyPerByte{0.00001};
   // Per-row CPU in the metadata-only scan estimate, which has no column detail
-  // to work from (estimate_scan_cost(rows, num_imcus)).
+  // to work from (cost(Type::SCAN, CostInputs::Cards(rows, num_imcus))).
   static constexpr double kMetadataScanPerRow{0.001};
   // Evaluating a non-equijoin predicate against one row of join output.
   static constexpr double kJoinPredicatePerRow{0.005};
@@ -361,40 +361,91 @@ double RefineHashJoinRows(THD *thd, const AccessPath *path);
 bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer = false,
                         AccessPath *outer = nullptr);
 
+/** Inputs for the unified metadata/operator cost estimator. */
+struct CostInputs {
+  // JOIN, HASH_JOIN, SCAN, TABLE_SCAN, INDEX_SCAN.
+  ha_rows first_card{0};
+  ha_rows second_card{0};
+
+  // SORT: rows, retained_rows, per_row_cost.
+  // LIMIT: rows, limit (end row), offset.
+  // NESTED_LOOP_JOIN: rows (outer rows).
+  double rows{0};
+  double retained_rows{0};
+  double limit{0};
+  double offset{0};
+  double per_row_cost{0};
+
+  // Child/outer cost components for SORT, LIMIT, NESTED_LOOP_JOIN.
+  double operand_startup{0};
+  double operand_streaming{0};
+  double operand_reusable{0};
+
+  // Inner cost components for NESTED_LOOP_JOIN.
+  double inner_startup{0};
+  double inner_streaming{0};
+  double inner_reusable{0};
+
+  // MATERIALIZE: child total input cost, write cost, and rescan cost.
+  double input_cost{0};
+  double write_cost{0};
+  double scan_cost{0};
+
+  // LIMIT: count_all_rows. MATERIALIZE: rematerialize per scan.
+  bool flag{false};
+
+  static CostInputs Cards(ha_rows first, ha_rows second) {
+    CostInputs inputs;
+    inputs.first_card = first;
+    inputs.second_card = second;
+    return inputs;
+  }
+};
+
 /**
  * Cost Estimator Base Class
  */
 class CostEstimator : public MemoryObject {
  public:
   virtual ~CostEstimator() = default;
-  enum class Type : uint8_t { NONE = 0, RPD_ENG };
+
+  enum class EngineType : uint8_t {
+    MYSQL = 0,  // MySQL's own cost model (InnoDB statistics)
+    RAPID,      // Rapid Engine cost model (IMCS statistics)
+  };
+
+  enum class Type : uint8_t {
+    JOIN = 0,   // symmetric join cost (smaller input builds)
+    HASH_JOIN,  // oriented build/probe hash join cost
+    SCAN,       // metadata-only scan cost (rows, IMCUs)
+    TABLE_SCAN,
+    INDEX_SCAN,
+    NESTED_LOOP_JOIN,
+    FILTER,
+    AGGREGATE,
+    SORT,
+    MATERIALIZE,
+    LIMIT,
+    REMOVE_DUPLICATES,
+    UNION,
+  };
 
   // to calc the cost of `query_plan`.
   virtual double cost(const Plan &query_plan) = 0;
   virtual double cost(const JOIN *join) = 0;
 
-  // estimate join cost between two relations.
-  virtual double estimate_join_cost(ha_rows left_card, ha_rows right_card) = 0;
-
   /**
-   * Cost of a hash join whose build side is already chosen, rather than assumed
-   * to be the smaller input. estimate_join_cost() takes min/max of the two
-   * cardinalities, which makes it symmetric: "build on 1.2M rows and probe with
-   * 300k" prices identically to the sensible reverse, so the optimizer -- which
-   * enumerates both -- has no reason to prefer the good one. Pricing the sides
-   * the plan actually picked is what lets it choose, the same job DuckDB's
-   * BuildProbeSideOptimizer does by swapping the children outright.
+   * Unified metadata/operator cost estimate.
    *
-   * Only for joins whose orientation is actually a choice. An outer, semi- or
-   * antijoin must build on its inner side, so pricing that forced orientation
-   * higher cannot steer it anywhere -- it only pushes the plan off hash joins
-   * entirely; those keep using estimate_join_cost().
+   * Returns the total cost, or NaN when the inputs are invalid. Operators with
+   * startup/rescan semantics also fill optional `startup` and `reusable`
+   * components: LIMIT, MATERIALIZE, SORT, and NESTED_LOOP_JOIN. Metadata-only
+   * kinds (JOIN, HASH_JOIN, SCAN, TABLE_SCAN, INDEX_SCAN) ignore them.
    */
-  virtual double estimate_hash_join_cost(ha_rows build_card, ha_rows probe_card) = 0;
+  virtual double cost(Type type, const CostInputs &inputs, double *startup = nullptr, double *reusable = nullptr) = 0;
 
-  // estimate scan cost given rows and number of imcus.
-  virtual double estimate_scan_cost(ha_rows rows, size_t num_imcus) = 0;
-  virtual double estimate_scan_cost(const THD *, const Imcs::RpdTable *, const AccessPath *) = 0;
+  // Full scan cost using table/access-path metadata.
+  virtual double cost(const THD *, const Imcs::RpdTable *, const AccessPath *) = 0;
 
   virtual inline double cpu_factor() const { return m_cpu_factor; }
 
@@ -403,7 +454,7 @@ class CostEstimator : public MemoryObject {
   virtual inline double io_factor() const { return m_io_factor; }
 
  protected:
-  Type m_cost_estimator_type{Type::NONE};
+  EngineType m_cost_estimator_type{EngineType::MYSQL};
   double m_cpu_factor{0.0};
   double m_memory_factor{0.0};
   double m_io_factor{0.0};
@@ -443,6 +494,15 @@ class RpdCostEstimator : public CostEstimator {
   // Compare only transport/consumer work: scalar REF probing is common to both
   // alternatives. Rates are supplied by the engine cost model, not by a switch.
   struct NestedLoopBatchEstimator {
+    // Batch workspace heuristic: two packed row-image copies (outer/inner or
+    // materialization/resume), two columnar batch buffers, and rounded
+    // per-row/per-column control overhead.
+    static constexpr double kMaxBatchRows{1024.0};
+    static constexpr double kRecordImageCopies{2.0};
+    static constexpr double kColumnBufferCopies{2.0};
+    static constexpr double kRowControlBytes{32.0};
+    static constexpr double kColumnControlBytes{256.0};
+
     double scalar{0}, batches{0}, retained_bytes{0};
     bool valid{false};
 
@@ -456,13 +516,21 @@ class RpdCostEstimator : public CostEstimator {
                            cell_copy, dictionary_lookup, batch_setup, byte_copy})
         if (!std::isfinite(value) || value < 0) return {};
       if (rows == 0 || columns == 0 || string_columns > columns || consumer_per_row == 0) return {};
-      const double capacity = std::min(1024.0, std::max(1.0, std::ceil(rows)));
-      const double retained = 2 * record_width + 2 * capacity * normalized_width + 32 * capacity + columns * 256;
+
+      const double capacity = std::min(kMaxBatchRows, std::max(1.0, std::ceil(rows)));
+      const double retained = kRecordImageCopies * record_width + kColumnBufferCopies * capacity * normalized_width +
+                              kRowControlBytes * capacity + columns * kColumnControlBytes;
       if (!std::isfinite(retained) || retained > budget) return {};
+
       const double common = rows * columns * cell_copy;
-      const double scalar = common + rows * consumer_per_row;
-      const double batch = common + rows * string_columns * dictionary_lookup +
-                           std::ceil(rows / capacity) * (batch_setup + 2 * record_width * byte_copy);
+      // Row transport decodes dictionary strings one row at a time as well;
+      // charge that work to both paths so batching is chosen on the saved
+      // per-row call overhead and setup, not on whether the projection has
+      // three or more dictionary columns.
+      const double dictionary = rows * string_columns * dictionary_lookup;
+      const double scalar = common + dictionary + rows * consumer_per_row;
+      const double batch = common + dictionary +
+                           std::ceil(rows / capacity) * (batch_setup + kRecordImageCopies * record_width * byte_copy);
       if (!std::isfinite(scalar) || !std::isfinite(batch)) return {};
       return {scalar, batch, retained, true};
     }
@@ -483,10 +551,13 @@ class RpdCostEstimator : public CostEstimator {
           !std::isfinite(group_bytes) || !std::isfinite(budget) || rows <= 0 || groups <= 0 || groups > rows ||
           spill_row_bytes < 0 || group_bytes <= 0 || budget < 0)
         return {};
+
       const double retained = groups * group_bytes;
       if (!std::isfinite(retained)) return {};
+
       const double resident = std::min(1.0, budget / retained);
       const double spill = (1.0 - resident) * rows * spill_row_bytes;
+
       if (!std::isfinite(spill)) return {};
       return {groups, rows, spill, true};
     }
@@ -522,6 +593,7 @@ class RpdCostEstimator : public CostEstimator {
       const bool uniform = input_groups == -1;
       if (!uniform && (!std::isfinite(input_groups) || input_groups < output_groups || input_groups > input_rows))
         return {};
+
       const double groups = uniform ? std::min(input_rows, (output_groups / joined_rows) * input_rows) : input_groups;
       const double join_row = build_side ? RapidCostConstants::kHashBuildPerRow + RapidCostConstants::kMemoryWritePerRow
                                          : RapidCostConstants::kHashProbePerRow;
@@ -529,6 +601,7 @@ class RpdCostEstimator : public CostEstimator {
       const double first = input_rows * join_row + joined_rows * agg_row;
       const double pushed = input_rows * agg_row + groups * join_row;
       if (!std::isfinite(first) || !std::isfinite(pushed)) return {};
+
       return {first, pushed, true, groups, uniform};
     }
   };
@@ -550,7 +623,7 @@ class RpdCostEstimator : public CostEstimator {
   static constexpr double STORAGE_INDEX_BENEFIT{0.2};  // Skip factor with storage indexes
 
   RpdCostEstimator(double cpu_factor, double mem_factor, double io_factor) {
-    m_cost_estimator_type = CostEstimator::Type::RPD_ENG;
+    m_cost_estimator_type = CostEstimator::EngineType::RAPID;
     m_cpu_factor = cpu_factor;
     m_memory_factor = mem_factor;
     m_io_factor = io_factor;  // IMCS in memory, IO factor is very low
@@ -565,16 +638,13 @@ class RpdCostEstimator : public CostEstimator {
    */
   double cost(const JOIN *join) override;
   /**
-   * estimate join cost between two relations. part of a query plan.
+   * Metadata-only cost estimate. The two cardinalities mean:
+   * JOIN: left/right cards; HASH_JOIN: build/probe cards; SCAN: rows/IMCUs.
    */
-  virtual double estimate_join_cost(ha_rows left_card, ha_rows right_card) override;
-  virtual double estimate_hash_join_cost(ha_rows build_card, ha_rows probe_card) override;
+  double cost(Type type, const CostInputs &inputs, double *startup = nullptr, double *reusable = nullptr) override;
 
-  /**
-   * estimate scan cost given rows and number of imcus. part of a query plan.
-   */
-  virtual double estimate_scan_cost(ha_rows rows, size_t num_imcus) override;
-  virtual double estimate_scan_cost(const THD *, const Imcs::RpdTable *, const AccessPath *) override;
+  /** Full scan cost using table/access-path metadata. */
+  double cost(const THD *, const Imcs::RpdTable *, const AccessPath *) override;
 
  private:
   Imcs::RpdTable *get_rapid_table(TABLE *table);
@@ -716,10 +786,10 @@ class CostModelServer : public Cost_model_server {
   CostModelServer() = default;
 
   /* get a costEstimator instance.
-   * @param type: Type of cost estimator
+   * @param type: Engine type of cost estimator
    * @return: Cost estimator instance (cached singleton)
    */
-  static CostEstimator *Instance(CostEstimator::Type type);
+  static CostEstimator *Instance(CostEstimator::EngineType type);
 
   static void Cleanup() {
     std::lock_guard<std::mutex> lock(instance_mutex_);
@@ -734,7 +804,7 @@ class CostModelServer : public Cost_model_server {
   static constexpr double MIN_MEM_FACTOR{0.05};  // At least 1/5th of MySQL's cost
   static constexpr double MIN_IO_FACTOR{0.05};   // At least 1/20th of MySQL's cost
 
-  static std::unordered_map<CostEstimator::Type, CostEstimator *> instances_;
+  static std::unordered_map<CostEstimator::EngineType, CostEstimator *> instances_;
   static std::mutex instance_mutex_;
 };
 }  // namespace Optimizer

@@ -76,7 +76,7 @@ struct RecoveryManifest {
   uint64_t schema_fingerprint{0};
   uint64_t snapshot_scn{0};
   uint64_t persisted_scn{0};
-  BinlogPosition binlog;
+  Populate::BinlogPosition binlog;
   std::vector<ManifestImcuEntry> imcus;
 };
 

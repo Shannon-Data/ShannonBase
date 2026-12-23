@@ -37,7 +37,6 @@
 #include "sql/join_optimizer/make_join_hypergraph.h"
 #include "sql/join_optimizer/materialize_path_parameters.h"
 #include "storage/rapid_engine/cost/cost.h"
-#include "storage/rapid_engine/cost/operator_cost.h"
 #include "storage/rapid_engine/optimizer/optimizer.h"
 #include "storage/rapid_engine/optimizer/rules/cost_refinement.h"
 using AggregateOrderEstimator = ShannonBase::Optimizer::RpdCostEstimator::AggregateOrderEstimator;
@@ -318,17 +317,24 @@ TEST_F(RapidOperatorCost, ExplicitRematerializeCannotReuseTheBuild) {
 }
 
 TEST(RapidCostProfile, NestedLoopPaysForMaterializedBuildOnlyOnce) {
-  OperatorCost outer{0, 10, 0};
-  OperatorCost inner{100, 2, 100};
-  auto cost = NestedLoopCost(outer, inner, 10);
-  ASSERT_TRUE(cost);
-  EXPECT_DOUBLE_EQ(130, cost->total());
-  EXPECT_DOUBLE_EQ(100, cost->startup);
-  EXPECT_DOUBLE_EQ(30, cost->rescan());
-  inner.reusable = 0;
-  cost = NestedLoopCost(outer, inner, 10);
-  ASSERT_TRUE(cost);
-  EXPECT_DOUBLE_EQ(1030, cost->total());
+  auto *estimator = CostModelServer::Instance(CostEstimator::EngineType::RAPID);
+  ASSERT_NE(nullptr, estimator);
+  CostInputs inputs;
+  inputs.rows = 10;
+  inputs.operand_startup = 0;
+  inputs.operand_streaming = 10;
+  inputs.operand_reusable = 0;
+  inputs.inner_startup = 100;
+  inputs.inner_streaming = 2;
+  inputs.inner_reusable = 100;
+  double startup{0}, reusable{0};
+  double total = estimator->cost(CostEstimator::Type::NESTED_LOOP_JOIN, inputs, &startup, &reusable);
+  EXPECT_DOUBLE_EQ(130, total);
+  EXPECT_DOUBLE_EQ(100, startup);
+  EXPECT_DOUBLE_EQ(30, total - reusable);
+  inputs.inner_reusable = 0;
+  total = estimator->cost(CostEstimator::Type::NESTED_LOOP_JOIN, inputs, &startup, &reusable);
+  EXPECT_DOUBLE_EQ(1030, total);
 }
 
 TEST_F(RapidOperatorCost, DeduplicatedMaterializeChargesInputBuildAndOutputRescans) {
@@ -379,12 +385,33 @@ TEST_F(RapidOperatorCost, UnknownMaterializeOperandCannotBeHiddenByKnownRows) {
 }
 
 TEST(RapidCostProfile, InvalidDimensionsAreNotSilentlyNormalized) {
-  EXPECT_FALSE(OperatorCost::from(10, 11, 0));
-  EXPECT_FALSE(OperatorCost::from(10, 5, 6));
-  EXPECT_FALSE(OperatorCost::from(10, -1, 0));
-  EXPECT_FALSE(OperatorCost::from(std::numeric_limits<double>::infinity(), 0, 0));
-  EXPECT_FALSE(LimitCost({0, 10, 0}, -1, 10, 0, false));
-  EXPECT_FALSE(MaterializeCost(10, 1, -1, false));
+  auto *estimator = CostModelServer::Instance(CostEstimator::EngineType::RAPID);
+  ASSERT_NE(nullptr, estimator);
+  CostInputs inputs;
+  inputs.rows = 100;
+  inputs.limit = 10;
+  inputs.operand_startup = 11;
+  inputs.operand_streaming = -1;
+  EXPECT_TRUE(std::isnan(estimator->cost(CostEstimator::Type::LIMIT, inputs)));
+  inputs.operand_startup = 5;
+  inputs.operand_streaming = 5;
+  inputs.operand_reusable = 6;
+  EXPECT_TRUE(std::isnan(estimator->cost(CostEstimator::Type::LIMIT, inputs)));
+  inputs.operand_startup = -1;
+  inputs.operand_streaming = 11;
+  inputs.operand_reusable = 0;
+  EXPECT_TRUE(std::isnan(estimator->cost(CostEstimator::Type::LIMIT, inputs)));
+  inputs.operand_startup = std::numeric_limits<double>::infinity();
+  inputs.operand_streaming = 0;
+  EXPECT_TRUE(std::isnan(estimator->cost(CostEstimator::Type::LIMIT, inputs)));
+  inputs.operand_startup = 0;
+  inputs.rows = -1;
+  EXPECT_TRUE(std::isnan(estimator->cost(CostEstimator::Type::LIMIT, inputs)));
+  CostInputs materialize;
+  materialize.input_cost = 10;
+  materialize.write_cost = 1;
+  materialize.scan_cost = -1;
+  EXPECT_TRUE(std::isnan(estimator->cost(CostEstimator::Type::MATERIALIZE, materialize)));
 }
 }  // namespace
 

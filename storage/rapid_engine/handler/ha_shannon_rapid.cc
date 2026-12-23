@@ -2830,7 +2830,7 @@ static int Shannonbase_Rapid_Init(MYSQL_PLUGIN p) {
   if (!ShannonBase::ResMgmt::initialize_system_pool(ShannonBase::shannon_rpd_memory_pool)) return RapidInitAbort();
 
   ShannonBase::shannon_rpd_cost_est_instances =
-      ShannonBase::Optimizer::CostModelServer::Instance(ShannonBase::Optimizer::CostEstimator::Type::RPD_ENG);
+      ShannonBase::Optimizer::CostModelServer::Instance(ShannonBase::Optimizer::CostEstimator::EngineType::RAPID);
 
   handlerton *shannon_rapid_hton = static_cast<handlerton *>(p);
   ShannonBase::shannon_rapid_hton_ptr = shannon_rapid_hton;

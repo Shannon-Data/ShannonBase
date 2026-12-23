@@ -450,57 +450,46 @@ std::unique_ptr<Parallel::ParallelSource> VectorizedMaterializeIterator::CreateP
 }
 
 namespace Parallel {
-class MaterializedSource::LocalState final : public LocalSourceState {
- public:
-  explicit LocalState(MaterializedSource *source) : m_source(source) {}
+ParallelResultType MaterializedSource::LocalState::GetData(ExecutionContext &context, DataChunk &chunk) {
+  if (context.Cancelled()) return ParallelResultType::kFinished;
 
-  ParallelResultType GetData(ExecutionContext &context, DataChunk &chunk) override {
-    if (context.Cancelled()) return ParallelResultType::kFinished;
-
-    if (!chunk.Prepare(m_source->m_fields, ParallelSource::kBatchRows)) {
-      context.Fail();
-      return ParallelResultType::kFinished;
-    }
-
-    for (;;) {
-      if (context.Cancelled()) return ParallelResultType::kFinished;
-
-      if (!m_has_range) {
-        if (!m_source->m_queue.NextTask(&m_range)) return ParallelResultType::kFinished;
-
-        m_offset = 0;
-        m_has_range = true;
-      }
-
-      if (m_offset >= m_range.count) {
-        m_has_range = false;
-        continue;
-      }
-
-      const size_t count = std::min(ParallelSource::kBatchRows, m_range.count - m_offset);
-      const size_t begin = m_range.begin + m_offset;
-      for (size_t col = 0; col < chunk.columns.size(); ++col) {
-        const ColumnChunk *column = m_source->Find(m_source->m_fields[col]);
-        if (column == nullptr || chunk.columns[col].width() != column->width() ||
-            !chunk.columns[col].append_range_from(*column, begin, count)) {
-          context.Fail();
-          return ParallelResultType::kFinished;
-        }
-      }
-
-      for (size_t i = 0; i < count; ++i) chunk.ordinals.push_back(begin + i);
-      chunk.rows = count;
-      m_offset += count;
-      return ParallelResultType::kHaveMoreOutput;
-    }
+  if (!chunk.Prepare(m_source->m_fields, ParallelSource::kBatchRows)) {
+    context.Fail();
+    return ParallelResultType::kFinished;
   }
 
- private:
-  MaterializedSource *m_source;
-  MorselRange m_range;
-  size_t m_offset{0};
-  bool m_has_range{false};
-};
+  for (;;) {
+    if (context.Cancelled()) return ParallelResultType::kFinished;
+
+    if (!m_has_range) {
+      if (!m_source->m_queue.NextTask(&m_range)) return ParallelResultType::kFinished;
+
+      m_offset = 0;
+      m_has_range = true;
+    }
+
+    if (m_offset >= m_range.count) {
+      m_has_range = false;
+      continue;
+    }
+
+    const size_t count = std::min(ParallelSource::kBatchRows, m_range.count - m_offset);
+    const size_t begin = m_range.begin + m_offset;
+    for (size_t col = 0; col < chunk.columns.size(); ++col) {
+      const ColumnChunk *column = m_source->Find(m_source->m_fields[col]);
+      if (column == nullptr || chunk.columns[col].width() != column->width() ||
+          !chunk.columns[col].append_range_from(*column, begin, count)) {
+        context.Fail();
+        return ParallelResultType::kFinished;
+      }
+    }
+
+    for (size_t i = 0; i < count; ++i) chunk.ordinals.push_back(begin + i);
+    chunk.rows = count;
+    m_offset += count;
+    return ParallelResultType::kHaveMoreOutput;
+  }
+}
 
 std::unique_ptr<LocalSourceState> MaterializedSource::CreateLocalState(ExecutionContext &context) {
   for (Field *field : m_fields) {
@@ -515,6 +504,5 @@ std::unique_ptr<LocalSourceState> MaterializedSource::CreateLocalState(Execution
   return std::make_unique<LocalState>(this);
 }
 }  // namespace Parallel
-
 }  // namespace Executor
 }  // namespace ShannonBase

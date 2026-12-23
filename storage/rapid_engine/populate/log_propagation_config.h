@@ -28,6 +28,7 @@
 #include "my_inttypes.h"
 
 namespace ShannonBase {
+namespace Populate {
 // Source selects the record format/parser; COPY_INFO has two producer modes.
 enum class Source : uint8 {
   UN_KNOWN = 0,
@@ -54,6 +55,6 @@ constexpr bool propagation_query_supported(CopyInfoMode mode, bool autocommit, b
 constexpr bool propagation_backend_available(CopyInfoMode mode) {
   return mode == CopyInfoMode::NOTIFICATION || mode == CopyInfoMode::COMMITTED_BINLOG;
 }
-
+}  // namespace Populate
 }  // namespace ShannonBase
 #endif

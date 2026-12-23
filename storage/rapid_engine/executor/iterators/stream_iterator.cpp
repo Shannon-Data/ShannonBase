@@ -75,51 +75,44 @@ size_t ProjectionSource::LocalStateBytes() const {
   return bytes;
 }
 
-class ProjectionSource::LocalState final : public Parallel::LocalSourceState {
- public:
-  LocalState(ProjectionSource *source, ResMgmt::BoundedMemoryResource *memory,
-             std::unique_ptr<Parallel::LocalSourceState> child)
-      : m_source(source), m_input(memory), m_child(std::move(child)) {}
+ProjectionSource::LocalState::LocalState(ProjectionSource *source, ResMgmt::BoundedMemoryResource *memory,
+                                         std::unique_ptr<Parallel::LocalSourceState> child)
+    : m_source(source), m_input(memory), m_child(std::move(child)) {}
 
-  Parallel::ParallelResultType GetData(Parallel::ExecutionContext &context, DataChunk &chunk) override {
+Parallel::ParallelResultType ProjectionSource::LocalState::GetData(Parallel::ExecutionContext &context,
+                                                                   DataChunk &chunk) {
+  if (context.Cancelled()) return Parallel::ParallelResultType::kFinished;
+
+  if (!chunk.Prepare(m_source->targets, Parallel::ParallelSource::kBatchRows)) {
+    context.Fail();
+    return Parallel::ParallelResultType::kFinished;
+  }
+
+  for (;;) {
     if (context.Cancelled()) return Parallel::ParallelResultType::kFinished;
 
-    if (!chunk.Prepare(m_source->targets, Parallel::ParallelSource::kBatchRows)) {
+    const Parallel::ParallelResultType result = m_child->GetData(context, m_input);
+    if (result != Parallel::ParallelResultType::kHaveMoreOutput) return result;
+
+    if (m_input.columns.size() != m_source->inputs.size()) {
       context.Fail();
       return Parallel::ParallelResultType::kFinished;
     }
-
-    for (;;) {
-      if (context.Cancelled()) return Parallel::ParallelResultType::kFinished;
-
-      const Parallel::ParallelResultType result = m_child->GetData(context, m_input);
-      if (result != Parallel::ParallelResultType::kHaveMoreOutput) return result;
-
-      if (m_input.columns.size() != m_source->inputs.size()) {
+    // Preserve physical positions so both selection indices and scan ordinals
+    // reach the consumer unchanged. Workers never touch the JOIN's ref slice.
+    for (size_t i = 0; i < chunk.columns.size(); ++i) {
+      if (!chunk.columns[i].append_rows_from(m_input.columns[i], nullptr, m_input.columns[i].size())) {
         context.Fail();
         return Parallel::ParallelResultType::kFinished;
       }
-      // Preserve physical positions so both selection indices and scan ordinals
-      // reach the consumer unchanged. Workers never touch the JOIN's ref slice.
-      for (size_t i = 0; i < chunk.columns.size(); ++i) {
-        if (!chunk.columns[i].append_rows_from(m_input.columns[i], nullptr, m_input.columns[i].size())) {
-          context.Fail();
-          return Parallel::ParallelResultType::kFinished;
-        }
-      }
-
-      chunk.rows = m_input.rows;
-      chunk.selection.swap(m_input.selection);
-      chunk.ordinals.swap(m_input.ordinals);
-      return Parallel::ParallelResultType::kHaveMoreOutput;
     }
-  }
 
- private:
-  ProjectionSource *m_source;
-  DataChunk m_input;
-  std::unique_ptr<Parallel::LocalSourceState> m_child;
-};
+    chunk.rows = m_input.rows;
+    chunk.selection.swap(m_input.selection);
+    chunk.ordinals.swap(m_input.ordinals);
+    return Parallel::ParallelResultType::kHaveMoreOutput;
+  }
+}
 
 std::unique_ptr<Parallel::LocalSourceState> ProjectionSource::CreateLocalState(Parallel::ExecutionContext &context) {
   auto child_state = child->CreateLocalState(context);

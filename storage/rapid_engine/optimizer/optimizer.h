@@ -167,7 +167,7 @@ class Optimizer : public MemoryObject {
   static inline bool RapidEstimateJoinCostHGO(THD *thd, const JOIN &join, double *secondary_engine_cost) {
     // using Rapid Engine cost estimation algorithm.
     auto *cost_model =
-        ShannonBase::Optimizer::CostModelServer::Instance(ShannonBase::Optimizer::CostEstimator::Type::RPD_ENG);
+        ShannonBase::Optimizer::CostModelServer::Instance(ShannonBase::Optimizer::CostEstimator::EngineType::RAPID);
     if (cost_model) *secondary_engine_cost = cost_model->cost(&join);
 
     return false;

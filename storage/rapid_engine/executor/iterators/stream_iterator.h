@@ -104,7 +104,18 @@ class ProjectionSource final : public Parallel::ParallelSource {
   std::unique_ptr<Parallel::LocalSourceState> CreateLocalState(Parallel::ExecutionContext &context) override;
 
  private:
-  class LocalState;
+  class LocalState final : public Parallel::LocalSourceState {
+   public:
+    LocalState(ProjectionSource *source, ResMgmt::BoundedMemoryResource *memory,
+               std::unique_ptr<Parallel::LocalSourceState> child);
+
+    Parallel::ParallelResultType GetData(Parallel::ExecutionContext &context, DataChunk &chunk) override;
+
+   private:
+    ProjectionSource *m_source;
+    DataChunk m_input;
+    std::unique_ptr<Parallel::LocalSourceState> m_child;
+  };
 };
 }  // namespace detail
 

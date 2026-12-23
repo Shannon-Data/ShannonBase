@@ -27,6 +27,7 @@
 #define __SHANNONBASE_NESTED_LOOP_ITERATOR_H__
 
 #include "sql/iterators/composite_iterators.h"
+#include "sql/iterators/timing_iterator.h"
 #include "storage/rapid_engine/executor/iterators/record_iterator.h"
 
 class AccessPath;
@@ -36,13 +37,36 @@ namespace Executor {
 bool SelectVectorizedNestedLoop(THD *thd, AccessPath *path, bool batch_consumer);
 
 namespace detail {
-
 class BatchNestedLoop final : public RowIterator, public BatchReadable {
  public:
   BatchNestedLoop(THD *thd, unique_ptr_destroy_only<RowIterator> outer, unique_ptr_destroy_only<RowIterator> inner,
                   JoinType type, bool pfs, const Prealloced_array<TABLE *, 4> &tables,
                   const Prealloced_array<TABLE *, 4> &outer_tables, const Prealloced_array<TABLE *, 4> &inner_tables,
-                  size_t budget, bool inner_single_row = false);
+                  size_t budget, bool inner_single_row = false)
+      : RowIterator(thd),
+        m_outer(std::move(outer)),
+        m_inner(std::move(inner)),
+        m_native(thd, NewIterator<BorrowedRows>(thd, thd->mem_root, m_outer.get(), &m_skip_outer_init),
+                 NewIterator<BorrowedRows>(thd, thd->mem_root, m_inner.get()), type, pfs),
+        m_type(type),
+        m_pfs(pfs),
+        m_tables(tables, false, 0, ~table_map{0}),
+        m_outer_tables(outer_tables, false, 0, ~table_map{0}),
+        m_inner_tables(inner_tables, false, 0, ~table_map{0}),
+        m_reservation(ResMgmt::reserve_query_memory(thd, ResMgmt::QueryMemoryOperator::kNestedLoop, budget)),
+        m_memory(m_reservation.bytes()),
+        m_outer_chunks(&m_memory),
+        m_inner_chunks(&m_memory),
+        m_inner_block(std::make_shared<std::pmr::vector<ColumnChunk>>(&m_memory)),
+        m_output_columns(&m_memory),
+        m_outer_selection(&m_memory),
+        m_inner_selection(&m_memory),
+        m_outer_nulls(&m_memory),
+        m_inner_nulls(&m_memory),
+        m_output_nulls(&m_memory),
+        m_decode(&m_memory),
+        m_inner_single_row(inner_single_row) {}
+
   bool Init() override;
   bool SupportsBatchRead() const override;
   bool PreservesBatchNullRows() const override;
@@ -50,6 +74,7 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   void SetNullRowFlag(bool value) override;
   void UnlockRow() override;
   void EndPSIBatchModeIfStarted() override;
+
   bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &, size_t, size_t) override;
   bool BatchNullRow(TABLE *table, size_t row) const override;
   int ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) override;
@@ -72,6 +97,7 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   bool MaterializeInnerBlock();
   bool BindOuter();
   void StartLookupWindow();
+
   VectorizedLookup::ProbeWindow m_window;
   bool m_window_active{false};
   bool Emit(std::pmr::vector<ColumnChunk> &output, bool complement);
@@ -86,10 +112,12 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   bool m_skip_outer_init{false};
   NestedLoopIterator m_native;
   JoinType m_type;
-  bool m_pfs;
+  bool m_pfs{false};
+
   pack_rows::TableCollection m_tables, m_outer_tables, m_inner_tables;
   ResMgmt::MemoryBudget::Reservation m_reservation;
   ResMgmt::BoundedMemoryResource m_memory;
+
   std::pmr::vector<ColumnChunk> m_outer_chunks, m_inner_chunks;
   std::pmr::vector<uint32_t> m_probe_positions{&m_memory};
   std::pmr::vector<IndexProbeWindow::Range> m_lookup_ranges{&m_memory};
@@ -111,6 +139,68 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   size_t m_outer_pos{0}, m_outer_rows{0}, m_inner_pos{0}, m_inner_rows{0}, m_capacity{0};
   bool m_enabled{false}, m_outer_eof{false}, m_inner_eof{false}, m_probe{false}, m_found{false};
   bool m_inner_single_row{false}, m_outer_bound{false};
+};
+
+// DuckDB's shape for a parallel nested loop: materialize the inner side once, then
+// let each worker rescan that immutable block with its own position.
+class NestedLoopSource final : public Parallel::ParallelSource {
+ public:
+  NestedLoopSource(ResMgmt::BoundedMemoryResource *memory, std::unique_ptr<Parallel::ParallelSource> outer,
+                   std::unique_ptr<Parallel::ParallelSource> inner, Parallel::ReplayableSource *replay,
+                   const std::pmr::vector<Field *> &output_fields, const std::pmr::vector<Field *> &outer_fields,
+                   const std::pmr::vector<Field *> &inner_fields,
+                   const std::pmr::vector<ParallelJoinColumn> &output_columns, size_t inner_rows)
+      : m_outer(std::move(outer)),
+        m_inner_source(std::move(inner)),
+        m_inner(replay),
+        m_output_fields(output_fields, memory),
+        m_outer_fields(outer_fields, memory),
+        m_inner_fields(inner_fields, memory),
+        m_output_columns(output_columns, memory),
+        m_inner_rows(inner_rows) {}
+
+  size_t MaxThreads() const override { return m_outer->MaxThreads(); }
+  uint64_t MaxOrdinal() const override;
+  size_t LocalStateBytes() const override;
+  void CommitStats() override;
+  std::unique_ptr<Parallel::LocalSourceState> CreateLocalState(Parallel::ExecutionContext &context) override;
+
+ private:
+  class LocalState final : public Parallel::LocalSourceState {
+   public:
+    LocalState(NestedLoopSource *source, Parallel::ExecutionContext &context,
+               std::unique_ptr<Parallel::LocalSourceState> outer)
+        : m_source(source),
+          m_outer_state(std::move(outer)),
+          m_outer_chunk(context.memory),
+          m_inner_chunk(context.memory) {}
+
+    Parallel::ParallelResultType GetData(Parallel::ExecutionContext &context, DataChunk &chunk) override;
+
+   private:
+    NestedLoopSource *m_source;
+    std::unique_ptr<Parallel::LocalSourceState> m_outer_state;
+    DataChunk m_outer_chunk;
+    DataChunk m_inner_chunk;
+    bool m_have_outer{false};
+    bool m_outer_finished{false};
+    bool m_row_active{false};
+    bool m_slice_loaded{false};
+    size_t m_outer_pos{0};
+    size_t m_outer_row{0};
+    uint64_t m_base{0};
+    size_t m_slice_start{0};
+    size_t m_slice_count{0};
+    size_t m_inner_i{0};
+  };
+
+  std::unique_ptr<Parallel::ParallelSource> m_outer;
+  // Owned: the replay pointer below must not outlive its source.
+  std::unique_ptr<Parallel::ParallelSource> m_inner_source;
+  Parallel::ReplayableSource *m_inner;
+  std::pmr::vector<Field *> m_output_fields, m_outer_fields, m_inner_fields;
+  std::pmr::vector<ParallelJoinColumn> m_output_columns;
+  size_t m_inner_rows{0};
 };
 }  // namespace detail
 

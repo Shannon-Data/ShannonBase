@@ -24,17 +24,17 @@
 #ifndef __SHANNON_BINLOG_POSITION_H__
 #define __SHANNON_BINLOG_POSITION_H__
 #include <iosfwd>
-#include "storage/rapid_engine/include/rapid_change_record.h"
+#include "storage/rapid_engine/populate/log_change_record.h"
 
 namespace ShannonBase {
 namespace Utils {
 // Certifies an immutable local-binlog prefix; never applies row changes.
 class BinlogPositionReader {
  public:
-  static BinlogPosition current_position();
-  static bool certify(BinlogPosition &position);
-  static bool certify_file(const char *path, BinlogPosition &position);
-  static bool certify_stream(std::istream &stream, BinlogPosition &position);
+  static Populate::BinlogPosition current_position();
+  static bool certify(Populate::BinlogPosition &position);
+  static bool certify_file(const char *path, Populate::BinlogPosition &position);
+  static bool certify_stream(std::istream &stream, Populate::BinlogPosition &position);
 };
 }  // namespace Utils
 }  // namespace ShannonBase

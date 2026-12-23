@@ -27,6 +27,7 @@
 
 #include <utility>
 
+#include "sql/item.h"
 #include "sql/iterators/timing_iterator.h"
 #include "sql/join_optimizer/access_path.h"
 #include "sql/join_optimizer/walk_access_paths.h"
@@ -81,6 +82,7 @@ bool SelectVectorizedNestedLoop(THD *thd, AccessPath *path, bool batch_consumer)
   if (!thd || !VectorizedNestedLoopIterator::CanVectorize(path)) return false;
 
   bool force{false};
+
   DBUG_EXECUTE_IF("rapid_disable_vectorized_nlj", { return false; });
 
   DBUG_EXECUTE_IF("rapid_force_vectorized_nlj", { force = true; });
@@ -119,6 +121,7 @@ bool SelectVectorizedNestedLoop(THD *thd, AccessPath *path, bool batch_consumer)
   if (work.valid && loop.join_type == JoinType::SEMI && loop.outer->type == AccessPath::SORT &&
       loop.outer->num_output_rows() > path->num_output_rows())
     work.scalar += (loop.outer->num_output_rows() - path->num_output_rows()) * RapidCostConstants::kHashBuildPerRow;
+
   const bool selected = force || work.choose_batches();
   Opt_trace_object trace(&thd->opt_trace, "rapid_nested_loop_transport");
   trace.add("batch_consumer", batch_consumer)
@@ -136,35 +139,6 @@ bool SelectVectorizedNestedLoop(THD *thd, AccessPath *path, bool batch_consumer)
 }
 
 namespace detail {
-BatchNestedLoop::BatchNestedLoop(THD *thd, unique_ptr_destroy_only<RowIterator> outer,
-                                 unique_ptr_destroy_only<RowIterator> inner, JoinType type, bool pfs,
-                                 const Prealloced_array<TABLE *, 4> &tables,
-                                 const Prealloced_array<TABLE *, 4> &outer_tables,
-                                 const Prealloced_array<TABLE *, 4> &inner_tables, size_t budget, bool inner_single_row)
-    : RowIterator(thd),
-      m_outer(std::move(outer)),
-      m_inner(std::move(inner)),
-      m_native(thd, NewIterator<BorrowedRows>(thd, thd->mem_root, m_outer.get(), &m_skip_outer_init),
-               NewIterator<BorrowedRows>(thd, thd->mem_root, m_inner.get()), type, pfs),
-      m_type(type),
-      m_pfs(pfs),
-      m_tables(tables, false, 0, ~table_map{0}),
-      m_outer_tables(outer_tables, false, 0, ~table_map{0}),
-      m_inner_tables(inner_tables, false, 0, ~table_map{0}),
-      m_reservation(ResMgmt::reserve_query_memory(thd, ResMgmt::QueryMemoryOperator::kNestedLoop, budget)),
-      m_memory(m_reservation.bytes()),
-      m_outer_chunks(&m_memory),
-      m_inner_chunks(&m_memory),
-      m_inner_block(std::make_shared<std::pmr::vector<ColumnChunk>>(&m_memory)),
-      m_output_columns(&m_memory),
-      m_outer_selection(&m_memory),
-      m_inner_selection(&m_memory),
-      m_outer_nulls(&m_memory),
-      m_inner_nulls(&m_memory),
-      m_output_nulls(&m_memory),
-      m_decode(&m_memory),
-      m_inner_single_row(inner_single_row) {}
-
 bool BatchNestedLoop::Init() {
   if (m_pfs) m_inner->EndPSIBatchModeIfStarted();
   m_skip_outer_init = false;
@@ -377,6 +351,7 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
       }
       count = run;
     }
+
     if (count > 1 && !m_inner_single_row && m_type != JoinType::SEMI) {
       const size_t outer = CurrentOuterRow();
       for (const auto &column : m_output_columns) {
@@ -418,16 +393,21 @@ void BatchNestedLoop::StartLookupWindow() {
   if (!m_inner_active || m_inner_single_row || m_outer_pos || m_outer_rows < 2 ||
       (m_type != JoinType::INNER && m_type != JoinType::OUTER) || m_inner_tables.tables().size() != 1)
     return;
+
   auto *input = m_inner_active;
   if (auto *filter = dynamic_cast<VectorizedFilterIterator *>(input))
     input = filter->LocalLookupInput(m_inner_tables.tables().begin()->table);
+
   auto *record = dynamic_cast<VectorizedRecordIterator *>(input);
   auto *lookup = record ? record->LookupInput() : nullptr;
   Field *key = lookup ? lookup->DirectProbeField() : nullptr;
   if (!key) return;
+
   for (const auto &chunk : m_outer_chunks) {
     if (chunk.source_field() != key || chunk.width() != key->pack_length()) continue;
+
     if (!Utils::Reserve(m_probe_positions, m_capacity)) return;
+
     // Grow only after observing actual fanout. A short grant can still
     // consume every candidate through the cursor, so do not evict siblings.
     if (previous_window && m_window.values && m_outer_rows >= m_window.count) {
@@ -439,6 +419,7 @@ void BatchNestedLoop::StartLookupWindow() {
         m_memory.set_limit(ResMgmt::grow_query_memory(m_reservation, ResMgmt::QueryMemoryOperator::kNestedLoop, want));
       }
     }
+
     m_window = {&chunk, &m_outer_selection, &m_probe_positions, m_outer_rows};
     lookup->StartWindow(&m_window);
     // A short first window may have occupied the grant with value copies.
@@ -447,11 +428,13 @@ void BatchNestedLoop::StartLookupWindow() {
       std::pmr::vector<uchar>(&m_memory).swap(m_lookup_values);
       std::pmr::vector<IndexProbeWindow::Range>(&m_memory).swap(m_lookup_ranges);
     }
+
     // Preserve headroom for output selection and lookahead.
     if (m_outer_rows <= m_lookup_ranges.capacity() ||
         m_outer_rows <= (m_memory.limit() - m_memory.used()) / (2 * sizeof(IndexProbeWindow::Range))) {
       if (lookup->PrefetchWindow(m_lookup_ranges, m_lookup_values, m_memory)) return;
     }
+
     if (thd()->opt_trace.is_started()) {
       Opt_trace_object wrapper(&thd()->opt_trace);
       Opt_trace_object trace(&thd()->opt_trace, "rapid_lookup_window");
@@ -710,197 +693,133 @@ void BatchNestedLoop::FinishProbe() {
   m_probe = false;
 }
 
-namespace {
-// DuckDB's shape for a parallel nested loop: materialize the inner side once, then
-// let each worker rescan that immutable block with its own position.
-class NestedLoopSource final : public Parallel::ParallelSource {
- public:
-  struct OutputColumn {
-    size_t target;  // Index in the consumer's chunk vector.
-    size_t source;  // Index in the outer or inner source's field list.
-    bool inner;
-  };
+uint64_t NestedLoopSource::MaxOrdinal() const {
+  const uint64_t outer_count = m_outer->MaxOrdinal() + 1;
+  // Zero when the inner source produced no rows; the product is the ordinal count otherwise.
+  const uint64_t ordinals = outer_count * m_inner_rows;
+  return ordinals == 0 ? 0 : ordinals - 1;
+}
 
-  NestedLoopSource(ResMgmt::BoundedMemoryResource *memory, std::unique_ptr<Parallel::ParallelSource> outer,
-                   std::unique_ptr<Parallel::ParallelSource> inner, Parallel::ReplayableSource *replay,
-                   const std::pmr::vector<Field *> &output_fields, const std::pmr::vector<Field *> &outer_fields,
-                   const std::pmr::vector<Field *> &inner_fields, const std::pmr::vector<OutputColumn> &output_columns,
-                   size_t inner_rows)
-      : m_outer(std::move(outer)),
-        m_inner_source(std::move(inner)),
-        m_inner(replay),
-        m_output_fields(output_fields, memory),
-        m_outer_fields(outer_fields, memory),
-        m_inner_fields(inner_fields, memory),
-        m_output_columns(output_columns, memory),
-        m_inner_rows(inner_rows) {}
+size_t NestedLoopSource::LocalStateBytes() const {
+  size_t bytes = m_outer->LocalStateBytes();
+  for (const Field *field : m_inner_fields)
+    bytes += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(field) + 1);
 
-  size_t MaxThreads() const override { return m_outer->MaxThreads(); }
+  for (const Field *field : m_output_fields)
+    bytes += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(field) + 1);
 
-  uint64_t MaxOrdinal() const override {
-    const uint64_t outer_count = m_outer->MaxOrdinal() + 1;
-    // Zero when the inner source produced no rows; the product is the ordinal count otherwise.
-    const uint64_t ordinals = outer_count * m_inner_rows;
-    return ordinals == 0 ? 0 : ordinals - 1;
+  bytes += kBatchRows * sizeof(uint64_t);
+  return bytes;
+}
+
+void NestedLoopSource::CommitStats() { m_outer->CommitStats(); }
+
+Parallel::ParallelResultType NestedLoopSource::LocalState::GetData(Parallel::ExecutionContext &context,
+                                                                   DataChunk &chunk) {
+  if (m_outer_finished || context.Cancelled()) return Parallel::ParallelResultType::kFinished;
+
+  if (!chunk.Prepare(m_source->m_output_fields, Parallel::ParallelSource::kBatchRows)) {
+    context.Fail();
+    return Parallel::ParallelResultType::kFinished;
   }
 
-  size_t LocalStateBytes() const override {
-    size_t bytes = m_outer->LocalStateBytes();
-    for (const Field *field : m_inner_fields)
-      bytes += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(field) + 1);
-    for (const Field *field : m_output_fields)
-      bytes += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(field) + 1);
-    bytes += kBatchRows * sizeof(uint64_t);
-    return bytes;
-  }
+  constexpr size_t capacity{Parallel::ParallelSource::kBatchRows};
+  for (;;) {
+    if (context.Cancelled()) return Parallel::ParallelResultType::kFinished;
 
-  void CommitStats() override { m_outer->CommitStats(); }
+    if (!m_have_outer) {
+      const Parallel::ParallelResultType result = m_outer_state->GetData(context, m_outer_chunk);
+      if (result != Parallel::ParallelResultType::kHaveMoreOutput) {
+        if (!context.Ok() || result == Parallel::ParallelResultType::kBlocked) return result;
 
-  std::unique_ptr<Parallel::LocalSourceState> CreateLocalState(Parallel::ExecutionContext &context) override;
+        m_outer_finished = true;
+        if (!chunk.ordinals.empty()) {
+          chunk.rows = chunk.ordinals.size();
+          chunk.selection.clear();
+          return Parallel::ParallelResultType::kHaveMoreOutput;
+        }
 
- private:
-  class LocalState;
+        return result;
+      }
 
-  std::unique_ptr<Parallel::ParallelSource> m_outer;
-  // Owned: the replay pointer below must not outlive its source.
-  std::unique_ptr<Parallel::ParallelSource> m_inner_source;
-  Parallel::ReplayableSource *m_inner;
-  std::pmr::vector<Field *> m_output_fields, m_outer_fields, m_inner_fields;
-  std::pmr::vector<OutputColumn> m_output_columns;
-  size_t m_inner_rows{0};
-};
-
-class NestedLoopSource::LocalState final : public Parallel::LocalSourceState {
- public:
-  LocalState(NestedLoopSource *source, Parallel::ExecutionContext &context,
-             std::unique_ptr<Parallel::LocalSourceState> outer)
-      : m_source(source),
-        m_outer_state(std::move(outer)),
-        m_outer_chunk(context.memory),
-        m_inner_chunk(context.memory) {}
-
-  Parallel::ParallelResultType GetData(Parallel::ExecutionContext &context, DataChunk &chunk) override {
-    if (m_outer_finished || context.Cancelled()) return Parallel::ParallelResultType::kFinished;
-
-    if (!chunk.Prepare(m_source->m_output_fields, Parallel::ParallelSource::kBatchRows)) {
-      context.Fail();
-      return Parallel::ParallelResultType::kFinished;
+      m_have_outer = true;
+      m_outer_pos = 0;
+      m_row_active = false;
     }
 
-    constexpr size_t capacity{Parallel::ParallelSource::kBatchRows};
-    for (;;) {
-      if (context.Cancelled()) return Parallel::ParallelResultType::kFinished;
+    const size_t outer_rows = m_outer_chunk.selection.empty() ? m_outer_chunk.rows : m_outer_chunk.selection.size();
+    if (m_outer_pos >= outer_rows) {
+      m_have_outer = false;
+      m_row_active = false;
+      continue;
+    }
 
-      if (!m_have_outer) {
-        const Parallel::ParallelResultType result = m_outer_state->GetData(context, m_outer_chunk);
-        if (result != Parallel::ParallelResultType::kHaveMoreOutput) {
-          if (!context.Ok() || result == Parallel::ParallelResultType::kBlocked) return result;
-
-          m_outer_finished = true;
-          if (!chunk.ordinals.empty()) {
-            chunk.rows = chunk.ordinals.size();
-            chunk.selection.clear();
-            return Parallel::ParallelResultType::kHaveMoreOutput;
-          }
-
-          return result;
+    if (!m_row_active) {
+      m_outer_row = m_outer_chunk.selection.empty() ? m_outer_pos : m_outer_chunk.selection[m_outer_pos];
+      // ordinals is dense (indexed by chunk row), while outer_pos indexes the
+      // selection; always take the ordinal of the chosen row itself.
+      m_base = m_outer_chunk.ordinals[m_outer_row] * m_source->m_inner_rows;
+      m_slice_start = 0;
+      m_inner_i = 0;
+      m_row_active = true;
+    }
+    while (m_slice_start < m_source->m_inner_rows) {
+      if (!m_slice_loaded) {
+        m_slice_count = std::min(capacity, m_source->m_inner_rows - m_slice_start);
+        if (!m_inner_chunk.Prepare(m_source->m_inner_fields, capacity)) {
+          context.Fail();
+          return Parallel::ParallelResultType::kFinished;
+        }
+        // The inner block can exceed one transport batch, so replay it in slices.
+        if (!m_source->m_inner->ScanRange(m_slice_start, m_slice_count, m_inner_chunk.columns)) {
+          context.Fail();
+          return Parallel::ParallelResultType::kFinished;
         }
 
-        m_have_outer = true;
-        m_outer_pos = 0;
-        m_row_active = false;
-      }
-
-      const size_t outer_rows = m_outer_chunk.selection.empty() ? m_outer_chunk.rows : m_outer_chunk.selection.size();
-      if (m_outer_pos >= outer_rows) {
-        m_have_outer = false;
-        m_row_active = false;
-        continue;
-      }
-
-      if (!m_row_active) {
-        m_outer_row = m_outer_chunk.selection.empty() ? m_outer_pos : m_outer_chunk.selection[m_outer_pos];
-        // ordinals is dense (indexed by chunk row), while outer_pos indexes the
-        // selection; always take the ordinal of the chosen row itself.
-        m_base = m_outer_chunk.ordinals[m_outer_row] * m_source->m_inner_rows;
-        m_slice_start = 0;
+        m_slice_loaded = true;
         m_inner_i = 0;
-        m_row_active = true;
       }
-      while (m_slice_start < m_source->m_inner_rows) {
-        if (!m_slice_loaded) {
-          m_slice_count = std::min(capacity, m_source->m_inner_rows - m_slice_start);
-          if (!m_inner_chunk.Prepare(m_source->m_inner_fields, capacity)) {
+      // Keep the inner slice across output boundaries. When it contains
+      // the entire immutable inner block, reuse it for every outer row.
+      const size_t count = std::min(m_slice_count - m_inner_i, capacity - chunk.ordinals.size());
+      for (const auto &column : m_source->m_output_columns) {
+        auto &target = chunk.columns[column.target];
+        if (!target.valid()) continue;
+
+        if (column.inner) {
+          if (!target.append_range_from(m_inner_chunk.columns[column.source], m_inner_i, count)) {
             context.Fail();
             return Parallel::ParallelResultType::kFinished;
           }
-          // The inner block can exceed one transport batch, so replay it in slices.
-          if (!m_source->m_inner->ScanRange(m_slice_start, m_slice_count, m_inner_chunk.columns)) {
-            context.Fail();
-            return Parallel::ParallelResultType::kFinished;
-          }
-
-          m_slice_loaded = true;
-          m_inner_i = 0;
-        }
-        // Keep the inner slice across output boundaries. When it contains
-        // the entire immutable inner block, reuse it for every outer row.
-        const size_t count = std::min(m_slice_count - m_inner_i, capacity - chunk.ordinals.size());
-        for (const auto &column : m_source->m_output_columns) {
-          auto &target = chunk.columns[column.target];
-          if (!target.valid()) continue;
-
-          if (column.inner) {
-            if (!target.append_range_from(m_inner_chunk.columns[column.source], m_inner_i, count)) {
+        } else {
+          const auto &outer = m_outer_chunk.columns[column.source];
+          for (size_t i = 0; i < count; ++i) {
+            if (!target.append_from(outer, m_outer_row)) {
               context.Fail();
               return Parallel::ParallelResultType::kFinished;
             }
-          } else {
-            const auto &outer = m_outer_chunk.columns[column.source];
-            for (size_t i = 0; i < count; ++i) {
-              if (!target.append_from(outer, m_outer_row)) {
-                context.Fail();
-                return Parallel::ParallelResultType::kFinished;
-              }
-            }
           }
-        }
-
-        const uint64_t first = m_base + m_slice_start + m_inner_i;
-        for (size_t i = 0; i < count; ++i) chunk.ordinals.push_back(first + i);
-        m_inner_i += count;
-        if (m_inner_i == m_slice_count) {
-          m_slice_start += m_slice_count;
-          m_slice_loaded = m_slice_count == m_source->m_inner_rows;
-        }
-
-        if (chunk.ordinals.size() == capacity) {
-          chunk.rows = capacity;
-          return Parallel::ParallelResultType::kHaveMoreOutput;
         }
       }
 
-      m_row_active = false;
-      ++m_outer_pos;
-    }
-  }
+      const uint64_t first = m_base + m_slice_start + m_inner_i;
+      for (size_t i = 0; i < count; ++i) chunk.ordinals.push_back(first + i);
+      m_inner_i += count;
+      if (m_inner_i == m_slice_count) {
+        m_slice_start += m_slice_count;
+        m_slice_loaded = m_slice_count == m_source->m_inner_rows;
+      }
 
- private:
-  NestedLoopSource *m_source;
-  std::unique_ptr<Parallel::LocalSourceState> m_outer_state;
-  DataChunk m_outer_chunk;
-  DataChunk m_inner_chunk;
-  bool m_have_outer{false};
-  bool m_outer_finished{false};
-  bool m_row_active{false};
-  bool m_slice_loaded{false};
-  size_t m_outer_pos{0};
-  size_t m_outer_row{0};
-  uint64_t m_base{0};
-  size_t m_slice_start{0};
-  size_t m_slice_count{0};
-  size_t m_inner_i{0};
-};
+      if (chunk.ordinals.size() == capacity) {
+        chunk.rows = capacity;
+        return Parallel::ParallelResultType::kHaveMoreOutput;
+      }
+    }
+
+    m_row_active = false;
+    ++m_outer_pos;
+  }
+}
 
 std::unique_ptr<Parallel::LocalSourceState> NestedLoopSource::CreateLocalState(Parallel::ExecutionContext &context) {
   auto outer_state = m_outer->CreateLocalState(context);
@@ -911,24 +830,14 @@ std::unique_ptr<Parallel::LocalSourceState> NestedLoopSource::CreateLocalState(P
 
   return std::make_unique<LocalState>(this, context, std::move(outer_state));
 }
-}  // namespace
 
 std::unique_ptr<Parallel::ParallelSource> BatchNestedLoop::CreateParallelSource(
     ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields) {
   const auto isolation = ResMgmt::work_governor().mode();
-  // Only a fresh inner-join probe qualifies: OUTER/ANTI emit complement rows too.
   if (isolation == ResMgmt::IsolationMode::AUTO || isolation == ResMgmt::IsolationMode::STRICT_CPU || !m_enabled ||
-      m_type != JoinType::INNER || m_probe || m_outer_pos != 0 || m_outer_rows != 0 || m_outer_eof)
+      m_probe || m_outer_pos != 0 || m_outer_rows != 0 || m_outer_eof || m_outer_tables.tables().empty() ||
+      m_inner_tables.tables().empty())
     return {};
-
-  // The parallel transport has no per-row table NULL channel.
-  for (const auto &entry : m_outer_tables.tables()) {
-    if (entry.table->is_nullable()) return {};
-  }
-
-  for (const auto &entry : m_inner_tables.tables()) {
-    if (entry.table->is_nullable()) return {};
-  }
 
   const auto belongs_to = [](const pack_rows::TableCollection &tables, const Field *field) {
     for (const auto &entry : tables.tables()) {
@@ -939,7 +848,7 @@ std::unique_ptr<Parallel::ParallelSource> BatchNestedLoop::CreateParallelSource(
   };
 
   std::pmr::vector<Field *> outer_fields(memory), inner_fields(memory);
-  std::pmr::vector<NestedLoopSource::OutputColumn> output_columns(memory);
+  std::pmr::vector<ParallelJoinColumn> output_columns(memory);
   if (!ShannonBase::Utils::Reserve(output_columns, fields.size())) return {};
   for (Field *field : fields) {
     if (belongs_to(m_outer_tables, field)) {
@@ -951,24 +860,111 @@ std::unique_ptr<Parallel::ParallelSource> BatchNestedLoop::CreateParallelSource(
     } else
       return {};
   }
+  if (outer_fields.empty()) return {};
 
-  if (outer_fields.empty() || inner_fields.empty()) return {};
+  // Init the inner side once so a filter/lookup chain exposes its compiled
+  // condition and cursor snapshot before workers are launched.
+  if (m_inner->Init()) return {};
+
+  VectorizedFilterIterator *filter = dynamic_cast<VectorizedFilterIterator *>(m_inner_batch);
+  BatchReadable *lookup_input = filter != nullptr ? filter->batch_input() : m_inner_batch;
+  VectorizedLookup *lookup{nullptr};
+  if (auto *record = dynamic_cast<VectorizedRecordIterator *>(lookup_input))
+    lookup = record->LookupInput();
+  else
+    lookup = dynamic_cast<VectorizedLookup *>(lookup_input);
+  Item *condition = filter != nullptr ? filter->condition() : nullptr;
+
+  if (lookup != nullptr) {
+    Field *key = lookup->ParallelProbeField();
+    if (key == nullptr || m_inner_tables.tables().size() != 1) return {};
+
+    if (std::find(outer_fields.begin(), outer_fields.end(), key) == outer_fields.end()) {
+      if (!ShannonBase::Utils::Reserve(outer_fields, outer_fields.size() + 1)) return {};
+      outer_fields.push_back(key);
+    }
+
+    if (condition != nullptr) {
+      bool supported{true};
+      WalkItem(condition, enum_walk::POSTFIX, [&](Item *item) {
+        if (item->type() != Item::FIELD_ITEM) return false;
+
+        Field *field = down_cast<Item_field *>(item)->field;
+        if (field == nullptr) return false;
+
+        auto &target = belongs_to(m_inner_tables, field) ? inner_fields : outer_fields;
+        if (!belongs_to(m_inner_tables, field) && !belongs_to(m_outer_tables, field)) {
+          supported = false;
+          return false;
+        }
+        if (std::find(target.begin(), target.end(), field) == target.end()) {
+          if (!ShannonBase::Utils::Reserve(target, target.size() + 1)) supported = false;
+          if (supported) target.push_back(field);
+        }
+        return !supported;
+      });
+
+      if (!supported) return {};
+    }
+
+    // Outer child filters and joins may reference columns outside the final
+    // output; request every active outer field so their parallel sources can
+    // remain self-contained.
+    for (const auto &entry : m_outer_tables.tables()) {
+      TABLE *table = entry.table;
+      if (table == nullptr || table->s == nullptr || table->read_set == nullptr) return {};
+      for (uint i = 0; i < table->s->fields; ++i) {
+        if (!bitmap_is_set(table->read_set, i)) continue;
+
+        Field *field = table->field[i];
+        if (field == nullptr || field->is_flag_set(NOT_SECONDARY_FLAG)) continue;
+
+        if (std::find(outer_fields.begin(), outer_fields.end(), field) != outer_fields.end()) continue;
+
+        if (!ShannonBase::Utils::Reserve(outer_fields, outer_fields.size() + 1)) return {};
+        outer_fields.push_back(field);
+      }
+    }
+
+    auto outer = m_outer_batch->CreateParallelSource(memory, outer_fields);
+    if (!outer || outer->MaxThreads() < 2) return {};
+
+    if (outer->MaxOrdinal() >= UINT64_MAX / 1024) return {};
+
+    return lookup->CreateParallelJoin(memory, condition, m_type, std::move(outer), fields, outer_fields, inner_fields,
+                                      output_columns);
+  }
+
+  // The non-lookup rescan path still handles only a fresh inner join with
+  // immutable, non-nullable inner and outer tables.
+  if (m_type != JoinType::INNER) return {};
+
+  for (const auto &entry : m_outer_tables.tables()) {
+    if (entry.table->is_nullable()) return {};
+  }
+
+  for (const auto &entry : m_inner_tables.tables()) {
+    if (entry.table->is_nullable()) return {};
+  }
+
+  if (inner_fields.empty()) return {};
 
   auto outer = m_outer_batch->CreateParallelSource(memory, outer_fields);
   if (!outer || outer->MaxThreads() < 2) return {};
 
   // Materializing the inner side once is what makes the rescan safe: the block is
   // immutable and outer-independent by construction.
-  if (m_inner->Init()) return {};
   std::unique_ptr<Parallel::ParallelSource> inner = m_inner_batch->CreateParallelSource(memory, inner_fields);
 
   // No split at all means a per-outer-row lookup: nothing may be materialized here.
   if (inner == nullptr) return {};
+
   auto *replay = dynamic_cast<Parallel::ReplayableSource *>(inner.get());
   if (replay == nullptr || replay->RowCount() < 1) {
     // Stream-shaped inner: drain it once, as a hash join drains its build side.
     inner.reset();
     if (!MaterializeInnerBlock()) return {};
+
     inner = std::make_unique<Parallel::MaterializedSource>(memory, m_inner_block, m_inner_block_rows, inner_fields);
     replay = dynamic_cast<Parallel::ReplayableSource *>(inner.get());
     if (replay == nullptr || replay->RowCount() < 1) return {};

@@ -932,28 +932,35 @@ bool VectorizedHashJoinIterator::BuildSpillZeroBuildRow() {
         m_spill_row_buffer.clear();
       }))
     return true;
+
   size_t offset{0};
   if (AppendSerializedRow(m_build_columns, 0, &offset, true)) return true;
+
   if (AllocateJoinAux(
           [&] { m_spill_zero_build.assign(m_spill_row_buffer.begin(), m_spill_row_buffer.begin() + offset); }))
     return true;
+
   return false;
 }
 
 bool VectorizedHashJoinIterator::CheckCancelled() {
   if (!thd()->killed) return false;
+
   thd()->send_kill_message();
   return true;
 }
 
 bool VectorizedHashJoinIterator::WriteSpillRaw(SpillFile *file, const void *data, size_t length) {
   if (CheckCancelled()) return true;
+
   if (file == nullptr || !file->file.valid()) return true;
+
   if (length == 0) return false;
 
   // IO_CACHE buffers the write; it also writes large payloads directly.
   ResMgmt::SpillIoScope io(thd(), file->file.fd());
   if (!io) return true;
+
   if (!file->file.append(data, length)) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join could not write its spill file");
     return true;
@@ -973,6 +980,7 @@ bool VectorizedHashJoinIterator::WriteSpillRow(SpillFile *file, const std::pmr::
   if (AppendSerializedRow(chunks, row_idx, &offset)) return true;
 
   if (WriteSpillRaw(file, m_spill_row_buffer.data(), offset)) return true;
+
   ++file->records;
   ++m_spill_rows;
   RapidMonitor::rapid_counter_vectorized_hash_join_spill_row();
@@ -988,10 +996,13 @@ bool VectorizedHashJoinIterator::WriteSpillProbeRecord(SpillFile *file, uint64_t
   offset += sizeof(ordinal);
 
   if (null_complemented) m_spill_row_buffer[offset++] = 1;
+
   if (AppendSerializedRow(chunks, row_idx, &offset)) return true;
+
   if (null_complemented) {
     const size_t suffix = m_spill_zero_build.size();
     if (EnsureSpillBuffer(offset + suffix)) return true;
+
     if (suffix != 0) {
       std::memcpy(m_spill_row_buffer.data() + offset, m_spill_zero_build.data(), suffix);
       offset += suffix;
@@ -999,6 +1010,7 @@ bool VectorizedHashJoinIterator::WriteSpillProbeRecord(SpillFile *file, uint64_t
   }
 
   if (WriteSpillRaw(file, m_spill_row_buffer.data(), offset)) return true;
+
   ++file->records;
   ++m_spill_rows;
   RapidMonitor::rapid_counter_vectorized_hash_join_spill_row();
@@ -1028,6 +1040,7 @@ bool VectorizedHashJoinIterator::ReadSpillRow(SpillFile *file, std::pmr::vector<
   uint32_t row_bytes{0};
   size_t read{0};
   if (ReadSpillRaw(file, &row_bytes, sizeof(row_bytes), &read)) return true;
+
   if (read == 0 && file->file.at_eof()) {
     *eof = true;
     return false;
@@ -1043,6 +1056,7 @@ bool VectorizedHashJoinIterator::ReadSpillRow(SpillFile *file, std::pmr::vector<
 
   if (row_bytes != 0) {
     if (ReadSpillRaw(file, m_spill_row_buffer.data(), row_bytes, &read)) return true;
+
     if (read != row_bytes) {
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join read a truncated spill record");
       return true;

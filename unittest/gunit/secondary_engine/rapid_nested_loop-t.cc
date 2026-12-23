@@ -49,11 +49,13 @@ using ShannonBase::Executor::VectorizedNestedLoopIterator;
 using NestedLoopBatchEstimator = ShannonBase::Optimizer::RpdCostEstimator::NestedLoopBatchEstimator;
 
 auto TransportCost(double rows, double strings = 0, double width = 16, double budget = 256 * 1024) {
-  return NestedLoopBatchEstimator::estimate(rows, 2, strings, width, 32, budget, .003, .0005, .001, .01, .00001);
+  const double columns = strings > 2 ? strings : 2;
+  return NestedLoopBatchEstimator::estimate(rows, columns, strings, width, 32, budget, .003, .0005, .001, .01, .00001);
 }
 TEST(RapidNestedLoopCost, SelectionAmortizesSetupRatherThanUsingABoolean) {
   EXPECT_FALSE(TransportCost(1).choose_batches());
   EXPECT_TRUE(TransportCost(1000).choose_batches());
+  EXPECT_TRUE(TransportCost(1000, 3).choose_batches());
   EXPECT_FALSE(TransportCost(-1).valid);
   EXPECT_FALSE(TransportCost(1000, 0, 1024).valid);
   EXPECT_FALSE(TransportCost(1000, 0, 16, 64).valid);
@@ -64,7 +66,7 @@ TEST(RapidNestedLoopCost, DictionaryAndProjectionWorkAffectTheComparison) {
   ASSERT_TRUE(numeric.valid);
   ASSERT_TRUE(strings.valid);
   EXPECT_GT(strings.batches, numeric.batches);
-  EXPECT_EQ(strings.scalar, numeric.scalar);
+  EXPECT_GT(strings.scalar, numeric.scalar);
   EXPECT_GT(TransportCost(1000, 0, 32).retained_bytes, numeric.retained_bytes);
 }
 
