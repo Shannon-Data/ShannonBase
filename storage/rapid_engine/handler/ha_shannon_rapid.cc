@@ -135,12 +135,23 @@ PSI_thread_key rapid_maintenance_thread_key;
 PSI_thread_key rapid_parallel_part_thread_key;
 
 // ShannonBase Rapid Engine handlerton.
-handlerton *shannon_rapid_hton_ptr{nullptr};
+namespace {
+handlerton *g_shannon_rapid_hton{nullptr};
+}  // namespace
 
-MEM_ROOT rapid_mem_root(PSI_NOT_INSTRUMENTED, 1024);
+handlerton *shannon_rapid_hton() noexcept { return g_shannon_rapid_hton; }
+void set_shannon_rapid_hton(handlerton *hton) noexcept { g_shannon_rapid_hton = hton; }
+
+MEM_ROOT &rapid_mem_root() noexcept {
+  static MEM_ROOT root(PSI_NOT_INSTRUMENTED, 1024);
+  return root;
+}
 
 // Global rapid engine instances.
-std::shared_ptr<Utils::MemoryPool> shannon_rpd_memory_pool{nullptr};
+std::shared_ptr<Utils::MemoryPool> &shannon_rpd_memory_pool() noexcept {
+  static std::shared_ptr<Utils::MemoryPool> pool;
+  return pool;
+}
 
 // Column information for tables loaded into Shannon Rapid.
 
@@ -154,7 +165,6 @@ LoadedTables *loaded_tables() noexcept { return g_loaded_tables; }
 void set_loaded_tables(LoadedTables *tables) noexcept { g_loaded_tables = tables; }
 
 // Self-Load manager instance.
-ShannonBase::Autopilot::SelfLoadManager *shannon_self_load_mgr_inst{nullptr};
 
 bool Rapid_execution_context::BestPlanSoFar(const JOIN &join, double cost) {
   // join.best_read is DBL_MAX until the optimizer accepts a complete plan, so it
@@ -377,8 +387,8 @@ int ha_rapid::records(ha_rows *num_rows) {
     auto *trx = ShannonBase::Transaction::get_or_create_trx(thd);
     if (trx == nullptr || trx->begin() != ShannonBase::SHANNON_SUCCESS) return false;
 
-    trans_register_ha(thd, false, ShannonBase::shannon_rapid_hton_ptr, nullptr);
-    if (!rpd_thd_trx_is_auto_commit(thd)) trans_register_ha(thd, true, ShannonBase::shannon_rapid_hton_ptr, nullptr);
+    trans_register_ha(thd, false, ShannonBase::shannon_rapid_hton(), nullptr);
+    if (!rpd_thd_trx_is_auto_commit(thd)) trans_register_ha(thd, true, ShannonBase::shannon_rapid_hton(), nullptr);
 
     scan_context.m_thd = thd;
     scan_context.m_trx = trx;
@@ -611,7 +621,7 @@ int ha_rapid::start_stmt(THD *const thd, thr_lock_type lock_type) {
 
   auto *trx = ShannonBase::Transaction::get_or_create_trx(thd);
   if (trx == nullptr) return HA_ERR_GENERIC;
-  rapid_register_tx(ShannonBase::shannon_rapid_hton_ptr, thd, trx);
+  rapid_register_tx(ShannonBase::shannon_rapid_hton(), thd, trx);
 
   return ShannonBase::SHANNON_SUCCESS;
 }
@@ -880,11 +890,11 @@ static bool rpd_thd_trx_is_auto_commit(THD *thd) { /*!< in: thread handle, can b
 static void rapid_register_tx(handlerton *const hton, THD *const thd, ShannonBase::Transaction *const trx) {
   ut_a(trx != nullptr);
 
-  trans_register_ha(thd, false, ShannonBase::shannon_rapid_hton_ptr, nullptr);
+  trans_register_ha(thd, false, ShannonBase::shannon_rapid_hton(), nullptr);
 
   if (!rpd_thd_trx_is_auto_commit(thd)) {
     trx->begin_stmt();  // tx->stat_stmt()
-    trans_register_ha(thd, true, ShannonBase::shannon_rapid_hton_ptr, nullptr);
+    trans_register_ha(thd, true, ShannonBase::shannon_rapid_hton(), nullptr);
   }
 }
 
@@ -966,7 +976,7 @@ static int rapid_start_trx_and_assign_read_view(handlerton *hton, /* in: Rapid h
                                                 THD *thd) {       /* in: MySQL thread handle of the user for whom the
                                                                      transaction should be committed */
 
-  ut_a(hton == ShannonBase::shannon_rapid_hton_ptr);
+  ut_a(hton == ShannonBase::shannon_rapid_hton());
 
   ShannonBase::Transaction *trx = ShannonBase::Transaction::get_or_create_trx(thd);
   if (!trx) {
@@ -1020,7 +1030,7 @@ static int rapid_close_connection(handlerton *hton, /*!< in: handlerton */
                                   THD *thd) {       /*!< in: handle to the MySQL thread of the user
                                                    whose resources should be free'd */
   DBUG_TRACE;
-  ut_a(hton == ShannonBase::shannon_rapid_hton_ptr);
+  ut_a(hton == ShannonBase::shannon_rapid_hton());
   // Defensive cleanup only. Normal transaction rollback publishes from
   // se_before_rollback; this covers connection teardown with unresolved
   // propagation participation and is idempotent after a terminal callback.
@@ -1036,7 +1046,7 @@ static void rapid_kill_connection(handlerton *hton, /*!< in:  innobase handlerto
                                   THD *thd) {       /*!< in: handle to the MySQL thread being
                                                    killed */
   DBUG_TRACE;
-  ut_a(hton == ShannonBase::shannon_rapid_hton_ptr);
+  ut_a(hton == ShannonBase::shannon_rapid_hton());
 
   trx_t *trx = thd_to_trx(thd);
   if (trx != nullptr) {
@@ -1263,8 +1273,8 @@ void NotifyAfterSelect(THD *thd, SelectExecutedIn executed_in) {
   if (query_cost <= cost_threshold)  // update only if query coast is higher than threshold.
     return;
 
-  if (ShannonBase::shannon_self_load_mgr_inst)
-    ShannonBase::shannon_self_load_mgr_inst->update_table_stats(thd, thd->lex->query_tables, executed_in);
+  if (ShannonBase::self_load_manager())
+    ShannonBase::self_load_manager()->update_table_stats(thd, thd->lex->query_tables, executed_in);
 }
 
 // In this function, Dynamic offload combines mysql plan features retrieved from rapid_statement_context and RAPID info
@@ -1677,8 +1687,8 @@ static void rapid_pre_dd_shutdown(handlerton *) {
   ShannonBase::ResMgmt::work_governor().stop();
   // Automatic reload executes DDL; stop dispatch before dictionary shutdown.
   ShannonBase::Autopilot::SelfLoadManager::m_accept_requests.store(false);
-  if (ShannonBase::shannon_self_load_mgr_inst && ShannonBase::shannon_self_load_mgr_inst->initialized())
-    ShannonBase::shannon_self_load_mgr_inst->shutdown();
+  if (ShannonBase::self_load_manager() && ShannonBase::self_load_manager()->initialized())
+    ShannonBase::self_load_manager()->shutdown();
   ShannonBase::ML::Query_arbitrator::shutdown();
   ShannonBase::ML::EmbeddingManager::shutdown();
   // Reader/recovery sessions own source TABLEs and MDL. Stop and join them
@@ -1696,8 +1706,8 @@ static void rapid_pre_dd_shutdown(handlerton *) {
 static int rapid_shutdown(handlerton *, ha_panic_function) {
   ShannonBase::Autopilot::SelfLoadManager::m_accept_requests.store(false);
   // self-loader worker
-  if (ShannonBase::shannon_self_load_mgr_inst && ShannonBase::shannon_self_load_mgr_inst->initialized())
-    ShannonBase::shannon_self_load_mgr_inst->shutdown();
+  if (ShannonBase::self_load_manager() && ShannonBase::self_load_manager()->initialized())
+    ShannonBase::self_load_manager()->shutdown();
 
   DBUG_TRACE;
 
@@ -1896,7 +1906,7 @@ static int show_rapid_temp_space(THD *, SHOW_VAR *var, char *buffer) {
   const auto usage = ShannonBase::ResMgmt::temp_space_usage();
   snprintf(buffer, SHOW_VAR_FUNC_BUFF_SIZE, "current_bytes=%llu peak_bytes=%llu rejected=%llu limit_bytes=%llu",
            static_cast<ulonglong>(usage.current), static_cast<ulonglong>(usage.peak),
-           static_cast<ulonglong>(usage.rejected), static_cast<ulonglong>(ShannonBase::ResMgmt::temp_space_limit));
+           static_cast<ulonglong>(usage.rejected), static_cast<ulonglong>(ShannonBase::ResMgmt::temp_space_limit()));
   var->type = SHOW_CHAR;
   var->value = buffer;
   return 0;
@@ -1978,7 +1988,7 @@ static void rpd_mem_size_max_update(THD *thd, SYS_VAR *, void *var_ptr, const vo
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sys_pool is busy or the new memory pool is too small");
     return;
   }
-  ShannonBase::shannon_rpd_memory_pool = std::move(replacement);
+  ShannonBase::shannon_rpd_memory_pool() = std::move(replacement);
   ShannonBase::RpdEngineConfig::Configuration().memory_pool_size_bytes = new_size;
   *static_cast<unsigned long *>(var_ptr) = new_size;
 }
@@ -2178,8 +2188,11 @@ static void update_self_load_enabled(THD *, SYS_VAR *, void *var_ptr, const void
   }
   SelfLoadManager::m_worker_cv.notify_all();
 
-  auto *&mgr = ShannonBase::shannon_self_load_mgr_inst;
-  if (!mgr) mgr = ShannonBase::Autopilot::SelfLoadManager::instance();
+  auto *mgr = ShannonBase::self_load_manager();
+  if (!mgr) {
+    mgr = ShannonBase::Autopilot::SelfLoadManager::instance();
+    ShannonBase::set_self_load_manager(mgr);
+  }
   if (!mgr || !mgr->initialized()) return;
 
   // SET GLOBAL owns LOCK_global_system_variables. A load in progress may
@@ -2428,7 +2441,7 @@ static MYSQL_SYSVAR_ULONGLONG(query_sync_timeout_ms,
                               "Maximum freshness synchronization wait in milliseconds for both propagation modes.",
                               nullptr, nullptr, 30000, 1, 3600000, 0);
 
-static MYSQL_SYSVAR_ULONGLONG(temp_space_limit, ShannonBase::ResMgmt::temp_space_limit,
+static MYSQL_SYSVAR_ULONGLONG(temp_space_limit, ShannonBase::ResMgmt::temp_space_limit(),
                               PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY | PLUGIN_VAR_PERSIST_AS_READ_ONLY,
                               "Maximum live Rapid spill bytes across queries. A statement can use up to half.",
                               nullptr, nullptr, 16ULL << 30, 1024, ULLONG_MAX, 0);
@@ -2781,8 +2794,8 @@ static int RapidInitAbort() {
   ShannonBase::ML::Query_arbitrator::shutdown();
   ShannonBase::ML::EmbeddingManager::shutdown();
 
-  if (ShannonBase::shannon_self_load_mgr_inst != nullptr && ShannonBase::shannon_self_load_mgr_inst->initialized())
-    ShannonBase::shannon_self_load_mgr_inst->shutdown();
+  if (ShannonBase::self_load_manager() != nullptr && ShannonBase::self_load_manager()->initialized())
+    ShannonBase::self_load_manager()->shutdown();
 
   // Stop the producers before the consumers they call into: propagation and
   // self-load both reach into recovery.
@@ -2801,7 +2814,7 @@ static int RapidInitAbort() {
 
   // Release the shared memory pool last: it joins its background monitor threads.
   ShannonBase::ResMgmt::shutdown_system_pool();
-  ShannonBase::shannon_rpd_memory_pool.reset();
+  ShannonBase::shannon_rpd_memory_pool().reset();
 
   return HA_ERR_INITIALIZATION;
 }
@@ -2850,14 +2863,14 @@ static int Shannonbase_Rapid_Init(MYSQL_PLUGIN p) {
 
   ShannonBase::Utils::MemoryPool::Config config(
       static_cast<size_t>(ShannonBase::RpdEngineConfig::Configuration().memory_pool_size_bytes));
-  ShannonBase::shannon_rpd_memory_pool = std::make_shared<ShannonBase::Utils::MemoryPool>(config);
-  if (!ShannonBase::ResMgmt::initialize_system_pool(ShannonBase::shannon_rpd_memory_pool)) return RapidInitAbort();
+  ShannonBase::shannon_rpd_memory_pool() = std::make_shared<ShannonBase::Utils::MemoryPool>(config);
+  if (!ShannonBase::ResMgmt::initialize_system_pool(ShannonBase::shannon_rpd_memory_pool())) return RapidInitAbort();
 
   ShannonBase::set_rapid_cost_estimator(
       ShannonBase::Optimizer::CostModelServer::Instance(ShannonBase::Optimizer::CostEstimator::EngineType::RAPID));
 
   handlerton *shannon_rapid_hton = static_cast<handlerton *>(p);
-  ShannonBase::shannon_rapid_hton_ptr = shannon_rapid_hton;
+  ShannonBase::set_shannon_rapid_hton(shannon_rapid_hton);
   shannon_rapid_hton->create = rapid_create_handler;
   shannon_rapid_hton->state = SHOW_OPTION_YES;
   shannon_rapid_hton->flags = HTON_IS_SECONDARY_ENGINE;
@@ -2890,7 +2903,7 @@ static int Shannonbase_Rapid_Init(MYSQL_PLUGIN p) {
   // recovery count, while retaining this callback for transaction enlistment.
   shannon_rapid_hton->prepare = [](handlerton *, THD *thd, bool all) -> int {
     const auto scope = all ? 1 : 0;
-    auto *ha_data = thd->get_ha_data(ShannonBase::shannon_rapid_hton_ptr->slot);
+    auto *ha_data = thd->get_ha_data(ShannonBase::shannon_rapid_hton()->slot);
     return ha_data->ha_info[scope].is_trx_read_write() ? HA_ERR_UNSUPPORTED : 0;
   };
   shannon_rapid_hton->commit = rapid_commit;
@@ -2940,9 +2953,9 @@ static int Shannonbase_Rapid_Init(MYSQL_PLUGIN p) {
     ShannonBase::Recovery::rapid_recovery_startup();
     // self-loader worker
     ShannonBase::Autopilot::SelfLoadManager::m_accept_requests.store(true);
-    ShannonBase::shannon_self_load_mgr_inst = ShannonBase::Autopilot::SelfLoadManager::instance();
-    if (ShannonBase::RpdEngineConfig::Configuration().self_load_enabled)
-      ShannonBase::shannon_self_load_mgr_inst->start();
+    auto *manager = ShannonBase::Autopilot::SelfLoadManager::instance();
+    ShannonBase::set_self_load_manager(manager);
+    if (ShannonBase::RpdEngineConfig::Configuration().self_load_enabled) manager->start();
   }
   return ShannonBase::SHANNON_SUCCESS;
 }
@@ -2954,8 +2967,8 @@ static int Shannonbase_Rapid_Deinit(MYSQL_PLUGIN) {
   ShannonBase::ResMgmt::work_governor().stop();
   ShannonBase::Autopilot::SelfLoadManager::m_accept_requests.store(false);
   // self-loader worker
-  if (ShannonBase::shannon_self_load_mgr_inst && ShannonBase::shannon_self_load_mgr_inst->initialized())
-    ShannonBase::shannon_self_load_mgr_inst->shutdown();
+  if (ShannonBase::self_load_manager() && ShannonBase::self_load_manager()->initialized())
+    ShannonBase::self_load_manager()->shutdown();
 
   // Release ONNX Runtime resources (thread pool, session, environment).
   ShannonBase::ML::Query_arbitrator::shutdown();
@@ -2981,7 +2994,7 @@ static int Shannonbase_Rapid_Deinit(MYSQL_PLUGIN) {
 
   // Release the shared memory pool to join its background monitor threads.
   ShannonBase::ResMgmt::shutdown_system_pool();
-  ShannonBase::shannon_rpd_memory_pool.reset();
+  ShannonBase::shannon_rpd_memory_pool().reset();
 
   return ret;
 }

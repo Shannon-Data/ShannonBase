@@ -62,7 +62,6 @@
 
 namespace ShannonBase {
 // global memory pool
-extern std::shared_ptr<ShannonBase::Utils::MemoryPool> shannon_rpd_memory_pool;
 
 namespace Imcs {
 // Out-of-line special members of FieldMetadata, defined here because this TU has
@@ -712,7 +711,7 @@ RpdTable::~RpdTable() {
 RpdTable::RpdTable(const TABLE *&mysql_table, const TableConfig &config)
     : m_mem_root(std::make_unique<MEM_ROOT>()), m_source_table(mysql_table) {
   m_memory_pool = ShannonBase::Utils::MemoryPool::create_from_parent(
-      ShannonBase::shannon_rpd_memory_pool,
+      ShannonBase::shannon_rpd_memory_pool(),
       config.tenant_name + "." + mysql_table->s->db.str + "." + mysql_table->s->table_name.str,
       config.max_table_mem_size);
   m_metadata.db_name = mysql_table->s->db.str;

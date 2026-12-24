@@ -114,7 +114,7 @@ class Mock_field_trxid : public Field_longlong {
   void make_readable() { bitmap_set_bit(table->read_set, field_index()); }
 };
 
-extern MEM_ROOT rapid_mem_root;
+MEM_ROOT &rapid_mem_root() noexcept;
 
 // the memory object for all rapid engine.
 class MemoryObject {};

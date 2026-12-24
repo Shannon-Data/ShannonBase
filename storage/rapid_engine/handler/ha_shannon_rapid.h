@@ -68,6 +68,8 @@ class Table;
 }
 
 namespace ShannonBase {
+handlerton *shannon_rapid_hton() noexcept;
+void set_shannon_rapid_hton(handlerton *hton) noexcept;
 class Transaction;
 class Rapid_load_context;
 

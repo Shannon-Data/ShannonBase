@@ -38,7 +38,6 @@
 #include "storage/rapid_engine/utils/memory_pool.h"
 
 namespace ShannonBase {
-extern std::shared_ptr<Utils::MemoryPool> shannon_rpd_memory_pool;
 
 namespace RapidMonitor {
 RapidCounters &rapid_counters() noexcept {
@@ -56,8 +55,8 @@ uint64_t get_populator_loop_counter() noexcept { return Populate::get_populator_
 
 void collect_rapid_monitor_metrics(Metrics &metrics) {
   // Memory Pool
-  if (shannon_rpd_memory_pool) {
-    auto stats = shannon_rpd_memory_pool->stats();
+  if (shannon_rpd_memory_pool()) {
+    auto stats = shannon_rpd_memory_pool()->stats();
     metrics.mempool_capacity_bytes = stats.total_capacity;
     metrics.mempool_allocated_bytes = stats.allocated_bytes;
     metrics.mempool_used_bytes = stats.used_bytes;

@@ -39,6 +39,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "storage/rapid_engine/handler/ha_shannon_rapid.h"
 #include "storage/rapid_engine/populate/log_commons.h"
 
 #include "template_utils.h"  // down_cast
@@ -68,7 +69,6 @@
 namespace ShannonBase {
 // Defined in ha_shannon_rapid.cc; the registered participant of the captured
 // changes has to be the Rapid handlerton itself.
-extern handlerton *shannon_rapid_hton_ptr;
 
 namespace Populate {
 namespace DML {
@@ -654,8 +654,8 @@ bool statement_owns_transaction(THD *thd) {
 void RegisterCopyInfoParticipant(THD *thd) {
   if (thd == nullptr) return;
 
-  trans_register_ha(thd, false, shannon_rapid_hton_ptr, nullptr);
-  if (!statement_owns_transaction(thd)) trans_register_ha(thd, true, shannon_rapid_hton_ptr, nullptr);
+  trans_register_ha(thd, false, shannon_rapid_hton(), nullptr);
+  if (!statement_owns_transaction(thd)) trans_register_ha(thd, true, shannon_rapid_hton(), nullptr);
 }
 
 int EnqueueCopyInfo(THD *thd, change_record_buff_t &&record) {
@@ -753,13 +753,13 @@ void SourceTxnTracker::ensure_subscribed() {
     return;
   }
 
-  if (register_trans_observer(&rapid_transaction_observer, hton2plugin(shannon_rapid_hton_ptr->slot))) {
+  if (register_trans_observer(&rapid_transaction_observer, hton2plugin(shannon_rapid_hton()->slot))) {
     Transaction::unsubscribe(this);
     sql_print_error("Rapid could not register its source transaction observer");
     return;
   }
 
-  if (register_binlog_transmit_observer(&rapid_binlog_observer, hton2plugin(shannon_rapid_hton_ptr->slot))) {
+  if (register_binlog_transmit_observer(&rapid_binlog_observer, hton2plugin(shannon_rapid_hton()->slot))) {
     unregister_trans_observer(&rapid_transaction_observer, nullptr);
     Transaction::unsubscribe(this);
     sql_print_error("Rapid could not register its binlog reset observer");

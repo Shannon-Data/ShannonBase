@@ -785,7 +785,7 @@ static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
   uint64_t health_tick{0};
   while (srv_shutdown_state.load(std::memory_order_acquire) == SRV_SHUTDOWN_NONE &&
          propagation_state().thread_started.load(std::memory_order_acquire)) {
-    if (auto *mgr = ShannonBase::shannon_self_load_mgr_inst; mgr) mgr->dispatch_propagation_reload();
+    if (auto *mgr = ShannonBase::self_load_manager(); mgr) mgr->dispatch_propagation_reload();
     const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{POP_MAX_WAIT_TIMEOUT};
     // stop_condition is invoked inside os_event_wait_for to decide whether
     // to stop waiting.  Each shard is locked independently (shared_lock per

@@ -63,7 +63,6 @@
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 namespace ShannonBase {
-extern std::shared_ptr<Utils::MemoryPool> shannon_rpd_memory_pool;
 
 namespace Utils {
 // This is a requested grant, not a claim on the same unreserved global

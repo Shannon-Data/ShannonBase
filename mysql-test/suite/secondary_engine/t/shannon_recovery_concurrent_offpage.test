@@ -1,0 +1,170 @@
+# Copyright (c) 2026, Shannon Data AI and/or its affiliates.
+# Concurrent DML propagation with off-page LOBs followed by crash-restart recovery.
+--source include/no_ps_protocol.inc
+
+CREATE DATABASE sh_rec_conc;
+USE sh_rec_conc;
+
+CREATE TABLE t_a (
+  id INT PRIMARY KEY,
+  v BIGINT NOT NULL,
+  b LONGBLOB
+) SECONDARY_ENGINE=rapid;
+CREATE TABLE t_b (
+  id INT PRIMARY KEY,
+  v INT NOT NULL
+) SECONDARY_ENGINE=rapid;
+
+--disable_query_log
+SET SESSION cte_max_recursion_depth = 10000;
+INSERT INTO t_a (id, v, b)
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200)
+SELECT n, n, IF(n <= 100, REPEAT('a', 4096), REPEAT('b', 128)) FROM seq;
+INSERT INTO t_b (id, v)
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100)
+SELECT n, n FROM seq;
+--enable_query_log
+
+ALTER TABLE t_a SECONDARY_LOAD;
+ALTER TABLE t_b SECONDARY_LOAD;
+SET SESSION use_secondary_engine=FORCED;
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a;
+--let $assert_query = SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SELECT COUNT(*), SUM(v) FROM t_b;
+--let $assert_query = SELECT COUNT(*), SUM(v) FROM t_b
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+--echo #
+--echo # 1. Concurrent UPDATE (off-page LOB rewrite) while Rapid reads.
+--echo #
+--connect (w1,localhost,root,,sh_rec_conc)
+SET SESSION use_secondary_engine=OFF;
+--send UPDATE t_a SET v = v + 1, b = REPEAT('z', 8192) WHERE id <= 100;
+
+--connection default
+SET SESSION use_secondary_engine=FORCED;
+--let $i = 1
+while ($i <= 5)
+{
+  eval SELECT COUNT(*) = 200 AS a_count_stable_$i FROM t_a;
+  eval SELECT SUM(v) >= 20100 AS a_sum_not_regressed_$i FROM t_a;
+  eval SELECT MAX(LENGTH(b)) >= 4096 AS a_blob_visible_$i FROM t_a;
+  --inc $i
+}
+--connection w1
+--reap
+--disconnect w1
+
+--connection default
+--echo #
+--echo # 2. Concurrent INSERT into second table while Rapid reads.
+--echo #
+--connect (w2,localhost,root,,sh_rec_conc)
+SET SESSION use_secondary_engine=OFF;
+--send INSERT INTO t_b (id, v) WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100) SELECT 100 + n, n FROM seq;
+--connection default
+SET SESSION use_secondary_engine=FORCED;
+--let $i = 1
+while ($i <= 5)
+{
+  eval SELECT COUNT(*) BETWEEN 100 AND 200 AS b_count_in_range_$i FROM t_b;
+  --inc $i
+}
+--connection w2
+--reap
+--disconnect w2
+--connection default
+--sleep 3
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a;
+--let $assert_query = SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SELECT COUNT(*), SUM(v) FROM t_b;
+--let $assert_query = SELECT COUNT(*), SUM(v) FROM t_b
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+--echo #
+--echo # 3. Concurrent DELETE and UPDATE on different tables while Rapid reads.
+--echo #
+--connect (w3,localhost,root,,sh_rec_conc)
+SET SESSION use_secondary_engine=OFF;
+--send DELETE FROM t_a WHERE id BETWEEN 101 AND 150;
+--connection default
+SET SESSION use_secondary_engine=FORCED;
+--let $i = 1
+while ($i <= 5)
+{
+  eval SELECT COUNT(*) BETWEEN 150 AND 200 AS a_count_in_range_$i FROM t_a;
+  eval SELECT SUM(v) >= 13900 AS a_sum_not_regressed_$i FROM t_a;
+  --inc $i
+}
+--connection w3
+--reap
+--disconnect w3
+--connection default
+
+--connect (w4,localhost,root,,sh_rec_conc)
+SET SESSION use_secondary_engine=OFF;
+--send UPDATE t_b SET v = v + 10 WHERE id <= 50;
+--connection default
+SET SESSION use_secondary_engine=FORCED;
+--let $i = 1
+while ($i <= 5)
+{
+  eval SELECT COUNT(*) = 200 AS b_count_stable_$i FROM t_b;
+  --inc $i
+}
+--connection w4
+--reap
+--disconnect w4
+--connection default
+--sleep 3
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a;
+--let $assert_query = SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SELECT COUNT(*), SUM(v) FROM t_b;
+--let $assert_query = SELECT COUNT(*), SUM(v) FROM t_b
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+--echo #
+--echo # 4. Crash restart with automatic recovery must recover both tables exactly.
+--echo #
+--let $restart_parameters = restart: --rapid_reload_on_restart=ON
+--source include/kill_and_restart_mysqld.inc
+USE sh_rec_conc;
+--let $wait_condition = SELECT COUNT(*)=2 FROM performance_schema.rpd_table_id WHERE SCHEMA_NAME='sh_rec_conc'
+--source include/wait_condition.inc
+SET SESSION use_secondary_engine=FORCED;
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a;
+--let $assert_query = SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SELECT COUNT(*), SUM(v) FROM t_b;
+--let $assert_query = SELECT COUNT(*), SUM(v) FROM t_b
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+--echo #
+--echo # 5. Post-recovery concurrent writes and Rapid reads.
+--echo #
+--connect (w5,localhost,root,,sh_rec_conc)
+SET SESSION use_secondary_engine=OFF;
+--send INSERT INTO t_a (id, v, b) WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20) SELECT 1000 + n, n, REPEAT('r', 2048) FROM seq;
+--connection default
+SET SESSION use_secondary_engine=FORCED;
+--let $i = 1
+while ($i <= 4)
+{
+  eval SELECT MAX(LENGTH(b)) >= 4096 AS a_blob_visible_post_$i FROM t_a;
+  --inc $i
+}
+--connection w5
+--reap
+--disconnect w5
+--connection default
+--sleep 3
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a;
+--let $assert_query = SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+SET use_secondary_engine=OFF;
+DROP TABLE t_a, t_b;
+DROP DATABASE sh_rec_conc;

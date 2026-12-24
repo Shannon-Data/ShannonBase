@@ -27,6 +27,7 @@
    for our visibility check.
 */
 #include "storage/rapid_engine/trx/transaction.h"
+#include "storage/rapid_engine/handler/ha_shannon_rapid.h"
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/populate/log_binlog_parser.h"
 #include "storage/rapid_engine/populate/log_commons.h"
@@ -44,7 +45,6 @@
 
 namespace ShannonBase {
 // defined in ha_shannon_rapid.cc
-extern handlerton *shannon_rapid_hton_ptr;
 
 namespace {
 /**
@@ -93,7 +93,7 @@ void notify_transaction_subscribers(Callback &&callback) {
 
 static ShannonBase::Rapid_ha_data *&get_ha_data_or_null(THD *const thd) {
   ShannonBase::Rapid_ha_data **ha_data =
-      reinterpret_cast<ShannonBase::Rapid_ha_data **>(thd_ha_data(thd, ShannonBase::shannon_rapid_hton_ptr));
+      reinterpret_cast<ShannonBase::Rapid_ha_data **>(thd_ha_data(thd, ShannonBase::shannon_rapid_hton()));
   return *ha_data;
 }
 
@@ -238,10 +238,10 @@ int Transaction::begin() {
   // Vectorized scans can bypass handler::start_stmt(). Register Rapid here as
   // well, so SQL statement/transaction completion releases its retention fence.
   // Leaving a read-only facade unregistered pins GC at zero until disconnect.
-  if (shannon_rapid_hton_ptr) {
-    trans_register_ha(m_thd, false, shannon_rapid_hton_ptr, nullptr);
+  if (shannon_rapid_hton()) {
+    trans_register_ha(m_thd, false, shannon_rapid_hton(), nullptr);
     if (thd_test_options(m_thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN))
-      trans_register_ha(m_thd, true, shannon_rapid_hton_ptr, nullptr);
+      trans_register_ha(m_thd, true, shannon_rapid_hton(), nullptr);
   }
 
   // Even when the statement is executed entirely by Rapid, register the exact

@@ -1,0 +1,194 @@
+CREATE DATABASE sh_rec_conc;
+USE sh_rec_conc;
+CREATE TABLE t_a (
+id INT PRIMARY KEY,
+v BIGINT NOT NULL,
+b LONGBLOB
+) SECONDARY_ENGINE=rapid;
+CREATE TABLE t_b (
+id INT PRIMARY KEY,
+v INT NOT NULL
+) SECONDARY_ENGINE=rapid;
+ALTER TABLE t_a SECONDARY_LOAD;
+ALTER TABLE t_b SECONDARY_LOAD;
+SET SESSION use_secondary_engine=FORCED;
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a;
+COUNT(*)	SUM(v)	SUM(LENGTH(b))
+200	20100	422400
+SELECT COUNT(*), SUM(v) FROM t_b;
+COUNT(*)	SUM(v)
+100	5050
+#
+# 1. Concurrent UPDATE (off-page LOB rewrite) while Rapid reads.
+#
+SET SESSION use_secondary_engine=OFF;
+UPDATE t_a SET v = v + 1, b = REPEAT('z', 8192) WHERE id <= 100;;
+SET SESSION use_secondary_engine=FORCED;
+SELECT COUNT(*) = 200 AS a_count_stable_1 FROM t_a;
+a_count_stable_1
+1
+SELECT SUM(v) >= 20100 AS a_sum_not_regressed_1 FROM t_a;
+a_sum_not_regressed_1
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS a_blob_visible_1 FROM t_a;
+a_blob_visible_1
+1
+SELECT COUNT(*) = 200 AS a_count_stable_2 FROM t_a;
+a_count_stable_2
+1
+SELECT SUM(v) >= 20100 AS a_sum_not_regressed_2 FROM t_a;
+a_sum_not_regressed_2
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS a_blob_visible_2 FROM t_a;
+a_blob_visible_2
+1
+SELECT COUNT(*) = 200 AS a_count_stable_3 FROM t_a;
+a_count_stable_3
+1
+SELECT SUM(v) >= 20100 AS a_sum_not_regressed_3 FROM t_a;
+a_sum_not_regressed_3
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS a_blob_visible_3 FROM t_a;
+a_blob_visible_3
+1
+SELECT COUNT(*) = 200 AS a_count_stable_4 FROM t_a;
+a_count_stable_4
+1
+SELECT SUM(v) >= 20100 AS a_sum_not_regressed_4 FROM t_a;
+a_sum_not_regressed_4
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS a_blob_visible_4 FROM t_a;
+a_blob_visible_4
+1
+SELECT COUNT(*) = 200 AS a_count_stable_5 FROM t_a;
+a_count_stable_5
+1
+SELECT SUM(v) >= 20100 AS a_sum_not_regressed_5 FROM t_a;
+a_sum_not_regressed_5
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS a_blob_visible_5 FROM t_a;
+a_blob_visible_5
+1
+#
+# 2. Concurrent INSERT into second table while Rapid reads.
+#
+SET SESSION use_secondary_engine=OFF;
+INSERT INTO t_b (id, v) WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100) SELECT 100 + n, n FROM seq;;
+SET SESSION use_secondary_engine=FORCED;
+SELECT COUNT(*) BETWEEN 100 AND 200 AS b_count_in_range_1 FROM t_b;
+b_count_in_range_1
+1
+SELECT COUNT(*) BETWEEN 100 AND 200 AS b_count_in_range_2 FROM t_b;
+b_count_in_range_2
+1
+SELECT COUNT(*) BETWEEN 100 AND 200 AS b_count_in_range_3 FROM t_b;
+b_count_in_range_3
+1
+SELECT COUNT(*) BETWEEN 100 AND 200 AS b_count_in_range_4 FROM t_b;
+b_count_in_range_4
+1
+SELECT COUNT(*) BETWEEN 100 AND 200 AS b_count_in_range_5 FROM t_b;
+b_count_in_range_5
+1
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a;
+COUNT(*)	SUM(v)	SUM(LENGTH(b))
+200	20200	832000
+SELECT COUNT(*), SUM(v) FROM t_b;
+COUNT(*)	SUM(v)
+200	10100
+#
+# 3. Concurrent DELETE and UPDATE on different tables while Rapid reads.
+#
+SET SESSION use_secondary_engine=OFF;
+DELETE FROM t_a WHERE id BETWEEN 101 AND 150;;
+SET SESSION use_secondary_engine=FORCED;
+SELECT COUNT(*) BETWEEN 150 AND 200 AS a_count_in_range_1 FROM t_a;
+a_count_in_range_1
+1
+SELECT SUM(v) >= 13900 AS a_sum_not_regressed_1 FROM t_a;
+a_sum_not_regressed_1
+1
+SELECT COUNT(*) BETWEEN 150 AND 200 AS a_count_in_range_2 FROM t_a;
+a_count_in_range_2
+1
+SELECT SUM(v) >= 13900 AS a_sum_not_regressed_2 FROM t_a;
+a_sum_not_regressed_2
+1
+SELECT COUNT(*) BETWEEN 150 AND 200 AS a_count_in_range_3 FROM t_a;
+a_count_in_range_3
+1
+SELECT SUM(v) >= 13900 AS a_sum_not_regressed_3 FROM t_a;
+a_sum_not_regressed_3
+1
+SELECT COUNT(*) BETWEEN 150 AND 200 AS a_count_in_range_4 FROM t_a;
+a_count_in_range_4
+1
+SELECT SUM(v) >= 13900 AS a_sum_not_regressed_4 FROM t_a;
+a_sum_not_regressed_4
+1
+SELECT COUNT(*) BETWEEN 150 AND 200 AS a_count_in_range_5 FROM t_a;
+a_count_in_range_5
+1
+SELECT SUM(v) >= 13900 AS a_sum_not_regressed_5 FROM t_a;
+a_sum_not_regressed_5
+1
+SET SESSION use_secondary_engine=OFF;
+UPDATE t_b SET v = v + 10 WHERE id <= 50;;
+SET SESSION use_secondary_engine=FORCED;
+SELECT COUNT(*) = 200 AS b_count_stable_1 FROM t_b;
+b_count_stable_1
+1
+SELECT COUNT(*) = 200 AS b_count_stable_2 FROM t_b;
+b_count_stable_2
+1
+SELECT COUNT(*) = 200 AS b_count_stable_3 FROM t_b;
+b_count_stable_3
+1
+SELECT COUNT(*) = 200 AS b_count_stable_4 FROM t_b;
+b_count_stable_4
+1
+SELECT COUNT(*) = 200 AS b_count_stable_5 FROM t_b;
+b_count_stable_5
+1
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a;
+COUNT(*)	SUM(v)	SUM(LENGTH(b))
+150	13925	825600
+SELECT COUNT(*), SUM(v) FROM t_b;
+COUNT(*)	SUM(v)
+200	10600
+#
+# 4. Crash restart with automatic recovery must recover both tables exactly.
+#
+# Kill and restart: --rapid_reload_on_restart=ON
+USE sh_rec_conc;
+SET SESSION use_secondary_engine=FORCED;
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a;
+COUNT(*)	SUM(v)	SUM(LENGTH(b))
+150	13925	825600
+SELECT COUNT(*), SUM(v) FROM t_b;
+COUNT(*)	SUM(v)
+200	10600
+#
+# 5. Post-recovery concurrent writes and Rapid reads.
+#
+SET SESSION use_secondary_engine=OFF;
+INSERT INTO t_a (id, v, b) WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20) SELECT 1000 + n, n, REPEAT('r', 2048) FROM seq;;
+SET SESSION use_secondary_engine=FORCED;
+SELECT MAX(LENGTH(b)) >= 4096 AS a_blob_visible_post_1 FROM t_a;
+a_blob_visible_post_1
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS a_blob_visible_post_2 FROM t_a;
+a_blob_visible_post_2
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS a_blob_visible_post_3 FROM t_a;
+a_blob_visible_post_3
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS a_blob_visible_post_4 FROM t_a;
+a_blob_visible_post_4
+1
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_a;
+COUNT(*)	SUM(v)	SUM(LENGTH(b))
+170	14135	866560
+SET use_secondary_engine=OFF;
+DROP TABLE t_a, t_b;
+DROP DATABASE sh_rec_conc;

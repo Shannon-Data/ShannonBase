@@ -40,6 +40,11 @@
 
 namespace ShannonBase {
 namespace ResMgmt {
+unsigned long long &temp_space_limit() noexcept {
+  static unsigned long long limit{16ULL << 30};
+  return limit;
+}
+
 namespace {
 // The shared spill depth follows the effective AP limit, capped conservatively.
 constexpr size_t kMaxSpillIoDepth{8};
@@ -50,12 +55,10 @@ TempSpaceUsage temp_usage{};
 std::unordered_map<const void *, uint64_t> query_bytes;
 
 // A statement may hold at most half of the instance budget.
-uint64_t statement_share() { return temp_space_limit / 2; }
+uint64_t statement_share() { return temp_space_limit() / 2; }
 
 bool exceeds(uint64_t used, uint64_t limit, uint64_t bytes) { return used > limit || bytes > limit - used; }
 }  // namespace
-
-unsigned long long temp_space_limit = 16ULL << 30;
 
 TempSpaceUsage temp_space_usage() {
   std::lock_guard lock(temp_mutex);
@@ -193,14 +196,14 @@ bool TempFile::reserve(uint64_t bytes) {
   std::unique_lock lock(temp_mutex);
   const auto it = query_bytes.find(m_query);
   const uint64_t used = it == query_bytes.end() ? 0 : it->second;
-  const bool instance_full = exceeds(temp_usage.current, temp_space_limit, bytes);
+  const bool instance_full = exceeds(temp_usage.current, temp_space_limit(), bytes);
 
   if (instance_full || exceeds(used, statement_share(), bytes)) {
     ++temp_usage.rejected;
     lock.unlock();
     char message[160];
     snprintf(message, sizeof(message), "Rapid %s exhausted (rapid_temp_space_limit=%llu bytes)",
-             instance_full ? "temporary space budget" : "statement temporary space share", temp_space_limit);
+             instance_full ? "temporary space budget" : "statement temporary space share", temp_space_limit());
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), message);
     return false;
   }

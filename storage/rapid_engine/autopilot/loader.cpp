@@ -75,7 +75,6 @@
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
-extern std::shared_ptr<Utils::MemoryPool> shannon_rpd_memory_pool;
 /**
  * Backing store of performance_schema.rpd_mirror / rpd_tables.
  *
@@ -1017,9 +1016,9 @@ uint64_t SelfLoadManager::get_current_memory_usage() {
   // happens to have the units of one: it is the same number whether the tables
   // hold four rows or forty million, so every load/evict decision below was
   // taken against a figure the allocator had never seen. Ask the pool.
-  if (!ShannonBase::shannon_rpd_memory_pool) return 0;
+  if (!ShannonBase::shannon_rpd_memory_pool()) return 0;
 
-  const auto stats = ShannonBase::shannon_rpd_memory_pool->stats();
+  const auto stats = ShannonBase::shannon_rpd_memory_pool()->stats();
   // allocated_bytes, not used_bytes: a table's sub-pool is reserved from the
   // parent up front, so that is what another table has to fit beside.
   const uint64_t total_sz = stats.allocated_bytes;
@@ -1229,4 +1228,13 @@ int SelfLoadManager::perform_self_unload(const std::string &schema, const std::s
   return result;
 }
 }  // namespace Autopilot
+}  // namespace ShannonBase
+
+namespace ShannonBase {
+namespace {
+Autopilot::SelfLoadManager *g_self_load_manager{nullptr};
+}  // namespace
+
+Autopilot::SelfLoadManager *self_load_manager() noexcept { return g_self_load_manager; }
+void set_self_load_manager(Autopilot::SelfLoadManager *manager) noexcept { g_self_load_manager = manager; }
 }  // namespace ShannonBase

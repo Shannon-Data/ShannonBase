@@ -35,6 +35,10 @@
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 namespace ShannonBase {
+namespace Utils {
+class MemoryPool;
+}  // namespace Utils
+
 struct SHANNON_ALIGNAS RpdEngineConfig {
   /**
    * whether to enable schema embedding, for user to query table schema via natual language.
@@ -119,6 +123,8 @@ extern PSI_thread_key rapid_recovery_thread_key;
 extern PSI_thread_key rapid_maintenance_thread_key;
 extern PSI_thread_key rapid_parallel_part_thread_key;
 
-extern Autopilot::SelfLoadManager *shannon_self_load_mgr_inst;
+Autopilot::SelfLoadManager *self_load_manager() noexcept;
+std::shared_ptr<Utils::MemoryPool> &shannon_rpd_memory_pool() noexcept;
+void set_self_load_manager(Autopilot::SelfLoadManager *manager) noexcept;
 }  // namespace ShannonBase
 #endif  //__SHANNONBASE_RPD_OBJECT_H__

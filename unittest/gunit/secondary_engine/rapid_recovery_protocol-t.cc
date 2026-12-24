@@ -30,19 +30,25 @@
 #include <sstream>
 #include <thread>
 #include "sql/mysqld.h"
+#include "storage/innobase/include/os0thread.h"
+#include "storage/rapid_engine/cost/cost.h"
 #include "storage/rapid_engine/imcs/table0persistence.h"
+#include "storage/rapid_engine/include/rapid_column_info.h"
+#include "storage/rapid_engine/include/rapid_config.h"
+#include "storage/rapid_engine/include/rapid_notification_tracker.h"
+#include "storage/rapid_engine/include/rapid_types.h"
 #include "storage/rapid_engine/populate/log_change_notification.h"
 #include "storage/rapid_engine/populate/log_commons.h"
 #include "storage/rapid_engine/populate/log_populate.h"
-#include "storage/innobase/include/os0thread.h"
-#include "storage/rapid_engine/include/rapid_notification_tracker.h"
 #include "storage/rapid_engine/recovery/checkpoint_store.h"
 #include "storage/rapid_engine/recovery/recovery.h"
 #include "storage/rapid_engine/recovery/recovery_load.h"
 #include "storage/rapid_engine/recovery/source_validation.h"
+#include "storage/rapid_engine/resource_management/io_scheduler.h"
+#include "storage/rapid_engine/resource_management/res_mgmt.h"
 #include "storage/rapid_engine/trx/transaction.h"
-#include "storage/rapid_engine/utils/crc.h"
 #include "storage/rapid_engine/utils/binlog_position.h"
+#include "storage/rapid_engine/utils/crc.h"
 using namespace ShannonBase::Recovery;
 using ShannonBase::NotificationTracker;
 TEST(NativeColumnStream, CannotReadTheFollowingColumn) {
@@ -770,4 +776,70 @@ TEST(RapidRecoveryProtocol, ClearPendingDropsRevocationFence) {
   manager.clear_recovery_pending("db", "orders");
   manager.note_unregistered_change("db", "orders");
   EXPECT_FALSE(manager.table_manager("db", "orders")->recovery_tainted());
+}
+
+TEST(RapidColumnRegistryTest, ReservePushEraseAndSnapshotAreConsistent) {
+  using namespace ShannonBase;
+  auto &registry = RpdColumnRegistry::Instance();
+  const size_t before = registry.size();
+  ASSERT_EQ(before, rpd_columns_count());
+
+  rpd_column_info_t column{};
+  column.table_id = 0x7FFF0001u;
+  column.column_id = 7;
+  std::strncpy(column.schema_name, "test_schema", sizeof(column.schema_name) - 1);
+  std::strncpy(column.table_name, "registry_table", sizeof(column.table_name) - 1);
+
+  registry.reserve(1);
+  registry.push_back(column);
+  EXPECT_EQ(before + 1, registry.size());
+  EXPECT_EQ(before + 1, rpd_columns_count());
+
+  auto snapshot = registry.snapshot();
+  ASSERT_FALSE(snapshot.empty());
+  EXPECT_EQ(0x7FFF0001u, snapshot.back().table_id);
+  EXPECT_EQ(7u, snapshot.back().column_id);
+
+  EXPECT_EQ(1u, registry.erase_if([](const auto &c) { return c.table_id == 0x7FFF0001u; }));
+  EXPECT_EQ(before, registry.size());
+  EXPECT_EQ(before, rpd_columns_snapshot().size());
+}
+
+TEST(RapidGlobalAccessors, CostEstimatorRoundTrips) {
+  auto *saved = ShannonBase::rapid_cost_estimator();
+  ShannonBase::set_rapid_cost_estimator(nullptr);
+  EXPECT_EQ(nullptr, ShannonBase::rapid_cost_estimator());
+  ShannonBase::set_rapid_cost_estimator(saved);
+  EXPECT_EQ(saved, ShannonBase::rapid_cost_estimator());
+}
+
+TEST(RapidGlobalAccessors, ResourceGroupNamesRoundTrip) {
+  auto &names = ShannonBase::ResMgmt::resource_group_names();
+  char *saved_tp = names.tp_group;
+  char *saved_ap = names.ap_group;
+  names.tp_group = const_cast<char *>("rapid_tp_test");
+  names.ap_group = const_cast<char *>("rapid_ap_test");
+  EXPECT_STREQ("rapid_tp_test", ShannonBase::ResMgmt::resource_group_names().tp_group);
+  EXPECT_STREQ("rapid_ap_test", ShannonBase::ResMgmt::resource_group_names().ap_group);
+  names.tp_group = saved_tp;
+  names.ap_group = saved_ap;
+}
+
+TEST(RapidGlobalAccessors, TempSpaceLimitRoundTrips) {
+  auto saved = ShannonBase::ResMgmt::temp_space_limit();
+  ShannonBase::ResMgmt::temp_space_limit() = saved + 4096;
+  EXPECT_EQ(saved + 4096, ShannonBase::ResMgmt::temp_space_limit());
+  ShannonBase::ResMgmt::temp_space_limit() = saved;
+}
+
+TEST(RapidGlobalAccessors, SelfLoadManagerRoundTrips) {
+  auto *saved = ShannonBase::self_load_manager();
+  ShannonBase::set_self_load_manager(nullptr);
+  EXPECT_EQ(nullptr, ShannonBase::self_load_manager());
+  ShannonBase::set_self_load_manager(saved);
+  EXPECT_EQ(saved, ShannonBase::self_load_manager());
+}
+
+TEST(RapidGlobalAccessors, MemoryRootAccessorReturnsStableRoot) {
+  EXPECT_EQ(&ShannonBase::rapid_mem_root(), &ShannonBase::rapid_mem_root());
 }

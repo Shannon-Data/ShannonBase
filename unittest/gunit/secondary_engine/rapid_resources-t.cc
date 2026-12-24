@@ -204,13 +204,13 @@ TEST(RapidResourcesTest, TempFilesShareStatementAndInstanceBudgets) {
   server.SetUp();
   auto *da = server.thd()->get_stmt_da();
   const auto old_hook = error_handler_hook.exchange(my_message_sql);
-  const auto old_limit = temp_space_limit;
+  const auto old_limit = temp_space_limit();
   const auto before = temp_space_usage();
   auto restore = create_scope_guard([&] {
-    temp_space_limit = old_limit;
+    temp_space_limit() = old_limit;
     error_handler_hook = old_hook;
   });
-  temp_space_limit = 1024;
+  temp_space_limit() = 1024;
   int first{}, second{}, third{};
   std::array<char, 512> data{};
   {

@@ -49,7 +49,6 @@
 #include "storage/rapid_engine/utils/memory_pool.h"
 
 namespace ShannonBase {
-extern std::shared_ptr<Utils::MemoryPool> shannon_rpd_memory_pool;
 namespace Imcs {
 
 namespace {
@@ -181,10 +180,10 @@ class ImcuRebuild : public ::testing::Test {
  protected:
   void SetUp() override {
     server.SetUp();
-    saved_pool = std::move(shannon_rpd_memory_pool);
+    saved_pool = std::move(shannon_rpd_memory_pool());
     Utils::MemoryPool::Config pool_config(128 << 20);
     pool_config.auto_defragmentation = false;
-    shannon_rpd_memory_pool = std::make_shared<Utils::MemoryPool>(pool_config);
+    shannon_rpd_memory_pool() = std::make_shared<Utils::MemoryPool>(pool_config);
 
     source = std::make_unique<Fake_TABLE>(3, true);
     source->s->db = {const_cast<char *>("test"), 4};
@@ -211,7 +210,7 @@ class ImcuRebuild : public ::testing::Test {
     imcu.reset();
     table.reset();
     source.reset();
-    shannon_rpd_memory_pool = std::move(saved_pool);
+    shannon_rpd_memory_pool() = std::move(saved_pool);
     server.TearDown();
   }
 
