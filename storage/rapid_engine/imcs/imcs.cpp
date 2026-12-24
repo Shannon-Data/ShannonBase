@@ -68,8 +68,6 @@
 #include "storage/rapid_engine/utils/utils.h"  //Utils
 
 namespace ShannonBase {
-extern ulonglong shannon_rpd_para_load_threshold;
-extern ulonglong shannon_rpd_para_parttb_load_threshold;
 SHANNON_THREAD_LOCAL std::string Rapid_load_context::extra_info_t::m_active_part_key;
 
 namespace Imcs {

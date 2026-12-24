@@ -47,7 +47,6 @@
 #include "storage/rapid_engine/trx/transaction.h"
 
 namespace ShannonBase {
-extern ulonglong shannon_rpd_purge_efficiency_threshold;
 
 namespace Imcs {
 Utils::MaintenanceWait BkgWorkerPool::m_maintenance_wait{

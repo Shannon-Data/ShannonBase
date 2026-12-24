@@ -61,7 +61,6 @@
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
-extern int shannon_rpd_async_column_threshold;
 
 namespace Populate {
 namespace RedoLog {
@@ -196,10 +195,15 @@ int load_index_caches() {
 }
 }  // namespace
 
-std::unordered_map<std::string, SYS_FIELD_TYPE_ID> current_sys_field_map = {
-    {SHANNON_DB_TRX_ID, SYS_FIELD_TYPE_ID::SYS_DB_TRX_ID},
-    {SHANNON_DB_ROW_ID, SYS_FIELD_TYPE_ID::SYS_DB_ROW_ID},
-    {SHANNON_DB_ROLL_PTR, SYS_FIELD_TYPE_ID::DB_ROLL_PTR}};
+namespace {
+const std::unordered_map<std::string, SYS_FIELD_TYPE_ID> &current_sys_field_map() {
+  static const std::unordered_map<std::string, SYS_FIELD_TYPE_ID> fields = {
+      {SHANNON_DB_TRX_ID, SYS_FIELD_TYPE_ID::SYS_DB_TRX_ID},
+      {SHANNON_DB_ROW_ID, SYS_FIELD_TYPE_ID::SYS_DB_ROW_ID},
+      {SHANNON_DB_ROLL_PTR, SYS_FIELD_TYPE_ID::DB_ROLL_PTR}};
+  return fields;
+}
+}  // namespace
 
 alignas(CACHE_LINE_SIZE) SHANNON_THREAD_LOCAL uchar LogParser::mysql_field_data_1[MAX_FIELD_WIDTH] = {0};
 
@@ -596,10 +600,11 @@ bool LogParser::rec_field_parse(Rapid_load_context *context, mem_heap_t *heap, I
   auto field_name = real_index->get_field(idx) ? real_index->get_field(idx)->name() : nullptr;
   if (!field_name) return false;
 
-  auto fld_type = current_sys_field_map.find(field_name);
-  auto is_trx_id = (fld_type != current_sys_field_map.end() && fld_type->second == SYS_FIELD_TYPE_ID::SYS_DB_TRX_ID);
-  auto is_row_id = (fld_type != current_sys_field_map.end() && fld_type->second == SYS_FIELD_TYPE_ID::SYS_DB_ROW_ID);
-  auto is_roll_ptr = (fld_type != current_sys_field_map.end() && fld_type->second == SYS_FIELD_TYPE_ID::DB_ROLL_PTR);
+  const auto &sys_fields = current_sys_field_map();
+  auto fld_type = sys_fields.find(field_name);
+  auto is_trx_id = (fld_type != sys_fields.end() && fld_type->second == SYS_FIELD_TYPE_ID::SYS_DB_TRX_ID);
+  auto is_row_id = (fld_type != sys_fields.end() && fld_type->second == SYS_FIELD_TYPE_ID::SYS_DB_ROW_ID);
+  auto is_roll_ptr = (fld_type != sys_fields.end() && fld_type->second == SYS_FIELD_TYPE_ID::DB_ROLL_PTR);
 
   // clang-format off
     // due to innodb col has not NOT_SECONDARY property, so check it with IMCS.

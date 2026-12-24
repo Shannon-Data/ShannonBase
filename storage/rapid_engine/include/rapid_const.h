@@ -30,8 +30,6 @@
 #include <vector>
 #include "my_inttypes.h"
 
-extern char *mysql_llm_home_ptr;
-
 namespace ShannonBase {
 using row_id_t = size_t;
 using table_id_t = uint64_t;

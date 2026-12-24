@@ -232,7 +232,7 @@ class TempFile {
   size_t m_buffer_bytes{0};
 };
 
-extern unsigned long long temp_space_limit;
+unsigned long long &temp_space_limit() noexcept;
 
 struct TempSpaceUsage {
   uint64_t current, peak, rejected;

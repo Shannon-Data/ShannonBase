@@ -85,8 +85,6 @@ class Cu;
 class CU;
 }  // namespace Imcs
 
-extern std::unordered_map<std::string, SYS_FIELD_TYPE_ID> current_sys_field_map;
-
 /**
   Statement context class for the Shannon Rapid engine.
 */
