@@ -1480,8 +1480,9 @@ void CU::update_statistics(const uchar *data, size_t len) {
 int CU::serialize(std::ostream &out, size_t snapshot_row_count, bool checkpoint) const {
   try {
     return serialize_payload(out, snapshot_row_count, checkpoint);
-  } catch (...) {
-    // Streams and allocations may throw; persistence callers expect a status.
+  } catch (const std::exception &) {
+    // Streams and allocations may throw std::exception derivatives; persistence
+    // callers expect a status.
     return HA_ERR_GENERIC;
   }
 }
@@ -1709,7 +1710,7 @@ int CU::deserialize(DictionaryRestoreContext *dictionaries, std::istream &in, si
 
   try {
     return deserialize_payload(dictionaries, in, expected_rows);
-  } catch (...) {
+  } catch (const std::exception &) {
     // Keep the same status-based contract as serialize(), including stream errors.
     return HA_ERR_GENERIC;
   }

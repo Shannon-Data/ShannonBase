@@ -58,7 +58,7 @@
 #include "storage/rapid_engine/imcs/imcs.h"
 #include "storage/rapid_engine/imcs/imcu.h"
 #include "storage/rapid_engine/imcs/table.h"
-#include "storage/rapid_engine/include/rapid_config.h"  // shannon_rpd_engine_cfg
+#include "storage/rapid_engine/include/rapid_config.h"  // RpdEngineConfig::Configuration()
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/populate/log_binlog_parser.h"
 #include "storage/rapid_engine/populate/log_dml_notification.h"

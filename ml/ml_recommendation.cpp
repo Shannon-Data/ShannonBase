@@ -178,7 +178,7 @@ int ML_recommendation::train(THD *, Json_wrapper &model_object, Json_wrapper &mo
     user_metadata_wrapper = m_options.lookup(key_user);
   }
 
-  auto share = ShannonBase::shannon_loaded_tables->get(m_sch_name.c_str(), m_table_name.c_str());
+  auto share = ShannonBase::loaded_tables()->get(m_sch_name.c_str(), m_table_name.c_str());
   if (!share) {
     std::ostringstream err;
     err << m_sch_name << "." << m_table_name << " NOT loaded into rapid engine";

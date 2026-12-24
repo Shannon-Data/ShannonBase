@@ -40,7 +40,7 @@
 #endif
 #endif
 
-#include "storage/innobase/include/ut0dbg.h"  // ut_a
+#include "storage/innobase/include/univ.i"  // ut_a
 #include "storage/rapid_engine/imcs/index/art/art.h"
 
 namespace ShannonBase {

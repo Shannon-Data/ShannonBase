@@ -93,7 +93,7 @@ void SetPathCost(AccessPath *path, double total, double startup, double reusable
 }
 
 CostEstimator *RapidCostEstimator() {
-  if (ShannonBase::shannon_rpd_cost_est_instances) return ShannonBase::shannon_rpd_cost_est_instances;
+  if (ShannonBase::rapid_cost_estimator()) return ShannonBase::rapid_cost_estimator();
   return CostModelServer::Instance(CostEstimator::EngineType::RAPID);
 }
 
@@ -479,7 +479,7 @@ double SelectivityEstimator::estimate_predicate_selectivity_internal(const TABLE
   *can_use_storage_index = false;
   auto get_rapid_table = [&](const TABLE *table) -> Imcs::RpdTable * {
     if (!table || !table->file) return nullptr;
-    auto share = ShannonBase::shannon_loaded_tables->get(table->s->db.str, table->s->table_name.str);
+    auto share = ShannonBase::loaded_tables()->get(table->s->db.str, table->s->table_name.str);
     if (!share) return nullptr;
     return ShannonBase::Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
   };
@@ -1315,7 +1315,7 @@ double RpdCostEstimator::calculate_hash_join_cost_detailed(double probe_rows, do
 Imcs::RpdTable *RpdCostEstimator::get_rapid_table(TABLE *table) {
   if (!table || !table->file) return nullptr;
 
-  auto share = ShannonBase::shannon_loaded_tables->get(table->s->db.str, table->s->table_name.str);
+  auto share = ShannonBase::loaded_tables()->get(table->s->db.str, table->s->table_name.str);
   if (!share) return nullptr;
 
   return ShannonBase::Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
@@ -2044,7 +2044,7 @@ bool ModifyTableScanCost(const THD *thd, const JoinHypergraph &graph, const Acce
   if (table->s != nullptr && table->s->tmp_table != NO_TMP_TABLE) return false;
 
   auto get_rpd_table = [&](TABLE *table) -> ShannonBase::Imcs::RpdTable * {
-    auto share = ShannonBase::shannon_loaded_tables->get(table->s->db.str, table->s->table_name.str);
+    auto share = ShannonBase::loaded_tables()->get(table->s->db.str, table->s->table_name.str);
     if (!share) return nullptr;
     return ShannonBase::Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
   };
@@ -2129,7 +2129,7 @@ bool ModifyTableScanCost(const THD *thd, const JoinHypergraph &graph, const Acce
   double effective_rows = total_rows * row_selectivity;
   double effective_imcus [[maybe_unused]] = total_imcus * (1.0 - imcu_skip_ratio);
 
-  double scan_cost = ShannonBase::shannon_rpd_cost_est_instances->cost(thd, rpd_table, path);
+  double scan_cost = ShannonBase::rapid_cost_estimator()->cost(thd, rpd_table, path);
   if (imcu_skip_ratio > 0) scan_cost *= (1.0 - imcu_skip_ratio);
 
   const_cast<AccessPath *>(path)->set_cost(scan_cost);
@@ -2243,7 +2243,7 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
   if (thd != nullptr && thd->is_error()) return true;
 
   auto get_rpd_table = [&](TABLE *table) -> ShannonBase::Imcs::RpdTable * {
-    auto share = ShannonBase::shannon_loaded_tables->get(table->s->db.str, table->s->table_name.str);
+    auto share = ShannonBase::loaded_tables()->get(table->s->db.str, table->s->table_name.str);
     if (!share) return nullptr;
     return ShannonBase::Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
   };
@@ -2490,7 +2490,7 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
 
   const bool build_side_is_a_choice = hj_expr != nullptr && (hj_expr->type == RelationalExpression::INNER_JOIN ||
                                                              hj_expr->type == RelationalExpression::MULTI_INNER_JOIN);
-  const auto *estimator = ShannonBase::shannon_rpd_cost_est_instances;
+  const auto *estimator = ShannonBase::rapid_cost_estimator();
   const double build_cpu = inner_rows * estimator->memory_factor() * RpdCostEstimator::HASH_BUILD_FACTOR;
   const double probe_cpu = outer_rows * estimator->cpu_factor() * RpdCostEstimator::HASH_PROBE_FACTOR;
   double join_cost =
@@ -2520,9 +2520,9 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
     // cardinalities or reconstructing plans. MySQL retains control of legal
     // join orders, hints, dependencies and physical ordering properties.
     const double copy_cost = work.build_copy_bytes * RapidCostConstants::kHashBuildCopyPerByte *
-                             ShannonBase::shannon_rpd_cost_est_instances->memory_factor();
+                             ShannonBase::rapid_cost_estimator()->memory_factor();
     const double hash_byte_cost =
-        RapidCostConstants::kHashKeyPerByte * ShannonBase::shannon_rpd_cost_est_instances->cpu_factor();
+        RapidCostConstants::kHashKeyPerByte * ShannonBase::rapid_cost_estimator()->cpu_factor();
     join_cost += copy_cost + work.key_bytes * hash_byte_cost;
     build_work_cost += copy_cost + inner_rows * key_width * hash_byte_cost;
   } else if (build_side_is_a_choice && string_payload) {
@@ -2562,7 +2562,7 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
 
 // The price ModifyHashJoinCost() charges; a nested loop run as a hash join pays the same.
 static double VectorizedHashJoinCost(double build_rows, double probe_rows) {
-  return ShannonBase::shannon_rpd_cost_est_instances->cost(
+  return ShannonBase::rapid_cost_estimator()->cost(
       CostEstimator::Type::HASH_JOIN,
       CostInputs::Cards(static_cast<ha_rows>(build_rows), static_cast<ha_rows>(probe_rows)));
 }
@@ -2581,7 +2581,7 @@ bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, b
   }
   if (table == nullptr || table->file == nullptr || ref == nullptr) return false;
 
-  auto share = ShannonBase::shannon_loaded_tables->get(table->s->db.str, table->s->table_name.str);
+  auto share = ShannonBase::loaded_tables()->get(table->s->db.str, table->s->table_name.str);
   if (share == nullptr) return false;  // not priceable: keep the lookup
 
   Imcs::RpdTable *rpd_table = Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
@@ -2595,7 +2595,7 @@ bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, b
   scan.index_scan().idx = ref->key;
   scan.index_scan().use_order = false;
   scan.index_scan().reverse = false;
-  const double cost = ShannonBase::shannon_rpd_cost_est_instances->cost(thd, rpd_table, &scan);
+  const double cost = ShannonBase::rapid_cost_estimator()->cost(thd, rpd_table, &scan);
 
   const double rows = (table->file->stats.records != HA_POS_ERROR) ? static_cast<double>(table->file->stats.records)
                                                                    : lookup->num_output_rows();
@@ -2611,7 +2611,7 @@ bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, b
   const auto work =
       RpdCostEstimator::ColumnarJoinCostEstimator::estimate(build_rows, probe_rows, build_width, key_width);
   const double copy = work.build_copy_bytes * RapidCostConstants::kHashBuildCopyPerByte *
-                      ShannonBase::shannon_rpd_cost_est_instances->memory_factor();
+                      ShannonBase::rapid_cost_estimator()->memory_factor();
   const auto spill = EstimateHashSpillBytes(thd, build_rows, build_width, probe_rows, probe_width,
                                             outer_rows * std::max(1.0, lookup->num_output_rows()), key_width);
   const double widened =
@@ -2924,4 +2924,13 @@ bool ModifyMaterializeCost(THD *thd, const JoinHypergraph &graph, AccessPath *pa
   return false;
 }
 }  // namespace Optimizer
+}  // namespace ShannonBase
+
+namespace ShannonBase {
+namespace {
+Optimizer::CostEstimator *g_rapid_cost_estimator{nullptr};
+}  // namespace
+
+Optimizer::CostEstimator *rapid_cost_estimator() noexcept { return g_rapid_cost_estimator; }
+void set_rapid_cost_estimator(Optimizer::CostEstimator *estimator) noexcept { g_rapid_cost_estimator = estimator; }
 }  // namespace ShannonBase

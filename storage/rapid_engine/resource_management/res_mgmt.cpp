@@ -373,12 +373,15 @@ void PoolMemoryResource::do_deallocate(void *pointer, size_t bytes, size_t align
   m_state->pool->deallocate(pointer, std::max<size_t>(bytes, 1));
 }
 
-std::atomic<uint64_t> cpu_restore_failures{0};
-char *tp_resource_group{nullptr};
-char *ap_resource_group{nullptr};
-char *sync_resource_group{nullptr};
-char *maint_resource_group{nullptr};
-char *maint_user_resource_group{nullptr};
+ResourceGroupNames &resource_group_names() noexcept {
+  static ResourceGroupNames names;
+  return names;
+}
+
+std::atomic<uint64_t> &cpu_restore_failures() noexcept {
+  static std::atomic<uint64_t> failures{0};
+  return failures;
+}
 
 WorkGovernor &work_governor() {
   static WorkGovernor governor;
@@ -424,13 +427,13 @@ struct NotificationGuard {
   const bool previous{rapid_notification};
 };
 
-const char *maint_user_name() { return auto_native.load() ? auto_names[4] : maint_user_resource_group; }
+const char *maint_user_name() { return auto_native.load() ? auto_names[4] : resource_group_names().maint_user_group; }
 
 const char *group_name(WorkClass kind) {
   if (auto_native.load()) return auto_names[static_cast<size_t>(kind) + 1];
-  return kind == WorkClass::AP     ? ap_resource_group
-         : kind == WorkClass::SYNC ? sync_resource_group
-                                   : maint_resource_group;
+  return kind == WorkClass::AP     ? resource_group_names().ap_group
+         : kind == WorkClass::SYNC ? resource_group_names().sync_group
+                                   : resource_group_names().maint_group;
 }
 
 #ifdef SHANNON_LINUX_PLATFORM
@@ -514,7 +517,7 @@ void restore_binding(unsigned long long tid) {
   if (thread_start(tid) == found->second.start_time && !sched_getaffinity(tid, sizeof(current), &current) &&
       CPU_EQUAL(&current, &found->second.applied)) {
     if (sched_setaffinity(tid, sizeof(current), &found->second.original)) {
-      if (errno != ESRCH) ++cpu_restore_failures;
+      if (errno != ESRCH) ++cpu_restore_failures();
       return;
     }
   }
@@ -564,7 +567,7 @@ void auto_thread_callback(const PSI_thread_attrs *notification) {
     // A child can inherit TP while its parent is being restored. Drain these
     // notifications before removing the groups or discarding the saved plan.
     if (CPU_EQUAL(&current, &tp) && sched_setaffinity(tid, sizeof(current), &auto_available) && errno != ESRCH)
-      ++cpu_restore_failures;
+      ++cpu_restore_failures();
     auto_bindings.erase(tid);
     return;
   }
@@ -696,9 +699,10 @@ const char *check_plan(Pins &pins, std::unique_lock<std::mutex> &cpu_lock, unsig
 #ifndef SHANNON_LINUX_PLATFORM
   return "Rapid STRICT_CPU requires Linux CPU affinity and topology support";
 #else
-  const std::array<const char *, 4> names{
-      automatic ? auto_names[0] : tp_resource_group, automatic ? auto_names[1] : ap_resource_group,
-      automatic ? auto_names[2] : sync_resource_group, automatic ? auto_names[3] : maint_resource_group};
+  const std::array<const char *, 4> names{automatic ? auto_names[0] : resource_group_names().tp_group,
+                                          automatic ? auto_names[1] : resource_group_names().ap_group,
+                                          automatic ? auto_names[2] : resource_group_names().sync_group,
+                                          automatic ? auto_names[3] : resource_group_names().maint_group};
   std::set<std::pair<int, int>> occupied;
   // Filled from the TP group in the first iteration; zeroed so the source
   // thread audit below can never read an indeterminate mask.
@@ -733,7 +737,7 @@ const char *check_plan(Pins &pins, std::unique_lock<std::mutex> &cpu_lock, unsig
       });
   }
 
-  auto *maint_user = pins.get(automatic ? auto_names[4] : maint_user_resource_group);
+  auto *maint_user = pins.get(automatic ? auto_names[4] : resource_group_names().maint_user_group);
   auto *maint_system = pins.get(names[3]);
   cpu_set_t user_mask, system_mask;
   if (!maint_user || !maint_user->enabled() || maint_user->type() != resourcegroups::Type::USER_RESOURCE_GROUP ||
@@ -914,9 +918,11 @@ static void provision_auto_resources() {
   auto_reason = "Linux CPU affinity is unavailable; software admission retained";
 #else
   auto *mgr = Manager::instance();
-  if ((tp_resource_group && *tp_resource_group) || (ap_resource_group && *ap_resource_group) ||
-      (sync_resource_group && *sync_resource_group) || (maint_resource_group && *maint_resource_group) ||
-      (maint_user_resource_group && *maint_user_resource_group)) {
+  if ((resource_group_names().tp_group && *resource_group_names().tp_group) ||
+      (resource_group_names().ap_group && *resource_group_names().ap_group) ||
+      (resource_group_names().sync_group && *resource_group_names().sync_group) ||
+      (resource_group_names().maint_group && *resource_group_names().maint_group) ||
+      (resource_group_names().maint_user_group && *resource_group_names().maint_user_group)) {
     auto_reason = "explicit resource group configuration present; software admission retained";
     return;
   }
@@ -1218,7 +1224,7 @@ struct WorkScope::State {
         if (have_mask && sched_setaffinity(0, sizeof(restore_mask), &restore_mask)) failed = true;
 #endif
         if (failed) {
-          ++cpu_restore_failures;
+          ++cpu_restore_failures();
           sql_print_error("Rapid failed to restore original thread resource group/CPU affinity; terminating session");
           thd->killed = THD::KILL_CONNECTION;
         }
@@ -1275,7 +1281,8 @@ const char *WorkScope::enter(THD *thd, WorkClass kind, bool wait, const std::fun
     return nullptr;
   }
   if (mode == IsolationMode::OFF || mode == IsolationMode::OBSERVE ||
-      ((!name || !*name) && !(kind == WorkClass::MAINT && maint_user_resource_group && *maint_user_resource_group))) {
+      ((!name || !*name) && !(kind == WorkClass::MAINT && resource_group_names().maint_user_group &&
+                              *resource_group_names().maint_user_group))) {
     if (mode == IsolationMode::STRICT_CPU) return "Rapid STRICT_CPU resource group is not configured";
     m_state = std::move(state);
     return nullptr;

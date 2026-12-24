@@ -48,8 +48,8 @@
 #endif
 
 #include "scope_guard.h"
-#include "sql/log.h"                          // sql_print_warning
-#include "storage/innobase/include/ut0dbg.h"  // DBUG_PRINT, UNIV_SQL_NULL
+#include "sql/log.h"                        // sql_print_warning
+#include "storage/innobase/include/univ.i"  // DBUG_PRINT, UNIV_SQL_NULL
 #include "storage/rapid_engine/autopilot/loader.h"
 #include "storage/rapid_engine/imcs/cu.h"
 #include "storage/rapid_engine/imcs/imcu.h"

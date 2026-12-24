@@ -129,10 +129,22 @@ struct SHANNON_ALIGNAS PopBufferShard {
   std::unordered_map<table_id_t, std::shared_ptr<table_pop_buffer_t>> buffers;
 };
 
-extern PopBufferShard shannon_pop_shards[POP_SHARD_COUNT];
+/**
+ * Process-wide change-propagation state, owned behind one accessor rather than
+ * free globals so shutdown and tests can reason about its lifetime.
+ */
+struct PropagationState {
+  PopBufferShard shards[POP_SHARD_COUNT];
+  std::atomic<uint64> data_size{0};
+  std::shared_mutex tables_mutex;
+  std::multiset<std::string> tables;
+  std::atomic<bool> thread_started{false};
+};
+
+PropagationState &propagation_state() noexcept;
 
 inline PopBufferShard &get_pop_shard(table_id_t tid) noexcept {
-  return shannon_pop_shards[tid & (POP_SHARD_COUNT - 1)];
+  return propagation_state().shards[tid & (POP_SHARD_COUNT - 1)];
 }
 
 inline bool pop_buff_contains(table_id_t table_id) noexcept {
@@ -143,7 +155,7 @@ inline bool pop_buff_contains(table_id_t table_id) noexcept {
 }
 
 inline bool pop_buff_empty() noexcept {
-  for (auto &shard : shannon_pop_shards) {
+  for (auto &shard : propagation_state().shards) {
     std::shared_lock<std::shared_mutex> lk(shard.mutex);
     for (const auto &[_, tbuf] : shard.buffers)
       if (tbuf && tbuf->has_pending()) return false;
@@ -153,7 +165,7 @@ inline bool pop_buff_empty() noexcept {
 
 inline size_t pop_buff_table_count() noexcept {
   size_t n{0};
-  for (auto &shard : shannon_pop_shards) {
+  for (auto &shard : propagation_state().shards) {
     std::shared_lock<std::shared_mutex> lk(shard.mutex);
     for (const auto &[_, tbuf] : shard.buffers)
       if (tbuf && tbuf->has_pending()) ++n;
@@ -190,9 +202,6 @@ void QuarantinePropagationTables(const std::vector<table_id_t> &table_ids);
 bool IsPropagationBroken(table_id_t table_id) noexcept;
 
 // how many data was in shannon_pop_buff?
-extern std::atomic<uint64> shannon_pop_data_sz;
-extern std::shared_mutex shannon_pop_table_mutex;
-extern std::multiset<std::string> shannon_pop_tables;
 
 class PopulatorImpl : public Populator::Impl {
  public:
@@ -247,7 +256,7 @@ class PopulatorImpl : public Populator::Impl {
    * @note
    * - When `file == nullptr`, this function transfers ownership of `changed_rec`
    *   into the global `shannon_pop_buff` and increases the global memory usage counter
-   *   `shannon_pop_data_sz` atomically.
+   *   `propagation_state().data_size` atomically.
    * - The background thread (`rapid_log_coordinator`) periodically monitors
    *   the buffer size and launches worker threads to process and propagate
    *   these buffered changes.

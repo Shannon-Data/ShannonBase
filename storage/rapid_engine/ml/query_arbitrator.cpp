@@ -620,7 +620,7 @@ bool Query_arbitrator::dynamic_feature_normalization(THD *thd) {
   // If queue is too long or CP is too long, this mechanism wants to progressively start
   // shifting queries to mysql, moving gradually towards the heavier queries
   if (ShannonBase::Populate::Populator::active() &&
-      ShannonBase::Populate::shannon_pop_data_sz.load(std::memory_order_relaxed) >
+      ShannonBase::Populate::propagation_state().data_size.load(std::memory_order_relaxed) >
           ShannonBase::SHANNON_MAX_POPULATION_BUFFER_SIZE) {
     return false;
   }
@@ -628,7 +628,7 @@ bool Query_arbitrator::dynamic_feature_normalization(THD *thd) {
   // to checkts whether query involves tables are still in pop queue. if yes, go innodb.
   if (thd->variables.use_secondary_engine != SECONDARY_ENGINE_FORCED) {
     for (auto &table_ref : stmt_context->get_query_tables()) {
-      auto share = ShannonBase::shannon_loaded_tables->get(table_ref->db, table_ref->table_name);
+      auto share = ShannonBase::loaded_tables()->get(table_ref->db, table_ref->table_name);
       auto table_id = share ? share->m_tableid : 0;
       if (ShannonBase::Populate::pop_buff_contains(table_id)) return false;  // still in propation processing.
       if (ShannonBase::Populate::Populator::mark_table_required(table_id)) return false;
@@ -650,7 +650,7 @@ bool Query_arbitrator::check_dict_encoding_projection(THD *thd) {
   auto table_ref = thd->lex->unit->first_query_block()->leaf_tables;
   for (; table_ref; table_ref = table_ref->next_leaf) {
     if (table_ref->is_view_or_derived()) continue;
-    auto share = ShannonBase::shannon_loaded_tables->get(table_ref->db, table_ref->table_name);
+    auto share = ShannonBase::loaded_tables()->get(table_ref->db, table_ref->table_name);
     if (!share) return true;
 
     auto table_id = share->m_tableid;

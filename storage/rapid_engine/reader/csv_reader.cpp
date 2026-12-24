@@ -31,7 +31,7 @@
 #include <string>
 
 #include "include/my_base.h"  //key_range
-#include "include/ut0dbg.h"
+#include "storage/innobase/include/univ.i"
 
 namespace ShannonBase {
 namespace Reader {

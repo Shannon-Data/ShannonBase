@@ -27,6 +27,7 @@
 #define __SHANNONBASE_RPD_CONFIG_H__
 #include <cstring>
 #include <mutex>
+#include "mysql/psi/mysql_thread.h"
 #include "storage/rapid_engine/autopilot/loader.h"
 #include "storage/rapid_engine/compress/algorithms.h"
 #include "storage/rapid_engine/include/rapid_const.h"
@@ -107,11 +108,16 @@ struct SHANNON_ALIGNAS RpdEngineConfig {
   }
 };
 
-// shannonbase engine configuration.
-extern RpdEngineConfig shannon_rpd_engine_cfg;
-
 // all the loaded tables information.
-extern LoadedTables *shannon_loaded_tables;
+LoadedTables *loaded_tables() noexcept;
+void set_loaded_tables(LoadedTables *tables) noexcept;
+
+// Rapid-owned PFS thread keys, registered by the Rapid handler at startup.
+extern PSI_thread_key rapid_populate_thread_key;
+extern PSI_thread_key rapid_self_load_thread_key;
+extern PSI_thread_key rapid_recovery_thread_key;
+extern PSI_thread_key rapid_maintenance_thread_key;
+extern PSI_thread_key rapid_parallel_part_thread_key;
 
 extern Autopilot::SelfLoadManager *shannon_self_load_mgr_inst;
 }  // namespace ShannonBase

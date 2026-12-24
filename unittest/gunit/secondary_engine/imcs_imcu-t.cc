@@ -105,8 +105,8 @@ TEST(TableMetadataTest, Statistics) {
 }
 
 TEST(BkgWorkerPoolTest, StartupUsesParsedIntervalAndShutdownWakesLongWait) {
-  const auto previous = ShannonBase::shannon_rpd_engine_cfg.gc_interval_seconds;
-  ShannonBase::shannon_rpd_engine_cfg.gc_interval_seconds = 123;
+  const auto previous = ShannonBase::RpdEngineConfig::Configuration().gc_interval_seconds;
+  ShannonBase::RpdEngineConfig::Configuration().gc_interval_seconds = 123;
   auto *pool = BkgWorkerPool::try_instance();
   EXPECT_NE(nullptr, pool);
   EXPECT_EQ(123U, BkgWorkerPool::gc_interval_seconds());
@@ -117,7 +117,7 @@ TEST(BkgWorkerPoolTest, StartupUsesParsedIntervalAndShutdownWakesLongWait) {
   const auto started = std::chrono::steady_clock::now();
   BkgWorkerPool::shutdown_all(true);
   EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(2));
-  ShannonBase::shannon_rpd_engine_cfg.gc_interval_seconds = previous;
+  ShannonBase::RpdEngineConfig::Configuration().gc_interval_seconds = previous;
 }
 
 }  // namespace Imcs

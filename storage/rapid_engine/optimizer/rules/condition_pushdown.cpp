@@ -861,8 +861,8 @@ double PredicatePushDown::estimate_equality_selectivity(Item_func *eq_func) {
   if (field_item && field_item->field) {
     // Assume you have an interface to get storage engine statistics
     uint32_t col_idx = field_item->field->field_index();
-    auto share = ShannonBase::shannon_loaded_tables->get(field_item->field->table->s->db.str,
-                                                         field_item->field->table->s->table_name.str);
+    auto share = ShannonBase::loaded_tables()->get(field_item->field->table->s->db.str,
+                                                   field_item->field->table->s->table_name.str);
     auto rpd_table = share ? Imcs::Imcs::instance()->get_rpd_table(share->m_tableid) : nullptr;
     if (rpd_table) {
       auto ndv = rpd_table->meta().fields[col_idx].distinct_count;

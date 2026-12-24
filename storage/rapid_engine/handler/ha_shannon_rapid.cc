@@ -25,8 +25,8 @@
 
 #include <optional>
 #include <thread>
-#include "storage/rapid_engine/service/change_notification.h"
-#include "storage/rapid_engine/service/recovery_service.h"
+#include "mysql/psi/mysql_thread.h"
+#include "storage/rapid_engine/populate/log_change_notification.h"
 
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
 
@@ -126,25 +126,32 @@ static void rapid_register_tx(handlerton *const hton, THD *const thd, ShannonBas
 static bool rpd_thd_trx_is_auto_commit(THD *thd);
 
 namespace ShannonBase {
+// Rapid-owned PFS thread keys. Defined as raw PSI_thread_key so they do not
+// join InnoDB's startup key-registration count validation.
+PSI_thread_key rapid_populate_thread_key;
+PSI_thread_key rapid_self_load_thread_key;
+PSI_thread_key rapid_recovery_thread_key;
+PSI_thread_key rapid_maintenance_thread_key;
+PSI_thread_key rapid_parallel_part_thread_key;
+
 // ShannonBase Rapid Engine handlerton.
 handlerton *shannon_rapid_hton_ptr{nullptr};
 
 MEM_ROOT rapid_mem_root(PSI_NOT_INSTRUMENTED, 1024);
 
-// shannon rapid engine configuration.
-RpdEngineConfig shannon_rpd_engine_cfg;
-
 // Global rapid engine instances.
 std::shared_ptr<Utils::MemoryPool> shannon_rpd_memory_pool{nullptr};
 
 // Column information for tables loaded into Shannon Rapid.
-rpd_columns_container shannon_rpd_columns_info;
-std::mutex shannon_rpd_columns_mutex;
 
 // Shannon Rapid Engine Cost estimator.
-ShannonBase::Optimizer::CostEstimator *shannon_rpd_cost_est_instances{nullptr};
 
-LoadedTables *shannon_loaded_tables{nullptr};
+namespace {
+LoadedTables *g_loaded_tables{nullptr};
+}  // namespace
+
+LoadedTables *loaded_tables() noexcept { return g_loaded_tables; }
+void set_loaded_tables(LoadedTables *tables) noexcept { g_loaded_tables = tables; }
 
 // Self-Load manager instance.
 ShannonBase::Autopilot::SelfLoadManager *shannon_self_load_mgr_inst{nullptr};
@@ -204,7 +211,7 @@ ha_rapid::ha_rapid(handlerton *hton, TABLE_SHARE *table_share_arg)
     : handler(hton, table_share_arg), m_share(nullptr), m_thd(ha_thd()) {}
 
 int ha_rapid::open(const char *name, int, uint open_flags, const dd::Table *table_def) {
-  auto share = shannon_loaded_tables->get(table_share->db.str, table_share->table_name.str);
+  auto share = loaded_tables()->get(table_share->db.str, table_share->table_name.str);
   if (share == nullptr) return secondary_error("Table has not been loaded", HA_ERR_GENERIC);
 
   if (table_def == nullptr) return secondary_error("Rapid: missing table definition", HA_ERR_GENERIC);
@@ -254,7 +261,7 @@ int ha_rapid::reset() {
 int ha_rapid::info(unsigned int flags) {
   if (!(flags & HA_STATUS_VARIABLE)) return ShannonBase::SHANNON_SUCCESS;
 
-  auto share = shannon_loaded_tables->get(table_share->db.str, table_share->table_name.str);
+  auto share = loaded_tables()->get(table_share->db.str, table_share->table_name.str);
   if (share == nullptr) return secondary_error("Table has not been loaded", HA_ERR_GENERIC);
 
   auto rpd_tb = Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(share->m_tableid);
@@ -286,7 +293,7 @@ unsigned long ha_rapid::index_flags(unsigned int idx, unsigned int part, bool al
   // an access path whose per-partition callbacks would have to fail at runtime.
   if (table->part_info != nullptr) return 0;
 
-  auto share = shannon_loaded_tables->get(table->s->db.str, table->s->table_name.str);
+  auto share = loaded_tables()->get(table->s->db.str, table->s->table_name.str);
   if (share == nullptr) return 0;
 
   auto *rpd_tb = Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
@@ -339,7 +346,7 @@ std::optional<std::string> check_loadable(const TABLE &table) {
   const char *db = table.s->db.str;
   const char *tbl = table.s->table_name.str;
 
-  if (shannon_loaded_tables->get(db, tbl) != nullptr) return std::string(db) + "." + tbl + " already loaded";
+  if (loaded_tables()->get(db, tbl) != nullptr) return std::string(db) + "." + tbl + " already loaded";
 
   if (table.s->is_missing_primary_key()) return std::string(db) + "." + tbl + " requires PK for loading into rapid";
 
@@ -359,7 +366,7 @@ std::optional<std::string> check_loadable(const TABLE &table) {
 int ha_rapid::records(ha_rows *num_rows) {
   *num_rows = HA_POS_ERROR;  // overwritten only on success
 
-  auto share = shannon_loaded_tables->get(table_share->db.str, table_share->table_name.str);
+  auto share = loaded_tables()->get(table_share->db.str, table_share->table_name.str);
   if (share == nullptr) return secondary_error("Table has not been loaded", HA_ERR_GENERIC);
 
   auto rpd_tb = Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(share->m_tableid);
@@ -411,8 +418,9 @@ int ha_rapid::records(ha_rows *num_rows) {
   // table is reloaded while waiting.
   const auto wait_for_query_watermark = [this, &rpd_tb, &barrier_error](Barrier barrier) -> WaitOutcome {
     THD *thd = current_thd;
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(ShannonBase::shannon_rpd_engine_cfg.query_sync_timeout_ms);
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(ShannonBase::RpdEngineConfig::Configuration().query_sync_timeout_ms);
     while (barrier.needs_wait()) {
       if (std::chrono::steady_clock::now() >= deadline) return {false, "CAPTURE synchronization timed out"};
       if (thd != nullptr && thd->killed) return {false, nullptr};
@@ -434,7 +442,7 @@ int ha_rapid::records(ha_rows *num_rows) {
         case TablePropagationWaitResult::BROKEN:
           return {false, rapid_err_msg(RapidErrMsgIndex::BROKEN_WAITING)};
         case TablePropagationWaitResult::GONE: {
-          auto share = shannon_loaded_tables->get(table_share->db.str, table_share->table_name.str);
+          auto share = loaded_tables()->get(table_share->db.str, table_share->table_name.str);
           if (share == nullptr) return {false, rapid_err_msg(RapidErrMsgIndex::UNLOADED_WAITING)};
           rpd_tb =
               Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(share->m_tableid);
@@ -471,7 +479,7 @@ ha_rows ha_rapid::records_in_range(unsigned int index, key_range *min_key, key_r
 double ha_rapid::scan_time() {
   DBUG_TRACE;
 
-  const double t = (stats.records + stats.deleted) * ShannonBase::shannon_rpd_cost_est_instances->io_factor();
+  const double t = (stats.records + stats.deleted) * ShannonBase::rapid_cost_estimator()->io_factor();
   return t;
 }
 
@@ -540,9 +548,8 @@ int ha_rapid::load_table(const TABLE &table_arg, bool *skip_metadata_update [[ma
   m_share->is_partitioned = false;
   m_share->m_tableid = context.m_table_id;
 
-  shannon_loaded_tables->add(db, tbl, m_share);
-  if (shannon_loaded_tables->get(db, tbl) == nullptr)
-    return secondary_error("Failed to load table", HA_ERR_KEY_NOT_FOUND);
+  loaded_tables()->add(db, tbl, m_share);
+  if (loaded_tables()->get(db, tbl) == nullptr) return secondary_error("Failed to load table", HA_ERR_KEY_NOT_FOUND);
 
   // Start the population thread now that a table is loaded.
   if (const char *error = Populate::Populator::start(propagation)) return secondary_error(error, HA_ERR_GENERIC);
@@ -553,7 +560,7 @@ int ha_rapid::unload_table(const char *db_name, const char *table_name, bool err
   DBUG_TRACE;
   std::shared_lock mode_lock(ShannonBase::Populate::propagation_mode_mutex);
   // stop the table worker thread.
-  const auto share = shannon_loaded_tables->get(db_name, table_name);
+  const auto share = loaded_tables()->get(db_name, table_name);
   if (!share && error_if_not_loaded)
     return secondary_error(std::string(db_name) + "." + table_name + " table is not loaded into rapid yet",
                            HA_ERR_GENERIC);
@@ -574,18 +581,15 @@ int ha_rapid::unload_table(const char *db_name, const char *table_name, bool err
   context.m_table_name = table_name;
   Imcs::Imcs::instance()->unload_table(&context, table_id, false);
 
-  {
-    std::lock_guard<std::mutex> lock(ShannonBase::shannon_rpd_columns_mutex);
-    std::erase_if(ShannonBase::shannon_rpd_columns_info, [&](const auto &col) {
-      return std::strcmp(db_name, col.schema_name) == 0 && std::strcmp(table_name, col.table_name) == 0;
-    });
-  }
+  ShannonBase::RpdColumnRegistry::Instance().erase_if([&](const auto &col) {
+    return std::strcmp(db_name, col.schema_name) == 0 && std::strcmp(table_name, col.table_name) == 0;
+  });
 
-  shannon_loaded_tables->erase(db_name, table_name);
+  loaded_tables()->erase(db_name, table_name);
   ShannonBase::RpdMirror::Registry::mark_unloaded(db_name, table_name);
 
   // Last loaded table gone: stop the population thread too.
-  if (shannon_loaded_tables->size() == 0) ShannonBase::Populate::Populator::shutdown();
+  if (loaded_tables()->size() == 0) ShannonBase::Populate::Populator::shutdown();
 
   return ShannonBase::SHANNON_SUCCESS;
 }
@@ -662,7 +666,7 @@ int ha_rapid::rnd_next(uchar *buf) {
   auto *reader_pool = ShannonBase::Imcs::Imcs::pool();
   const bool use_async =
       reader_pool != nullptr && !ShannonBase::ResMgmt::limits_execution(ShannonBase::ResMgmt::work_governor().mode()) &&
-      table_share->fields > static_cast<uint>(ShannonBase::shannon_rpd_engine_cfg.async_column_threshold);
+      table_share->fields > static_cast<uint>(ShannonBase::RpdEngineConfig::Configuration().async_column_threshold);
 
   int error = use_async ? boost::asio::co_spawn(*reader_pool, m_cursor->next_async(buf), boost::asio::use_future).get()
                         : m_cursor->next(buf);
@@ -1159,7 +1163,7 @@ void NotifyCreateTable(struct HA_CREATE_INFO *create_info, const char *db, const
   ShannonBase::RpdMirror::Registry::upsert(tid, db, table_name, eng_str, is_partitioned);
 
   // schema meta data embedding
-  if (ShannonBase::shannon_rpd_engine_cfg.enable_schema_embedding) {
+  if (ShannonBase::RpdEngineConfig::Configuration().enable_schema_embedding) {
     std::string doc = ShannonBase::ML::serialize_from_dd_table(db, table_name, table_obj,
                                                                ShannonBase::ML::SerializeMode::WITH_COMMENTS);
     ShannonBase::ML::DDLEvent ev{ShannonBase::ML::DDLEventType::CREATE, db, table_name, std::move(doc)};
@@ -1178,7 +1182,7 @@ void NotifyDropTable(Table_ref *tab) {
 
   ShannonBase::RpdMirror::Registry::erase(tab->get_db_name(), tab->get_table_name());
 
-  if (ShannonBase::shannon_rpd_engine_cfg.enable_schema_embedding) {
+  if (ShannonBase::RpdEngineConfig::Configuration().enable_schema_embedding) {
     ShannonBase::ML::DDLEvent ev{ShannonBase::ML::DDLEventType::DROP, tab->get_db_name(), tab->get_table_name(), ""};
     ShannonBase::ML::shannon_ml_on_ddl_event(ev);
   }
@@ -1194,7 +1198,7 @@ bool NotifyAlterTable(THD *thd, const MDL_key *mdl_key, ha_notification_type not
 
   Notify_hook_da_guard da_guard;
 
-  if (ShannonBase::shannon_rpd_engine_cfg.enable_schema_embedding) {
+  if (ShannonBase::RpdEngineConfig::Configuration().enable_schema_embedding) {
     ShannonBase::ML::DDLEvent ev{ShannonBase::ML::DDLEventType::ALTER, schema, table, "" /**refill later*/};
     ShannonBase::ML::shannon_ml_on_ddl_event(ev);
   }
@@ -1213,7 +1217,7 @@ void NotifyAfterInsert(THD *thd, void *args) {
   const auto *params = static_cast<comb_args *>(args);
   // LOAD DATA/XML has no ON DUPLICATE KEY UPDATE descriptor.
   if (!params->table || !params->insert) return;
-  ShannonBase::Service::notify_insert(thd, params->table, params->insert);
+  ShannonBase::Populate::notify_insert(thd, params->table, params->insert);
 }
 
 void NotifyAfterUpdate(THD *thd, void *args) {
@@ -1227,7 +1231,7 @@ void NotifyAfterUpdate(THD *thd, void *args) {
 
   const auto *params = static_cast<comb_args *>(args);
   if (!params->table || !params->old_row || !params->new_row) return;
-  ShannonBase::Service::notify_update(thd, params->table, params->old_row, params->new_row);
+  ShannonBase::Populate::notify_update(thd, params->table, params->old_row, params->new_row);
 }
 
 void NotifyAfterDelete(THD *thd, void *args) {
@@ -1240,7 +1244,7 @@ void NotifyAfterDelete(THD *thd, void *args) {
 
   const auto *params = static_cast<comb_args *>(args);
   if (!params->table || !params->old_row) return;
-  ShannonBase::Service::notify_delete(thd, params->table, params->old_row);
+  ShannonBase::Populate::notify_delete(thd, params->table, params->old_row);
 }
 
 void NotifyAfterSelect(THD *thd, SelectExecutedIn executed_in) {
@@ -1291,7 +1295,7 @@ const char *table_offload_blocker(const LEX *lex) {
   for (const Table_ref *t = lex->query_tables; t != nullptr; t = t->next_global) {
     if (t->is_placeholder()) continue;
 
-    const auto share = ShannonBase::shannon_loaded_tables->get(t->db, t->table_name);
+    const auto share = ShannonBase::loaded_tables()->get(t->db, t->table_name);
     if (!share) return "table is not loaded in Rapid";
 
     // Offload arbitration only needs the broken flag. Do not request a
@@ -1332,8 +1336,9 @@ static bool RapidPrepareEstimateQueryCosts(THD *thd, LEX *lex) {
 
   // Too many pending changes to populate.
   const auto too_much_pop = static_cast<uint64_t>(ShannonBase::SHANNON_TO_MUCH_POP_THRESHOLD_RATIO *
-                                                  ShannonBase::shannon_rpd_engine_cfg.pop_buff_sz_max);
-  if (ShannonBase::Populate::shannon_pop_data_sz > too_much_pop) return reject("too much changes need to populate");
+                                                  ShannonBase::RpdEngineConfig::Configuration().pop_buff_sz_max);
+  if (ShannonBase::Populate::propagation_state().data_size > too_much_pop)
+    return reject("too much changes need to populate");
 
   // Dict-encoding projection, varlen projection size, etc.
   if (ShannonBase::ML::Query_arbitrator::check_dict_encoding_projection(thd))
@@ -1406,7 +1411,7 @@ bool SecondaryEnginePrePrepareHook(THD *thd) {
   if (thd->variables.use_secondary_engine == SECONDARY_ENGINE_FORCED) return true;
 
   // If dynamic offload is disabled or query is too fast, use standard cost threshold classifier
-  if (unlikely(!ShannonBase::shannon_rpd_engine_cfg.dynamic_offloads || is_very_fast_query(thd)))
+  if (unlikely(!ShannonBase::RpdEngineConfig::Configuration().dynamic_offloads || is_very_fast_query(thd)))
     return ShannonBase::ML::Query_arbitrator::standard_cost_threshold_classifier(thd);
 
   // dynamic_offloads is enabled and query is not very fast Determine which classifier to use based on populator state
@@ -1426,10 +1431,10 @@ static bool RapidOptimize(ShannonBase::Optimizer::OptimizeContext *context, THD 
     return reject("RapidOptimize, set use_secondary_engine to false");
 
   const auto pop_threshold = static_cast<ulonglong>(ShannonBase::SHANNON_TO_MUCH_POP_THRESHOLD_RATIO *
-                                                    ShannonBase::shannon_rpd_engine_cfg.pop_buff_sz_max);
+                                                    ShannonBase::RpdEngineConfig::Configuration().pop_buff_sz_max);
   auto too_much_lagging =
       ShannonBase::Populate::pop_buff_table_count() > ShannonBase::SHANNON_POP_BUFF_THRESHOLD_COUNT ||
-      ShannonBase::Populate::shannon_pop_data_sz > pop_threshold;
+      ShannonBase::Populate::propagation_state().data_size > pop_threshold;
   if (unlikely(too_much_lagging)) return reject("RapidOptimize, the change propagation lag is too much");
 
   Query_expression *unit = lex->unit;
@@ -1680,7 +1685,7 @@ static void rapid_pre_dd_shutdown(handlerton *) {
   // while the dictionary and native resource group manager are still alive.
   ShannonBase::Populate::CommittedBinlog::shutdown();
   ShannonBase::Populate::Populator::shutdown();
-  ShannonBase::Service::rapid_recovery_shutdown();
+  ShannonBase::Recovery::rapid_recovery_shutdown();
   ShannonBase::Imcs::BkgWorkerPool::shutdown_all(true);
   ShannonBase::ResMgmt::shutdown_auto_resources();
 }
@@ -1708,7 +1713,7 @@ static int rapid_shutdown(handlerton *, ha_panic_function) {
   ShannonBase::Imcs::BkgWorkerPool::shutdown_all(true);
 
   // recovery worker
-  ShannonBase::Service::rapid_recovery_shutdown();
+  ShannonBase::Recovery::rapid_recovery_shutdown();
   return ShannonBase::SHANNON_SUCCESS;
 }
 
@@ -1765,7 +1770,7 @@ static void refresh_rapid_export_vars() {
 static int show_rapid_change_propagation_status(THD *, SHOW_VAR *var, char *) {
   static const char *const kOn = "ON";
   static const char *const kOff = "OFF";
-  bool running = ShannonBase::Populate::shannon_propagation_thread_started.load(std::memory_order_acquire);
+  bool running = ShannonBase::Populate::propagation_state().thread_started.load(std::memory_order_acquire);
   var->type = SHOW_CHAR;
   var->value = const_cast<char *>(running ? kOn : kOff);
   var->scope = SHOW_SCOPE_GLOBAL;
@@ -1796,7 +1801,7 @@ static int show_rapid_resource_status(THD *, SHOW_VAR *var, char *buffer) {
            "MAINT active=%zu waiting=%zu peak=%zu cancelled=%llu; cpu_restore_failures=%llu%s",
            ap.active, ap.waiting, ap.peak, (unsigned long long)ap.rejected, sync.active, sync.waiting, sync.peak,
            (unsigned long long)sync.cancelled, maint.active, maint.waiting, maint.peak,
-           (unsigned long long)maint.cancelled, (unsigned long long)cpu_restore_failures.load(),
+           (unsigned long long)maint.cancelled, (unsigned long long)cpu_restore_failures().load(),
            auto_resource_status().c_str());
   var->type = SHOW_CHAR;
   var->value = buffer;
@@ -1829,7 +1834,7 @@ static int show_rapid_resource_plan(THD *, SHOW_VAR *var, char *buffer) {
     return origin == COMPILED ? "DEFAULT" : "EXPLICIT";
   };
   const auto state = Populate::resource_snapshot();
-  const auto &cfg = shannon_rpd_engine_cfg;
+  const auto &cfg = RpdEngineConfig::Configuration();
   const auto mode = work_governor().mode();
   const bool pooled = limits_execution(mode);
   snprintf(buffer, SHOW_VAR_FUNC_BUFF_SIZE,
@@ -1956,9 +1961,9 @@ This function is registered as a callback with MySQL.
 @param[in]  save      immediate result from check function */
 static void rpd_mem_size_max_update(THD *thd, SYS_VAR *, void *var_ptr, const void *save) {
   const unsigned long new_size = *static_cast<const unsigned long *>(save);
-  if (new_size == ShannonBase::shannon_rpd_engine_cfg.memory_pool_size_bytes) return;
+  if (new_size == ShannonBase::RpdEngineConfig::Configuration().memory_pool_size_bytes) return;
 
-  if (ShannonBase::Populate::Populator::active() || ShannonBase::shannon_loaded_tables->size()) {
+  if (ShannonBase::Populate::Populator::active() || ShannonBase::loaded_tables()->size()) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
              "Tables have been loaded, cannot change the rapid IMCS memory params,"
              "must unload all loaded tables");
@@ -1974,7 +1979,7 @@ static void rpd_mem_size_max_update(THD *thd, SYS_VAR *, void *var_ptr, const vo
     return;
   }
   ShannonBase::shannon_rpd_memory_pool = std::move(replacement);
-  ShannonBase::shannon_rpd_engine_cfg.memory_pool_size_bytes = new_size;
+  ShannonBase::RpdEngineConfig::Configuration().memory_pool_size_bytes = new_size;
   *static_cast<unsigned long *>(var_ptr) = new_size;
 }
 
@@ -2007,7 +2012,7 @@ static void rpd_para_load_threshold_update(THD *thd, SYS_VAR *, void *var_ptr, c
   if (*static_cast<ulonglong *>(var_ptr) == *static_cast<const ulonglong *>(save)) return;
 
   *static_cast<ulonglong *>(var_ptr) = *static_cast<const ulonglong *>(save);
-  ShannonBase::shannon_rpd_engine_cfg.para_load_threshold = *static_cast<const ulonglong *>(save);
+  ShannonBase::RpdEngineConfig::Configuration().para_load_threshold = *static_cast<const ulonglong *>(save);
 }
 
 /** Validate passed-in "value" is a valid monitor counter name.
@@ -2043,14 +2048,14 @@ static void rpd_para_parttb_load_threshold_update(THD *thd, SYS_VAR *, void *var
   if (*static_cast<ulonglong *>(var_ptr) == *static_cast<const ulonglong *>(save)) return;
 
   *static_cast<ulonglong *>(var_ptr) = *static_cast<const ulonglong *>(save);
-  ShannonBase::shannon_rpd_engine_cfg.para_parttb_load_threshold = *static_cast<const ulonglong *>(save);
+  ShannonBase::RpdEngineConfig::Configuration().para_parttb_load_threshold = *static_cast<const ulonglong *>(save);
 }
 
 // Called with exclusive propagation_mode_mutex ownership, so no load/unload
 // can race the empty-engine check or its subsequent parameter update.
 static bool rpd_propagation_busy() {
-  return ShannonBase::shannon_loaded_tables &&
-         (ShannonBase::shannon_loaded_tables->size() || ShannonBase::Populate::Populator::active() ||
+  return ShannonBase::loaded_tables() &&
+         (ShannonBase::loaded_tables()->size() || ShannonBase::Populate::Populator::active() ||
           ShannonBase::Imcs::Imcs::instance()->has_loaded_tables());
 }
 
@@ -2127,7 +2132,7 @@ static void rpd_async_threshold_update(MYSQL_THD thd [[maybe_unused]], SYS_VAR *
   if (*static_cast<int *>(var_ptr) == *static_cast<const int *>(save)) return;
 
   *static_cast<int *>(var_ptr) = *static_cast<const int *>(save);
-  ShannonBase::shannon_rpd_engine_cfg.async_column_threshold = *static_cast<const int *>(save);
+  ShannonBase::RpdEngineConfig::Configuration().async_column_threshold = *static_cast<const int *>(save);
 }
 
 /** Validate passed-in "value" is a valid monitor counter name.
@@ -2141,7 +2146,7 @@ static int rpd_async_threshold_validate(THD *,                          /*!< in:
                                         struct st_mysql_value *value) { /*!< in: incoming string */
   long long input_val;
 
-  if (ShannonBase::Populate::Populator::active() || ShannonBase::shannon_loaded_tables->size()) {
+  if (ShannonBase::Populate::Populator::active() || ShannonBase::loaded_tables()->size()) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Tables have been loaded, cannot change the rapid params");
     return 1;
   }
@@ -2159,7 +2164,7 @@ static void update_use_dynmaic_offload_enabled(THD *, SYS_VAR *, void *var_ptr, 
 
   bool new_value = *static_cast<const bool *>(save);
   *static_cast<bool *>(var_ptr) = new_value;
-  ShannonBase::shannon_rpd_engine_cfg.dynamic_offloads = *static_cast<const bool *>(save);
+  ShannonBase::RpdEngineConfig::Configuration().dynamic_offloads = *static_cast<const bool *>(save);
 }
 
 static void update_self_load_enabled(THD *, SYS_VAR *, void *var_ptr, const void *save) {
@@ -2202,14 +2207,14 @@ static int check_self_load_interval(THD *thd, SYS_VAR *var, void *save, st_mysql
 static void update_self_load_interval(THD *, SYS_VAR *, void *var_ptr, const void *save) {
   ulonglong new_value = *static_cast<const ulonglong *>(save);
   *static_cast<ulonglong *>(var_ptr) = new_value;
-  ShannonBase::shannon_rpd_engine_cfg.self_load_interval_sec = new_value;
+  ShannonBase::RpdEngineConfig::Configuration().self_load_interval_sec = new_value;
 }
 
 static void update_skip_quiet_check(THD *, SYS_VAR *, void *var_ptr, const void *save) {
   bool new_value = *static_cast<const bool *>(save);
   *static_cast<bool *>(var_ptr) = new_value;
 
-  ShannonBase::shannon_rpd_engine_cfg.self_load_skip_quiet_check = new_value;
+  ShannonBase::RpdEngineConfig::Configuration().self_load_skip_quiet_check = new_value;
 }
 
 static void update_memory_fill_percentage(THD *, SYS_VAR *, void *var_ptr, const void *save) {
@@ -2243,13 +2248,13 @@ This function is registered as a callback with MySQL.
 @param[out] var_ptr   where the formal string goes
 @param[in]  save      immediate result from check function */
 static void rpd_max_purger_timeout_update(THD *thd, SYS_VAR *, void *var_ptr, const void *save) {
-  std::lock_guard<std::mutex> lock(ShannonBase::shannon_rpd_engine_cfg.gc_mutex);
+  std::lock_guard<std::mutex> lock(ShannonBase::RpdEngineConfig::Configuration().gc_mutex);
   /* check if there is an actual change */
   if (*static_cast<ulonglong *>(var_ptr) == *static_cast<const ulonglong *>(save)) return;
 
   const ulonglong new_value = *static_cast<const ulonglong *>(save);
   *static_cast<ulonglong *>(var_ptr) = new_value;
-  ShannonBase::shannon_rpd_engine_cfg.gc_interval_seconds = new_value;
+  ShannonBase::RpdEngineConfig::Configuration().gc_interval_seconds = new_value;
   // The maintenance loop reads its interval from this atomic and is woken here,
   // so the new value takes effect immediately and without a data race on the
   // plain config field.
@@ -2281,7 +2286,7 @@ This function is registered as a callback with MySQL.
 @param[out] var_ptr   where the formal string goes
 @param[in]  save      immediate result from check function */
 static void rpd_purge_batch_size_update(THD *thd, SYS_VAR *, void *var_ptr, const void *save) {
-  std::lock_guard<std::mutex> lock(ShannonBase::shannon_rpd_engine_cfg.gc_mutex);
+  std::lock_guard<std::mutex> lock(ShannonBase::RpdEngineConfig::Configuration().gc_mutex);
   /* check if there is an actual change */
   if (*static_cast<ulonglong *>(var_ptr) == *static_cast<const ulonglong *>(save)) return;
 
@@ -2313,7 +2318,7 @@ This function is registered as a callback with MySQL.
 @param[out] var_ptr   where the formal string goes
 @param[in]  save      immediate result from check function */
 static void rpd_min_versions_for_purge_update(THD *thd, SYS_VAR *, void *var_ptr, const void *save) {
-  std::lock_guard<std::mutex> lock(ShannonBase::shannon_rpd_engine_cfg.gc_mutex);
+  std::lock_guard<std::mutex> lock(ShannonBase::RpdEngineConfig::Configuration().gc_mutex);
   /* check if there is an actual change */
   if (*static_cast<ulonglong *>(var_ptr) == *static_cast<const ulonglong *>(save)) return;
 
@@ -2333,7 +2338,7 @@ static void rpd_purge_efficiency_threshold_update(THD *thd,         /*!< in: thr
                                                   const void *save) /*!< in: immediate result
                                                                     from check function */
 {
-  std::lock_guard<std::mutex> lock(ShannonBase::shannon_rpd_engine_cfg.gc_mutex);
+  std::lock_guard<std::mutex> lock(ShannonBase::RpdEngineConfig::Configuration().gc_mutex);
   constexpr double kMin{0.1};
   constexpr double kMax{1.0};
 
@@ -2363,7 +2368,7 @@ static int rpd_gc_interval_scn_validate(THD *,                          /*!< in:
 }
 
 static void rpd_gc_interval_scn_update(THD *thd, SYS_VAR *, void *var_ptr, const void *save) {
-  std::lock_guard<std::mutex> lock(ShannonBase::shannon_rpd_engine_cfg.gc_mutex);
+  std::lock_guard<std::mutex> lock(ShannonBase::RpdEngineConfig::Configuration().gc_mutex);
   /* check if there is an actual change */
   if (*static_cast<ulonglong *>(var_ptr) == *static_cast<const ulonglong *>(save)) return;
 
@@ -2407,7 +2412,7 @@ unsigned ShannonBase::Executor::Parallel::MaxThreads(THD *thd) {
 }
 
 static MYSQL_SYSVAR_ULONG(memory_size_max,
-                          ShannonBase::shannon_rpd_engine_cfg.memory_pool_size_bytes,
+                          ShannonBase::RpdEngineConfig::Configuration().memory_pool_size_bytes,
                           PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_PERSIST_AS_READ_ONLY,
                           "Total Rapid memory pool bytes for column data and the internally sized sys_pool.",
                           rpd_mem_size_max_validate,
@@ -2418,7 +2423,7 @@ static MYSQL_SYSVAR_ULONG(memory_size_max,
                           0);
 
 static MYSQL_SYSVAR_ULONGLONG(query_sync_timeout_ms,
-                              ShannonBase::shannon_rpd_engine_cfg.query_sync_timeout_ms,
+                              ShannonBase::RpdEngineConfig::Configuration().query_sync_timeout_ms,
                               PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
                               "Maximum freshness synchronization wait in milliseconds for both propagation modes.",
                               nullptr, nullptr, 30000, 1, 3600000, 0);
@@ -2429,7 +2434,7 @@ static MYSQL_SYSVAR_ULONGLONG(temp_space_limit, ShannonBase::ResMgmt::temp_space
                               nullptr, nullptr, 16ULL << 30, 1024, ULLONG_MAX, 0);
 
 static MYSQL_SYSVAR_ULONGLONG(parallel_load_max,
-                              ShannonBase::shannon_rpd_engine_cfg.para_load_threshold,
+                              ShannonBase::RpdEngineConfig::Configuration().para_load_threshold,
                               PLUGIN_VAR_OPCMDARG,
                               "Max number of rows used to use parallel load for secondary_load "
                               "from innodb to rapid engine..",
@@ -2441,7 +2446,7 @@ static MYSQL_SYSVAR_ULONGLONG(parallel_load_max,
                               0);
 
 static MYSQL_SYSVAR_ULONGLONG(parallel_part_load_threshold,
-                              ShannonBase::shannon_rpd_engine_cfg.para_parttb_load_threshold,
+                              ShannonBase::RpdEngineConfig::Configuration().para_parttb_load_threshold,
                               PLUGIN_VAR_OPCMDARG,
                               "Threshold number of part table used to use parallel load for secondary_load "
                               "from innodb to rapid engine..",
@@ -2459,7 +2464,7 @@ static TYPELIB rapid_resource_mode_typelib = {5, "rapid_resource_mode", rapid_re
 
 static bool configure_rapid_resources(THD *thd, ShannonBase::ResMgmt::IsolationMode mode) {
   using namespace ShannonBase::ResMgmt;
-  auto &cfg = ShannonBase::shannon_rpd_engine_cfg;
+  auto &cfg = ShannonBase::RpdEngineConfig::Configuration();
 
   if (mode == IsolationMode::STRICT_CPU) {
     if (const char *error = validate_cpu_plan(thd)) {
@@ -2491,7 +2496,7 @@ static int rapid_resource_mode_validate(MYSQL_THD thd, SYS_VAR *, void *save, st
 
   if (mode < 0 || mode > static_cast<long long>(ShannonBase::ResMgmt::IsolationMode::AUTO)) return 1;
 
-  if (ShannonBase::shannon_loaded_tables && ShannonBase::shannon_loaded_tables->size()) {
+  if (ShannonBase::loaded_tables() && ShannonBase::loaded_tables()->size()) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Unload all Rapid tables before changing resource isolation");
     return 1;
   }
@@ -2508,13 +2513,13 @@ static int rapid_resource_mode_validate(MYSQL_THD thd, SYS_VAR *, void *save, st
 static void rapid_resource_mode_update(MYSQL_THD thd, SYS_VAR *, void *ptr, const void *save) {
   const ulong mode = *static_cast<const ulong *>(save);
   std::unique_lock lock(ShannonBase::Populate::propagation_mode_mutex, std::try_to_lock);
-  if (!lock.owns_lock() || (ShannonBase::shannon_loaded_tables && ShannonBase::shannon_loaded_tables->size())) {
+  if (!lock.owns_lock() || (ShannonBase::loaded_tables() && ShannonBase::loaded_tables()->size())) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Unload all Rapid tables before changing resource isolation"); return;
   }
 
   const auto isolation = static_cast<ShannonBase::ResMgmt::IsolationMode>(mode);
   if (configure_rapid_resources(thd, isolation)) {
-    ShannonBase::shannon_rpd_engine_cfg.resource_isolation = isolation;
+    ShannonBase::RpdEngineConfig::Configuration().resource_isolation = isolation;
     *static_cast<ulong *>(ptr) = mode;
   }
 }
@@ -2522,26 +2527,26 @@ static MYSQL_SYSVAR_ENUM(resource_isolation, rapid_resource_mode_value,
                         PLUGIN_VAR_OPCMDARG, "Rapid work isolation: OFF, OBSERVE, SOFT, STRICT_CPU, AUTO; unload all tables before changing",
                         rapid_resource_mode_validate, rapid_resource_mode_update,
                         static_cast<ulong>(ShannonBase::ResMgmt::IsolationMode::OFF), &rapid_resource_mode_typelib);
-static MYSQL_SYSVAR_ULONG(resource_ap_limit, ShannonBase::shannon_rpd_engine_cfg.resource_ap_limit,
+static MYSQL_SYSVAR_ULONG(resource_ap_limit, ShannonBase::RpdEngineConfig::Configuration().resource_ap_limit,
                          PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG, "Maximum active Rapid AP queries", nullptr, nullptr, ShannonBase::ResMgmt::DEFAULT_AP_LIMIT, 1, 1024, 0);
-static MYSQL_SYSVAR_ULONG(resource_sync_limit, ShannonBase::shannon_rpd_engine_cfg.resource_sync_limit,
+static MYSQL_SYSVAR_ULONG(resource_sync_limit, ShannonBase::RpdEngineConfig::Configuration().resource_sync_limit,
                          PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG, "Maximum active Rapid decode/apply operations", nullptr, nullptr, ShannonBase::ResMgmt::DEFAULT_SYNC_LIMIT, 1, 1024, 0);
-static MYSQL_SYSVAR_ULONG(resource_maint_limit, ShannonBase::shannon_rpd_engine_cfg.resource_maint_limit,
+static MYSQL_SYSVAR_ULONG(resource_maint_limit, ShannonBase::RpdEngineConfig::Configuration().resource_maint_limit,
                          PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG, "Maximum active Rapid maintenance operations", nullptr, nullptr, ShannonBase::ResMgmt::DEFAULT_MAINT_LIMIT, 1, 1024, 0);
-static MYSQL_SYSVAR_STR(resource_tp_group, ShannonBase::ResMgmt::tp_resource_group,
+static MYSQL_SYSVAR_STR(resource_tp_group, ShannonBase::ResMgmt::resource_group_names().tp_group,
                        PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_MEMALLOC,
                        "Native USER group defining the externally provisioned TP CPU partition", nullptr, nullptr, "");
-static MYSQL_SYSVAR_STR(resource_ap_group, ShannonBase::ResMgmt::ap_resource_group,
+static MYSQL_SYSVAR_STR(resource_ap_group, ShannonBase::ResMgmt::resource_group_names().ap_group,
                        PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_MEMALLOC,
                        "Native USER resource group for admitted Rapid queries", nullptr, nullptr, "");
-static MYSQL_SYSVAR_STR(resource_sync_group, ShannonBase::ResMgmt::sync_resource_group,
+static MYSQL_SYSVAR_STR(resource_sync_group, ShannonBase::ResMgmt::resource_group_names().sync_group,
                        PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_MEMALLOC,
                        "Native SYSTEM resource group for Rapid decode/apply", nullptr, nullptr, "");
-static MYSQL_SYSVAR_STR(resource_maint_group, ShannonBase::ResMgmt::maint_resource_group,
+static MYSQL_SYSVAR_STR(resource_maint_group, ShannonBase::ResMgmt::resource_group_names().maint_group,
                        PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_MEMALLOC,
                        "Native SYSTEM resource group for Rapid maintenance", nullptr, nullptr, "");
 
-static MYSQL_SYSVAR_STR(resource_maint_user_group, ShannonBase::ResMgmt::maint_user_resource_group,
+static MYSQL_SYSVAR_STR(resource_maint_user_group, ShannonBase::ResMgmt::resource_group_names().maint_user_group,
                        PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_MEMALLOC,
                        "Native USER group for foreground Rapid load/reload; same CPUs as SYSTEM MAINT in STRICT_CPU", nullptr, nullptr, "");
 
@@ -2571,7 +2576,7 @@ static MYSQL_SYSVAR_ENUM(propagation_mode, rapid_propagation_mode_value,
                          nullptr, nullptr, 0, &rapid_propagation_mode_typelib);
 
 static MYSQL_SYSVAR_INT(async_column_threshold,
-                        ShannonBase::shannon_rpd_engine_cfg.async_column_threshold,
+                        ShannonBase::RpdEngineConfig::Configuration().async_column_threshold,
                         PLUGIN_VAR_OPCMDARG,
                         "Max number of columns will do async-corountine for reading data or parsing log ",
                         rpd_async_threshold_validate,
@@ -2582,7 +2587,7 @@ static MYSQL_SYSVAR_INT(async_column_threshold,
                         0);
 
 static MYSQL_SYSVAR_BOOL(use_dynamic_offload,
-                         ShannonBase::shannon_rpd_engine_cfg.dynamic_offloads,
+                         ShannonBase::RpdEngineConfig::Configuration().dynamic_offloads,
                          PLUGIN_VAR_OPCMDARG,
                         "When system variable rapid_use_dynamic_offload is 0/false , then we "
                         "fall back to normal cost threshold classifier, which also implies that "
@@ -2597,7 +2602,7 @@ static MYSQL_SYSVAR_BOOL(use_dynamic_offload,
                          true);
 
 static MYSQL_SYSVAR_BOOL(self_load_enabled, 
-                         ShannonBase::shannon_rpd_engine_cfg.self_load_enabled,
+                         ShannonBase::RpdEngineConfig::Configuration().self_load_enabled,
                          PLUGIN_VAR_OPCMDARG,
                         "self-loaded, tables will not interfere with user-issued secondary loads under any "
                         "resource constraint. For example, if there is not enough memory in the "
@@ -2608,7 +2613,7 @@ static MYSQL_SYSVAR_BOOL(self_load_enabled,
                          false);
 
 static MYSQL_SYSVAR_ULONGLONG(self_load_interval_seconds,
-                         ShannonBase::shannon_rpd_engine_cfg.self_load_interval_sec,
+                         ShannonBase::RpdEngineConfig::Configuration().self_load_interval_sec,
                          PLUGIN_VAR_OPCMDARG,
                          "Wake-up interval of the Self-Load thread "
                          "Default value: 86400s (24h). Note that if the interval is changed while "
@@ -2623,7 +2628,7 @@ static MYSQL_SYSVAR_ULONGLONG(self_load_interval_seconds,
                          0);
 
 static MYSQL_SYSVAR_BOOL(self_load_skip_quiet_check,
-                         ShannonBase::shannon_rpd_engine_cfg.self_load_skip_quiet_check,
+                         ShannonBase::RpdEngineConfig::Configuration().self_load_skip_quiet_check,
                          PLUGIN_VAR_OPCMDARG,
                          "self-loaded, tables will not interfere with user-issued secondary loads under any "
                          "resource constraint. For example, if there is not enough memory in the "
@@ -2634,7 +2639,7 @@ static MYSQL_SYSVAR_BOOL(self_load_skip_quiet_check,
                          false);
 
 static MYSQL_SYSVAR_INT(self_load_base_relation_fill_percentage,
-                         ShannonBase::shannon_rpd_engine_cfg.self_load_base_relation_fill_percentage,
+                         ShannonBase::RpdEngineConfig::Configuration().self_load_base_relation_fill_percentage,
                          PLUGIN_VAR_OPCMDARG,
                          "Maximum percentage of the Rapid memory pool that automatic table loads may fill.",
                          nullptr,
@@ -2645,7 +2650,7 @@ static MYSQL_SYSVAR_INT(self_load_base_relation_fill_percentage,
                          0);
 
 static MYSQL_SYSVAR_ULONGLONG(max_purger_timeout,
-                              ShannonBase::shannon_rpd_engine_cfg.gc_interval_seconds,
+                              ShannonBase::RpdEngineConfig::Configuration().gc_interval_seconds,
                               PLUGIN_VAR_OPCMDARG,
                               "GC maintenance loop interval, in seconds. Bounds how long reclaimable "
                               "row versions may accumulate before the background GC worker runs again. "
@@ -2658,7 +2663,7 @@ static MYSQL_SYSVAR_ULONGLONG(max_purger_timeout,
                               0);
 
 static MYSQL_SYSVAR_ULONGLONG(purge_batch_size,
-                              ShannonBase::shannon_rpd_engine_cfg.gc_batch_size,
+                              ShannonBase::RpdEngineConfig::Configuration().gc_batch_size,
                               PLUGIN_VAR_OPCMDARG,
                               "Maximum MVCC journal entries and column versions removed per IMCU per GC run",
                               rpd_purge_batch_size_validate,
@@ -2669,7 +2674,7 @@ static MYSQL_SYSVAR_ULONGLONG(purge_batch_size,
                               0);
                     
 static MYSQL_SYSVAR_ULONGLONG(min_versions_for_purge,
-                              ShannonBase::shannon_rpd_engine_cfg.gc_min_version,
+                              ShannonBase::RpdEngineConfig::Configuration().gc_min_version,
                               PLUGIN_VAR_OPCMDARG,
                               "Minimum number of versions required for a chunk to be eligible for purging",
                               rpd_min_versions_for_purge_validate,
@@ -2680,7 +2685,7 @@ static MYSQL_SYSVAR_ULONGLONG(min_versions_for_purge,
                               0);
 
 static MYSQL_SYSVAR_DOUBLE(purge_efficiency_threshold,
-                           ShannonBase::shannon_rpd_engine_cfg.gc_version_ratio_threshold,
+                           ShannonBase::RpdEngineConfig::Configuration().gc_version_ratio_threshold,
                            PLUGIN_VAR_RQCMDARG,
                            "Minimum MVCC version-to-physical-row ratio for an IMCU to be eligible for GC",
                            nullptr,
@@ -2691,7 +2696,7 @@ static MYSQL_SYSVAR_DOUBLE(purge_efficiency_threshold,
                            0);
 
 static MYSQL_SYSVAR_ULONGLONG(gc_interval_scn,
-                              ShannonBase::shannon_rpd_engine_cfg.gc_interval_scn,
+                              ShannonBase::RpdEngineConfig::Configuration().gc_interval_scn,
                               PLUGIN_VAR_OPCMDARG,
                               "Initiates a garbage collection cycle when the difference between the current System"
                               "Change Number (SCN) and the last recorded GC SCN exceeds this threshold value.",
@@ -2703,14 +2708,14 @@ static MYSQL_SYSVAR_ULONGLONG(gc_interval_scn,
                               0);
 
 static MYSQL_SYSVAR_BOOL(reload_on_restart,
-                            ShannonBase::shannon_rpd_engine_cfg.reload_on_restart,
+                            ShannonBase::RpdEngineConfig::Configuration().reload_on_restart,
                             PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_PERSIST_AS_READ_ONLY,
                             "Reload IMCS tables automatically after mysqld restart",
                             nullptr, nullptr, false  // default OFF
                         );
 
 static MYSQL_SYSVAR_BOOL(schema_embedding,
-                            ShannonBase::shannon_rpd_engine_cfg.enable_schema_embedding,
+                            ShannonBase::RpdEngineConfig::Configuration().enable_schema_embedding,
                             PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_PERSIST_AS_READ_ONLY,
                             "Enable schema embedding for natural language query schema information support",
                             nullptr, nullptr, true  // default ON                            
@@ -2783,11 +2788,11 @@ static int RapidInitAbort() {
   // self-load both reach into recovery.
   ShannonBase::Populate::CommittedBinlog::shutdown();
   ShannonBase::Populate::Populator::shutdown();
-  ShannonBase::Service::rapid_recovery_shutdown();
+  ShannonBase::Recovery::rapid_recovery_shutdown();
 
-  if (ShannonBase::shannon_loaded_tables) {
-    delete ShannonBase::shannon_loaded_tables;
-    ShannonBase::shannon_loaded_tables = nullptr;
+  if (ShannonBase::loaded_tables()) {
+    delete ShannonBase::loaded_tables();
+    ShannonBase::set_loaded_tables(nullptr);
   }
 
   // Tolerates a half-initialized engine: guarded by Imcs::m_inited.
@@ -2801,6 +2806,24 @@ static int RapidInitAbort() {
   return HA_ERR_INITIALIZATION;
 }
 
+namespace {
+std::once_flag rapid_thread_keys_once;
+
+void RegisterRapidThreads() {
+#ifdef UNIV_PFS_THREAD
+  std::call_once(rapid_thread_keys_once, [] {
+    PSI_thread_info info[] = {{&ShannonBase::rapid_populate_thread_key, "populate_worker", "rapid_pop",
+                               PSI_FLAG_THREAD_SYSTEM | PSI_FLAG_AUTO_SEQNUM, 0, PSI_DOCUMENT_ME},
+                              {&ShannonBase::rapid_self_load_thread_key, "self_load_worker", "rapid_selfld",
+                               PSI_FLAG_THREAD_SYSTEM | PSI_FLAG_AUTO_SEQNUM, 0, PSI_DOCUMENT_ME},
+                              {&ShannonBase::rapid_recovery_thread_key, "recovery_worker", "rapid_recov",
+                               PSI_FLAG_THREAD_SYSTEM | PSI_FLAG_AUTO_SEQNUM, 0, PSI_DOCUMENT_ME}};
+    mysql_thread_register("rapid", info, 3);
+  });
+#endif
+}
+}  // namespace
+
 static int Shannonbase_Rapid_Init(MYSQL_PLUGIN p) {
   auto &device_dispatcher = ShannonBase::Dpu::DeviceDispatcher::Instance();
 #ifdef SHANNONBASE_RAPID_DPU_CUDA
@@ -2813,24 +2836,25 @@ static int Shannonbase_Rapid_Init(MYSQL_PLUGIN p) {
   }
 #endif
   device_dispatcher.ConfigureAutomaticPolicy(rapid_dpu_enabled, static_cast<size_t>(rapid_dpu_min_rows));
+  RegisterRapidThreads();
   ShannonBase::Executor::Parallel::RegisterParallelThreads();
   ShannonBase::ResMgmt::work_governor().configure_parallel_limit(rapid_parallel_max_workers);
-  auto &resource_cfg = ShannonBase::shannon_rpd_engine_cfg;
+  auto &resource_cfg = ShannonBase::RpdEngineConfig::Configuration();
   resource_cfg.resource_isolation = static_cast<ShannonBase::ResMgmt::IsolationMode>(rapid_resource_mode_value);
   ShannonBase::ResMgmt::work_governor().configure(
       resource_cfg.resource_isolation,
       {resource_cfg.resource_ap_limit, resource_cfg.resource_sync_limit, resource_cfg.resource_maint_limit});
   ShannonBase::Populate::configured_change_propagation_mode.store(
       static_cast<ShannonBase::Populate::CopyInfoMode>(rapid_change_propagation_mode_value));
-  ShannonBase::shannon_loaded_tables = new ShannonBase::LoadedTables();
+  ShannonBase::set_loaded_tables(new ShannonBase::LoadedTables());
 
   ShannonBase::Utils::MemoryPool::Config config(
-      static_cast<size_t>(ShannonBase::shannon_rpd_engine_cfg.memory_pool_size_bytes));
+      static_cast<size_t>(ShannonBase::RpdEngineConfig::Configuration().memory_pool_size_bytes));
   ShannonBase::shannon_rpd_memory_pool = std::make_shared<ShannonBase::Utils::MemoryPool>(config);
   if (!ShannonBase::ResMgmt::initialize_system_pool(ShannonBase::shannon_rpd_memory_pool)) return RapidInitAbort();
 
-  ShannonBase::shannon_rpd_cost_est_instances =
-      ShannonBase::Optimizer::CostModelServer::Instance(ShannonBase::Optimizer::CostEstimator::EngineType::RAPID);
+  ShannonBase::set_rapid_cost_estimator(
+      ShannonBase::Optimizer::CostModelServer::Instance(ShannonBase::Optimizer::CostEstimator::EngineType::RAPID));
 
   handlerton *shannon_rapid_hton = static_cast<handlerton *>(p);
   ShannonBase::shannon_rapid_hton_ptr = shannon_rapid_hton;
@@ -2880,7 +2904,7 @@ static int Shannonbase_Rapid_Init(MYSQL_PLUGIN p) {
   shannon_rapid_hton->pre_dd_shutdown = rapid_pre_dd_shutdown;
   shannon_rapid_hton->post_recover = [] {
     ShannonBase::ResMgmt::start_auto_resources();
-    auto &cfg = ShannonBase::shannon_rpd_engine_cfg;
+    auto &cfg = ShannonBase::RpdEngineConfig::Configuration();
     if (cfg.resource_isolation == ShannonBase::ResMgmt::IsolationMode::AUTO)
       ShannonBase::ResMgmt::configure_auto_resources(
           cfg.resource_isolation, {cfg.resource_ap_limit, cfg.resource_sync_limit, cfg.resource_maint_limit});
@@ -2913,11 +2937,12 @@ static int Shannonbase_Rapid_Init(MYSQL_PLUGIN p) {
 
   if (!srv_is_upgrade_mode /**not in upgrade stage */) {
     // Establish restart-recovery ownership before a self-load worker can run.
-    ShannonBase::Service::rapid_recovery_startup();
+    ShannonBase::Recovery::rapid_recovery_startup();
     // self-loader worker
     ShannonBase::Autopilot::SelfLoadManager::m_accept_requests.store(true);
     ShannonBase::shannon_self_load_mgr_inst = ShannonBase::Autopilot::SelfLoadManager::instance();
-    if (ShannonBase::shannon_rpd_engine_cfg.self_load_enabled) ShannonBase::shannon_self_load_mgr_inst->start();
+    if (ShannonBase::RpdEngineConfig::Configuration().self_load_enabled)
+      ShannonBase::shannon_self_load_mgr_inst->start();
   }
   return ShannonBase::SHANNON_SUCCESS;
 }
@@ -2944,11 +2969,11 @@ static int Shannonbase_Rapid_Deinit(MYSQL_PLUGIN) {
   ShannonBase::Populate::Populator::shutdown();
 
   // recovery worker (symmetric with rapid_recovery_startup in Init)
-  ShannonBase::Service::rapid_recovery_shutdown();
+  ShannonBase::Recovery::rapid_recovery_shutdown();
 
-  if (ShannonBase::shannon_loaded_tables) {
-    delete ShannonBase::shannon_loaded_tables;
-    ShannonBase::shannon_loaded_tables = nullptr;
+  if (ShannonBase::loaded_tables()) {
+    delete ShannonBase::loaded_tables();
+    ShannonBase::set_loaded_tables(nullptr);
   }
 
   auto instance_ = ShannonBase::Imcs::Imcs::instance();

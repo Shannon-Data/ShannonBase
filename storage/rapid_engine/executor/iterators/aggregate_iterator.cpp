@@ -62,7 +62,6 @@
 namespace ShannonBase {
 namespace Executor {
 namespace {
-constexpr size_t kKiB{1024};
 // Sample size and hit rate that retire the dictionary-code group cache.
 constexpr size_t kDictionaryCacheSampleRows{1024};
 constexpr size_t kDictionaryCacheHitDenominator{16};
@@ -72,51 +71,6 @@ constexpr size_t kInvalidChunkIndex = static_cast<size_t>(-1);
 constexpr size_t kCodeIndexBytesPerEntry{512};
 
 my_decimal DecimalFromScaledInt128(int128_t value, unsigned scale);
-
-// COUNT only reads the NULL bitmap, so a byte view of the batch is enough.
-Dpu::Status DeviceCount(const ColumnChunk &chunk, size_t rows, size_t &answer, ResMgmt::BoundedMemoryResource &memory) {
-  if (!Dpu::DispatchEnabled() || !rows || !chunk.valid() || !chunk.get_null_mask() ||
-      !Dpu::DeviceDispatcher::Instance().Allows(rows))
-    return Dpu::Status::UNCLAIMED;
-
-  Dpu::ColumnView column{chunk.data_fast(0), chunk.get_null_mask()->data, rows, 1, Dpu::ElementType::UINT8};
-  Dpu::KernelRequest request;
-  request.kernel = Dpu::KernelId::COUNT_NON_NULL;
-  request.inputs = &column;
-  request.input_count = 1;
-  request.result_type = Dpu::ElementType::UINT64;
-  uint64_t result{0};
-  const auto status = Dpu::ExecuteWithBudget(request, {&result, sizeof(result)}, memory);
-
-  if (status == Dpu::Status::OK) answer = result;
-
-  if (status == Dpu::Status::ERROR) my_error(ER_INTERNAL_ERROR, MYF(0), "Rapid device COUNT failed");
-  return status;
-}
-
-// Only signed raw LONG/LONGLONG batches are offloaded; all other encodings stay on
-// the host conversion and comparison path.
-template <class T>
-Dpu::Status DeviceMinMax(const ColumnChunk &chunk, size_t rows, bool minimum, T &answer,
-                         ResMgmt::BoundedMemoryResource &memory) {
-  if (!Dpu::DispatchEnabled() || !rows || !chunk.valid() || !chunk.source_field() ||
-      chunk.source_field()->is_unsigned() || chunk.width() != sizeof(T) ||
-      !Dpu::DeviceDispatcher::Instance().Allows(rows))
-    return Dpu::Status::UNCLAIMED;
-
-  Dpu::ColumnView column{chunk.data_fast(0), chunk.get_null_mask() ? chunk.get_null_mask()->data : nullptr, rows,
-                         sizeof(T), sizeof(T) == 4 ? Dpu::ElementType::INT32 : Dpu::ElementType::INT64};
-  Dpu::KernelRequest request;
-
-  request.kernel = minimum ? Dpu::KernelId::MIN : Dpu::KernelId::MAX;
-  request.inputs = &column;
-  request.input_count = 1;
-  request.result_type = column.type;
-
-  const auto status = Dpu::ExecuteWithBudget(request, {&answer, sizeof(answer)}, memory);
-  if (status == Dpu::Status::ERROR) my_error(ER_INTERNAL_ERROR, MYF(0), "Rapid device MIN/MAX failed");
-  return status;
-}
 
 // Types that need Field::make_sort_key() to become collation-comparable bytes.
 inline bool IsHashGroupSortKeyType(enum_field_types type) {
@@ -214,11 +168,6 @@ bool IsHashGroupKeyFieldType(enum_field_types type) {
   return IsHashGroupSortKeyType(type);
 }
 
-VectorizedAggregateIterator::HashSpillFile::HashSpillFile(const void *query,
-                                                          ResMgmt::BoundedMemoryResource::Reservation charge,
-                                                          size_t buffer_bytes)
-    : storage(std::move(charge)), file("rpdagg", query, buffer_bytes) {}
-
 bool VectorizedAggregateIterator::HashSpillFile::RewindForRead() {
   if (!file.valid()) return true;
   // reinit_io_cache() is the required write-to-read synchronization point.
@@ -230,150 +179,63 @@ size_t VectorizedAggregateIterator::HashGroupFixedBytes(size_t aggregate_count) 
   return sizeof(GroupState) + aggregate_count * sizeof(HashAggregateState) + 3 * sizeof(uint64_t);
 }
 
-namespace {
-struct PartialValue {
-  uint64_t count{0};
-  unsigned scale{0};
-  int128_t total{0};
+bool VectorizedAggregateIterator::PartialValue::Add(int128_t value, unsigned value_scale) {
+  if (count > 1 && scale != value_scale) return true;
 
-  // The expression program has a fixed scale. An overflow replays the
-  // untouched snapshot through the full-precision serial aggregate.
-  bool Add(int128_t value, unsigned value_scale) {
-    if (count > 1 && scale != value_scale) return true;
+  scale = value_scale;
+  return SHANNON_ADD_OVERFLOW(total, value, &total);
+}
 
-    scale = value_scale;
-    return SHANNON_ADD_OVERFLOW(total, value, &total);
-  }
+bool VectorizedAggregateIterator::PartialValue::Get(my_decimal *value) const {
+  Utils::DecimalSum sum;
+  return sum.AddScaled(total, scale) || sum.Get(value);
+}
 
-  bool Get(my_decimal *value) const {
-    Utils::DecimalSum sum;
-    return sum.AddScaled(total, scale) || sum.Get(value);
-  }
-};
+void *VectorizedAggregateIterator::ParallelOutput::SharedGrowthMemory::try_allocate(
+    size_t bytes, size_t alignment, ResMgmt::AllocationFailure *failure) noexcept {
+  std::lock_guard lock(mutex);
+  void *pointer = budget.try_allocate(bytes, alignment);
 
-struct PartialGroup {
-  explicit PartialGroup(std::pmr::memory_resource *memory) : row(memory), values(memory) {}
+  if (failure != nullptr) *failure = pointer != nullptr ? ResMgmt::AllocationFailure::kNone : budget.last_failure();
+  return pointer;
+}
 
-  uint64_t ordinal{UINT64_MAX};
-  std::pmr::vector<uchar> row;
-  std::pmr::vector<PartialValue> values;
-};
+void VectorizedAggregateIterator::ParallelOutput::SharedGrowthMemory::deallocate(void *pointer, size_t bytes,
+                                                                                 size_t alignment) noexcept {
+  std::lock_guard lock(mutex);
+  budget.deallocate(pointer, bytes, alignment);
+}
 
-using PartialMap = std::pmr::unordered_map<std::pmr::string, PartialGroup>;
-}  // namespace
+void *VectorizedAggregateIterator::ParallelOutput::WorkerMemory::do_allocate(size_t bytes, size_t alignment) {
+  ResMgmt::AllocationFailure failure{ResMgmt::AllocationFailure::kNone};
+  void *pointer = m_shared->try_allocate(bytes, alignment, &failure);
+  m_last_failure = pointer != nullptr ? ResMgmt::AllocationFailure::kNone : failure;
 
-struct VectorizedAggregateIterator::ParallelOutput {
-  struct SharedGrowthMemory {
-    explicit SharedGrowthMemory(size_t limit) : budget(limit) {}
+  if (pointer == nullptr) throw std::bad_alloc();
+  m_used += bytes;
+  return pointer;
+}
 
-    void *try_allocate(size_t bytes, size_t alignment, ResMgmt::AllocationFailure *failure) noexcept {
-      std::lock_guard lock(mutex);
-      void *pointer = budget.try_allocate(bytes, alignment);
-      if (failure != nullptr) *failure = pointer != nullptr ? ResMgmt::AllocationFailure::kNone : budget.last_failure();
-      return pointer;
-    }
+void VectorizedAggregateIterator::ParallelOutput::WorkerMemory::do_deallocate(void *pointer, size_t bytes,
+                                                                              size_t alignment) {
+  m_shared->deallocate(pointer, bytes, alignment);
+  ut_a(bytes <= m_used);
+  // Clamp in release too: an accounting drift must not wrap m_used to
+  // ~SIZE_MAX and turn a bookkeeping slip into a permanent spill.
+  m_used -= std::min(bytes, m_used);
+}
 
-    void deallocate(void *pointer, size_t bytes, size_t alignment) noexcept {
-      std::lock_guard lock(mutex);
-      budget.deallocate(pointer, bytes, alignment);
-    }
-
-    std::mutex mutex;
-    ResMgmt::BoundedMemoryResource budget;
-  };
-
-  class WorkerMemory final : public std::pmr::memory_resource {
-   public:
-    explicit WorkerMemory(std::shared_ptr<SharedGrowthMemory> shared) : m_shared(std::move(shared)) {}
-
-    size_t used() const noexcept { return m_used; }
-    ResMgmt::AllocationFailure last_failure() const noexcept { return m_last_failure; }
-
-   private:
-    void *do_allocate(size_t bytes, size_t alignment) override {
-      ResMgmt::AllocationFailure failure{ResMgmt::AllocationFailure::kNone};
-      void *pointer = m_shared->try_allocate(bytes, alignment, &failure);
-      m_last_failure = pointer != nullptr ? ResMgmt::AllocationFailure::kNone : failure;
-      if (pointer == nullptr) throw std::bad_alloc();
-      m_used += bytes;
-      return pointer;
-    }
-
-    void do_deallocate(void *pointer, size_t bytes, size_t alignment) override {
-      m_shared->deallocate(pointer, bytes, alignment);
-      ut_a(bytes <= m_used);
-      // Clamp in release too: an accounting drift must not wrap m_used to
-      // ~SIZE_MAX and turn a bookkeeping slip into a permanent spill.
-      m_used -= std::min(bytes, m_used);
-    }
-
-    bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override { return this == &other; }
-
-    std::shared_ptr<SharedGrowthMemory> m_shared;
-    size_t m_used{0};
-    ResMgmt::AllocationFailure m_last_failure{ResMgmt::AllocationFailure::kNone};
-  };
-
-  struct WorkerGroups {
-    explicit WorkerGroups(std::shared_ptr<SharedGrowthMemory> shared)
-        : memory(std::move(shared)), group_pool(&memory), groups(std::in_place, &group_pool) {}
-
-    std::mutex mutex;
-    WorkerMemory memory;
-    // Per-partition small-block cache. Objects stay private to the partition
-    // (serialized by mutex during scan, single-threaded afterwards), so one
-    // pool chunk replaces dozens of contended global-pool allocations.
-    std::pmr::unsynchronized_pool_resource group_pool;
-    std::optional<PartialMap> groups;
-    // Node addresses survive unordered_map rehash, but not a partition flush.
-    std::pmr::vector<PartialGroup *> slots{&memory};
-    ResMgmt::BoundedMemoryResource::Reservation file_charge, retained_charge;
-    std::unique_ptr<HashSpillFile> file;
-  };
-
-  explicit ParallelOutput(ResMgmt::BoundedMemoryResource *memory)
-      : partitions(memory), order(memory), columns(memory) {}
-
-  std::pmr::list<WorkerGroups> partitions;
-  std::pmr::vector<const PartialGroup *> order;
-  std::pmr::vector<ColumnChunk> columns;
-};
-
-// Each index worker owns a monotonically increasing subsequence of the
-// index ordinals. Keep a partial per contiguous group in each input batch.
-// The first value is the representative row for the SQL output slice.
-struct VectorizedAggregateIterator::OrderedGroups {
-  struct Partial {
-    int128_t total;
-    int32_t key;
-    uchar first[8];
-  };
-  // One allocation per block instead of one per group. Start a fresh
-  // block at every batch boundary, since another worker can own the gap.
-  struct Block {
-    explicit Block(uint64_t first) : ordinal(first) {}
-    uint64_t ordinal;
-    size_t size{0};
-    Partial groups[128];
-  };
-  struct Stream {
-    explicit Stream(std::shared_ptr<ParallelOutput::SharedGrowthMemory> budget)
-        : memory(std::move(budget)), blocks(&memory) {}
-    ParallelOutput::WorkerMemory memory;
-    std::pmr::list<Block> blocks;
-    size_t rows{0};
-  };
-  explicit OrderedGroups(std::pmr::memory_resource *memory) : streams(memory), order(memory) {}
-  std::pmr::list<Stream> streams;
-  std::pmr::vector<const Block *> order;
-  size_t block{0}, offset{0};
-};
+bool VectorizedAggregateIterator::ParallelOutput::WorkerMemory::do_is_equal(
+    const std::pmr::memory_resource &other) const noexcept {
+  return this == &other;
+}
 
 int VectorizedAggregateIterator::TryOrderedGroups() {
   if (m_rollup || !m_batch_source || !m_batch_source->ParallelSource() || !m_vectorization_enabled ||
       Parallel::MaxThreads(thd()) < 2 || !m_join->sum_funcs || !m_join->sum_funcs[0] || m_join->sum_funcs[1] ||
       m_join->sum_funcs[0]->sum_func() != Item_sum::SUM_FUNC || m_join->group_fields.elements != 1)
     return -1;
+
   const auto isolation = ResMgmt::work_governor().mode();
   if (isolation == ResMgmt::IsolationMode::AUTO || isolation == ResMgmt::IsolationMode::STRICT_CPU) return -1;
 
@@ -382,17 +244,22 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
     m_vectorizer.analysis_complete = true;
     if (thd()->is_error()) return 1;
   }
+
   if (!m_vectorizer.can_vectorize_curr_grp || m_vectorizer.aggregate_infos.size() != 1) return -1;
+
   const auto &info = m_vectorizer.aggregate_infos.front();
   Field *value = info.source_field;
   if (!info.vectorizable || info.value_expr || info.item != m_join->sum_funcs[0] || !value ||
       value->type() != MYSQL_TYPE_NEWDECIMAL || value->is_nullable() || !info.decimal_layout.valid ||
       value->pack_length() > sizeof(OrderedGroups::Partial::first) || value->table->file->inited != handler::INDEX)
     return -1;
+
   if (!m_batch_chunks_initialized && SetupBatchChunks()) return 1;
+
   if (!CanUseBatchGrouping() || !m_group_key_fields_resolved || m_group_key_fields.size() != 1 ||
       m_field_to_batch_chunk_idx.size() != 2 || m_group_key_fields.front().encoding != GroupKeyField::Encoding::kInt32)
     return -1;
+
   Field *key = m_group_key_fields.front().field;
   if (key->is_nullable() || key->table != value->table || key->table->is_nullable()) return -1;
 
@@ -403,12 +270,14 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
         source = m_batch_source->CreateParallelSource(&m_aux_memory, fields);
       }))
     return -1;
+
   if (thd()->is_error()) return 1;
   if (!dynamic_cast<Parallel::IndexScanSource *>(source.get())) return -1;
 
   const size_t workers = Parallel::WorkersForSource(
       *source, std::min<size_t>(Parallel::MaxThreads(thd()), ResMgmt::work_governor().parallel_limit()));
-  const size_t scratch = source->LocalStateBytes() + 128 * kKiB;
+  const size_t scratch = source->LocalStateBytes() + 128 * SHANNON_KB;
+
   if (workers < 2) return -1;
   // Bound the request by the actual index cardinality. Allow a partially
   // filled block per batch and keep the scan scratch separate from output.
@@ -443,6 +312,7 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
         auto &stream = *streams[index];
         const auto result = source->Execute(worker, &memory, cancelled, [&](const DataChunk &batch) {
           if (retry.load(std::memory_order_relaxed)) return false;
+
           const auto &keys = batch.columns[0];
           const auto &values = batch.columns[1];
           if (!batch.selection.empty() || batch.ordinals.size() != batch.rows || keys.width() != sizeof(int32_t) ||
@@ -450,7 +320,8 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
             retry.store(true);
             return false;
           }
-          OrderedGroups::Block *block = nullptr;
+
+          OrderedGroups::Block *block{nullptr};
           for (size_t row = 0; row < batch.rows; ++row) {
             int32_t group;
             int64_t amount;
@@ -459,6 +330,7 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
               retry.store(true);
               return false;
             }
+
             std::memcpy(&group, keys.data_fast(row), sizeof(group));
             if (!block || block->groups[block->size - 1].key != group) {
               if (!block || block->size == std::size(block->groups)) {
@@ -477,25 +349,35 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
           stream.rows += batch.rows;
           return false;
         });
+
         if (result == Parallel::ParallelResult::kSerialRetry) retry.store(true);
+
         return result == Parallel::ParallelResult::kError ? "Rapid ordered group scan failed" : nullptr;
       });
+
   if (run == Parallel::ScheduleResult::kError) return 1;
+
   if (run != Parallel::ScheduleResult::kSuccess || retry.load()) {
     RAPID_COUNT(query_parallel_fallbacks_total, 1);
     return -1;
   }
+
   size_t blocks{0};
   for (const auto *stream : streams) blocks += stream->blocks.size();
+
   if (!Utils::Reserve(output->order, blocks)) return -1;
+
   for (const auto *stream : streams) {
     m_stats.rows_in += stream->rows;
     for (const auto &block : stream->blocks) output->order.push_back(&block);
   }
   std::sort(output->order.begin(), output->order.end(),
             [](const auto *a, const auto *b) { return a->ordinal < b->ordinal; });
+
   source->CommitStats();
+
   RAPID_COUNT(query_parallel_tasks_total, source->MaxThreads());
+
   Opt_trace_object wrapper(&thd()->opt_trace);
   Opt_trace_object trace(&thd()->opt_trace, "rapid_ordered_groups");
   trace.add("workers", static_cast<ulonglong>(workers)).add("rows", static_cast<ulonglong>(m_stats.rows_in));
@@ -508,6 +390,7 @@ int VectorizedAggregateIterator::ReadOrderedGroup() {
     thd()->send_kill_message();
     return 1;
   }
+
   const auto &info = m_vectorizer.aggregate_infos.front();
   Field *key = m_group_key_fields.front().field;
   Field *value = info.source_field;
@@ -519,12 +402,14 @@ int VectorizedAggregateIterator::ReadOrderedGroup() {
     const auto *block = output.order[output.block];
     const auto &partial = block->groups[output.offset];
     if (found && partial.key != group) break;
+
     if (!found) {
       group = partial.key;
       std::memcpy(key->field_ptr(), &group, sizeof(group));
       std::memcpy(value->field_ptr(), partial.first, value->pack_length());
       found = true;
     }
+
     total += partial.total;
     if (++output.offset == block->size) {
       ++output.block;
@@ -537,7 +422,9 @@ int VectorizedAggregateIterator::ReadOrderedGroup() {
   info.item->aggregator_clear();
   if (m_vectorizer.Sum(down_cast<Item_sum_sum *>(info.item), value, DecimalFromScaledInt128(total, value->decimals())))
     return kFatalError;
+
   if (m_output_slice != -1) m_join->set_ref_item_slice(m_output_slice);
+
   ++m_stats.rows_out;
   return SHANNON_SUCCESS;
 }
@@ -695,8 +582,10 @@ void VectorizedAggregateIterator::ReclaimHashBudget() {
     m_hash_memory_limit = std::min({m_hash_memory_limit, next - next / 4, hash_ceiling});
     m_aux_memory.set_limit(next - m_hash_memory_limit);
     if (m_hash_arena != nullptr) m_hash_arena->memory.set_limit_bytes(m_hash_memory_limit);
+
     m_stats.hash_memory_limit_bytes = m_hash_memory_limit;
     m_memory_reservation.release_bytes(released);
+
     DBUG_SIGNAL_WAIT_FOR(thd(), "rapid_pause_hash_after_reclaim", "rapid_hash_after_reclaim_ready",
                          "rapid_hash_after_reclaim_continue");
   }
@@ -754,8 +643,6 @@ bool VectorizedAggregateIterator::SaveNextGroupRow() {
 
   return false;
 }
-
-bool VectorizedAggregateIterator::Init() { return InitImpl(); }
 
 void VectorizedAggregateIterator::ResetExecutionState() {
   m_parallel_output = false;
@@ -816,8 +703,10 @@ void VectorizedAggregateIterator::ResetExecutionState() {
 void VectorizedAggregateIterator::DetectBatchSource() {
   m_batch_source = dynamic_cast<BatchReadable *>(m_source.get());
   if (m_batch_source == nullptr) m_batch_source = dynamic_cast<BatchReadable *>(m_source->real_iterator());
+
   // Implementing BatchReadable does not mean this execution can serve a batch.
   if (m_batch_source != nullptr && !m_batch_source->SupportsBatchRead()) m_batch_source = nullptr;
+
   m_source_supports_batch = (m_batch_source != nullptr);
 }
 
@@ -4263,7 +4152,7 @@ int VectorizedAggregateIterator::ProcessVectorizedAggregates(const std::pmr::vec
     }
 
     size_t non_null{0};
-    const auto device_count = DeviceCount(chunk, row_count, non_null, m_aux_memory);
+    const auto device_count = Dpu::DeviceCount(chunk, row_count, non_null, m_aux_memory);
     if (device_count == Dpu::Status::ERROR) return kFatalError;
 
     if (device_count == Dpu::Status::UNCLAIMED) non_null = chunk.CountNonNull(row_count);
@@ -4403,7 +4292,7 @@ int VectorizedAggregateIterator::ProcessVectorizedAggregates(const std::pmr::vec
 
             const auto *data = reinterpret_cast<const int32_t *>(chunk.data_fast(0));
             int32_t value{0};
-            const auto status = DeviceMinMax(chunk, row_count, is_min, value, m_aux_memory);
+            const auto status = Dpu::DeviceMinMax(chunk, row_count, is_min, value, m_aux_memory);
             if (status == Dpu::Status::ERROR) return kFatalError;
 
             if (status == Dpu::Status::UNCLAIMED)
@@ -4423,7 +4312,7 @@ int VectorizedAggregateIterator::ProcessVectorizedAggregates(const std::pmr::vec
 
             const auto *data = reinterpret_cast<const int64_t *>(chunk.data_fast(0));
             int64_t value{0};
-            const auto status = DeviceMinMax(chunk, row_count, is_min, value, m_aux_memory);
+            const auto status = Dpu::DeviceMinMax(chunk, row_count, is_min, value, m_aux_memory);
             if (status == Dpu::Status::ERROR) return kFatalError;
 
             if (status == Dpu::Status::UNCLAIMED)
@@ -4628,7 +4517,7 @@ int VectorizedAggregateIterator::ProcessCountAggregates(const std::pmr::vector<s
       count = m_vectorizer.current_batch.row_count;
     } else {
       auto &chunk = m_vectorizer.current_batch.column_chunks[idx];
-      const auto status = DeviceCount(chunk, m_vectorizer.current_batch.row_count, count, m_aux_memory);
+      const auto status = Dpu::DeviceCount(chunk, m_vectorizer.current_batch.row_count, count, m_aux_memory);
       if (status == Dpu::Status::ERROR) return kFatalError;
 
       if (status == Dpu::Status::UNCLAIMED) count = chunk.CountNonNull(m_vectorizer.current_batch.row_count);
@@ -4733,7 +4622,7 @@ int VectorizedAggregateIterator::ProcessMinMaxAggregates(const std::pmr::vector<
 
         const auto *data = reinterpret_cast<const int32_t *>(chunk.data_fast(0));
         int32_t value{0};
-        const auto status = DeviceMinMax(chunk, rows, is_min, value, m_aux_memory);
+        const auto status = Dpu::DeviceMinMax(chunk, rows, is_min, value, m_aux_memory);
         if (status == Dpu::Status::ERROR) return kFatalError;
 
         if (status == Dpu::Status::UNCLAIMED)
@@ -4750,7 +4639,7 @@ int VectorizedAggregateIterator::ProcessMinMaxAggregates(const std::pmr::vector<
 
         const auto *data = reinterpret_cast<const int64_t *>(chunk.data_fast(0));
         int64_t value{0};
-        const auto status = DeviceMinMax(chunk, rows, is_min, value, m_aux_memory);
+        const auto status = Dpu::DeviceMinMax(chunk, rows, is_min, value, m_aux_memory);
         if (status == Dpu::Status::ERROR) return kFatalError;
 
         if (status == Dpu::Status::UNCLAIMED)
@@ -5867,10 +5756,12 @@ bool VectorizedAggregateIterator::BuildExpressionChunksFromBatch(size_t rows) {
     }
     // A failed speculative evaluation must not leave partial output behind.
     target.clear();
+
     DBUG_EXECUTE_IF("rapid_require_batch_expression", {
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid expression used scalar evaluation");
       return true;
     });
+
     m_stats.expression_scalar_rows += rows;
     RAPID_COUNT(query_scalar_expression_rows_total, rows);
 
@@ -6252,7 +6143,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
   m_aux_memory.set_limit(aux_limit);
   if (!fields_reserved || !Utils::Reserve(field_widths, m_source_batch_columns)) return allocation_error();
 
-  size_t row_bytes{0}, scratch_bytes = 512 * kKiB;
+  size_t row_bytes{0}, scratch_bytes = 512 * SHANNON_KB;
 
   // One row image per worker: a null flag plus the packed value per column.
   for (size_t i = 0; i < m_source_batch_columns; ++i) {
@@ -6349,7 +6240,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
     if (count_col == SIZE_MAX && program == index && !programs.back().Compile(info.item->get_arg(0))) return -1;
 
     inputs.push_back({count_col, program});
-    scratch_bytes += programs.back().row_bytes() * kKiB + 4096;
+    scratch_bytes += programs.back().row_bytes() * SHANNON_KB + 4096;
   }
 
   // Worst-case encoded key for one row: a null flag per group column plus its
@@ -6364,7 +6255,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
   scratch_bytes += source->LocalStateBytes();
   const double local_group_bytes =
       sizeof(PartialMap::value_type) + row_bytes + programs.size() * sizeof(PartialValue) + group_key_bytes;
-  size_t workers = std::min(available_workers, m_hash_memory_limit / (scratch_bytes + 128 * kKiB));
+  size_t workers = std::min(available_workers, m_hash_memory_limit / (scratch_bytes + 128 * SHANNON_KB));
   if (workers < 2) return -1;
 
   RAPID_COUNT(query_parallel_tasks_total, source->MaxThreads());
@@ -6402,7 +6293,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
         const size_t granted = m_memory_reservation.bytes();
         if (granted > m_aux_memory.limit()) {
           m_hash_memory_limit = granted - m_aux_memory.limit();
-          workers = std::min(available_workers, m_hash_memory_limit / (scratch_bytes + 128 * kKiB));
+          workers = std::min(available_workers, m_hash_memory_limit / (scratch_bytes + 128 * SHANNON_KB));
           if (workers < 2) return -1;
         }
       }
@@ -6418,7 +6309,8 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
   const size_t share = (m_hash_memory_limit - m_hash_arena->memory.used_bytes()) / workers;
   if (share <= scratch_bytes) return -1;
 
-  const size_t worker_limit = tiny_budget ? std::min<size_t>(64 * kKiB, share - scratch_bytes) : share - scratch_bytes;
+  const size_t worker_limit =
+      tiny_budget ? std::min<size_t>(64 * SHANNON_KB, share - scratch_bytes) : share - scratch_bytes;
   if (worker_limit > SIZE_MAX / workers) return -1;
 
   // Give each partition its own allocator budget instead of one mutex-protected

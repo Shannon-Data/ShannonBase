@@ -1,0 +1,158 @@
+SET use_secondary_engine=OFF;
+SET GLOBAL rapid_change_propagation_mode=COMMITTED_BINLOG;
+CREATE DATABASE sh_cb_conc;
+USE sh_cb_conc;
+CREATE TABLE t_cb (
+id INT PRIMARY KEY,
+v BIGINT NOT NULL,
+b LONGBLOB
+) SECONDARY_ENGINE=rapid;
+ALTER TABLE t_cb SECONDARY_LOAD;
+SET SESSION use_secondary_engine=FORCED;
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_cb;
+COUNT(*)	SUM(v)	SUM(LENGTH(b))
+100	5050	211200
+#
+# 1. Concurrent UPDATE rewriting off-page blobs while Rapid reads run.
+#
+SET SESSION use_secondary_engine=OFF;
+UPDATE t_cb SET v = v + 1, b = REPEAT('z', 8192) WHERE id <= 50;;
+SET SESSION use_secondary_engine=FORCED;
+SELECT COUNT(*) = 100 AS stable_count_1 FROM t_cb;
+stable_count_1
+1
+SELECT SUM(v) >= 5050 AS sum_not_regressed_1 FROM t_cb;
+sum_not_regressed_1
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS blob_visible_1 FROM t_cb;
+blob_visible_1
+1
+SELECT COUNT(*) = 100 AS stable_count_2 FROM t_cb;
+stable_count_2
+1
+SELECT SUM(v) >= 5050 AS sum_not_regressed_2 FROM t_cb;
+sum_not_regressed_2
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS blob_visible_2 FROM t_cb;
+blob_visible_2
+1
+SELECT COUNT(*) = 100 AS stable_count_3 FROM t_cb;
+stable_count_3
+1
+SELECT SUM(v) >= 5050 AS sum_not_regressed_3 FROM t_cb;
+sum_not_regressed_3
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS blob_visible_3 FROM t_cb;
+blob_visible_3
+1
+SELECT COUNT(*) = 100 AS stable_count_4 FROM t_cb;
+stable_count_4
+1
+SELECT SUM(v) >= 5050 AS sum_not_regressed_4 FROM t_cb;
+sum_not_regressed_4
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS blob_visible_4 FROM t_cb;
+blob_visible_4
+1
+SELECT COUNT(*) = 100 AS stable_count_5 FROM t_cb;
+stable_count_5
+1
+SELECT SUM(v) >= 5050 AS sum_not_regressed_5 FROM t_cb;
+sum_not_regressed_5
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS blob_visible_5 FROM t_cb;
+blob_visible_5
+1
+SELECT COUNT(*) = 100 AS stable_count_6 FROM t_cb;
+stable_count_6
+1
+SELECT SUM(v) >= 5050 AS sum_not_regressed_6 FROM t_cb;
+sum_not_regressed_6
+1
+SELECT MAX(LENGTH(b)) >= 4096 AS blob_visible_6 FROM t_cb;
+blob_visible_6
+1
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_cb;
+COUNT(*)	SUM(v)	SUM(LENGTH(b))
+100	5100	416000
+#
+# 2. Concurrent INSERT of new rows while Rapid reads run.
+#
+SET SESSION use_secondary_engine=OFF;
+INSERT INTO t_cb (id, v, b) WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20) SELECT 100 + n, 1000000 + n, REPEAT('q', 2048) FROM seq;;
+SET SESSION use_secondary_engine=FORCED;
+SELECT COUNT(*) BETWEEN 100 AND 120 AS count_in_range_1 FROM t_cb;
+count_in_range_1
+1
+SELECT SUM(v) >= 5050 AS sum_not_regressed_insert_1 FROM t_cb;
+sum_not_regressed_insert_1
+1
+SELECT COUNT(*) BETWEEN 100 AND 120 AS count_in_range_2 FROM t_cb;
+count_in_range_2
+1
+SELECT SUM(v) >= 5050 AS sum_not_regressed_insert_2 FROM t_cb;
+sum_not_regressed_insert_2
+1
+SELECT COUNT(*) BETWEEN 100 AND 120 AS count_in_range_3 FROM t_cb;
+count_in_range_3
+1
+SELECT SUM(v) >= 5050 AS sum_not_regressed_insert_3 FROM t_cb;
+sum_not_regressed_insert_3
+1
+SELECT COUNT(*) BETWEEN 100 AND 120 AS count_in_range_4 FROM t_cb;
+count_in_range_4
+1
+SELECT SUM(v) >= 5050 AS sum_not_regressed_insert_4 FROM t_cb;
+sum_not_regressed_insert_4
+1
+SELECT COUNT(*) BETWEEN 100 AND 120 AS count_in_range_5 FROM t_cb;
+count_in_range_5
+1
+SELECT SUM(v) >= 5050 AS sum_not_regressed_insert_5 FROM t_cb;
+sum_not_regressed_insert_5
+1
+SELECT COUNT(*) BETWEEN 100 AND 120 AS count_in_range_6 FROM t_cb;
+count_in_range_6
+1
+SELECT SUM(v) >= 5050 AS sum_not_regressed_insert_6 FROM t_cb;
+sum_not_regressed_insert_6
+1
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_cb;
+COUNT(*)	SUM(v)	SUM(LENGTH(b))
+120	20005310	456960
+#
+# 3. Binlog rotation in the middle of a concurrent DELETE stream.
+#
+SET SESSION use_secondary_engine=OFF;
+DELETE FROM t_cb WHERE id BETWEEN 1 AND 10;;
+SET SESSION use_secondary_engine=FORCED;
+FLUSH BINARY LOGS;
+SELECT COUNT(*) BETWEEN 110 AND 120 AS count_in_range_delete_1 FROM t_cb;
+count_in_range_delete_1
+1
+SELECT COUNT(*) BETWEEN 110 AND 120 AS count_in_range_delete_2 FROM t_cb;
+count_in_range_delete_2
+1
+SELECT COUNT(*) BETWEEN 110 AND 120 AS count_in_range_delete_3 FROM t_cb;
+count_in_range_delete_3
+1
+SELECT COUNT(*) BETWEEN 110 AND 120 AS count_in_range_delete_4 FROM t_cb;
+count_in_range_delete_4
+1
+SELECT COUNT(*) BETWEEN 110 AND 120 AS count_in_range_delete_5 FROM t_cb;
+count_in_range_delete_5
+1
+SELECT COUNT(*) BETWEEN 110 AND 120 AS count_in_range_delete_6 FROM t_cb;
+count_in_range_delete_6
+1
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_cb;
+COUNT(*)	SUM(v)	SUM(LENGTH(b))
+110	20005245	375040
+SET use_secondary_engine=FORCED;
+SELECT COUNT(*) FROM t_cb WHERE v > 0;
+COUNT(*)
+110
+SET use_secondary_engine=OFF;
+DROP TABLE t_cb;
+DROP DATABASE sh_cb_conc;
+SET GLOBAL rapid_change_propagation_mode=CAPTURE;

@@ -209,24 +209,6 @@ inline uint64_t memory_threshold_bytes(uint64_t max_memory, int fill_percentage)
 inline bool fits_memory_budget(uint64_t used, uint64_t requested, uint64_t threshold) {
   return used <= threshold && requested <= threshold - used;
 }
-
-inline bool is_system_schema_name(const char *schema_name) {
-  if (schema_name == nullptr) return false;
-  const auto equals_ascii_case_insensitive = [schema_name](const char *expected) {
-    const char *actual = schema_name;
-    while (*actual != '\0' && *expected != '\0') {
-      if (std::tolower(static_cast<unsigned char>(*actual)) != std::tolower(static_cast<unsigned char>(*expected)))
-        return false;
-      ++actual;
-      ++expected;
-    }
-    return *actual == '\0' && *expected == '\0';
-  };
-
-  return equals_ascii_case_insensitive("mysql") || equals_ascii_case_insensitive("information_schema") ||
-         equals_ascii_case_insensitive("performance_schema") || equals_ascii_case_insensitive("sys");
-}
-
 }  // namespace detail
 
 enum class loader_state_t {
@@ -322,8 +304,6 @@ class SelfLoadManager {
                                SelectExecutedIn executed_in);
 
   std::optional<std::string> extract_secondary_engine(const std::string &input);
-
-  bool is_system_schema(const char *schema_name) { return detail::is_system_schema_name(schema_name); }
 
  private:
   // load/unload strategies.

@@ -21,8 +21,11 @@
 
    Copyright (c) 2026, Shannon Data AI and/or its affiliates.
 */
-#include "storage/rapid_engine/service/change_notification.h"
+#include "storage/rapid_engine/populate/log_change_notification.h"
+
 #include <cstring>
+#include <new>
+
 #include "sql/dd/types/foreign_key.h"
 #include "sql/field.h"
 #include "sql/log.h"
@@ -33,6 +36,7 @@
 #include "sql/sql_lex.h"
 #include "sql/sql_partition.h"
 #include "sql/table.h"
+
 #include "storage/rapid_engine/imcs/imcs.h"
 #include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/include/rapid_table_info.h"
@@ -42,60 +46,8 @@
 #include "storage/rapid_engine/recovery/recovery.h"
 #include "storage/rapid_engine/utils/utils.h"
 
-/**
- * @brief Read and copy BLOB-type off-page data from table
- *
- * The main purpose of this function is to address the storage characteristics of BLOB data types in MySQL:
- * - BLOB fields only store pointers and length information in the row record, actual data is stored in off-page areas
- * - When inserting multiple records consecutively, MySQL may reuse the same memory area for BLOB data
- * - If we only copy pointers from record[0], subsequent operations will overwrite the actual data pointed to
- *
- * The function ensures data integrity through the following steps:
- * 1. Use pre-cached BLOB field indices to avoid traversing all fields
- * 2. Parse BLOB field length prefixes and pointer information
- * 3. Create independent memory copies for each BLOB data
- * 4. Store copied data in off_page_data structure for later use
- *
- * @param table MySQL table structure pointer
- * @param off_page_data Output parameter, stores field indices and corresponding BLOB data copies
- */
-static inline bool table_has_off_page_blob_data(const TABLE *table) {
-  return table != nullptr && table->s != nullptr && table->s->blob_fields > 0;
-}
-
-/**
- * Point every Field of @a table at @a record for the lifetime of the guard.
- *
- * Field accessors read through Field::ptr, which is bound to record[0]. A
- * COPY_INFO UPDATE has to capture the *pre*-image too, and that lives in
- * record[1], so the fields have to be walked over there and back. This is the
- * same move_field_offset() idiom the partitioning and trigger code uses.
- */
-namespace {
-class RecordImageGuard {
- public:
-  RecordImageGuard(TABLE *table, const uchar *record) : m_table(table), m_diff(record - table->record[0]) {
-    move(m_diff);
-  }
-
-  ~RecordImageGuard() { move(-m_diff); }
-
-  RecordImageGuard(const RecordImageGuard &) = delete;
-  RecordImageGuard &operator=(const RecordImageGuard &) = delete;
-
- private:
-  void move(ptrdiff_t diff) {
-    if (diff == 0) return;
-    // Bound by s->fields rather than a nullptr sentinel: the loop in
-    // read_off_page_data() below indexes the same way.
-    for (uint idx = 0; idx < m_table->s->fields; ++idx) m_table->field[idx]->move_field_offset(diff);
-  }
-
-  TABLE *m_table;
-  ptrdiff_t m_diff;
-};
-}  // namespace
-
+namespace ShannonBase {
+namespace Populate {
 /**
  * Copy the out-of-line bytes of every off-page column of @a record.
  *
@@ -112,8 +64,7 @@ class RecordImageGuard {
  * yet missing an entry is exactly the shape extract_field_data() cannot
  * resolve.
  */
-static bool read_off_page_data(TABLE *table, const uchar *record,
-                               ShannonBase::Populate::change_record_buff_t::off_page_data_t &off_page_data) {
+bool read_off_page_data(TABLE *table, const uchar *record, change_record_buff_t::off_page_data_t &off_page_data) {
   if (!table_has_off_page_blob_data(table) || record == nullptr) return true;
 
   RecordImageGuard image(table, record);
@@ -136,15 +87,13 @@ static bool read_off_page_data(TABLE *table, const uchar *record,
     const uchar *actual_blob_data = bfld->get_blob_data();
     if (actual_blob_data == nullptr) continue;
 
-    std::shared_ptr<uchar[]> blob_copy;
-    try {
-      blob_copy.reset(new uchar[data_len ? data_len : 1]);
-      std::memcpy(blob_copy.get(), actual_blob_data, data_len);
-      off_page_data.emplace(idx, std::make_pair(data_len, std::move(blob_copy)));
-    } catch (const std::bad_alloc &) {
+    std::unique_ptr<uchar[]> blob_copy(new (std::nothrow) uchar[data_len ? data_len : 1]);
+    if (!blob_copy) {
       off_page_data.clear();
       return false;
     }
+    std::memcpy(blob_copy.get(), actual_blob_data, data_len);
+    off_page_data.emplace(idx, std::make_pair(data_len, std::shared_ptr<uchar[]>(blob_copy.release())));
   }
 
   return true;
@@ -164,13 +113,12 @@ static bool read_off_page_data(TABLE *table, const uchar *record,
  *         quarantine the table instead of enqueueing a record that the apply
  *         worker would not be able to route.
  */
-static bool resolve_change_partitions(TABLE *table, ShannonBase::Populate::change_record_buff_t::OperType oper,
-                                      const uchar *old_row, const uchar *new_row, std::string &part_key,
-                                      std::string &old_part_key) {
-  using OperType = ShannonBase::Populate::change_record_buff_t::OperType;
+bool resolve_change_partitions(TABLE *table, change_record_buff_t::OperType oper, const uchar *old_row,
+                               const uchar *new_row, std::string &part_key, std::string &old_part_key) {
+  using OperType = change_record_buff_t::OperType;
 
   partition_info *part_info = table->part_info;
-  assert(part_info != nullptr);
+  ut_a(part_info != nullptr);
 
   uint32 part_id{NOT_A_PARTITION_ID}, old_part_id{NOT_A_PARTITION_ID};
   longlong func_value{0};
@@ -203,7 +151,6 @@ static bool resolve_change_partitions(TABLE *table, ShannonBase::Populate::chang
   return !part_key.empty() && !old_part_key.empty();
 }
 
-namespace {
 /**
  * True when @a field holds a different value in the two raw row images.
  */
@@ -222,6 +169,7 @@ bool FieldDiffersBetweenRows(const Field *field, const uchar *old_row, const uch
 // nonunique indexes: existing nonstandard foreign keys can reference them.
 bool ParentKeyChanged(const TABLE *table, const uchar *old_row, const uchar *new_row) {
   if (table->key_info == nullptr) return true;  // cannot tell: stay conservative
+
   for (uint k = 0; k < table->s->keys; ++k) {
     const KEY &key = table->key_info[k];
     for (uint part = 0; part < key.user_defined_key_parts; ++part) {
@@ -229,6 +177,7 @@ bool ParentKeyChanged(const TABLE *table, const uchar *old_row, const uchar *new
       if (field != nullptr && FieldDiffersBetweenRows(field, old_row, new_row)) return true;
     }
   }
+
   return false;
 }
 
@@ -237,16 +186,19 @@ bool ParentKeyChanged(const TABLE *table, const uchar *old_row, const uchar *new
 // affected tables instead, so Rapid stops serving rows it did not capture.
 void QuarantineFailedNotification(const TABLE *table) noexcept {
   if (!table || !table->s) return;
+
   auto *imcs = ShannonBase::Imcs::Imcs::instance();
   auto loaded = imcs->get_rpd_table_by_name(table->s->db.str, table->s->table_name.str);
-  if (loaded) ShannonBase::Populate::QuarantinePropagationTable(loaded->meta().table_id);
+  if (loaded) QuarantinePropagationTable(loaded->meta().table_id);
+
   // The callback failed after primary DML. Either cascade may already have run;
   // visit the existing FK metadata without constructing a temporary ID vector.
   for (uint i = 0; table->s->foreign_key_parent && i < table->s->foreign_key_parents; ++i) {
     const auto &fk = table->s->foreign_key_parent[i];
     auto child = imcs->get_rpd_table_by_name(fk.referencing_table_db.str, fk.referencing_table_name.str);
-    if (child) ShannonBase::Populate::QuarantinePropagationTable(child->meta().table_id);
+    if (child) QuarantinePropagationTable(child->meta().table_id);
   }
+
   sql_print_error("Rapid row notification failed; affected loaded tables require reload");
 }
 
@@ -261,8 +213,10 @@ void QuarantineCascadeChildren(const TABLE *table, bool for_delete) {
       ShannonBase::Recovery::revoke_unregistered_table_image(db, name);
       return;
     }
+
     if (child->propagation_broken()) return;
-    ShannonBase::Populate::QuarantinePropagationTable(child->meta().table_id);
+
+    QuarantinePropagationTable(child->meta().table_id);
     sql_print_warning("Rapid: %s on %s.%s cascades into loaded table %s.%s; reload required",
                       for_delete ? "DELETE" : "UPDATE", table->s->db.str, table->s->table_name.str, db, name);
   };
@@ -285,12 +239,14 @@ void QuarantineCascadeChildren(const TABLE *table, bool for_delete) {
   // those reached through an intermediate table that Rapid never loaded.
   const auto visit = [&](const LEX *lex) {
     if (!lex) return;
+
     for (auto *entry = lex->sroutines_list.first; entry; entry = entry->next) {
       if (entry->type() == Sroutine_hash_entry::FK_TABLE_ROLE_CHILD_DELETE ||
           entry->type() == Sroutine_hash_entry::FK_TABLE_ROLE_CHILD_UPDATE)
         quarantine(entry->db(), entry->name());
     }
   };
+
   THD *thd = table->in_use;
   visit(thd->lex);
   if (thd->in_sub_stmt && thd->lex != thd->query_plan.get_lex()) visit(thd->query_plan.get_lex());
@@ -303,9 +259,8 @@ void QuarantineCascadeChildren(const TABLE *table, bool for_delete) {
  * @param post  image copied into buff1 (UPDATE only), otherwise nullptr
  * @param partition_role  wording for the "cannot resolve partition" warning
  */
-bool BuildRowChange(TABLE *table, ShannonBase::table_id_t table_id,
-                    ShannonBase::Populate::change_record_buff_t::OperType oper, const uchar *pre, const uchar *post,
-                    const char *partition_role, ShannonBase::Populate::change_record_buff_t &rec) {
+bool BuildRowChange(TABLE *table, ShannonBase::table_id_t table_id, change_record_buff_t::OperType oper,
+                    const uchar *pre, const uchar *post, const char *partition_role, change_record_buff_t &rec) {
 #ifndef NDEBUG
   rec.m_schema_name = table->s->db.str;
   rec.m_table_name = table->s->table_name.str;
@@ -315,7 +270,7 @@ bool BuildRowChange(TABLE *table, ShannonBase::table_id_t table_id,
 
   if (table->part_info &&
       !resolve_change_partitions(table, oper, pre, post ? post : pre, rec.m_part_key, rec.m_old_part_key)) {
-    ShannonBase::Populate::QuarantinePropagationTable(table_id);
+    QuarantinePropagationTable(table_id);
     sql_print_warning("Rapid COPY_INFO could not resolve the %s on table %llu", partition_role,
                       static_cast<unsigned long long>(table_id));
     return false;
@@ -324,15 +279,16 @@ bool BuildRowChange(TABLE *table, ShannonBase::table_id_t table_id,
   // read_off_page_data() is a no-op for tables without blob-like columns.
   std::memcpy(rec.m_buff0.get(), pre, table->s->rec_buff_length);
   if (!read_off_page_data(table, pre, rec.m_offpage_data0)) {
-    ShannonBase::Populate::QuarantinePropagationTable(table_id);
+    QuarantinePropagationTable(table_id);
     sql_print_warning("Rapid COPY_INFO could not copy the off-page columns of table %llu",
                       static_cast<unsigned long long>(table_id));
     return false;
   }
+
   if (post) {
     std::memcpy(rec.m_buff1.get(), post, table->s->rec_buff_length);
     if (!read_off_page_data(table, post, rec.m_offpage_data1)) {
-      ShannonBase::Populate::QuarantinePropagationTable(table_id);
+      QuarantinePropagationTable(table_id);
       sql_print_warning("Rapid COPY_INFO could not copy the off-page columns of table %llu",
                         static_cast<unsigned long long>(table_id));
       return false;
@@ -345,15 +301,14 @@ bool BuildRowChange(TABLE *table, ShannonBase::table_id_t table_id,
 // Returns SHANNON_SUCCESS when the change was enqueued. A row image that cannot
 // be reserved, or an enqueue that fails, quarantines the table and is reported
 // to the caller: capture runs inside the SQL layer, so it never throws.
-int EnqueueRowChange(THD *thd, TABLE *table, const std::shared_ptr<ShannonBase::Imcs::RpdTable> &loaded,
-                     ShannonBase::Populate::change_record_buff_t::OperType oper, const uchar *pre, const uchar *post,
-                     const char *partition_role) try {
+int EnqueueNotificationChange(THD *thd, TABLE *table, const std::shared_ptr<ShannonBase::Imcs::RpdTable> &loaded,
+                              change_record_buff_t::OperType oper, const uchar *pre, const uchar *post,
+                              const char *partition_role) {
   if (!loaded) return ShannonBase::SHANNON_SUCCESS;
 
-  DBUG_EXECUTE_IF("rapid_notification_bad_alloc", throw std::bad_alloc(););
+  DBUG_EXECUTE_IF("rapid_notification_bad_alloc", QuarantineFailedNotification(table); return HA_ERR_OUT_OF_MEM;);
 
-  ShannonBase::Populate::change_record_buff_t record(ShannonBase::Populate::Source::COPY_INFO,
-                                                     table->s->rec_buff_length);
+  change_record_buff_t record(Source::COPY_INFO, table->s->rec_buff_length);
   if (!record.has_row_image()) {
     QuarantineFailedNotification(table);
     return HA_ERR_OUT_OF_MEM;
@@ -361,37 +316,34 @@ int EnqueueRowChange(THD *thd, TABLE *table, const std::shared_ptr<ShannonBase::
 
   if (!BuildRowChange(table, loaded->meta().table_id, oper, pre, post, partition_role, record)) return HA_ERR_GENERIC;
 
-  ShannonBase::Populate::RegisterCopyInfoParticipant(thd);
-  if (ShannonBase::Populate::EnqueueCopyInfo(thd, std::move(record)) == ShannonBase::SHANNON_SUCCESS)
-    return ShannonBase::SHANNON_SUCCESS;
+  RegisterCopyInfoParticipant(thd);
+  if (EnqueueCopyInfo(thd, std::move(record)) == ShannonBase::SHANNON_SUCCESS) return ShannonBase::SHANNON_SUCCESS;
 
-  ShannonBase::Populate::QuarantinePropagationTable(loaded->meta().table_id);
+  QuarantinePropagationTable(loaded->meta().table_id);
   sql_print_warning("Rapid COPY_INFO could not enqueue row change for table %llu; reload required",
                     static_cast<unsigned long long>(loaded->meta().table_id));
   return HA_ERR_GENERIC;
-} catch (const std::bad_alloc &) {
-  QuarantineFailedNotification(table);
-  return HA_ERR_OUT_OF_MEM;
-} catch (const std::exception &) {
-  QuarantineFailedNotification(table);
-  return HA_ERR_GENERIC;
 }
-}  // namespace
 
-namespace ShannonBase {
-namespace Service {
-using RowChangeOper = ShannonBase::Populate::change_record_buff_t::OperType;
+using RowChangeOper = change_record_buff_t::OperType;
 
 void notify_insert(THD *thd, TABLE *table, COPY_INFO *info) {
   auto loaded = ShannonBase::Imcs::Imcs::instance()->get_rpd_table_by_name(table->s->db.str, table->s->table_name.str);
   if (!loaded) ShannonBase::Recovery::revoke_unregistered_table_image(table->s->db.str, table->s->table_name.str);
 
-  if (info->get_duplicate_handling() == DUP_REPLACE) QuarantineCascadeChildren(table, true);
-  if (info->get_duplicate_handling() == DUP_UPDATE) QuarantineCascadeChildren(table, false);
+  switch (info->get_duplicate_handling()) {
+    case DUP_REPLACE:
+      QuarantineCascadeChildren(table, true);
+      break;
+    case DUP_UPDATE:
+      QuarantineCascadeChildren(table, false);
+      break;
+    default:
+      break;
+  }
 
-  if (ShannonBase::Populate::configured_change_propagation_mode.load() ==
-      ShannonBase::Populate::CopyInfoMode::COMMITTED_BINLOG) {
-    if (loaded) ShannonBase::Populate::CommittedBinlog::notify_dml(thd, table, loaded->meta().table_id);
+  if (configured_change_propagation_mode.load() == CopyInfoMode::COMMITTED_BINLOG) {
+    if (loaded) CommittedBinlog::notify_dml(thd, table, loaded->meta().table_id);
     return;
   }
 
@@ -402,46 +354,49 @@ void notify_insert(THD *thd, TABLE *table, COPY_INFO *info) {
     // Its cumulative counters and final record buffer do not describe every
     // affected pre-image. Never certify the attempted INSERT in the WAL.
     // Keep this guard engine-local until a complete row outcome is available.
-    if (loaded) ShannonBase::Populate::QuarantinePropagationTable(loaded->meta().table_id);
+    if (loaded) QuarantinePropagationTable(loaded->meta().table_id);
     return;
   }
-  (void)EnqueueRowChange(thd, table, loaded, RowChangeOper::INSERT, table->record[0], nullptr,
-                         "target partition of an INSERT");
+
+  (void)EnqueueNotificationChange(thd, table, loaded, RowChangeOper::INSERT, table->record[0], nullptr,
+                                  "target partition of an INSERT");
 }
 
 void notify_update(THD *thd, TABLE *table, const uchar *old_row, const uchar *new_row) {
   auto loaded = ShannonBase::Imcs::Imcs::instance()->get_rpd_table_by_name(table->s->db.str, table->s->table_name.str);
   if (table->s->foreign_key_parents != 0 && ParentKeyChanged(table, old_row, new_row))
     QuarantineCascadeChildren(table, /*for_delete=*/false);
+
   if (!loaded) {
     ShannonBase::Recovery::revoke_unregistered_table_image(table->s->db.str, table->s->table_name.str);
     return;
   }
 
-  if (ShannonBase::Populate::configured_change_propagation_mode.load() ==
-      ShannonBase::Populate::CopyInfoMode::COMMITTED_BINLOG) {
-    ShannonBase::Populate::CommittedBinlog::notify_dml(thd, table, loaded->meta().table_id);
+  if (configured_change_propagation_mode.load() == CopyInfoMode::COMMITTED_BINLOG) {
+    CommittedBinlog::notify_dml(thd, table, loaded->meta().table_id);
     return;
   }
 
-  (void)EnqueueRowChange(thd, table, loaded, RowChangeOper::UPDATE, old_row, new_row, "target partition of an UPDATE");
+  (void)EnqueueNotificationChange(thd, table, loaded, RowChangeOper::UPDATE, old_row, new_row,
+                                  "target partition of an UPDATE");
 }
 
 void notify_delete(THD *thd, TABLE *table, const uchar *old_row) {
   auto loaded = ShannonBase::Imcs::Imcs::instance()->get_rpd_table_by_name(table->s->db.str, table->s->table_name.str);
   QuarantineCascadeChildren(table, /*for_delete=*/true);
+
   if (!loaded) {
     ShannonBase::Recovery::revoke_unregistered_table_image(table->s->db.str, table->s->table_name.str);
     return;
   }
 
-  if (ShannonBase::Populate::configured_change_propagation_mode.load() ==
-      ShannonBase::Populate::CopyInfoMode::COMMITTED_BINLOG) {
-    ShannonBase::Populate::CommittedBinlog::notify_dml(thd, table, loaded->meta().table_id);
+  if (configured_change_propagation_mode.load() == CopyInfoMode::COMMITTED_BINLOG) {
+    CommittedBinlog::notify_dml(thd, table, loaded->meta().table_id);
     return;
   }
 
-  (void)EnqueueRowChange(thd, table, loaded, RowChangeOper::DELETE, old_row, nullptr, "source partition of a DELETE");
+  (void)EnqueueNotificationChange(thd, table, loaded, RowChangeOper::DELETE, old_row, nullptr,
+                                  "source partition of a DELETE");
 }
-}  // namespace Service
+}  // namespace Populate
 }  // namespace ShannonBase

@@ -25,7 +25,6 @@
 */
 #include "storage/rapid_engine/autopilot/loader.h"
 #include "storage/rapid_engine/populate/log_commons.h"
-#include "storage/rapid_engine/service/recovery_service.h"
 #ifdef SHANNON_POSIX_PLATFORM
 #include <pthread.h>  // For pthread_setname_np
 #else
@@ -75,21 +74,8 @@
 #include "storage/rapid_engine/utils/memory_pool.h"
 #include "storage/rapid_engine/utils/utils.h"
 
-#ifdef UNIV_PFS_THREAD
-mysql_pfs_key_t rapid_self_load_thread_key;
-#endif /* UNIV_PFS_THREAD */
-
 namespace ShannonBase {
 extern std::shared_ptr<Utils::MemoryPool> shannon_rpd_memory_pool;
-
-namespace Populate {
-extern std::shared_mutex shannon_pop_table_mutex;
-extern std::multiset<std::string> shannon_pop_tables;
-
-// how many data was in shannon_pop_buff?
-extern std::atomic<uint64> shannon_pop_data_sz;
-}  // namespace Populate
-
 /**
  * Backing store of performance_schema.rpd_mirror / rpd_tables.
  *
@@ -114,9 +100,8 @@ int Registry::upsert(uint tid, const std::string &schema, const std::string &tab
     info->secondary_engine = secondary_engine;
     info->partitioned = is_partition;
     info->excluded_from_self_load = false;  // freshly created: the self-loader may pick it up
-    info->stats.state = ShannonBase::shannon_loaded_tables->get(schema, table)
-                            ? table_access_stats_t::State::LOADED
-                            : table_access_stats_t::State::NOT_LOADED;
+    info->stats.state = ShannonBase::loaded_tables()->get(schema, table) ? table_access_stats_t::State::LOADED
+                                                                         : table_access_stats_t::State::NOT_LOADED;
     info->meta_info.load_type = ShannonBase::load_type_t::USER;
     m_tables.emplace(full_name, std::move(info));
     return SHANNON_SUCCESS;
@@ -145,8 +130,8 @@ void Registry::seed(uint tid, const std::string &schema, const std::string &tabl
   info->partitioned = is_partition;
   info->estimated_size = estimated_size;
   info->excluded_from_self_load = false;
-  info->stats.state = ShannonBase::shannon_loaded_tables->get(schema, table) ? table_access_stats_t::State::LOADED
-                                                                             : table_access_stats_t::State::NOT_LOADED;
+  info->stats.state = ShannonBase::loaded_tables()->get(schema, table) ? table_access_stats_t::State::LOADED
+                                                                       : table_access_stats_t::State::NOT_LOADED;
   info->meta_info.load_type = ShannonBase::load_type_t::USER;
   m_tables.emplace(full_name, std::move(info));
 }
@@ -410,7 +395,7 @@ int SelfLoadManager::load_mysql_table_ids() {
   if (dd_client->fetch_global_components(&schemas)) return HA_ERR_GENERIC;
 
   for (const dd::Schema *schema : schemas) {
-    if (is_system_schema(schema->name().c_str())) continue;
+    if (Utils::is_system_schema(schema->name().c_str())) continue;
 
     std::vector<const dd::Table *> tables;
     if (dd_client->fetch_schema_components(schema, &tables)) continue;
@@ -632,7 +617,7 @@ void SelfLoadManager::update_table_stats(THD *thd, Table_ref *table_lists, Selec
 
 static bool self_load_selection_enabled() {
   std::lock_guard<std::mutex> lock(SelfLoadManager::m_worker_mutex);
-  return ShannonBase::shannon_rpd_engine_cfg.self_load_enabled;
+  return ShannonBase::RpdEngineConfig::Configuration().self_load_enabled;
 }
 
 static void self_load_coordinator_main() {
@@ -681,10 +666,11 @@ static void self_load_coordinator_main() {
     {
       std::unique_lock<std::mutex> lock(SelfLoadManager::m_worker_mutex);
       const auto idle = [] {
-        return !ShannonBase::shannon_rpd_engine_cfg.self_load_enabled && !SelfLoadManager::m_reload_pending.load();
+        return !ShannonBase::RpdEngineConfig::Configuration().self_load_enabled &&
+               !SelfLoadManager::m_reload_pending.load();
       };
-      auto timeout =
-          std::chrono::seconds(std::min<uint64_t>(60, ShannonBase::shannon_rpd_engine_cfg.self_load_interval_sec));
+      auto timeout = std::chrono::seconds(
+          std::min<uint64_t>(60, ShannonBase::RpdEngineConfig::Configuration().self_load_interval_sec));
 
       DBUG_EXECUTE_IF("rapid_reload_test_tick", { timeout = std::chrono::seconds(1); });
       DBUG_EXECUTE_IF("rapid_self_load_test_tick", { timeout = std::chrono::seconds(1); });
@@ -721,7 +707,7 @@ static void self_load_coordinator_main() {
 
     // Restart recovery owns table creation until DD discovery and every job
     // finish. The quiet-check override must not bypass that ownership.
-    if (Service::RecoveryFramework::instance().restart_in_progress()) {
+    if (Recovery::RecoveryFramework::instance().restart_in_progress()) {
       DBUG_SIGNAL_WAIT_FOR(thd, "rapid_pause_self_load_during_recovery", "rapid_self_load_recovery_blocked",
                            "rapid_self_load_recovery_continue");
       continue;
@@ -733,13 +719,15 @@ static void self_load_coordinator_main() {
     if (!self_load_selection_enabled()) continue;
 
     const auto now = std::chrono::steady_clock::now();
-    auto selection_interval = std::chrono::seconds(ShannonBase::shannon_rpd_engine_cfg.self_load_interval_sec);
+    auto selection_interval =
+        std::chrono::seconds(ShannonBase::RpdEngineConfig::Configuration().self_load_interval_sec);
 
     DBUG_EXECUTE_IF("rapid_self_load_test_tick", { selection_interval = std::chrono::seconds(1); });
     if (now - last_selection < selection_interval) continue;
 
     last_selection = now;
-    if (!ShannonBase::shannon_rpd_engine_cfg.self_load_skip_quiet_check && !self_load_inst->is_system_quiet()) continue;
+    if (!ShannonBase::RpdEngineConfig::Configuration().self_load_skip_quiet_check && !self_load_inst->is_system_quiet())
+      continue;
     self_load_inst->run_self_load_algorithm();
   }
   SelfLoadManager::m_worker_state.store(loader_state_t::LOADER_STATE_EXIT);
@@ -809,9 +797,9 @@ bool SelfLoadManager::is_system_quiet() {
     }
 
     // to check Change Propagation's delay.
-    std::shared_lock lk(ShannonBase::Populate::shannon_pop_table_mutex);
-    return ShannonBase::Populate::shannon_pop_tables.find(full_name) !=
-           ShannonBase::Populate::shannon_pop_tables.end();  // is still in change propagating.
+    std::shared_lock lk(ShannonBase::Populate::propagation_state().tables_mutex);
+    return ShannonBase::Populate::propagation_state().tables.find(full_name) !=
+           ShannonBase::Populate::propagation_state().tables.end();  // is still in change propagating.
   });
 
   return !busy;
@@ -1045,8 +1033,8 @@ uint64_t SelfLoadManager::get_current_memory_usage() {
 
 uint64_t SelfLoadManager::get_memory_threshold() {
   std::lock_guard lock(m_worker_mutex);
-  uint64_t max_memory = ShannonBase::shannon_rpd_engine_cfg.memory_pool_size_bytes;
-  const int fill_percentage = ShannonBase::shannon_rpd_engine_cfg.self_load_base_relation_fill_percentage;
+  uint64_t max_memory = ShannonBase::RpdEngineConfig::Configuration().memory_pool_size_bytes;
+  const int fill_percentage = ShannonBase::RpdEngineConfig::Configuration().self_load_base_relation_fill_percentage;
   return detail::memory_threshold_bytes(max_memory, fill_percentage);
 }
 
@@ -1076,8 +1064,8 @@ bool SelfLoadManager::can_load_table(uint64_t table_size) {
 }
 
 int SelfLoadManager::perform_self_load(const std::string &schema, const std::string &table) {
-  if (Service::RecoveryFramework::instance().restart_in_progress()) return HA_ERR_GENERIC;
-  if (ShannonBase::shannon_loaded_tables->get(schema, table)) return SHANNON_SUCCESS;
+  if (Recovery::RecoveryFramework::instance().restart_in_progress()) return HA_ERR_GENERIC;
+  if (ShannonBase::loaded_tables()->get(schema, table)) return SHANNON_SUCCESS;
 
   // Automatic self-load must not bypass a restart recovery failure that
   // requires an explicit SECONDARY_LOAD. Check before memory eviction or MDL.
@@ -1155,7 +1143,7 @@ int SelfLoadManager::perform_self_load(const std::string &schema, const std::str
     auto share = std::make_shared<RapidShare>(*source_table);
     share->m_tableid = context.m_table_id;
     share->is_partitioned = source_table->part_info != nullptr;
-    shannon_loaded_tables->add(schema.c_str(), table.c_str(), share);
+    loaded_tables()->add(schema.c_str(), table.c_str(), share);
     if (Populate::Populator::start(propagation)) {
       result = HA_ERR_GENERIC;
     }
@@ -1233,7 +1221,7 @@ int SelfLoadManager::perform_self_unload(const std::string &schema, const std::s
                                                     /*error_if_not_loaded=*/false);
   if (result == SHANNON_SUCCESS &&
       Populate::configured_change_propagation_mode.load() == Populate::CopyInfoMode::COMMITTED_BINLOG)
-    shannon_loaded_tables->erase(schema.c_str(), table.c_str());
+    loaded_tables()->erase(schema.c_str(), table.c_str());
   if (result == SHANNON_SUCCESS) {
     // update state to unloaded.
     RpdMirror::Registry::set_state(schema, table, table_access_stats_t::NOT_LOADED, ShannonBase::load_type_t::SELF);

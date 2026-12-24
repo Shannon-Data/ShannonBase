@@ -37,8 +37,8 @@
 #include "sql/item.h"
 #include "sql/item_func.h"
 #include "sql/strfunc.h"
-#include "sql_string.h"                       // StringBuffer
-#include "storage/innobase/include/ut0dbg.h"  // ut_a
+#include "sql_string.h"                     // StringBuffer
+#include "storage/innobase/include/univ.i"  // ut_a
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/imcs/storage0index.h"
 #include "storage/rapid_engine/utils/SIMD.h"   // filter_compare_*_bitmap / filter_range_*_bitmap

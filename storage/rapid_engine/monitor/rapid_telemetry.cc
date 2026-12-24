@@ -78,11 +78,13 @@ void read_counter(void *measurement_context, measurement_delivery_callback_t del
  * ever grows, and the exporter is what turns the difference between two scrapes
  * into a rate.
  */
+// clang-format off
 #define RAPID_METRIC(name, description, field)                                                                \
   {                                                                                                           \
     name, "1", description, MetricOTELType::ASYNC_COUNTER, MetricNumType::METRIC_INTEGER, 0, 0, read_counter, \
-        static_cast<void *>(&::ShannonBase::RapidMonitor::rapid_counters.field)                               \
+        static_cast<void *>(&::ShannonBase::RapidMonitor::rapid_counters().field)                             \
   }
+// clang-format on
 
 // clang-format off
 PSI_metric_info_v1 rapid_metrics[] = {

@@ -1,0 +1,120 @@
+# Copyright (c) 2026, Shannon Data AI and/or its affiliates.
+# COMMITTED_BINLOG propagation under concurrent DML and Rapid reads, with
+# off-page LONGBLOB columns and binlog rotation during the write stream.
+--source include/no_ps_protocol.inc
+
+SET use_secondary_engine=OFF;
+SET GLOBAL rapid_change_propagation_mode=COMMITTED_BINLOG;
+CREATE DATABASE sh_cb_conc;
+USE sh_cb_conc;
+
+CREATE TABLE t_cb (
+  id INT PRIMARY KEY,
+  v BIGINT NOT NULL,
+  b LONGBLOB
+) SECONDARY_ENGINE=rapid;
+
+--disable_query_log
+SET SESSION cte_max_recursion_depth = 10000;
+INSERT INTO t_cb (id, v, b)
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100)
+SELECT n, n, IF(n <= 50, REPEAT('a', 4096), REPEAT('b', 128)) FROM seq;
+--enable_query_log
+
+ALTER TABLE t_cb SECONDARY_LOAD;
+SET SESSION use_secondary_engine=FORCED;
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_cb;
+--let $assert_query = SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_cb
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+--echo #
+--echo # 1. Concurrent UPDATE rewriting off-page blobs while Rapid reads run.
+--echo #
+--connect (writer,localhost,root,,sh_cb_conc)
+SET SESSION use_secondary_engine=OFF;
+--send UPDATE t_cb SET v = v + 1, b = REPEAT('z', 8192) WHERE id <= 50;
+
+--connection default
+SET SESSION use_secondary_engine=FORCED;
+--let $i = 1
+while ($i <= 6)
+{
+  eval SELECT COUNT(*) = 100 AS stable_count_$i FROM t_cb;
+  eval SELECT SUM(v) >= 5050 AS sum_not_regressed_$i FROM t_cb;
+  eval SELECT MAX(LENGTH(b)) >= 4096 AS blob_visible_$i FROM t_cb;
+  --inc $i
+}
+
+--connection writer
+--reap
+--disconnect writer
+
+--connection default
+--sleep 3
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_cb;
+--let $assert_query = SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_cb
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+--echo #
+--echo # 2. Concurrent INSERT of new rows while Rapid reads run.
+--echo #
+--connect (writer2,localhost,root,,sh_cb_conc)
+SET SESSION use_secondary_engine=OFF;
+--send INSERT INTO t_cb (id, v, b) WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20) SELECT 100 + n, 1000000 + n, REPEAT('q', 2048) FROM seq;
+
+--connection default
+SET SESSION use_secondary_engine=FORCED;
+--let $i = 1
+while ($i <= 6)
+{
+  eval SELECT COUNT(*) BETWEEN 100 AND 120 AS count_in_range_$i FROM t_cb;
+  eval SELECT SUM(v) >= 5050 AS sum_not_regressed_insert_$i FROM t_cb;
+  --inc $i
+}
+
+--connection writer2
+--reap
+--disconnect writer2
+
+--connection default
+--sleep 3
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_cb;
+--let $assert_query = SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_cb
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+--echo #
+--echo # 3. Binlog rotation in the middle of a concurrent DELETE stream.
+--echo #
+--connect (writer3,localhost,root,,sh_cb_conc)
+SET SESSION use_secondary_engine=OFF;
+--send DELETE FROM t_cb WHERE id BETWEEN 1 AND 10;
+
+--connection default
+SET SESSION use_secondary_engine=FORCED;
+FLUSH BINARY LOGS;
+--let $i = 1
+while ($i <= 6)
+{
+  eval SELECT COUNT(*) BETWEEN 110 AND 120 AS count_in_range_delete_$i FROM t_cb;
+  --inc $i
+}
+
+--connection writer3
+--reap
+--disconnect writer3
+
+--connection default
+--sleep 3
+SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_cb;
+--let $assert_query = SELECT COUNT(*), SUM(v), SUM(LENGTH(b)) FROM t_cb
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+SET use_secondary_engine=FORCED;
+SELECT COUNT(*) FROM t_cb WHERE v > 0;
+--let $assert_query = SELECT COUNT(*) FROM t_cb WHERE v > 0
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+SET use_secondary_engine=OFF;
+DROP TABLE t_cb;
+DROP DATABASE sh_cb_conc;
+SET GLOBAL rapid_change_propagation_mode=CAPTURE;

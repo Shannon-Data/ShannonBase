@@ -67,27 +67,22 @@
 #include "storage/rapid_engine/trx/transaction.h"
 #include "storage/rapid_engine/utils/binlog_position.h"
 
-#ifdef UNIV_PFS_THREAD
-mysql_pfs_key_t rapid_populate_thread_key;
-#endif /* UNIV_PFS_THREAD */
-
 namespace ShannonBase {
 namespace Populate {
 
 constexpr uint32_t MAX_RETRY_COUNT{3};
 
-PopBufferShard shannon_pop_shards[POP_SHARD_COUNT];
+PropagationState &propagation_state() noexcept {
+  static PropagationState state;
+  return state;
+}
 
 // does the pop thread started or not.
-std::atomic<bool> shannon_propagation_thread_started{false};
 
 // how many data was in shannon_pop_buff in total?
-std::atomic<uint64> shannon_pop_data_sz{0};
-// to cache the which tables are processing. in populating queue. In query stage, we will check `shannon_pop_tables`
-// to find out the rapid table is updated or not. If tables in query statement are still in do populating, then query
-// should go to innnodb or go to rapid.
-std::shared_mutex shannon_pop_table_mutex;
-std::multiset<std::string> shannon_pop_tables;
+// to cache the which tables are processing. in populating queue. In query stage, we will check
+// `propagation_state().tables` to find out the rapid table is updated or not. If tables in query statement are still in
+// do populating, then query should go to innnodb or go to rapid.
 
 // how many times applied round.
 static std::atomic<uint64> shannon_rpd_loop_counter{0};
@@ -142,7 +137,7 @@ static inline void DetachPropagationBuffer(const std::shared_ptr<table_pop_buffe
   tbuf->detached.store(true, std::memory_order_release);
 
   const size_t queued = tbuf->data_size.exchange(0, std::memory_order_acq_rel);
-  if (queued > 0) shannon_pop_data_sz.fetch_sub(queued, std::memory_order_relaxed);
+  if (queued > 0) propagation_state().data_size.fetch_sub(queued, std::memory_order_relaxed);
 
   SignalPropagationBarrier(tbuf);
 }
@@ -154,7 +149,7 @@ static inline void DetachPropagationBuffer(const std::shared_ptr<table_pop_buffe
  */
 static void RequestAllBufferedTablesFlush() {
   bool any{false};
-  for (auto &shard : shannon_pop_shards) {
+  for (auto &shard : propagation_state().shards) {
     std::shared_lock<std::shared_mutex> lk(shard.mutex);
     for (const auto &[table_id, tbuf] : shard.buffers) {
       (void)table_id;
@@ -166,7 +161,7 @@ static void RequestAllBufferedTablesFlush() {
     }
   }
 
-  if (any && shannon_propagation_thread_started.load(std::memory_order_acquire)) NotifyCoordinator();
+  if (any && propagation_state().thread_started.load(std::memory_order_acquire)) NotifyCoordinator();
 }
 
 struct table_worker_context {
@@ -301,7 +296,7 @@ size_t get_populator_worker_thread_count() noexcept {
 
 ResourceSnapshot resource_snapshot() {
   ResourceSnapshot out;
-  for (auto &shard : shannon_pop_shards) {
+  for (auto &shard : propagation_state().shards) {
     std::shared_lock lock(shard.mutex);
     for (const auto &[id, buffer] : shard.buffers) {
       if (!buffer || buffer->detached.load()) continue;
@@ -753,7 +748,7 @@ void table_worker_context::dispatch_to_table_worker(const table_id_t &table_key,
         // Effective SYNC admission already includes AUTO's CPU planning and
         // expert upper bounds. Physical workers never scale with loaded tables.
         const size_t workers = ResMgmt::make_apply_pool_size(ResMgmt::work_governor().limit(ResMgmt::WorkClass::SYNC),
-                                                             shannon_rpd_engine_cfg.memory_pool_size_bytes);
+                                                             RpdEngineConfig::Configuration().memory_pool_size_bytes);
         apply_threads.reserve(workers);
         for (size_t i = 0; i < workers; ++i) {
           apply_threads.push_back(os_thread_create(rapid_populate_thread_key, 0, shared_apply_worker));
@@ -789,7 +784,7 @@ static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
   // ref: https://dev.mysql.com/doc/heatwave/en/mys-hw-change-propagation.html
   uint64_t health_tick{0};
   while (srv_shutdown_state.load(std::memory_order_acquire) == SRV_SHUTDOWN_NONE &&
-         shannon_propagation_thread_started.load(std::memory_order_acquire)) {
+         propagation_state().thread_started.load(std::memory_order_acquire)) {
     if (auto *mgr = ShannonBase::shannon_self_load_mgr_inst; mgr) mgr->dispatch_propagation_reload();
     const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{POP_MAX_WAIT_TIMEOUT};
     // stop_condition is invoked inside os_event_wait_for to decide whether
@@ -800,14 +795,14 @@ static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
     // therefore the buffers remain valid even if the corresponding map entry
     // is erased between the two iteration passes.
     auto stop_condition = [&](bool) {
-      for (auto &shard : shannon_pop_shards) {
+      for (auto &shard : propagation_state().shards) {
         std::shared_lock<std::shared_mutex> lk(shard.mutex);
         for (const auto &[key, tbuf] : shard.buffers)
           if (tbuf->pending_flush.load(std::memory_order_acquire)) return true;
       }
 
       if (std::chrono::steady_clock::now() >= wait_deadline) {
-        for (auto &shard : shannon_pop_shards) {
+        for (auto &shard : propagation_state().shards) {
           std::shared_lock<std::shared_mutex> lk(shard.mutex);
           for (const auto &[key, tbuf] : shard.buffers)
             if (tbuf->data_size.load(std::memory_order_acquire) > 0)
@@ -820,16 +815,16 @@ static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
 
     os_event_wait_for(shannon_coordinator_event, 0, std::chrono::milliseconds{POP_MAX_WAIT_TIMEOUT}, stop_condition);
 
-    if (!shannon_propagation_thread_started.load()) break;
+    if (!propagation_state().thread_started.load()) break;
 
     ResMgmt::WorkScope resource_scope;
     if (const char *error = resource_scope.enter(coordinator_session.thd(), ResMgmt::WorkClass::SYNC, true, [] {
-          return !shannon_propagation_thread_started.load() || srv_shutdown_state.load() != SRV_SHUTDOWN_NONE;
+          return !propagation_state().thread_started.load() || srv_shutdown_state.load() != SRV_SHUTDOWN_NONE;
         })) {
-      if (!ResMgmt::work_governor().stopping() && shannon_propagation_thread_started.load() &&
+      if (!ResMgmt::work_governor().stopping() && propagation_state().thread_started.load() &&
           srv_shutdown_state.load() == SRV_SHUTDOWN_NONE)
         sql_print_warning("Rapid coordinator resource admission failed: %s", error);
-      if (ResMgmt::work_governor().stopping() || !shannon_propagation_thread_started.load() ||
+      if (ResMgmt::work_governor().stopping() || !propagation_state().thread_started.load() ||
           srv_shutdown_state.load() != SRV_SHUTDOWN_NONE)
         break;
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -844,7 +839,7 @@ static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
 
     using FlushEntry = std::pair<table_id_t, std::shared_ptr<table_pop_buffer_t>>;
     std::vector<FlushEntry> tables_to_flush;
-    for (auto &shard : shannon_pop_shards) {
+    for (auto &shard : propagation_state().shards) {
       std::shared_lock<std::shared_mutex> lk(shard.mutex);
       for (auto &[key, tbuf] : shard.buffers)
         if (tbuf->pending_flush.exchange(false, std::memory_order_acq_rel)) tables_to_flush.emplace_back(key, tbuf);
@@ -876,7 +871,7 @@ static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
         }
         remaining = !queue.empty();
         tbuf->data_size.fetch_sub(moved_bytes, std::memory_order_relaxed);
-        shannon_pop_data_sz.fetch_sub(moved_bytes, std::memory_order_relaxed);
+        propagation_state().data_size.fetch_sub(moved_bytes, std::memory_order_relaxed);
         tbuf->inflight_size.fetch_add(moved_bytes, std::memory_order_acq_rel);
       }
 
@@ -895,7 +890,7 @@ static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
     shannon_rpd_loop_counter++;
   }
 
-  shannon_propagation_thread_started.store(false, std::memory_order_seq_cst);
+  propagation_state().thread_started.store(false, std::memory_order_seq_cst);
 }
 
 std::unique_ptr<Populator::Impl> Populator::m_impl = nullptr;
@@ -995,14 +990,14 @@ void PopulatorImpl::start_impl() {
   // Re-check under the lock so the later caller still no-ops.
   static std::mutex start_mutex;
   std::lock_guard<std::mutex> guard(start_mutex);
-  if (!active_impl() && shannon_loaded_tables->size()) {
+  if (!active_impl() && loaded_tables()->size()) {
     SourceTxnTracker::instance().start();
     {
       std::lock_guard<std::mutex> lk(coordinator_event_mutex);
       if (!shannon_coordinator_event) shannon_coordinator_event = os_event_create();
     }
     srv_threads.m_change_pop_cordinator = os_thread_create(rapid_populate_thread_key, 0, parse_log_func_main, log_sys);
-    ShannonBase::Populate::shannon_propagation_thread_started.store(true, std::memory_order_seq_cst);
+    ShannonBase::Populate::propagation_state().thread_started.store(true, std::memory_order_seq_cst);
     srv_threads.m_change_pop_cordinator.start();
     ut_a(active_impl());
   }
@@ -1010,7 +1005,7 @@ void PopulatorImpl::start_impl() {
 
 void PopulatorImpl::unload_impl(const table_id_t &table_id) {
   SourceTxnTracker::instance().forget_table(table_id);
-  if (unlikely(!active_impl() || !shannon_loaded_tables->size())) return;
+  if (unlikely(!active_impl() || !loaded_tables()->size())) return;
 
   auto &shard = get_pop_shard(table_id);
   std::shared_ptr<table_pop_buffer_t> detached_buffer;
@@ -1076,7 +1071,7 @@ void PopulatorImpl::end_impl() {
   // Always drain the worker registry; signal the event only for a live coordinator.
   // Step 1: stop and join the coordinator main thread FIRST, before touching table_workers.
   if (active_impl()) {
-    shannon_propagation_thread_started.store(false, std::memory_order_seq_cst);
+    propagation_state().thread_started.store(false, std::memory_order_seq_cst);
     NotifyCoordinator();
     if (thread_is_active(srv_threads.m_change_pop_cordinator)) srv_threads.m_change_pop_cordinator.join();
   }
@@ -1120,9 +1115,9 @@ void PopulatorImpl::end_impl() {
   // Step 5: clear all status
   shannon_rpd_loop_counter = 0;
   RedoLog::LogParser::clear_index_cache();
-  shannon_pop_tables.clear();
+  propagation_state().tables.clear();
 
-  for (auto &shard : shannon_pop_shards) {
+  for (auto &shard : propagation_state().shards) {
     std::unique_lock<std::shared_mutex> lk(shard.mutex);
     for (auto &[table_id, tbuf] : shard.buffers) {
       (void)table_id;
@@ -1144,7 +1139,7 @@ void PopulatorImpl::end_impl() {
 }
 
 int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, change_record_buff *changed_rec) {
-  if (!changed_rec || !shannon_loaded_tables->size()) return SHANNON_SUCCESS;
+  if (!changed_rec || !loaded_tables()->size()) return SHANNON_SUCCESS;
 
   const table_id_t table_key = changed_rec->m_table_id;
   const size_t rec_sz = changed_rec->payload_bytes();
@@ -1251,13 +1246,14 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
     item.change_id = assigned_change_id;
     bool force_full{false};
     DBUG_EXECUTE_IF("rapid_propagation_buffer_full", { force_full = true; });
-    const auto cap = shannon_rpd_engine_cfg.pop_buff_sz_max;
+    const auto cap = RpdEngineConfig::Configuration().pop_buff_sz_max;
     const auto outstanding = tbuf->data_size.load() + tbuf->inflight_size.load();
-    uint64 old_global = shannon_pop_data_sz.load(std::memory_order_relaxed);
+    uint64 old_global = propagation_state().data_size.load(std::memory_order_relaxed);
     if (!force_full && rec_sz <= cap && outstanding <= cap - rec_sz &&
         tbuf->candidates.size() < table_pop_buffer_t::kMaxCandidates) {
       while (old_global <= cap - rec_sz) {
-        if (shannon_pop_data_sz.compare_exchange_weak(old_global, old_global + rec_sz, std::memory_order_relaxed)) {
+        if (propagation_state().data_size.compare_exchange_weak(old_global, old_global + rec_sz,
+                                                                std::memory_order_relaxed)) {
           try {
             DBUG_EXECUTE_IF("rapid_committed_enqueue_bad_alloc", {
               if (committed_binlog) throw std::bad_alloc();
@@ -1265,7 +1261,7 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
             tbuf->candidates.push_back(std::move(item));
             enqueued = true;
           } catch (const std::bad_alloc &) {
-            shannon_pop_data_sz.fetch_sub(rec_sz, std::memory_order_relaxed);
+            propagation_state().data_size.fetch_sub(rec_sz, std::memory_order_relaxed);
             allocation_failed = true;
           }
           break;
@@ -1331,7 +1327,7 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
 void PopulatorImpl::print_info_impl(FILE *file) { /* in: output stream */ }
 
 bool PopulatorImpl::is_loaded_table_impl(std::string sch_name, std::string table_name) {
-  auto share = ShannonBase::shannon_loaded_tables->get(sch_name.c_str(), table_name.c_str());
+  auto share = ShannonBase::loaded_tables()->get(sch_name.c_str(), table_name.c_str());
   return (share) ? true : false;
 }
 

@@ -39,6 +39,7 @@
 #include "sql/log.h"
 #include "sql/sql_class.h"  // THD
 
+#include "storage/innobase/include/os0thread-create.h"
 #include "storage/rapid_engine/imcs/imcs.h"
 #include "storage/rapid_engine/imcs/imcu.h"
 #include "storage/rapid_engine/imcs/table.h"
@@ -53,7 +54,7 @@ Utils::MaintenanceWait BkgWorkerPool::m_maintenance_wait{
     std::chrono::seconds(ShannonBase::SHANNON_DEFAULT_MAX_PURGER_TIMEOUT)};
 
 std::atomic<uint64_t> BkgWorkerPool::m_last_gc_scn{0};
-std::thread BkgWorkerPool::m_auto_thread;
+Utils::RapidThread BkgWorkerPool::m_auto_thread;
 std::atomic<bool> BkgWorkerPool::m_auto_thread_running{false};
 
 std::unique_ptr<BkgWorkerPool> BkgWorkerPool::m_instance;
@@ -70,8 +71,6 @@ uint64 BkgWorkerPool::gc_interval_seconds() {
 }
 
 void BkgWorkerPool::auto_maintenance_thread() {
-  my_thread_init();
-
   while (m_auto_thread_running.load(std::memory_order_acquire)) {
     if (!m_maintenance_wait.wait()) break;
 
@@ -87,7 +86,7 @@ void BkgWorkerPool::auto_maintenance_thread() {
       // SCN is determined by the actual active transactions.
       ulonglong gc_interval_scn;
       {
-        auto &cfg = ShannonBase::shannon_rpd_engine_cfg;
+        auto &cfg = ShannonBase::RpdEngineConfig::Configuration();
         std::lock_guard<std::mutex> lock(cfg.gc_mutex);
         gc_interval_scn = cfg.gc_interval_scn;
       }
@@ -137,14 +136,13 @@ void BkgWorkerPool::auto_maintenance_thread() {
         });
         last_stats_time = now;
       }
-    } catch (...) {
+    } catch (const std::exception &e) {
       // Scheduling allocates task IDs and queue nodes. A failed maintenance
       // pass must not terminate mysqld; retry at the next timed wakeup.
-      sql_print_warning("Rapid automatic maintenance pass failed; retrying at the next maintenance interval");
+      sql_print_warning("Rapid automatic maintenance pass failed: %s; retrying at the next maintenance interval",
+                        e.what());
     }
   }
-
-  my_thread_end();
 }
 
 static std::string gen_task_id() {
@@ -164,7 +162,6 @@ static std::string maintenance_key(const char *kind, const void *table, const vo
 
 void BkgWorkerPool::worker_loop() {
   ResMgmt::WorkerRegistration resource_registration;
-  my_thread_init();
 
   for (;;) {
     TaskPtr task;
@@ -210,9 +207,6 @@ void BkgWorkerPool::worker_loop() {
     } catch (const std::exception &e) {
       DBUG_PRINT("rapid_worker", ("background task threw: %s", e.what()));
       result = TaskResult::kFailed;
-    } catch (...) {
-      DBUG_PRINT("rapid_worker", ("background task threw a non-std exception"));
-      result = TaskResult::kFailed;
     }
 
     {
@@ -228,9 +222,10 @@ void BkgWorkerPool::worker_loop() {
 
       try {
         handle_task_result_locked(task, result);
-      } catch (...) {
+      } catch (const std::exception &e) {
         // Retry queue growth can fail after task execution has succeeded in
         // returning kRetry. Keep accounting balanced and retire that task.
+        DBUG_PRINT("rapid_worker", ("task result handling failed: %s", e.what()));
         fail_task_locked(task);
       }
 
@@ -243,13 +238,9 @@ void BkgWorkerPool::worker_loop() {
       m_shutdown_cv.notify_all();
     }
   }
-
-  my_thread_end();
 }
 
 void BkgWorkerPool::scheduler_loop() {
-  my_thread_init();
-
   std::unique_lock<std::mutex> lk(m_mutex);
   while (!should_scheduler_exit_locked()) {
     if (m_scheduled_queue.empty()) {
@@ -278,15 +269,14 @@ void BkgWorkerPool::scheduler_loop() {
         // Retain ownership until insertion succeeds so failure can retire
         // the task and release its dedup key.
         enqueue_ready_locked(task);
-      } catch (...) {
+      } catch (const std::exception &e) {
+        DBUG_PRINT("rapid_worker", ("scheduled task enqueue failed: %s", e.what()));
         fail_task_locked(task);
       }
     }
 
     m_worker_cv.notify_all();
   }
-
-  my_thread_end();
 }
 
 void BkgWorkerPool::schedule_locked(TaskPtr task, TimePoint t) {
@@ -494,20 +484,23 @@ BkgWorkerPool *BkgWorkerPool::try_instance() {
 BkgWorkerPool::BkgWorkerPool(size_t num_workers) {
   m_metrics.total_workers.store(num_workers, std::memory_order_relaxed);
 
-  for (size_t i = 0; i < num_workers; ++i) m_workers.emplace_back(&BkgWorkerPool::worker_loop, this);
+  for (size_t i = 0; i < num_workers; ++i) {
+    m_workers.emplace_back();
+    m_workers.back().start([this] { worker_loop(); }, true);
+  }
 
   if (num_workers > 0) {
-    m_scheduler_thread = std::thread(&BkgWorkerPool::scheduler_loop, this);
+    m_scheduler_thread.start([this] { scheduler_loop(); }, true);
 
     bool expected{false};
     if (m_auto_thread_running.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
       {
-        auto &cfg = ShannonBase::shannon_rpd_engine_cfg;
+        auto &cfg = ShannonBase::RpdEngineConfig::Configuration();
         std::lock_guard<std::mutex> lock(cfg.gc_mutex);
         set_gc_interval_seconds(cfg.gc_interval_seconds);
       }
       m_maintenance_wait.start();
-      m_auto_thread = std::thread(&BkgWorkerPool::auto_maintenance_thread);
+      m_auto_thread.start([] { auto_maintenance_thread(); }, true);
     }
   }
 }
@@ -649,9 +642,7 @@ void BkgWorkerPool::shutdown_all(bool wait_completion) {
 
   m_maintenance_wait.stop();
 
-  if (m_auto_thread.joinable()) {
-    (m_auto_thread.get_id() != std::this_thread::get_id()) ? m_auto_thread.join() : m_auto_thread.detach();
-  }
+  m_auto_thread.join();
 
   if (m_instance) {
     // Deliberately not reset(): instance()/try_instance() hand out a reference
@@ -685,18 +676,8 @@ void BkgWorkerPool::shutdown(ShutdownMode mode) {
   m_worker_cv.notify_all();
   m_scheduler_cv.notify_all();
 
-  if (m_scheduler_thread.joinable()) {
-    if (m_scheduler_thread.get_id() != std::this_thread::get_id())
-      m_scheduler_thread.join();
-    else
-      m_scheduler_thread.detach();
-  }
-
-  for (auto &worker : m_workers) {
-    if (!worker.joinable()) continue;
-
-    (worker.get_id() != std::this_thread::get_id()) ? worker.join() : worker.detach();
-  }
+  m_scheduler_thread.join();
+  for (auto &worker : m_workers) worker.join();
 
   m_workers.clear();
 

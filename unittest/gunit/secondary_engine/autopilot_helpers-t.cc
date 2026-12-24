@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include "storage/rapid_engine/autopilot/loader.h"
+#include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase::Autopilot::detail {
 
@@ -27,13 +28,13 @@ TEST(RapidAutopilotHelpersTest, MemoryBudgetComparisonDoesNotOverflow) {
 }
 
 TEST(RapidAutopilotHelpersTest, SystemSchemasUseExactCaseInsensitiveNames) {
-  EXPECT_TRUE(is_system_schema_name("mysql"));
-  EXPECT_TRUE(is_system_schema_name("INFORMATION_SCHEMA"));
-  EXPECT_TRUE(is_system_schema_name("Performance_Schema"));
-  EXPECT_TRUE(is_system_schema_name("Sys"));
-  EXPECT_FALSE(is_system_schema_name("mysql_app"));
-  EXPECT_FALSE(is_system_schema_name("sys_data"));
-  EXPECT_FALSE(is_system_schema_name(nullptr));
+  EXPECT_TRUE(Utils::is_system_schema("mysql"));
+  EXPECT_TRUE(Utils::is_system_schema("INFORMATION_SCHEMA"));
+  EXPECT_TRUE(Utils::is_system_schema("Performance_Schema"));
+  EXPECT_TRUE(Utils::is_system_schema("Sys"));
+  EXPECT_FALSE(Utils::is_system_schema("mysql_app"));
+  EXPECT_FALSE(Utils::is_system_schema("sys_data"));
+  EXPECT_FALSE(Utils::is_system_schema(nullptr));
 }
 
 }  // namespace ShannonBase::Autopilot::detail

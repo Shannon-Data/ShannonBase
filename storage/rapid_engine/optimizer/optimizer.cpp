@@ -51,11 +51,11 @@
 #include "sql/opt_trace.h"
 #include "sql/range_optimizer/tree.h"  //SEL_ARG
 #include "sql/sql_class.h"
-#include "sql/sql_lex.h"                      //Query_expression
-#include "sql/sql_opt_exec_shared.h"          //Index_lookup
-#include "sql/sql_optimizer.h"                //JOIN
-#include "sql/table.h"                        //Table
-#include "storage/innobase/include/ut0dbg.h"  //ut_a
+#include "sql/sql_lex.h"                    //Query_expression
+#include "sql/sql_opt_exec_shared.h"        //Index_lookup
+#include "sql/sql_optimizer.h"              //JOIN
+#include "sql/table.h"                      //Table
+#include "storage/innobase/include/univ.i"  //ut_a
 
 #include "storage/rapid_engine/executor/executor.h"             // ParallelWorkers
 #include "storage/rapid_engine/resource_management/res_mgmt.h"  // work_governor
@@ -699,7 +699,7 @@ bool OuterIsCheaperBuild(THD *thd, const AccessPath *outer, const AccessPath *in
 
 double TableRowsForJoin(const TABLE *table) {
   if (table == nullptr || table->s == nullptr) return 0.0;
-  auto share = ShannonBase::shannon_loaded_tables->get(table->s->db.str, table->s->table_name.str);
+  auto share = ShannonBase::loaded_tables()->get(table->s->db.str, table->s->table_name.str);
   if (share != nullptr) {
     Imcs::RpdTable *rpd = Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
     if (rpd != nullptr && rpd->count_total_rows() > 0) return static_cast<double>(rpd->count_total_rows());
@@ -1533,7 +1533,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         return false;
       }
 
-      auto share = ShannonBase::shannon_loaded_tables->get(table->s->db.str, table->s->table_name.str);
+      auto share = ShannonBase::loaded_tables()->get(table->s->db.str, table->s->table_name.str);
       if (!share) {
         make_native_plan(state, path);
         return false;
@@ -1713,7 +1713,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       auto widened_table_rows = [](TABLE *tbl, double fallback) {
         if (tbl == nullptr || tbl->file == nullptr) return fallback;
 
-        auto share = ShannonBase::shannon_loaded_tables->get(tbl->s->db.str, tbl->s->table_name.str);
+        auto share = ShannonBase::loaded_tables()->get(tbl->s->db.str, tbl->s->table_name.str);
         if (share != nullptr) {
           Imcs::RpdTable *rpd = Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
           if (rpd != nullptr && rpd->count_total_rows() > 0) return static_cast<double>(rpd->count_total_rows());

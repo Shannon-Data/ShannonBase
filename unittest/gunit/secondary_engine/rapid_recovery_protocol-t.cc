@@ -31,6 +31,10 @@
 #include <thread>
 #include "sql/mysqld.h"
 #include "storage/rapid_engine/imcs/table0persistence.h"
+#include "storage/rapid_engine/populate/log_change_notification.h"
+#include "storage/rapid_engine/populate/log_commons.h"
+#include "storage/rapid_engine/populate/log_populate.h"
+#include "storage/innobase/include/os0thread.h"
 #include "storage/rapid_engine/include/rapid_notification_tracker.h"
 #include "storage/rapid_engine/recovery/checkpoint_store.h"
 #include "storage/rapid_engine/recovery/recovery.h"
@@ -38,6 +42,7 @@
 #include "storage/rapid_engine/recovery/source_validation.h"
 #include "storage/rapid_engine/trx/transaction.h"
 #include "storage/rapid_engine/utils/crc.h"
+#include "storage/rapid_engine/utils/binlog_position.h"
 using namespace ShannonBase::Recovery;
 using ShannonBase::NotificationTracker;
 TEST(NativeColumnStream, CannotReadTheFollowingColumn) {
@@ -582,4 +587,187 @@ TEST(RapidRecoveryProtocol, RestoredFrontierAdvancesAllocatorWithoutRewinding) {
   coordinator.observe_commit_scn(restored - 100);
   EXPECT_GT(coordinator.allocate_scn(), first);
   EXPECT_GE(coordinator.get_current_scn(), restored);
+}
+
+TEST(RapidPropagationState, AccessorReturnsSingleProcessState) {
+  auto &state = ShannonBase::Populate::propagation_state();
+  EXPECT_EQ(&state, &ShannonBase::Populate::propagation_state());
+  EXPECT_GE(state.shards[0].buffers.size(), 0u);
+}
+
+TEST(RapidRecoveryProtocol, UnpendingTableChangeDoesNotTaintImage) {
+  RevocationDirectory directory;
+  RecoveryManager manager(directory.snapshots());
+  EXPECT_EQ(0u, manager.scan_pending_recovery());
+  manager.note_unregistered_change("db", "not_pending");
+  EXPECT_FALSE(manager.table_manager("db", "not_pending")->recovery_tainted());
+}
+
+TEST(RapidOffPageCapture, NullTableReportsNoOffPageData) {
+  EXPECT_FALSE(ShannonBase::Populate::table_has_off_page_blob_data(nullptr));
+}
+
+TEST(RapidOffPageCapture, RowImageReservationLifecycle) {
+  using ShannonBase::Populate::change_record_buff_t;
+  using ShannonBase::Populate::Source;
+  change_record_buff_t record(Source::COPY_INFO, 128);
+  EXPECT_TRUE(record.has_row_image());
+  EXPECT_TRUE(record.has_buff0());
+  EXPECT_TRUE(record.has_buff1());
+  EXPECT_EQ(record.m_size, 128u);
+
+  change_record_buff_t empty(Source::COPY_INFO, 0);
+  EXPECT_TRUE(empty.has_row_image());
+  EXPECT_FALSE(empty.has_buff0());
+
+  change_record_buff_t impossible(Source::COPY_INFO, std::numeric_limits<size_t>::max());
+  EXPECT_FALSE(impossible.has_row_image());
+}
+
+TEST(RapidThreadLifecycle, DefaultThreadHandleIsInactive) {
+  IB_thread thread;
+  EXPECT_EQ(thread.state(), IB_thread::State::INVALID);
+}
+
+TEST(RapidThreadLifecycle, PropagationCoordinatorStartsStopped) {
+  EXPECT_FALSE(ShannonBase::Populate::propagation_state().thread_started.load(std::memory_order_acquire));
+}
+
+TEST(NotificationTrackerState, IndependentTransactionsMustAllSettle) {
+  NotificationTracker tracker;
+  const auto first = tracker.notify(101);
+  const auto second = tracker.notify(102);
+  tracker.committed(101, {"binlog.000001", 100, ""});
+  tracker.applied(first);
+  EXPECT_FALSE(tracker.quiescent());
+  tracker.committed(102, {"binlog.000001", 200, ""});
+  tracker.applied(second);
+  EXPECT_TRUE(tracker.quiescent());
+  EXPECT_EQ(tracker.position().offset, 200u);
+}
+
+TEST(NotificationTrackerState, AbortingOneTransactionKeepsOtherPendingSequence) {
+  NotificationTracker tracker;
+  const auto first = tracker.notify(201);
+  const auto second = tracker.notify(202);
+  tracker.aborted(201);
+  tracker.committed(202, {"binlog.000001", 100, ""});
+  tracker.applied(second);
+  EXPECT_FALSE(tracker.quiescent());
+  tracker.applied(first);
+  EXPECT_TRUE(tracker.quiescent());
+}
+
+TEST(NotificationTrackerState, AdvanceQuiescentRequiresNoOutstandingWork) {
+  NotificationTracker tracker;
+  const auto seq = tracker.notify(301);
+  const auto before = tracker.sequence();
+  tracker.advance_quiescent({"binlog.000001", 400, ""});
+  EXPECT_EQ(tracker.sequence(), before);
+  EXPECT_FALSE(tracker.position().valid());
+
+  tracker.committed(301, {"binlog.000001", 400, ""});
+  tracker.applied(seq);
+  tracker.advance_quiescent({"binlog.000001", 500, ""});
+  EXPECT_GT(tracker.sequence(), before);
+  EXPECT_EQ(tracker.position().offset, 500u);
+}
+
+TEST(NotificationTrackerState, InvalidateDisablesFurtherNotifications) {
+  NotificationTracker tracker;
+  tracker.initialize({"binlog.000001", 100, ""});
+  EXPECT_TRUE(tracker.quiescent());
+  tracker.invalidate();
+  EXPECT_TRUE(tracker.disabled());
+  EXPECT_FALSE(tracker.quiescent());
+  EXPECT_EQ(tracker.notify(401), 0u);
+  EXPECT_FALSE(tracker.needs_checkpoint());
+}
+
+TEST(NotificationTrackerState, CheckpointBoundaryStopsNeedsCheckpoint) {
+  NotificationTracker tracker;
+  const auto seq = tracker.notify(501);
+  tracker.committed(501, {"binlog.000001", 100, ""});
+  tracker.applied(seq);
+  EXPECT_TRUE(tracker.needs_checkpoint());
+  tracker.checkpoint_published(tracker.sequence());
+  EXPECT_FALSE(tracker.needs_checkpoint());
+}
+
+TEST(BinlogPositionReaderTest, CertifiesOnlyValidBinlogPrefixes) {
+  using ShannonBase::Utils::BinlogPositionReader;
+  using ShannonBase::Populate::BinlogPosition;
+  std::istringstream same_prefix(std::string("\xfe" "binABCD", 8));
+  BinlogPosition position{"binlog.000001", 8, {}};
+  EXPECT_TRUE(BinlogPositionReader::certify_stream(same_prefix, position));
+  EXPECT_FALSE(position.prefix_digest.empty());
+
+  std::istringstream identical(std::string("\xfe" "binABCD", 8));
+  BinlogPosition same{"binlog.000001", 8, {}};
+  EXPECT_TRUE(BinlogPositionReader::certify_stream(identical, same));
+  EXPECT_EQ(position.prefix_digest, same.prefix_digest);
+
+  std::istringstream different_bytes(std::string("\xfe" "binWXYZ", 8));
+  BinlogPosition different{"binlog.000001", 8, {}};
+  EXPECT_TRUE(BinlogPositionReader::certify_stream(different_bytes, different));
+  EXPECT_NE(position.prefix_digest, different.prefix_digest);
+}
+
+TEST(BinlogPositionReaderTest, RejectsBadMagicTruncatedInputAndInvalidOffset) {
+  using ShannonBase::Utils::BinlogPositionReader;
+  using ShannonBase::Populate::BinlogPosition;
+  std::istringstream bad_magic("not-a-binlog");
+  BinlogPosition bad_magic_position{"binlog.000001", 8, {}};
+  EXPECT_FALSE(BinlogPositionReader::certify_stream(bad_magic, bad_magic_position));
+
+  std::istringstream truncated(std::string("\xfe" "bin", 4));
+  BinlogPosition truncated_position{"binlog.000001", 8, {}};
+  EXPECT_FALSE(BinlogPositionReader::certify_stream(truncated, truncated_position));
+
+  std::istringstream short_offset(std::string("\xfe" "binABCD", 8));
+  BinlogPosition invalid_offset{"binlog.000001", 3, {}};
+  EXPECT_FALSE(BinlogPositionReader::certify_stream(short_offset, invalid_offset));
+
+  std::istringstream valid(std::string("\xfe" "binABCD", 8));
+  BinlogPosition missing_file{"", 8, {}};
+  EXPECT_FALSE(BinlogPositionReader::certify_stream(valid, missing_file));
+}
+
+TEST(RapidPropagationState, ShardsAndEmptyBufferHelpersAreDeterministic) {
+  using namespace ShannonBase::Populate;
+  EXPECT_EQ(&get_pop_shard(5), &get_pop_shard(5 + POP_SHARD_COUNT));
+  EXPECT_NE(&get_pop_shard(5), &get_pop_shard(6));
+  const table_id_t absent = ~table_id_t{0};
+  EXPECT_FALSE(pop_buff_contains(absent));
+}
+
+TEST(RapidOffPageCapture, RowImagesShareOneAllocationAndAccountOffPageBytes) {
+  using ShannonBase::Populate::change_record_buff_t;
+  using ShannonBase::Populate::Source;
+  change_record_buff_t record(Source::COPY_INFO, 64);
+  ASSERT_TRUE(record.has_row_image());
+  EXPECT_EQ(record.get_buff1(), record.get_buff0() + 64);
+  EXPECT_EQ(record.payload_bytes(), 128u);
+
+  std::shared_ptr<uchar[]> page(new uchar[16]);
+  record.m_offpage_data0.emplace(3, std::make_pair(size_t{16}, page));
+  EXPECT_EQ(record.payload_bytes(), 144u);
+
+  record.m_accounted_bytes = 200;
+  EXPECT_EQ(record.payload_bytes(), 200u);
+
+  change_record_buff_t moved(std::move(record));
+  EXPECT_TRUE(moved.has_row_image());
+  EXPECT_EQ(moved.m_size, 64u);
+}
+
+TEST(RapidRecoveryProtocol, ClearPendingDropsRevocationFence) {
+  RevocationDirectory directory;
+  const auto schema = std::filesystem::path(directory.snapshots()) / "db";
+  std::filesystem::create_directories(schema / "orders" / "checkpoints");
+  RecoveryManager manager(directory.snapshots());
+  ASSERT_EQ(1u, manager.scan_pending_recovery());
+  manager.clear_recovery_pending("db", "orders");
+  manager.note_unregistered_change("db", "orders");
+  EXPECT_FALSE(manager.table_manager("db", "orders")->recovery_tainted());
 }

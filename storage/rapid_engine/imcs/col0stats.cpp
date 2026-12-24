@@ -38,7 +38,7 @@
 #include "sql/field.h"                    //Field
 #include "sql/field_common_properties.h"  // is_numeric_type
 
-#include "storage/innobase/include/ut0dbg.h"
+#include "storage/innobase/include/univ.i"
 
 #include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/imcs/worker.h"

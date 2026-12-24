@@ -24,6 +24,7 @@
    Copyright (c) 2023, Shannon Data AI and/or its affiliates.
 */
 #include "storage/rapid_engine/utils/memory_pool.h"
+#include "storage/innobase/include/os0thread-create.h"
 
 #include <algorithm>
 #include <chrono>
@@ -31,6 +32,7 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 #ifdef SHANNON_POSIX_PLATFORM
 #include <pthread.h>  // For pthread_setname_np
@@ -103,15 +105,14 @@ MemoryPool::MemoryPool(const Config &config) : m_config(config), m_shutdown(fals
     initialize_pools(m_config.initial_size);
 
     // Start background monitoring thread
-    if (m_config.allow_expansion || m_config.auto_defragmentation)
-      m_monitor_thread = std::thread(&MemoryPool::monitor_loop, this);
+    if (m_config.allow_expansion || m_config.auto_defragmentation) m_monitor_thread.start([this] { monitor_loop(); });
   }
   // Sub-pool initialization is deferred to initialize_as_sub_pool()
 }
 
 MemoryPool::~MemoryPool() noexcept {
   m_shutdown.store(true, std::memory_order_release);
-  if (m_monitor_thread.joinable()) m_monitor_thread.join();
+  m_monitor_thread.join();
 
   if (m_config.is_sub_pool && m_subpool_base) {
     if (auto parent = m_config.parent_pool.lock()) {
@@ -166,7 +167,7 @@ MemoryPool::Result MemoryPool::reinitialize(const Config &new_config) {
 
   // Step 2: stop monitor thread
   m_shutdown.store(true, std::memory_order_release);
-  if (m_monitor_thread.joinable()) m_monitor_thread.join();
+  m_monitor_thread.join();
 
   // Step 3: release old allocated mem
   for (auto &subpool : m_subpools) {
@@ -184,7 +185,8 @@ MemoryPool::Result MemoryPool::reinitialize(const Config &new_config) {
 
   // start monitor thread
   if (m_config.allow_expansion || m_config.auto_defragmentation) {
-    m_monitor_thread = std::thread(&MemoryPool::monitor_loop, this);
+    m_shutdown.store(false, std::memory_order_release);
+    m_monitor_thread.start([this] { monitor_loop(); });
   }
 
   // Step 5: initialize_pools() already stored the capacity it actually

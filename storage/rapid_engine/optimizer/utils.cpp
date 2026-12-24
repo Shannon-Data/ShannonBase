@@ -48,7 +48,7 @@ RpdTableLookup rpd_lookup_func() {
   return [](TABLE *table) -> Imcs::RpdTable * {
     if (!table || !table->s) return nullptr;
 
-    auto share = ShannonBase::shannon_loaded_tables->get(table->s->db.str, table->s->table_name.str);
+    auto share = ShannonBase::loaded_tables()->get(table->s->db.str, table->s->table_name.str);
     if (!share) return nullptr;
 
     return Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
@@ -286,6 +286,46 @@ bool is_equality_comparison(Imcs::PredicateOperator op) {
 }
 }  // namespace
 
+LikePatternInfo AnalyzeLikePattern(const Item_func *like_func) {
+  LikePatternInfo info;
+  if (like_func == nullptr || like_func->functype() != Item_func::LIKE_FUNC || like_func->argument_count() < 2)
+    return info;
+
+  Item_func *mutable_func = const_cast<Item_func *>(like_func);
+  Item *left = mutable_func->arguments()[0] ? mutable_func->arguments()[0]->real_item() : nullptr;
+  if (left != nullptr && left->type() == Item::FIELD_ITEM) info.field = down_cast<Item_field *>(left)->field;
+
+  Item *pattern_item = mutable_func->arguments()[1];
+  if (pattern_item == nullptr || !pattern_item->const_item()) return info;
+
+  String buffer;
+  const String *pattern = pattern_item->val_str(&buffer);
+  if (pattern == nullptr || pattern->length() == 0) return info;
+
+  info.constant = true;
+  std::string value(pattern->ptr(), pattern->length());
+  info.leading_wildcard = value.front() == '%';
+  info.trailing_wildcard = value.back() == '%';
+
+  // A stats-queryable prefix needs a single trailing wildcard and no escapes or
+  // other wildcards in the literal part.
+  if (value.size() >= 2 && info.trailing_wildcard) {
+    value.pop_back();
+    bool valid = !value.empty();
+    for (char c : value) {
+      if (c == '%' || c == '_' || c == '\\') {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) {
+      info.prefix = std::move(value);
+      info.prefix_eligible = true;
+    }
+  }
+  return info;
+}
+
 double like_pattern_selectivity(const Item_func *like_func) {
   // A leading wildcard forces a substring search over the whole column, which
   // in practice matches far less than a prefix does; an anchored pattern is
@@ -294,18 +334,9 @@ double like_pattern_selectivity(const Item_func *like_func) {
   constexpr double kContainsSelectivity{0.05};
   constexpr double kAnchoredSelectivity{0.1};
 
-  if (like_func == nullptr || like_func->argument_count() < 2) return kAnchoredSelectivity;
-  Item *pattern_item = const_cast<Item_func *>(like_func)->arguments()[1];
-  if (pattern_item == nullptr || !pattern_item->const_item()) return kAnchoredSelectivity;
-
-  String buffer;
-  const String *pattern = pattern_item->val_str(&buffer);
-  if (pattern == nullptr || pattern->length() == 0) return kAnchoredSelectivity;
-
-  const std::string pat(pattern->ptr(), pattern->length());
-  const bool leading_wildcard = pat.front() == '%';
-  const bool trailing_wildcard = pat.back() == '%';
-  return (leading_wildcard && trailing_wildcard) ? kContainsSelectivity : kAnchoredSelectivity;
+  const LikePatternInfo pattern = AnalyzeLikePattern(like_func);
+  if (!pattern.constant) return kAnchoredSelectivity;
+  return (pattern.leading_wildcard && pattern.trailing_wildcard) ? kContainsSelectivity : kAnchoredSelectivity;
 }
 
 /**

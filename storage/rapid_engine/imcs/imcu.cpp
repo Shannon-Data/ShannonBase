@@ -1220,7 +1220,7 @@ bool Imcu::rollback_transaction(Transaction::ID txn_id) {
 
 size_t Imcu::garbage_collect(uint64 min_active_scn, uint64_t source_trx_limit) {
   const auto start = std::chrono::steady_clock::now();
-  auto &cfg = shannon_rpd_engine_cfg;
+  auto &cfg = RpdEngineConfig::Configuration();
   ulonglong min_versions, batch_size;
   double ratio_threshold;
   {

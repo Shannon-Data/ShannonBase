@@ -59,6 +59,7 @@ Copyright (c) 2023, Shannon Data AI and/or its affiliates.
 #include "storage/innobase/handler/ha_innodb.h"
 #include "storage/innobase/handler/ha_innopart.h"
 #include "storage/innobase/include/dict0dd.h"  //dd_is_partitioned
+#include "storage/innobase/include/os0thread-create.h"
 #include "storage/innobase/include/trx0sys.h"
 
 #include "sql/debug_sync.h"
@@ -256,7 +257,7 @@ int ha_rapidpart::rnd_next_in_part(uint, uchar *buf) {
       reader_pool != nullptr &&
       ShannonBase::ResMgmt::work_governor().mode() != ShannonBase::ResMgmt::IsolationMode::SOFT &&
       ShannonBase::ResMgmt::work_governor().mode() != ShannonBase::ResMgmt::IsolationMode::STRICT_CPU &&
-      table_share->fields > static_cast<uint>(ShannonBase::shannon_rpd_engine_cfg.async_column_threshold);
+      table_share->fields > static_cast<uint>(ShannonBase::RpdEngineConfig::Configuration().async_column_threshold);
 
   const int error = use_async
                         ? boost::asio::co_spawn(*reader_pool, m_cursor->next_async(buf), boost::asio::use_future).get()
@@ -538,7 +539,7 @@ int ha_rapidpart::load_table(const TABLE &table, bool *skip_metadata_update) {
   if (const char *error = Populate::Populator::prepare_load(m_thd, mutable_table, propagation, is_partition_load))
     return fail_secondary(error);
 
-  if (!is_partition_load && shannon_loaded_tables->get(db, tbl) != nullptr)
+  if (!is_partition_load && loaded_tables()->get(db, tbl) != nullptr)
     return fail_secondary(std::string(db) + "." + tbl + " already loaded");
 
   if (auto unsupported = unsupported_column(table)) return fail_secondary(*unsupported);
@@ -609,15 +610,15 @@ int ha_rapidpart::load_table(const TABLE &table, bool *skip_metadata_update) {
   if (context.m_trx->commit()) return fail_secondary("cannot commit the Rapid load transaction");
 
   // For partition-level loads on an already-loaded table, the share and
-  // shannon_loaded_tables entry already exist — don't replace them.
-  if (is_partition_load && shannon_loaded_tables->get(db, tbl) != nullptr) return ShannonBase::SHANNON_SUCCESS;
+  // loaded-table entry already exist — don't replace them.
+  if (is_partition_load && loaded_tables()->get(db, tbl) != nullptr) return ShannonBase::SHANNON_SUCCESS;
 
   m_share = std::make_shared<RapidPartShare>(table);
   m_share->is_partitioned = true;
   m_share->m_tableid = context.m_table_id;
 
-  shannon_loaded_tables->add(db, tbl, m_share);
-  if (shannon_loaded_tables->get(db, tbl) == nullptr) {
+  loaded_tables()->add(db, tbl, m_share);
+  if (loaded_tables()->get(db, tbl) == nullptr) {
     my_error(ER_NO_SUCH_TABLE, MYF(0), db, tbl);
     return HA_ERR_KEY_NOT_FOUND;
   }
@@ -629,14 +630,14 @@ int ha_rapidpart::load_table(const TABLE &table, bool *skip_metadata_update) {
 
 int ha_rapidpart::unload_table(const char *db_name, const char *table_name, bool error_if_not_loaded) {
   std::shared_lock mode_lock(Populate::propagation_mode_mutex);
-  const auto share = shannon_loaded_tables->get(db_name, table_name);
+  const auto share = loaded_tables()->get(db_name, table_name);
   if (!share && error_if_not_loaded)
     return fail_secondary(std::string(db_name) + "." + table_name + " table is not loaded into rapid yet");
 
   const auto table_id = share ? share->m_tableid : 0;
 
   // SECONDARY_UNLOAD PARTITION (p0, p2): remove only the named partitions and leave the
-  // shannon_loaded_tables entry intact, because other partitions may still be loaded and
+  // loaded-table entry intact, because other partitions may still be loaded and
   // later partition-level operations must still find the table.
   Table_ref *table_list = statement_table_list(m_thd);
   if (table_list != nullptr && table_list->partition_names != nullptr && table_list->table != nullptr &&
@@ -658,17 +659,14 @@ int ha_rapidpart::unload_table(const char *db_name, const char *table_name, bool
   Imcs::Imcs::instance()->unload_table(&context, table_id, false);
 
   // Erase the column meta info.
-  {
-    std::lock_guard<std::mutex> lock(ShannonBase::shannon_rpd_columns_mutex);
-    std::erase_if(ShannonBase::shannon_rpd_columns_info, [&](const auto &col) {
-      return std::strcmp(db_name, col.schema_name) == 0 && std::strcmp(table_name, col.table_name) == 0;
-    });
-  }
+  ShannonBase::RpdColumnRegistry::Instance().erase_if([&](const auto &col) {
+    return std::strcmp(db_name, col.schema_name) == 0 && std::strcmp(table_name, col.table_name) == 0;
+  });
 
-  shannon_loaded_tables->erase(db_name, table_name);
+  loaded_tables()->erase(db_name, table_name);
   ShannonBase::RpdMirror::Registry::mark_unloaded(db_name, table_name);
 
-  if (!shannon_loaded_tables->size()) ShannonBase::Populate::Populator::shutdown();
+  if (!loaded_tables()->size()) ShannonBase::Populate::Populator::shutdown();
 
   return ShannonBase::SHANNON_SUCCESS;
 }
@@ -1078,7 +1076,7 @@ int ha_rapidpart::scan_partitions_parallel(const Rapid_load_context *context, ha
   });
 
   std::atomic_size_t task_idx{0};
-  std::vector<std::thread> workers_pool;
+  std::vector<IB_thread> workers_pool;
   auto worker_body = [&]() {
     PartitionLoadThreadContext ctx;
     ctx.allocate_buffer(context->m_table->s->rec_buff_length);
@@ -1128,6 +1126,8 @@ int ha_rapidpart::scan_partitions_parallel(const Rapid_load_context *context, ha
       has_error.store(true);
       sql_print_error("Rapid partition load worker failed: %s", e.what());
     } catch (...) {
+      // Thread boundary: this runs inside os_thread_create; an exception
+      // escaping the callback would terminate the server.
       has_error.store(true);
       LogErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, "Rapid partition load worker failed with an unknown exception");
     }
@@ -1136,7 +1136,10 @@ int ha_rapidpart::scan_partitions_parallel(const Rapid_load_context *context, ha
   // Join already started workers even if a later thread cannot be created.
   try {
     workers_pool.reserve(num_threads);
-    for (unsigned int i = 0; i < num_threads; ++i) workers_pool.emplace_back(worker_func);
+    for (unsigned int i = 0; i < num_threads; ++i) {
+      workers_pool.emplace_back(os_thread_create(rapid_parallel_part_thread_key, i, worker_func));
+      workers_pool.back().start();
+    }
   } catch (const std::system_error &e) {
     has_error.store(true);
     sql_print_error("Rapid partition load worker creation failed: %s", e.what());
@@ -1145,7 +1148,7 @@ int ha_rapidpart::scan_partitions_parallel(const Rapid_load_context *context, ha
   }
 
   for (auto &worker : workers_pool) {
-    if (worker.joinable()) worker.join();
+    if (thread_is_active(worker)) worker.join();
   }
 
   if (has_error.load()) {
@@ -1203,9 +1206,9 @@ int ha_rapidpart::load_table(Rapid_load_context *context, const TABLE *source) {
     return HA_ERR_GENERIC;
   }
 
-  const bool parallel =
-      context->m_extra_info.m_partition_infos.size() > ShannonBase::shannon_rpd_engine_cfg.para_parttb_load_threshold &&
-      !ResMgmt::limits_execution(ResMgmt::work_governor().mode());
+  const bool parallel = context->m_extra_info.m_partition_infos.size() >
+                            ShannonBase::RpdEngineConfig::Configuration().para_parttb_load_threshold &&
+                        !ResMgmt::limits_execution(ResMgmt::work_governor().mode());
 
   const auto load = [&]() -> int {
     if (const int rc = create_or_reuse_parttable(context, source, load_watermark)) return rc;

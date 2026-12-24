@@ -95,7 +95,7 @@ const dict_index_t *LogParser::find_index(uint64 idx_id, std::string &db_name, s
 
   // Check it be loaded or not.  This is an external lookup that
   // does not touch shannon_indexes_cache — safe under shared_lock.
-  auto share = ShannonBase::shannon_loaded_tables->get(db_name.c_str(), table_name.c_str());
+  auto share = ShannonBase::loaded_tables()->get(db_name.c_str(), table_name.c_str());
   if (!share) return nullptr;
 
   // All remaining accesses are on the already-found iterator (cache_it),
@@ -960,15 +960,15 @@ byte *LogParser::parse_cur_and_apply_delete_mark_rec(Rapid_load_context *context
       auto all = (page[PAGE_HEADER + PAGE_N_HEAP + 1] == PAGE_HEAP_NO_USER_LOW) ? true : false;
       auto offsets = rec_get_offsets(rec, index, offsets_, ULINT_UNDEFINED, UT_LOCATION_HERE, &heap);
       {
-        std::unique_lock<std::shared_mutex> lk(shannon_pop_table_mutex);
-        shannon_pop_tables.emplace(context->m_schema_name + "/" + context->m_table_name);
+        std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
+        propagation_state().tables.emplace(context->m_schema_name + "/" + context->m_table_name);
       }
       auto ret = parse_cur_rec_change_apply_low(context, rec, index, real_tb_index, offsets, MLOG_REC_DELETE, all,
                                                 nullptr, nullptr, trx_id);
       {
-        std::unique_lock<std::shared_mutex> lk(shannon_pop_table_mutex);
-        auto it = shannon_pop_tables.find(context->m_schema_name + "/" + context->m_table_name);
-        if (it != shannon_pop_tables.end()) shannon_pop_tables.erase(it);
+        std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
+        auto it = propagation_state().tables.find(context->m_schema_name + "/" + context->m_table_name);
+        if (it != propagation_state().tables.end()) propagation_state().tables.erase(it);
       }
       if (UNIV_LIKELY_NULL(heap)) mem_heap_free(heap);
       if (ret) return nullptr;
@@ -1018,15 +1018,15 @@ byte *LogParser::parse_cur_and_apply_delete_rec(Rapid_load_context *context, byt
         auto all = (page[PAGE_HEADER + PAGE_N_HEAP + 1] == PAGE_HEAP_NO_USER_LOW) ? true : false;
         auto offsets = rec_get_offsets(rec, index, offsets_, ULINT_UNDEFINED, UT_LOCATION_HERE, &heap);
         {
-          std::unique_lock<std::shared_mutex> lk(shannon_pop_table_mutex);
-          shannon_pop_tables.emplace(context->m_schema_name + "/" + context->m_table_name);
+          std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
+          propagation_state().tables.emplace(context->m_schema_name + "/" + context->m_table_name);
         }
         auto ret = parse_cur_rec_change_apply_low(context, rec, index, real_tb_index, offsets, MLOG_REC_DELETE, all,
                                                   nullptr, nullptr);
         {
-          std::unique_lock<std::shared_mutex> lk(shannon_pop_table_mutex);
-          auto it = shannon_pop_tables.find(context->m_schema_name + "/" + context->m_table_name);
-          if (it != shannon_pop_tables.end()) shannon_pop_tables.erase(it);
+          std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
+          auto it = propagation_state().tables.find(context->m_schema_name + "/" + context->m_table_name);
+          if (it != propagation_state().tables.end()) propagation_state().tables.erase(it);
         }
         if (ret) {
           if (UNIV_LIKELY_NULL(heap)) mem_heap_free(heap);
@@ -1158,8 +1158,8 @@ byte *LogParser::parse_cur_and_apply_insert_rec(Rapid_load_context *context,
   offsets = rec_get_offsets(buf + origin_offset, index, offsets, ULINT_UNDEFINED, UT_LOCATION_HERE, &heap);
 
   {
-    std::unique_lock<std::shared_mutex> lk(shannon_pop_table_mutex);
-    shannon_pop_tables.emplace(db_name + "/" + tb_name);
+    std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
+    propagation_state().tables.emplace(db_name + "/" + tb_name);
   }
 
   {
@@ -1170,9 +1170,9 @@ byte *LogParser::parse_cur_and_apply_insert_rec(Rapid_load_context *context,
   }
 
   {
-    std::unique_lock<std::shared_mutex> lk(shannon_pop_table_mutex);
-    auto it = shannon_pop_tables.find(db_name + "/" + tb_name);
-    if (it != shannon_pop_tables.end()) shannon_pop_tables.erase(it);
+    std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
+    auto it = propagation_state().tables.find(db_name + "/" + tb_name);
+    if (it != propagation_state().tables.end()) propagation_state().tables.erase(it);
   }
 finish:
   if (buf && buf != buf1) ut::free(buf);
@@ -1195,15 +1195,15 @@ byte *LogParser::parse_and_apply_upd_rec_in_place(
   ut_ad(rec_offs_validate(rec, index, offsets));
   ut_ad(!index->table->skip_alter_undo);
   {
-    std::unique_lock<std::shared_mutex> lk(shannon_pop_table_mutex);
-    shannon_pop_tables.emplace(context->m_schema_name + "/" + context->m_table_name);
+    std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
+    propagation_state().tables.emplace(context->m_schema_name + "/" + context->m_table_name);
   }
   auto ret = parse_cur_rec_change_apply_low(context, rec, index, real_index, offsets, MLOG_REC_UPDATE_IN_PLACE, false,
                                             page_zip, update, trx_id);
   {
-    std::unique_lock<std::shared_mutex> lk(shannon_pop_table_mutex);
-    auto it = shannon_pop_tables.find(context->m_schema_name + "/" + context->m_table_name);
-    if (it != shannon_pop_tables.end()) shannon_pop_tables.erase(it);
+    std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
+    auto it = propagation_state().tables.find(context->m_schema_name + "/" + context->m_table_name);
+    if (it != propagation_state().tables.end()) propagation_state().tables.erase(it);
   }
   /*now, we dont want to support zipped page now. how to deal with pls ref to:
     page_zip_write_rec(page_zip, rec, index, offsets, 0); */

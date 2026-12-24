@@ -27,7 +27,9 @@
 #ifndef __SHANNONBASE_DPU_OPERATOR_H__
 #define __SHANNONBASE_DPU_OPERATOR_H__
 
+#include "my_sys.h"
 #include "storage/rapid_engine/dpu/dispatch.h"
+#include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 namespace ShannonBase {
@@ -49,6 +51,51 @@ inline Status ExecuteWithBudget(KernelRequest request, const KernelResult &resul
                     },
                     [](void *pointer) { static_cast<Context *>(pointer)->charge.reset(); }};
   return DeviceDispatcher::Instance().Execute(request, result);
+}
+
+// COUNT only reads the NULL bitmap, so a byte view of the batch is enough.
+Status DeviceCount(const Executor::ColumnChunk &chunk, size_t rows, size_t &answer,
+                   ResMgmt::BoundedMemoryResource &memory) {
+  if (!DispatchEnabled() || !rows || !chunk.valid() || !chunk.get_null_mask() ||
+      !DeviceDispatcher::Instance().Allows(rows))
+    return Status::UNCLAIMED;
+
+  ColumnView column{chunk.data_fast(0), chunk.get_null_mask()->data, rows, 1, ElementType::UINT8};
+  KernelRequest request;
+  request.kernel = KernelId::COUNT_NON_NULL;
+  request.inputs = &column;
+  request.input_count = 1;
+  request.result_type = ElementType::UINT64;
+  uint64_t result{0};
+  const auto status = ExecuteWithBudget(request, {&result, sizeof(result)}, memory);
+
+  if (status == Status::OK) answer = result;
+
+  if (status == Status::ERROR) ::my_error(ER_INTERNAL_ERROR, MYF(0), "Rapid device COUNT failed");
+  return status;
+}
+
+// Only signed raw LONG/LONGLONG batches are offloaded; all other encodings stay on
+// the host conversion and comparison path.
+template <class T>
+Status DeviceMinMax(const Executor::ColumnChunk &chunk, size_t rows, bool minimum, T &answer,
+                    ResMgmt::BoundedMemoryResource &memory) {
+  if (!DispatchEnabled() || !rows || !chunk.valid() || !chunk.source_field() || chunk.source_field()->is_unsigned() ||
+      chunk.width() != sizeof(T) || !DeviceDispatcher::Instance().Allows(rows))
+    return Status::UNCLAIMED;
+
+  ColumnView column{chunk.data_fast(0), chunk.get_null_mask() ? chunk.get_null_mask()->data : nullptr, rows, sizeof(T),
+                    sizeof(T) == 4 ? ElementType::INT32 : ElementType::INT64};
+  KernelRequest request;
+
+  request.kernel = minimum ? KernelId::MIN : KernelId::MAX;
+  request.inputs = &column;
+  request.input_count = 1;
+  request.result_type = column.type;
+
+  const auto status = ExecuteWithBudget(request, {&answer, sizeof(answer)}, memory);
+  if (status == Status::ERROR) ::my_error(ER_INTERNAL_ERROR, MYF(0), "Rapid device MIN/MAX failed");
+  return status;
 }
 }  // namespace Dpu
 }  // namespace ShannonBase
