@@ -48,6 +48,12 @@
 #include "sql/iterators/basic_row_iterators.h"
 #include "sql/iterators/row_iterator.h"
 #include "sql_string.h"
+// Same UNIV_DEBUG choice as univ.i, so ut_ad() stays live for InnoDB headers.
+#ifdef NDEBUG
+#undef UNIV_DEBUG
+#elif !defined UNIV_DEBUG
+#define UNIV_DEBUG
+#endif
 #include "storage/innobase/include/ut0dbg.h"  // ut_a
 #include "storage/rapid_engine/executor/executor.h"
 #include "storage/rapid_engine/executor/iterators/expression_iterator.h"

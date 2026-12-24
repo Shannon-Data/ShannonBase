@@ -33,7 +33,7 @@
 #include <sstream>
 
 #include "include/my_inttypes.h"
-#include "include/ut0dbg.h"
+#include "storage/innobase/include/univ.i"
 
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
 

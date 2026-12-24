@@ -37,6 +37,7 @@
 
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
 #include "storage/rapid_engine/include/rapid_const.h"
+#include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
 namespace Utils {
@@ -450,8 +451,8 @@ class MemoryPool : public std::enable_shared_from_this<MemoryPool> {
   mutable std::mutex m_tenant_mutex;  ///< Tenant mutex
   PoolStats m_stats;                  ///< Pool statistics
 
-  std::thread m_monitor_thread;  ///< Background monitor
-  std::atomic<bool> m_shutdown;  ///< Shutdown flag
+  Utils::RapidThread m_monitor_thread;  ///< Background monitor
+  std::atomic<bool> m_shutdown;         ///< Shutdown flag
 
   // Internal Methods
   bool validate_config();

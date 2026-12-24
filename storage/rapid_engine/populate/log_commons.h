@@ -134,7 +134,6 @@ namespace ShannonBase {
 namespace Populate {
 
 // running flag of pop thread.
-extern std::atomic<bool> shannon_propagation_thread_started;
 
 struct SHANNON_ALIGNAS change_candidate_t {
   uint64_t change_id{0};  // process-local unique id; never overload LSN as identity

@@ -41,10 +41,10 @@
 #include <utility>  // std::pair
 
 #include "include/my_base.h"  //key_range
-#include "include/ut0dbg.h"   //ut_a
 #include "sql/debug_sync.h"
-#include "sql/field.h"  //field
-#include "sql/table.h"  //TABLE
+#include "sql/field.h"                      //field
+#include "sql/table.h"                      //TABLE
+#include "storage/innobase/include/univ.i"  //ut_a
 
 #include "storage/rapid_engine/include/rapid_context.h"
 #include "storage/rapid_engine/populate/log_commons.h"  //shannon_pop_buff
@@ -139,8 +139,9 @@ int RapidCursor::init() {
     }
 
     if (barrier.needs_wait()) {
-      const auto deadline = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds(ShannonBase::shannon_rpd_engine_cfg.query_sync_timeout_ms);
+      const auto deadline =
+          std::chrono::steady_clock::now() +
+          std::chrono::milliseconds(ShannonBase::RpdEngineConfig::Configuration().query_sync_timeout_ms);
       for (;;) {
         if (std::chrono::steady_clock::now() >= deadline) {
           my_error(ER_SECONDARY_ENGINE, MYF(0), "CAPTURE synchronization timed out");

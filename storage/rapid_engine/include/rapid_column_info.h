@@ -28,6 +28,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <vector>
 
 #include "include/mysql_com.h"  // NAME_LEN
@@ -71,14 +73,25 @@ struct shannon_rpd_column_info_t {
 using rpd_column_info_t = shannon_rpd_column_info_t;
 using rpd_columns_container = std::vector<rpd_column_info_t>;
 
-// all column infos of all loaded tables, which's used for
-// performance_schema.rpd_column_xxx.
-extern rpd_columns_container shannon_rpd_columns_info;
-extern std::mutex shannon_rpd_columns_mutex;
+/** Owns the column metadata of loaded tables for performance_schema.rpd_column_*. */
+class RpdColumnRegistry {
+ public:
+  static RpdColumnRegistry &Instance();
 
-// Consistent copy of shannon_rpd_columns_info taken under
-// shannon_rpd_columns_mutex.  performance_schema readers must use this: the
-// vector is mutated by concurrent SECONDARY_LOAD / SECONDARY_UNLOAD, so
+  void reserve(size_t additional);
+  void push_back(const rpd_column_info_t &column);
+  size_t erase_if(const std::function<bool(const rpd_column_info_t &)> &predicate);
+
+  rpd_columns_container snapshot() const;
+  size_t size() const;
+
+ private:
+  mutable std::mutex m_mutex;
+  rpd_columns_container m_columns;
+};
+
+// Consistent copy of the registered columns. performance_schema readers must
+// use this: the vector is mutated by concurrent SECONDARY_LOAD / UNLOAD, so
 // indexing it directly across a scan can outlive a reallocation.
 rpd_columns_container rpd_columns_snapshot();
 

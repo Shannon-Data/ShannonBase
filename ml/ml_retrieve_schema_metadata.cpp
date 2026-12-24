@@ -1106,6 +1106,7 @@ void EmbeddingManager::recover_pending_tasks(THD *thd) {
   // Re-enqueue each as an ALTER event (doc is empty; coordinator will re-fetch from DD).
   for (auto &[schema, table] : to_recover) {
     if (ShannonBase::ML::Utils::is_system_schema(schema.c_str())) continue;
+
     DDLEvent ev{DDLEventType::ALTER, schema, table, /*doc=*/""};
     enqueue_ddl_event(ev);
   }
@@ -1114,6 +1115,7 @@ void EmbeddingManager::recover_pending_tasks(THD *thd) {
 void shannon_ml_on_ddl_event(const DDLEvent &ev) {
   auto *mgr = EmbeddingManager::instance();
   if (!mgr || !mgr->initialized() || opt_initialize) return;
+
   if (ShannonBase::ML::Utils::is_system_schema(ev.schema_name.c_str())) return;
 
   if (EmbeddingManager::m_state.load(std::memory_order_acquire) == embedding_state_t::EMBEDDING_STATE_EXIT) {

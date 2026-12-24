@@ -49,7 +49,7 @@
 // in every build. What stays debug-only is the per-statement RAPID_STATS line
 // below; nothing here is exposed through SHOW GLOBAL STATUS.
 #define RAPID_COUNT(field, value) \
-  (::ShannonBase::RapidMonitor::rapid_counters.field.fetch_add((value), std::memory_order_relaxed))
+  (::ShannonBase::RapidMonitor::rapid_counters().field.fetch_add((value), std::memory_order_relaxed))
 
 #if RAPID_INSTRUMENTATION
 namespace ShannonBase {
@@ -336,8 +336,8 @@ struct RapidCounters {
   std::atomic<uint64_t> recovery_primary_reloads{0};
 };
 
-/** Global rapid engine counters. */
-extern RapidCounters rapid_counters;
+/** Process-wide rapid engine counters. */
+RapidCounters &rapid_counters() noexcept;
 
 void collect_rapid_monitor_metrics(Metrics &metrics);
 void print_rapid_monitor_info(FILE *file);
@@ -347,17 +347,17 @@ void print_rapid_monitor_info(FILE *file);
  * in the rapid engine without pulling in the full monitor header.
  */
 inline void rapid_counter_gc_run(uint64_t purged_rows, uint64_t purged_versions, uint64_t scn, uint64_t duration_us) {
-  rapid_counters.gc_total_runs.fetch_add(1, std::memory_order_relaxed);
-  rapid_counters.gc_total_purged_rows.fetch_add(purged_rows, std::memory_order_relaxed);
-  rapid_counters.gc_total_purged_versions.fetch_add(purged_versions, std::memory_order_relaxed);
-  rapid_counters.gc_last_run_scn.store(scn, std::memory_order_relaxed);
-  rapid_counters.gc_last_run_duration_us.store(duration_us, std::memory_order_relaxed);
+  rapid_counters().gc_total_runs.fetch_add(1, std::memory_order_relaxed);
+  rapid_counters().gc_total_purged_rows.fetch_add(purged_rows, std::memory_order_relaxed);
+  rapid_counters().gc_total_purged_versions.fetch_add(purged_versions, std::memory_order_relaxed);
+  rapid_counters().gc_last_run_scn.store(scn, std::memory_order_relaxed);
+  rapid_counters().gc_last_run_duration_us.store(duration_us, std::memory_order_relaxed);
 }
 
 inline void rapid_counter_compact_run(uint64_t merged_rows, uint64_t duration_us) {
-  rapid_counters.compact_total_runs.fetch_add(1, std::memory_order_relaxed);
-  rapid_counters.compact_total_merged_rows.fetch_add(merged_rows, std::memory_order_relaxed);
-  rapid_counters.compact_last_run_duration_us.store(duration_us, std::memory_order_relaxed);
+  rapid_counters().compact_total_runs.fetch_add(1, std::memory_order_relaxed);
+  rapid_counters().compact_total_merged_rows.fetch_add(merged_rows, std::memory_order_relaxed);
+  rapid_counters().compact_last_run_duration_us.store(duration_us, std::memory_order_relaxed);
 }
 
 inline void rapid_counter_query_scan() { RAPID_COUNT(query_scans_total, 1); }
@@ -365,11 +365,11 @@ inline void rapid_counter_query_scan() { RAPID_COUNT(query_scans_total, 1); }
 inline void rapid_counter_query_index_lookup() { RAPID_COUNT(query_index_lookups_total, 1); }
 
 inline void rapid_counter_query_rows_read(uint64_t n) {
-  rapid_counters.query_rows_read_total.fetch_add(n, std::memory_order_relaxed);
+  rapid_counters().query_rows_read_total.fetch_add(n, std::memory_order_relaxed);
 }
 
 inline void rapid_counter_query_offload() {
-  rapid_counters.query_offload_total.fetch_add(1, std::memory_order_relaxed);
+  rapid_counters().query_offload_total.fetch_add(1, std::memory_order_relaxed);
 }
 
 /** Rows emitted by the Rapid vectorized window operator (see
@@ -409,7 +409,7 @@ inline void rapid_counter_vectorized_aggregate_hash_stats(uint64_t batch_rows, u
   RAPID_COUNT(query_vectorized_aggregate_dict_cache_hits_total, cache_hits);
   RAPID_COUNT(query_vectorized_aggregate_dict_cache_misses_total, cache_misses);
   RAPID_COUNT(query_vectorized_aggregate_hash_mem_peak_bytes_sum_total, peak_bytes);
-  auto &peak_max = rapid_counters.query_vectorized_aggregate_hash_memory_peak_bytes_max;
+  auto &peak_max = rapid_counters().query_vectorized_aggregate_hash_memory_peak_bytes_max;
   uint64_t observed = peak_max.load(std::memory_order_relaxed);
   while (observed < peak_bytes && !peak_max.compare_exchange_weak(observed, peak_bytes, std::memory_order_relaxed)) {
   }
@@ -425,19 +425,19 @@ inline void rapid_counter_vectorized_sort_spill_rows(uint64_t n) {
 inline void rapid_counter_vectorized_window_rows(uint64_t n) { RAPID_COUNT(query_vectorized_window_rows_total, n); }
 
 inline void rapid_counter_query_offload_fallback() {
-  rapid_counters.query_offload_fallback_total.fetch_add(1, std::memory_order_relaxed);
+  rapid_counters().query_offload_fallback_total.fetch_add(1, std::memory_order_relaxed);
 }
 
-inline void rapid_counter_txn_begin() { rapid_counters.active_transactions.fetch_add(1, std::memory_order_relaxed); }
+inline void rapid_counter_txn_begin() { rapid_counters().active_transactions.fetch_add(1, std::memory_order_relaxed); }
 
 inline void rapid_counter_txn_commit() {
-  rapid_counters.active_transactions.fetch_sub(1, std::memory_order_relaxed);
-  rapid_counters.transaction_commits_total.fetch_add(1, std::memory_order_relaxed);
+  rapid_counters().active_transactions.fetch_sub(1, std::memory_order_relaxed);
+  rapid_counters().transaction_commits_total.fetch_add(1, std::memory_order_relaxed);
 }
 
 inline void rapid_counter_txn_rollback() {
-  rapid_counters.active_transactions.fetch_sub(1, std::memory_order_relaxed);
-  rapid_counters.transaction_rollbacks_total.fetch_add(1, std::memory_order_relaxed);
+  rapid_counters().active_transactions.fetch_sub(1, std::memory_order_relaxed);
+  rapid_counters().transaction_rollbacks_total.fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace RapidMonitor

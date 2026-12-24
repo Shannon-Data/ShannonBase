@@ -41,11 +41,11 @@
 #include <thread>
 #include <unordered_map>
 
-#include "include/ut0dbg.h"  //ut_a
-#include "sql/field.h"       //field
-#include "sql/key.h"         //COPY_KEY
-#include "sql/table.h"       //TABLE
+#include "sql/field.h"  //field
+#include "sql/key.h"    //COPY_KEY
+#include "sql/table.h"  //TABLE
 #include "storage/innobase/include/mach0data.h"
+#include "storage/innobase/include/univ.i"  //ut_a
 
 #include "storage/innobase/handler/ha_innodb.h"
 

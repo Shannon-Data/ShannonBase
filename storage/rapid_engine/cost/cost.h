@@ -809,8 +809,9 @@ class CostModelServer : public Cost_model_server {
 };
 }  // namespace Optimizer
 
-// Global Rapid cost-estimator singleton, defined and set up in ha_shannon_rapid.cc.
-extern Optimizer::CostEstimator *shannon_rpd_cost_est_instances;
+// Process-wide Rapid cost-estimator singleton, configured by the handler.
+Optimizer::CostEstimator *rapid_cost_estimator() noexcept;
+void set_rapid_cost_estimator(Optimizer::CostEstimator *estimator) noexcept;
 
 }  // namespace ShannonBase
 #endif  //__SHANNONBASE_COST_H__

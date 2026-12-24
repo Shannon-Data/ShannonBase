@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 #include <unordered_set>
 
 #include "include/decimal.h"  //my_decimal
@@ -38,6 +39,8 @@
 #include "sql/mysqld.h"    // get_server_state
 #include "sql/sql_base.h"
 #include "storage/innobase/include/ha_prototypes.h"  // thd_parallel_read_threads
+#include "storage/innobase/include/os0thread-create.h"
+#include "storage/innobase/include/srv0srv.h"
 #include "storage/rapid_engine/imcs/varlen0data.h"
 #include "storage/rapid_engine/utils/memory_pool.h"
 
@@ -47,10 +50,10 @@
 #include "sql/sql_class.h"     //Secondary_engine_statement_context
 #include "sql/sql_executor.h"  //QEP_TBA
 #include "sql/sql_lex.h"
-#include "sql/sql_optimizer.h"                //JOIN
-#include "sql/table.h"                        //TABLE
-#include "sql/transaction.h"                  // trans_commit_stmt
-#include "storage/innobase/include/ut0dbg.h"  //ut_a
+#include "sql/sql_optimizer.h"              //JOIN
+#include "sql/table.h"                      //TABLE
+#include "sql/transaction.h"                // trans_commit_stmt
+#include "storage/innobase/include/univ.i"  //ut_a
 
 #include "storage/rapid_engine/imcs/cu.h"
 #include "storage/rapid_engine/imcs/imcs.h"
@@ -259,10 +262,7 @@ bool Util::update_rpd_meta_info(const ShannonBase::Rapid_load_context *context, 
     const auto &tb_name = table->s->table_name;
 
     // Pre-reserve space for efficiency if possible
-    {
-      std::lock_guard<std::mutex> lk(ShannonBase::shannon_rpd_columns_mutex);
-      ShannonBase::shannon_rpd_columns_info.reserve(ShannonBase::shannon_rpd_columns_info.size() + table->s->fields);
-    }
+    ShannonBase::RpdColumnRegistry::Instance().reserve(table->s->fields);
     for (uint index = 0; index < table->s->fields; ++index) {
       auto field_ptr = table->field[index];
       if (!field_ptr || field_ptr->is_flag_set(NOT_SECONDARY_FLAG)) continue;
@@ -295,10 +295,7 @@ bool Util::update_rpd_meta_info(const ShannonBase::Rapid_load_context *context, 
 
       row_rpd_columns.ndv = 0;
       row_rpd_columns.avg_byte_width_inc_null = field_ptr->pack_length();
-      {
-        std::lock_guard<std::mutex> lk(ShannonBase::shannon_rpd_columns_mutex);
-        ShannonBase::shannon_rpd_columns_info.push_back(row_rpd_columns);
-      }
+      ShannonBase::RpdColumnRegistry::Instance().push_back(row_rpd_columns);
     }
 
     // Record the table in the RPD Mirror: the load path resolves its per-table
@@ -562,17 +559,116 @@ ColumnMapGuard::~ColumnMapGuard() {
       break;
   }
 }
+
+struct RapidThread::Impl {
+  IB_thread ib;
+  std::thread std_thread;
+  bool use_ib{false};
+};
+
+namespace {
+thread_local const void *tls_current_rapid_thread{nullptr};
+}  // namespace
+
+RapidThread::RapidThread() : m_impl(std::make_unique<Impl>()) {}
+
+RapidThread::~RapidThread() { join(); }
+
+RapidThread::RapidThread(RapidThread &&other) noexcept : m_impl(std::move(other.m_impl)) {}
+
+RapidThread &RapidThread::operator=(RapidThread &&other) noexcept {
+  if (this != &other) {
+    join();
+    m_impl = std::move(other.m_impl);
+  }
+  return *this;
+}
+
+void RapidThread::start(std::function<void()> fn, bool mysql_thread) {
+  if (!m_impl) m_impl = std::make_unique<Impl>();
+  join();
+  Impl *impl = m_impl.get();
+  impl->use_ib = false;
+  auto entry = [impl, fn = std::move(fn), mysql_thread]() mutable {
+    tls_current_rapid_thread = impl;
+    if (!impl->use_ib && mysql_thread) {
+      my_thread_init();
+      fn();
+      my_thread_end();
+    } else {
+      fn();
+    }
+    tls_current_rapid_thread = nullptr;
+  };
+#ifdef UNIV_PFS_THREAD
+  if (srv_max_n_threads > 0) {
+    impl->use_ib = true;
+    impl->ib = os_thread_create(mysql_pfs_key_t(rapid_maintenance_thread_key), 0, std::move(entry));
+    impl->ib.start();
+    return;
+  }
+#endif
+  impl->std_thread = std::thread(std::move(entry));
+}
+
+bool RapidThread::active() const noexcept {
+  if (!m_impl) return false;
+  if (m_impl->use_ib) return thread_is_active(m_impl->ib);
+  return m_impl->std_thread.joinable();
+}
+
+void RapidThread::join() {
+  if (!m_impl) return;
+  Impl *impl = m_impl.get();
+  if (impl->use_ib) {
+    if (thread_is_active(impl->ib) && tls_current_rapid_thread != impl) impl->ib.join();
+    impl->ib = IB_thread{};
+    impl->use_ib = false;
+    return;
+  }
+  if (impl->std_thread.joinable()) {
+    if (tls_current_rapid_thread == impl || impl->std_thread.get_id() == std::this_thread::get_id())
+      impl->std_thread.detach();
+    else
+      impl->std_thread.join();
+  }
+}
+
 }  // namespace Utils
 
-rpd_columns_container rpd_columns_snapshot() {
-  std::lock_guard<std::mutex> lk(shannon_rpd_columns_mutex);
-  return shannon_rpd_columns_info;
+RpdColumnRegistry &RpdColumnRegistry::Instance() {
+  static RpdColumnRegistry registry;
+  return registry;
 }
 
-size_t rpd_columns_count() {
-  std::lock_guard<std::mutex> lk(shannon_rpd_columns_mutex);
-  return shannon_rpd_columns_info.size();
+void RpdColumnRegistry::reserve(size_t additional) {
+  std::lock_guard<std::mutex> lk(m_mutex);
+  m_columns.reserve(m_columns.size() + additional);
 }
+
+void RpdColumnRegistry::push_back(const rpd_column_info_t &column) {
+  std::lock_guard<std::mutex> lk(m_mutex);
+  m_columns.push_back(column);
+}
+
+size_t RpdColumnRegistry::erase_if(const std::function<bool(const rpd_column_info_t &)> &predicate) {
+  std::lock_guard<std::mutex> lk(m_mutex);
+  return std::erase_if(m_columns, predicate);
+}
+
+rpd_columns_container RpdColumnRegistry::snapshot() const {
+  std::lock_guard<std::mutex> lk(m_mutex);
+  return m_columns;
+}
+
+size_t RpdColumnRegistry::size() const {
+  std::lock_guard<std::mutex> lk(m_mutex);
+  return m_columns.size();
+}
+
+rpd_columns_container rpd_columns_snapshot() { return RpdColumnRegistry::Instance().snapshot(); }
+
+size_t rpd_columns_count() { return RpdColumnRegistry::Instance().size(); }
 
 bool rapid_column_live_stats(uint table_id, uint column_id, rpd_column_live_stats_t *out, bool want_dict_size) {
   if (!out) return false;

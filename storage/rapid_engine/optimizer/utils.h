@@ -46,7 +46,6 @@ class Predicate;
 
 namespace Optimizer {
 namespace Utils {
-
 using RpdTableLookup = std::function<Imcs::RpdTable *(TABLE *)>;
 RpdTableLookup rpd_lookup_func();
 
@@ -63,6 +62,7 @@ inline bool is_simple_equijoin(Item *item) {
   auto *func = down_cast<Item_func *>(item);
   if (func->functype() != Item_func::EQ_FUNC) return false;
   if (func->argument_count() != 2) return false;
+
   Item *arg0 = func->arguments()[0] ? func->arguments()[0]->real_item() : nullptr;
   Item *arg1 = func->arguments()[1] ? func->arguments()[1]->real_item() : nullptr;
   return arg0 != nullptr && arg1 != nullptr && arg0->type() == Item::FIELD_ITEM && arg1->type() == Item::FIELD_ITEM;
@@ -70,12 +70,14 @@ inline bool is_simple_equijoin(Item *item) {
 
 inline bool is_outerjoin(const JoinPredicate *pred) {
   if (!pred || !pred->expr) return false;
+
   return (pred->expr->type == RelationalExpression::LEFT_JOIN ||
           pred->expr->type == RelationalExpression::FULL_OUTER_JOIN);
 }
 
 inline bool is_semijoin(const JoinPredicate *pred) {
   if (!pred || !pred->expr) return false;
+
   return (pred->expr->type == RelationalExpression::SEMIJOIN || pred->expr->type == RelationalExpression::ANTIJOIN);
 }
 
@@ -90,6 +92,7 @@ JoinMultiplicity prove_at_most_one(const PlanNode *child, const std::vector<Item
 
 inline bool is_zerorows(const AccessPath *path) {
   if (!path) return false;
+
   return (path->type == AccessPath::ZERO_ROWS || path->type == AccessPath::ZERO_ROWS_AGGREGATED ||
           path->type == AccessPath::FAKE_SINGLE_ROW);
 }
@@ -108,6 +111,7 @@ inline Item *combine_with_and(const std::vector<Item *> &predicates, const THD *
   for (auto *pred : predicates) {
     and_cond->add(pred);
   }
+
   and_cond->quick_fix_field();
   and_cond->update_used_tables();
   and_cond->apply_is_true();
@@ -121,8 +125,8 @@ inline bool contains_subquery(Item *item) {
 
 inline bool contains_correlated_subquery(Item *item) {
   // return (item->used_tables() & OUTER_REF_TABLE_BIT) ? true : false;
-
   if (!item || !item->has_subquery()) return false;
+
   bool found{false};
   WalkItem(item, enum_walk::POSTFIX, [&](Item *it) -> bool {
     if (it->type() == Item::SUBQUERY_ITEM) {
@@ -147,6 +151,7 @@ inline bool contains_correlated_subquery(Item *item) {
     }
     return found;
   });
+
   return found;
 }
 
@@ -181,6 +186,18 @@ bool is_provably_inner_join(const PlanNode *join_node);
  * a true ~1700 -- and inverted the join order. Returns a default when the
  * pattern is not a constant.
  */
+struct LikePatternInfo {
+  const Field *field{nullptr};
+  bool constant{false};
+  bool leading_wildcard{false};
+  bool trailing_wildcard{false};
+  bool prefix_eligible{false};
+  std::string prefix;
+};
+
+/** Parses a constant LIKE pattern once for both stats lookup and fallback estimates. */
+LikePatternInfo AnalyzeLikePattern(const Item_func *like_func);
+
 double like_pattern_selectivity(const Item_func *like_func);
 
 /**

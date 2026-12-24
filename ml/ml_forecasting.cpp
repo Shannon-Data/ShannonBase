@@ -155,7 +155,7 @@ int ML_forecasting::train(THD * /*thd*/, Json_wrapper &model_object, Json_wrappe
     return HA_ERR_GENERIC;
   }
 
-  auto share = ShannonBase::shannon_loaded_tables->get(m_sch_name.c_str(), m_table_name.c_str());
+  auto share = ShannonBase::loaded_tables()->get(m_sch_name.c_str(), m_table_name.c_str());
   if (!share) {
     std::ostringstream err;
     err << m_sch_name << "." << m_table_name << " NOT loaded into rapid engine";

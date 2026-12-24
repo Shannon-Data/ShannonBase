@@ -1196,7 +1196,7 @@ TEST_F(RapidBatchPipeline, MaterializationSpillsColumnsAndRewindsWithoutReadingS
   // Instrumentation counters only exist in a diagnostics build; the row-level
   // assertions below are what this test checks in a release build.
 #if RAPID_INSTRUMENTATION
-  const auto before = ShannonBase::RapidMonitor::rapid_counters.query_vectorized_materialize_batch_rows_total.load();
+  const auto before = ShannonBase::RapidMonitor::rapid_counters().query_vectorized_materialize_batch_rows_total.load();
 #endif
   size_t row_calls = 0, init_calls = 0;
   VectorizedMaterializeIterator materialize(server.thd(), Source(4000, &row_calls, &init_calls), left.get(), 16 * 1024);
@@ -1225,7 +1225,7 @@ TEST_F(RapidBatchPipeline, MaterializationSpillsColumnsAndRewindsWithoutReadingS
   EXPECT_EQ(1U, init_calls);
 #if RAPID_INSTRUMENTATION
   EXPECT_EQ(8000U,
-            ShannonBase::RapidMonitor::rapid_counters.query_vectorized_materialize_batch_rows_total.load() - before);
+            ShannonBase::RapidMonitor::rapid_counters().query_vectorized_materialize_batch_rows_total.load() - before);
 #endif
 }
 TEST_F(RapidBatchPipeline, PureProjectionRemapsChunksAndPreservesPushback) {
@@ -1455,9 +1455,9 @@ TEST_F(RapidBatchPipeline, HashJoinKeepsDictionaryPayloadsAcrossSpillPushbackAnd
 
 TEST_F(RapidBatchPipeline, LimitRestoresTemporaryDictionaryStringsThroughTheSharedAdapter) {
   ShannonBase::LoadedTables registry;
-  auto *previous_registry = ShannonBase::shannon_loaded_tables;
-  ShannonBase::shannon_loaded_tables = &registry;
-  auto restore_registry = create_scope_guard([&] { ShannonBase::shannon_loaded_tables = previous_registry; });
+  auto *previous_registry = ShannonBase::loaded_tables();
+  ShannonBase::set_loaded_tables(&registry);
+  auto restore_registry = create_scope_guard([&] { ShannonBase::set_loaded_tables(previous_registry); });
   Fake_TABLE_SHARE share(1);
   auto field = std::make_unique<Mock_field_varstring>(&share, "value", 16, true);
   Fake_TABLE table(field.get());

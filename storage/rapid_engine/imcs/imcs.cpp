@@ -55,8 +55,7 @@
 #include "storage/innobase/handler/ha_innodb.h"
 #include "storage/innobase/include/data0type.h"
 #include "storage/innobase/include/mach0data.h"
-#include "storage/innobase/include/univ.i"    //UNIV_SQL_NULL
-#include "storage/innobase/include/ut0dbg.h"  //ut_ad
+#include "storage/innobase/include/univ.i"  //UNIV_SQL_NULL
 
 #include "storage/rapid_engine/autopilot/loader.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
@@ -236,8 +235,8 @@ int Imcs::create_table_memo(const Rapid_load_context *context, const TABLE *sour
   auto ret{ShannonBase::SHANNON_SUCCESS};
   TableConfig table_cfg;
   table_cfg.rows_per_imcu = SHANNON_ROWS_IN_CHUNK;  // size of per imcu
-  table_cfg.max_table_mem_size = estimate_table_pool_size(source, table_cfg.rows_per_imcu,
-                                                          ShannonBase::shannon_rpd_engine_cfg.memory_pool_size_bytes);
+  table_cfg.max_table_mem_size = estimate_table_pool_size(
+      source, table_cfg.rows_per_imcu, ShannonBase::RpdEngineConfig::Configuration().memory_pool_size_bytes);
   std::unique_ptr<RpdTable> rpd_table = std::make_unique<Table>(source, table_cfg);
   if (!rpd_table->has_memory_pool()) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
@@ -385,7 +384,7 @@ int Imcs::load_table_impl(const Rapid_load_context *context, const TABLE *source
 
   // if the rec count is more than threshold and has primary key, it can be use parallel load, otherwise not.
   auto parall_scan = (dynamic_cast<ha_innobase *>(source->file)->stats.records >
-                          ShannonBase::shannon_rpd_engine_cfg.para_load_threshold &&
+                          ShannonBase::RpdEngineConfig::Configuration().para_load_threshold &&
                       !context->m_table->s->is_missing_primary_key())
                          ? true
                          : false;
@@ -702,7 +701,7 @@ int Imcs::load_innodb_parallel(const Rapid_load_context *context, ha_innobase *f
 int Imcs::unload_table(const Rapid_load_context *context, const char *db_name, const char *table_name,
                        bool error_if_not_loaded) {
   /** the key format: "db_name:table_name:field_name", all the ghost columns also should be removed*/
-  auto share = shannon_loaded_tables->get(db_name, table_name);
+  auto share = loaded_tables()->get(db_name, table_name);
   if (error_if_not_loaded && !share) {
     std::ostringstream oss;
     oss << db_name << "." << table_name << " table is not loaded into rapid yet";

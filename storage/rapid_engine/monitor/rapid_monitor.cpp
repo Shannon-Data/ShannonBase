@@ -41,7 +41,10 @@ namespace ShannonBase {
 extern std::shared_ptr<Utils::MemoryPool> shannon_rpd_memory_pool;
 
 namespace RapidMonitor {
-RapidCounters rapid_counters;
+RapidCounters &rapid_counters() noexcept {
+  static RapidCounters counters;
+  return counters;
+}
 
 namespace {
 size_t get_populator_worker_thread_count() noexcept { return Populate::get_populator_worker_thread_count(); }
@@ -104,13 +107,13 @@ void collect_rapid_monitor_metrics(Metrics &metrics) {
   }
 
   //  Population / Propagation
-  metrics.rapid_pop_thread_running = Populate::shannon_propagation_thread_started.load(std::memory_order_acquire);
+  metrics.rapid_pop_thread_running = Populate::propagation_state().thread_started.load(std::memory_order_acquire);
   metrics.rapid_pop_loop_counter = get_populator_loop_counter();
-  metrics.rapid_pop_data_sz = Populate::shannon_pop_data_sz.load(std::memory_order_acquire);
+  metrics.rapid_pop_data_sz = Populate::propagation_state().data_size.load(std::memory_order_acquire);
   metrics.total_buffer_tables = Populate::pop_buff_table_count();
   {
-    std::shared_lock<std::shared_mutex> lk(Populate::shannon_pop_table_mutex);
-    metrics.tables_in_progress = Populate::shannon_pop_tables.size();
+    std::shared_lock<std::shared_mutex> lk(Populate::propagation_state().tables_mutex);
+    metrics.tables_in_progress = Populate::propagation_state().tables.size();
   }
   metrics.total_worker_threads = get_populator_worker_thread_count();
   metrics.worker_pending_bytes = get_populator_worker_pending_bytes();
@@ -133,134 +136,134 @@ void collect_rapid_monitor_metrics(Metrics &metrics) {
   }
 
   //  Garbage Collection
-  metrics.gc_total_runs = rapid_counters.gc_total_runs.load(std::memory_order_relaxed);
-  metrics.gc_total_purged_rows = rapid_counters.gc_total_purged_rows.load(std::memory_order_relaxed);
-  metrics.gc_total_purged_versions = rapid_counters.gc_total_purged_versions.load(std::memory_order_relaxed);
-  metrics.gc_last_run_scn = rapid_counters.gc_last_run_scn.load(std::memory_order_relaxed);
-  metrics.gc_last_run_duration_us = rapid_counters.gc_last_run_duration_us.load(std::memory_order_relaxed);
+  metrics.gc_total_runs = rapid_counters().gc_total_runs.load(std::memory_order_relaxed);
+  metrics.gc_total_purged_rows = rapid_counters().gc_total_purged_rows.load(std::memory_order_relaxed);
+  metrics.gc_total_purged_versions = rapid_counters().gc_total_purged_versions.load(std::memory_order_relaxed);
+  metrics.gc_last_run_scn = rapid_counters().gc_last_run_scn.load(std::memory_order_relaxed);
+  metrics.gc_last_run_duration_us = rapid_counters().gc_last_run_duration_us.load(std::memory_order_relaxed);
 
   //  Compaction
-  metrics.recovery_storage_restores = rapid_counters.recovery_storage_restores.load(std::memory_order_relaxed);
-  metrics.recovery_primary_reloads = rapid_counters.recovery_primary_reloads.load(std::memory_order_relaxed);
+  metrics.recovery_storage_restores = rapid_counters().recovery_storage_restores.load(std::memory_order_relaxed);
+  metrics.recovery_primary_reloads = rapid_counters().recovery_primary_reloads.load(std::memory_order_relaxed);
 
-  metrics.compact_total_runs = rapid_counters.compact_total_runs.load(std::memory_order_relaxed);
-  metrics.compact_total_merged_rows = rapid_counters.compact_total_merged_rows.load(std::memory_order_relaxed);
-  metrics.compact_last_run_duration_us = rapid_counters.compact_last_run_duration_us.load(std::memory_order_relaxed);
+  metrics.compact_total_runs = rapid_counters().compact_total_runs.load(std::memory_order_relaxed);
+  metrics.compact_total_merged_rows = rapid_counters().compact_total_merged_rows.load(std::memory_order_relaxed);
+  metrics.compact_last_run_duration_us = rapid_counters().compact_last_run_duration_us.load(std::memory_order_relaxed);
 
   //  Query Execution
 #if RAPID_INSTRUMENTATION
-  metrics.query_scans_total = rapid_counters.query_scans_total.load(std::memory_order_relaxed);
-  metrics.query_index_lookups_total = rapid_counters.query_index_lookups_total.load(std::memory_order_relaxed);
+  metrics.query_scans_total = rapid_counters().query_scans_total.load(std::memory_order_relaxed);
+  metrics.query_index_lookups_total = rapid_counters().query_index_lookups_total.load(std::memory_order_relaxed);
 #endif
-  metrics.query_rows_read_total = rapid_counters.query_rows_read_total.load(std::memory_order_relaxed);
-  metrics.query_offload_total = rapid_counters.query_offload_total.load(std::memory_order_relaxed);
+  metrics.query_rows_read_total = rapid_counters().query_rows_read_total.load(std::memory_order_relaxed);
+  metrics.query_offload_total = rapid_counters().query_offload_total.load(std::memory_order_relaxed);
 #if RAPID_INSTRUMENTATION
   metrics.query_vectorized_window_rows_total =
-      rapid_counters.query_vectorized_window_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_window_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_window_simd_rows_total =
-      rapid_counters.query_vectorized_window_simd_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_window_simd_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_window_scalar_rows_total =
-      rapid_counters.query_vectorized_window_scalar_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_window_scalar_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_window_spill_rows_total =
-      rapid_counters.query_vectorized_window_spill_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_window_spill_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_window_spill_bytes_total =
-      rapid_counters.query_vectorized_window_spill_bytes_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_window_spill_bytes_total.load(std::memory_order_relaxed);
   metrics.query_hash_join_bloom_builds_total =
-      rapid_counters.query_hash_join_bloom_builds_total.load(std::memory_order_relaxed);
+      rapid_counters().query_hash_join_bloom_builds_total.load(std::memory_order_relaxed);
   metrics.query_hash_join_bloom_bytes_total =
-      rapid_counters.query_hash_join_bloom_bytes_total.load(std::memory_order_relaxed);
+      rapid_counters().query_hash_join_bloom_bytes_total.load(std::memory_order_relaxed);
   metrics.query_hash_join_bloom_checks_total =
-      rapid_counters.query_hash_join_bloom_checks_total.load(std::memory_order_relaxed);
+      rapid_counters().query_hash_join_bloom_checks_total.load(std::memory_order_relaxed);
   metrics.query_hash_join_bloom_rejects_total =
-      rapid_counters.query_hash_join_bloom_rejects_total.load(std::memory_order_relaxed);
+      rapid_counters().query_hash_join_bloom_rejects_total.load(std::memory_order_relaxed);
   metrics.query_hash_join_bloom_scan_rejects_total =
-      rapid_counters.query_hash_join_bloom_scan_rejects_total.load(std::memory_order_relaxed);
+      rapid_counters().query_hash_join_bloom_scan_rejects_total.load(std::memory_order_relaxed);
   metrics.query_hash_join_bloom_disabled_total =
-      rapid_counters.query_hash_join_bloom_disabled_total.load(std::memory_order_relaxed);
+      rapid_counters().query_hash_join_bloom_disabled_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_hash_join_spill_rows_total =
-      rapid_counters.query_vectorized_hash_join_spill_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_hash_join_spill_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_aggregate_spill_rows_total =
-      rapid_counters.query_vectorized_aggregate_spill_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_aggregate_spill_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_aggregate_scaled_values_total =
-      rapid_counters.query_vectorized_aggregate_scaled_values_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_aggregate_scaled_values_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_aggregate_scalar_decimal_values_total =
-      rapid_counters.query_vectorized_aggregate_scalar_decimal_values_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_aggregate_scalar_decimal_values_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_aggregate_batch_rows_total =
-      rapid_counters.query_vectorized_aggregate_batch_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_aggregate_batch_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_sort_batch_rows_total =
-      rapid_counters.query_vectorized_sort_batch_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_sort_batch_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_ref_batch_rows_total =
-      rapid_counters.query_vectorized_ref_batch_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_ref_batch_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_expression_rows_total =
-      rapid_counters.query_vectorized_expression_rows_total.load(std::memory_order_relaxed);
-  metrics.query_like_mask_rows_total = rapid_counters.query_like_mask_rows_total.load(std::memory_order_relaxed);
-  metrics.cu_bitpacked_columns_total = rapid_counters.cu_bitpacked_columns_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_expression_rows_total.load(std::memory_order_relaxed);
+  metrics.query_like_mask_rows_total = rapid_counters().query_like_mask_rows_total.load(std::memory_order_relaxed);
+  metrics.cu_bitpacked_columns_total = rapid_counters().cu_bitpacked_columns_total.load(std::memory_order_relaxed);
   metrics.query_bitpacked_predicate_rows_total =
-      rapid_counters.query_bitpacked_predicate_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_bitpacked_predicate_rows_total.load(std::memory_order_relaxed);
   metrics.query_bitpacked_unpack_rows_total =
-      rapid_counters.query_bitpacked_unpack_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_bitpacked_unpack_rows_total.load(std::memory_order_relaxed);
   metrics.query_bitpacked_aggregate_rows_total =
-      rapid_counters.query_bitpacked_aggregate_rows_total.load(std::memory_order_relaxed);
-  metrics.query_parallel_workers_total = rapid_counters.query_parallel_workers_total.load(std::memory_order_relaxed);
-  metrics.query_parallel_tasks_total = rapid_counters.query_parallel_tasks_total.load(std::memory_order_relaxed);
-  metrics.query_parallel_rows_total = rapid_counters.query_parallel_rows_total.load(std::memory_order_relaxed);
-  metrics.query_parallel_spills_total = rapid_counters.query_parallel_spills_total.load(std::memory_order_relaxed);
+      rapid_counters().query_bitpacked_aggregate_rows_total.load(std::memory_order_relaxed);
+  metrics.query_parallel_workers_total = rapid_counters().query_parallel_workers_total.load(std::memory_order_relaxed);
+  metrics.query_parallel_tasks_total = rapid_counters().query_parallel_tasks_total.load(std::memory_order_relaxed);
+  metrics.query_parallel_rows_total = rapid_counters().query_parallel_rows_total.load(std::memory_order_relaxed);
+  metrics.query_parallel_spills_total = rapid_counters().query_parallel_spills_total.load(std::memory_order_relaxed);
   metrics.query_visibility_base_image_rows_total =
-      rapid_counters.query_visibility_base_image_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_visibility_base_image_rows_total.load(std::memory_order_relaxed);
   metrics.query_visibility_per_row_rows_total =
-      rapid_counters.query_visibility_per_row_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_visibility_per_row_rows_total.load(std::memory_order_relaxed);
   metrics.query_parallel_fallbacks_total =
-      rapid_counters.query_parallel_fallbacks_total.load(std::memory_order_relaxed);
+      rapid_counters().query_parallel_fallbacks_total.load(std::memory_order_relaxed);
   metrics.query_parallel_join_build_rows_total =
-      rapid_counters.query_parallel_join_build_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_parallel_join_build_rows_total.load(std::memory_order_relaxed);
   metrics.query_parallel_join_build_workers_total =
-      rapid_counters.query_parallel_join_build_workers_total.load(std::memory_order_relaxed);
+      rapid_counters().query_parallel_join_build_workers_total.load(std::memory_order_relaxed);
   metrics.query_parallel_join_finalize_partitions_total =
-      rapid_counters.query_parallel_join_finalize_partitions_total.load(std::memory_order_relaxed);
+      rapid_counters().query_parallel_join_finalize_partitions_total.load(std::memory_order_relaxed);
   metrics.query_parallel_join_finalize_workers_total =
-      rapid_counters.query_parallel_join_finalize_workers_total.load(std::memory_order_relaxed);
+      rapid_counters().query_parallel_join_finalize_workers_total.load(std::memory_order_relaxed);
   metrics.query_parallel_join_build_fallbacks_total =
-      rapid_counters.query_parallel_join_build_fallbacks_total.load(std::memory_order_relaxed);
-  metrics.query_like_scalar_rows_total = rapid_counters.query_like_scalar_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_parallel_join_build_fallbacks_total.load(std::memory_order_relaxed);
+  metrics.query_like_scalar_rows_total = rapid_counters().query_like_scalar_rows_total.load(std::memory_order_relaxed);
   metrics.query_dictionary_predicate_rows_total =
-      rapid_counters.query_dictionary_predicate_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_dictionary_predicate_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_like_rows_total =
-      rapid_counters.query_vectorized_like_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_like_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_dictionary_minmax_rows_total =
-      rapid_counters.query_vectorized_dictionary_minmax_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_dictionary_minmax_rows_total.load(std::memory_order_relaxed);
   metrics.query_late_predicate_rows_total =
-      rapid_counters.query_late_predicate_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_late_predicate_rows_total.load(std::memory_order_relaxed);
   metrics.query_late_projection_cells_total =
-      rapid_counters.query_late_projection_cells_total.load(std::memory_order_relaxed);
+      rapid_counters().query_late_projection_cells_total.load(std::memory_order_relaxed);
   metrics.query_storage_index_skipped_imcus_total =
-      rapid_counters.query_storage_index_skipped_imcus_total.load(std::memory_order_relaxed);
+      rapid_counters().query_storage_index_skipped_imcus_total.load(std::memory_order_relaxed);
   metrics.query_scalar_expression_rows_total =
-      rapid_counters.query_scalar_expression_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_scalar_expression_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_stream_batch_rows_total =
-      rapid_counters.query_vectorized_stream_batch_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_stream_batch_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_materialize_batch_rows_total =
-      rapid_counters.query_vectorized_materialize_batch_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_materialize_batch_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_aggregate_row_materializations_total =
-      rapid_counters.query_vectorized_aggregate_row_materializations_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_aggregate_row_materializations_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_aggregate_dict_cache_hits_total =
-      rapid_counters.query_vectorized_aggregate_dict_cache_hits_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_aggregate_dict_cache_hits_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_aggregate_dict_cache_misses_total =
-      rapid_counters.query_vectorized_aggregate_dict_cache_misses_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_aggregate_dict_cache_misses_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_aggregate_hash_mem_peak_bytes_sum_total =
-      rapid_counters.query_vectorized_aggregate_hash_mem_peak_bytes_sum_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_aggregate_hash_mem_peak_bytes_sum_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_aggregate_hash_memory_peak_bytes_max =
-      rapid_counters.query_vectorized_aggregate_hash_memory_peak_bytes_max.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_aggregate_hash_memory_peak_bytes_max.load(std::memory_order_relaxed);
   metrics.query_vectorized_sort_rows_total =
-      rapid_counters.query_vectorized_sort_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_sort_rows_total.load(std::memory_order_relaxed);
   metrics.query_vectorized_sort_spill_rows_total =
-      rapid_counters.query_vectorized_sort_spill_rows_total.load(std::memory_order_relaxed);
+      rapid_counters().query_vectorized_sort_spill_rows_total.load(std::memory_order_relaxed);
 #endif
-  metrics.query_offload_fallback_total = rapid_counters.query_offload_fallback_total.load(std::memory_order_relaxed);
+  metrics.query_offload_fallback_total = rapid_counters().query_offload_fallback_total.load(std::memory_order_relaxed);
 
   //  Transactions
-  metrics.active_transactions = rapid_counters.active_transactions.load(std::memory_order_relaxed);
-  metrics.transaction_commits_total = rapid_counters.transaction_commits_total.load(std::memory_order_relaxed);
-  metrics.transaction_rollbacks_total = rapid_counters.transaction_rollbacks_total.load(std::memory_order_relaxed);
+  metrics.active_transactions = rapid_counters().active_transactions.load(std::memory_order_relaxed);
+  metrics.transaction_commits_total = rapid_counters().transaction_commits_total.load(std::memory_order_relaxed);
+  metrics.transaction_rollbacks_total = rapid_counters().transaction_rollbacks_total.load(std::memory_order_relaxed);
 }
 
 void print_rapid_monitor_info(FILE *file) {
@@ -426,8 +429,8 @@ struct CounterRef {
 // curated short names first (bloom_checks, sort_rows, ...) because tests read
 // them, then the counter's own name for everything else.
 // clang-format off
-constexpr CounterRef kStatCounters[] = {
-#define RAPID_STAT(name, field) {name, &rapid_counters.field},
+const CounterRef kStatCounters[] = {
+#define RAPID_STAT(name, field) {name, &rapid_counters().field},
     RAPID_STAT("scans",                                 query_scans_total)
     RAPID_STAT("bloom_checks",                          query_hash_join_bloom_checks_total)
     RAPID_STAT("bloom_rejects",                         query_hash_join_bloom_rejects_total)

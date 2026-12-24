@@ -382,8 +382,15 @@ class WorkScope {
 };
 
 // Native names are startup-only. DBA creates USER AP and SYSTEM SYNC/MAINT groups.
-extern char *tp_resource_group, *ap_resource_group, *sync_resource_group, *maint_resource_group,
-    *maint_user_resource_group;
+struct ResourceGroupNames {
+  char *tp_group{nullptr};
+  char *ap_group{nullptr};
+  char *sync_group{nullptr};
+  char *maint_group{nullptr};
+  char *maint_user_group{nullptr};
+};
+
+ResourceGroupNames &resource_group_names() noexcept;
 
 class WorkerRegistration {
  public:
@@ -396,7 +403,7 @@ class WorkerRegistration {
   unsigned long long m_tid{0};
 };
 
-extern std::atomic<uint64_t> cpu_restore_failures;
+std::atomic<uint64_t> &cpu_restore_failures() noexcept;
 const char *validate_cpu_plan(THD *thd);
 
 /** Divide a plan's query allowance before bottom-up iterator construction.

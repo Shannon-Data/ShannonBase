@@ -165,7 +165,7 @@ bounded background `RecoveryJob`s.
 `NotificationTracker` supplies the volatile commit/apply boundary;
 `Utils::BinlogPositionReader` certifies source-log identity and
 `Populate::BinlogReplay` replays committed row images under service orchestration.
-DML hooks report source changes through `Service::notify_*`; the service retains
+DML hooks report source changes through `Populate::notify_*`; the service retains
 synchronous pending-image invalidation. See [the boundary description](../PROPAGATION_BOUNDARY_IMPLEMENTATION.md).
 
 For each table, the job first checks revocation/inspection failures, then takes

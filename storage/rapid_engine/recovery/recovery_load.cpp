@@ -49,11 +49,6 @@
 
 namespace ShannonBase {
 namespace Recovery {
-/** Return true for schemas that should never have their flag touched. */
-static bool is_system_schema(const std::string &name) {
-  return (name == "mysql" || name == "information_schema" || name == "performance_schema" || name == "sys");
-}
-
 /**
  * @brief Check whether opts contains exactly "secondary_load=1".
  *
@@ -70,6 +65,7 @@ static bool has_secondary_load_flag(const std::string &opts) {
     const bool starts_key = (pos == 0 || opts[pos - 1] == ';');
     if (starts_key && (end == opts.size() || opts[end] == ';')) return true;
   }
+
   return false;
 }
 
@@ -79,8 +75,8 @@ int LoadFlagManager::query_loaded_tables(THD *thd, std::vector<SecondaryLoadedTa
 
   dd::cache::Dictionary_client *client = thd->dd_client();
   if (!client) return HA_ERR_GENERIC;
-  dd::cache::Dictionary_client::Auto_releaser releaser(client);
 
+  dd::cache::Dictionary_client::Auto_releaser releaser(client);
   std::vector<dd::String_type> schema_names;
   if (client->fetch_global_component_names<dd::Schema>(&schema_names)) {
     sql_print_error("LoadFlagManager: cannot list the schemas of the data dictionary; no table can be recovered");
@@ -99,7 +95,7 @@ int LoadFlagManager::query_loaded_tables(THD *thd, std::vector<SecondaryLoadedTa
 
   for (const auto &schema_name_raw : schema_names) {
     std::string schema_name(schema_name_raw.c_str());
-    if (is_system_schema(schema_name)) continue;
+    if (Utils::is_system_schema(schema_name.c_str())) continue;
 
     // Release the DD objects fetched for this schema before moving to the next
     // one; with a single releaser for the whole walk every dd::Table of every
@@ -113,16 +109,21 @@ int LoadFlagManager::query_loaded_tables(THD *thd, std::vector<SecondaryLoadedTa
     dd::Schema_MDL_locker mdl_locker(thd);
     if (mdl_locker.ensure_locked(schema_name.c_str())) {
       if (schema_vanished(schema_name_raw)) continue;
+
       sql_print_error("LoadFlagManager: cannot lock schema '%s'; its loaded tables will not be recovered",
                       schema_name.c_str());
+
       if (incomplete) *incomplete = true;
       continue;
     }
+
     const dd::Schema *schema_ptr{nullptr};
     if (client->acquire(schema_name.c_str(), &schema_ptr) || !schema_ptr) {
       if (schema_vanished(schema_name_raw)) continue;
+
       sql_print_error("LoadFlagManager: cannot acquire schema '%s'; its loaded tables will not be recovered",
                       schema_name.c_str());
+
       if (incomplete) *incomplete = true;
       continue;
     }
@@ -131,6 +132,7 @@ int LoadFlagManager::query_loaded_tables(THD *thd, std::vector<SecondaryLoadedTa
     if (client->fetch_schema_components<dd::Table>(schema_ptr, &tables)) {
       sql_print_error("LoadFlagManager: cannot list tables of schema '%s'; its loaded tables will not be recovered",
                       schema_name.c_str());
+
       if (incomplete) *incomplete = true;
       continue;
     }
@@ -149,12 +151,14 @@ int LoadFlagManager::query_loaded_tables(THD *thd, std::vector<SecondaryLoadedTa
 
         DBUG_PRINT("recovery", ("Found table: %s.%s, partitioned: %d", entry.schema_name.c_str(),
                                 entry.table_name.c_str(), entry.is_partitioned));
+
         out.push_back(std::move(entry));
       }
     }
   }
 
   DBUG_PRINT("recovery", ("LoadFlagManager::query_loaded_tables: found %zu tables", out.size()));
+
   return 0;
 }
 

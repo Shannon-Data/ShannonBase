@@ -26,9 +26,11 @@
 #ifndef __SHANNONBASE_UTILS_H__
 #define __SHANNONBASE_UTILS_H__
 
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -65,6 +67,48 @@ class Dictionary;
 }
 
 namespace Utils {
+/**
+ * Background thread handle used by Rapid utilities.
+ *
+ * In an initialized server it runs the callback on an os_thread_create
+ * (IB_thread) worker instrumented with a Rapid-owned PFS key. Standalone
+ * unit tests (where InnoDB never sets srv_max_n_threads) fall back to
+ * std::thread and still invoke the exact same member function.
+ */
+class RapidThread {
+ public:
+  RapidThread();
+  ~RapidThread();
+
+  RapidThread(const RapidThread &) = delete;
+  RapidThread &operator=(const RapidThread &) = delete;
+  RapidThread(RapidThread &&) noexcept;
+  RapidThread &operator=(RapidThread &&) noexcept;
+
+  void start(std::function<void()> fn, bool mysql_thread = false);
+  bool active() const noexcept;
+  void join();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
+static inline bool is_system_schema(const char *schema_name) {
+  if (schema_name == nullptr) return false;
+  const auto equals_ascii_case_insensitive = [schema_name](const char *expected) {
+    const char *actual = schema_name;
+    while (*actual != '\0' && *expected != '\0') {
+      if (std::tolower(static_cast<unsigned char>(*actual)) != std::tolower(static_cast<unsigned char>(*expected)))
+        return false;
+      ++actual;
+      ++expected;
+    }
+    return *actual == '\0' && *expected == '\0';
+  };
+  return equals_ascii_case_insensitive("mysql") || equals_ascii_case_insensitive("information_schema") ||
+         equals_ascii_case_insensitive("performance_schema") || equals_ascii_case_insensitive("sys");
+}
 // Overflow-checked arithmetic (SHANNON_ADD/SUB/MUL_OVERFLOW); true means
 // overflow, and the wrapped result is written through the out parameter. The
 // platform mapping -- native compiler builtins, or the portable fallback --

@@ -191,7 +191,7 @@ bool VectorizedTableScanIterator::Init() {
   m_imcu_snapshot_valid = false;
 
   // Bind the IMCS table backing this scan.
-  m_share = ShannonBase::shannon_loaded_tables->get(table()->s->db.str, table()->s->table_name.str);
+  m_share = ShannonBase::loaded_tables()->get(table()->s->db.str, table()->s->table_name.str);
   if (!m_share) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid table metadata disappeared before scan initialization");
     return true;

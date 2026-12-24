@@ -33,7 +33,7 @@
 #include <cstring>
 #include <limits>
 
-#include "storage/innobase/include/ut0dbg.h"
+#include "storage/innobase/include/univ.i"
 #include "storage/rapid_engine/compress/algorithms.h"
 #include "storage/rapid_engine/include/rapid_arch_inf.h"  // SHANNON_THREAD_LOCAL
 

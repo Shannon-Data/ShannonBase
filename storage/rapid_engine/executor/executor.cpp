@@ -264,7 +264,9 @@ void PipelineWorkers::Worker(size_t index) {
     }
   } catch (const std::bad_alloc &) {
     Fail("Rapid parallel worker exhausted its memory share");
-  } catch (...) {
+  } catch (const std::exception &) {
+    // Thread boundary: this callback is invoked by os_thread_create and must not
+    // let a std::exception escape into the detached thread wrapper.
     Fail("Rapid parallel worker failed");
   }
 
@@ -275,7 +277,7 @@ void PipelineWorkers::Worker(size_t index) {
       worker->mdl_context.release_transactional_locks();
       destroy_internal_thd(worker);
     }
-  } catch (...) {
+  } catch (const std::exception &) {
     Fail("Rapid parallel worker failed during teardown");
   }
   std::lock_guard lock(mutex);
@@ -344,7 +346,7 @@ ScheduleResult WorkerScheduler::Dispatch(const WorkerTask &task, bool final) {
         state.threads[index] =
             os_thread_create(mysql_pfs_key_t(parallel_thread_key), 0, [&state, index] { state.Worker(index); });
         state.threads[index].start();
-      } catch (...) {
+      } catch (const std::exception &) {
         state.Fail("Rapid could not start a parallel worker thread");
         break;
       }

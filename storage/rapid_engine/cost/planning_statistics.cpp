@@ -123,35 +123,11 @@ bool PlanningStatistics::Groups(THD *thd, const std::vector<Item *> &keys, doubl
 bool PlanningStatistics::ExtractLikePrefix(Item *condition, const Field **field, std::string *prefix) {
   if (!condition || !field || !prefix || condition->type() != Item::FUNC_ITEM) return false;
 
-  auto *function = down_cast<Item_func *>(condition);
-  if (function->functype() != Item_func::LIKE_FUNC || function->argument_count() < 2) return false;
+  const Utils::LikePatternInfo info = Utils::AnalyzeLikePattern(down_cast<Item_func *>(condition));
+  if (!info.prefix_eligible || info.field == nullptr) return false;
 
-  auto *like = down_cast<Item_func_like *>(function);
-  Item *left = like->arguments()[0] ? like->arguments()[0]->real_item() : nullptr;
-  if (left == nullptr || left->type() != Item::FIELD_ITEM) return false;
-
-  Item *pattern_item = like->arguments()[1];
-  if (pattern_item == nullptr || !pattern_item->const_item()) return false;
-
-  String buffer;
-  const String *pattern = pattern_item->val_str(&buffer);
-  if (pattern == nullptr || pattern->length() < 2) return false;
-
-  std::string value(pattern->ptr(), pattern->length());
-  if (value.back() != '%') return false;
-
-  value.pop_back();
-  if (value.empty()) return false;
-
-  for (char c : value) {
-    if (c == '%' || c == '_' || c == '\\') return false;
-  }
-
-  Field *matched_field = down_cast<Item_field *>(left)->field;
-  if (matched_field == nullptr) return false;
-
-  *field = matched_field;
-  *prefix = value;
+  *field = info.field;
+  *prefix = info.prefix;
   return true;
 }
 

@@ -229,7 +229,7 @@ class BkgWorkerPool : public MemoryObject {
 
  private:
   static std::atomic<uint64_t> m_last_gc_scn;
-  static std::thread m_auto_thread;
+  static Utils::RapidThread m_auto_thread;
   static std::atomic<bool> m_auto_thread_running;
   static std::once_flag m_once;
   static std::atomic<bool> s_shutdown_called;
@@ -287,8 +287,8 @@ class BkgWorkerPool : public MemoryObject {
   std::unordered_map<std::string, TaskPtr> m_tasks_by_id;
   std::unordered_set<std::string> m_dedup_keys;
 
-  std::vector<std::thread> m_workers;
-  std::thread m_scheduler_thread;
+  std::vector<Utils::RapidThread> m_workers;
+  Utils::RapidThread m_scheduler_thread;
 
   // guarded by m_mutex
   PoolState m_state{PoolState::kRunning};

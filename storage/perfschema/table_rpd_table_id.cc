@@ -91,7 +91,7 @@ PFS_engine_table_share table_rpd_table_id::m_share = {
 PFS_engine_table *table_rpd_table_id::create(PFS_engine_table_share *) { return new table_rpd_table_id(); }
 
 table_rpd_table_id::table_rpd_table_id() : PFS_engine_table(&m_share, &m_pos), m_pos(0), m_next_pos(0) {
-  m_loaded_tables = ShannonBase::shannon_loaded_tables->snapshot();
+  m_loaded_tables = ShannonBase::loaded_tables()->snapshot();
   m_row.table_id = 0;
   memset(m_row.full_table_name, 0x0, sizeof(m_row.full_table_name));
   memset(m_row.schema_name, 0x0, sizeof(m_row.schema_name));
@@ -107,7 +107,7 @@ void table_rpd_table_id::reset_position() {
   m_next_pos.m_index = 0;
 }
 
-ha_rows table_rpd_table_id::get_row_count() { return ShannonBase::shannon_loaded_tables->size(); }
+ha_rows table_rpd_table_id::get_row_count() { return ShannonBase::loaded_tables()->size(); }
 
 int table_rpd_table_id::rnd_next() {
   for (m_pos.set_at(&m_next_pos); m_pos.m_index < row_count(); m_pos.next()) {

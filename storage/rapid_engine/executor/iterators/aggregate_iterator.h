@@ -37,6 +37,7 @@
 #include <list>
 #include <memory>
 #include <memory_resource>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <span>
@@ -197,7 +198,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
 
   ~VectorizedAggregateIterator() override;
 
-  bool Init() override;
+  bool Init() override { return InitImpl(); }
   int Read() override;
   void SetNullRowFlag(bool is_null_row) override;
   void StartPSIBatchMode() override;
@@ -639,7 +640,8 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   };
 
   struct HashSpillFile {
-    HashSpillFile(const void *query, ResMgmt::BoundedMemoryResource::Reservation storage, size_t buffer_bytes);
+    HashSpillFile(const void *query, ResMgmt::BoundedMemoryResource::Reservation charge, size_t buffer_bytes)
+        : storage(std::move(charge)), file("rpdagg", query, buffer_bytes) {}
     ResMgmt::BoundedMemoryResource::Reservation storage;
 
     HashSpillFile(const HashSpillFile &) = delete;
@@ -671,12 +673,14 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   double m_expected_hash_groups{0};
   size_t m_initial_spill_fanout{kHashSpillFanout};
   uint64_t m_hash_spill_output_read{0};
+
   std::array<std::unique_ptr<HashSpillFile>, kHashSpillFanout> m_hash_spill_partitions;
   std::unique_ptr<HashSpillFile> m_hash_spill_output;
 
   std::pmr::vector<ColumnChunk> m_batch_col_chunks{&m_aux_memory};
   std::pmr::vector<uint32_t> m_hash_batch_selection{&m_aux_memory};
   std::pmr::vector<uint32_t> m_join_key_set_selection{&m_aux_memory};
+
   RuntimeJoinKeySet *m_join_key_set{nullptr};
   Field *m_join_key_set_field{nullptr};
   bool m_join_key_set_discarded_batch{false};
@@ -791,11 +795,114 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // A parallel group build is attempted at most once per execution; failure
   // leaves m_parallel_output false and the build restarts serially, so the
   // attempt never has to be unrolled.
-  struct ParallelOutput;
+  struct PartialValue {
+    uint64_t count{0};
+    unsigned scale{0};
+    int128_t total{0};
+
+    // The expression program has a fixed scale. An overflow replays the
+    // untouched snapshot through the full-precision serial aggregate.
+    bool Add(int128_t value, unsigned value_scale);
+    bool Get(my_decimal *value) const;
+  };
+
+  struct PartialGroup {
+    explicit PartialGroup(std::pmr::memory_resource *memory) : row(memory), values(memory) {}
+
+    uint64_t ordinal{UINT64_MAX};
+    std::pmr::vector<uchar> row;
+    std::pmr::vector<PartialValue> values;
+  };
+
+  using PartialMap = std::pmr::unordered_map<std::pmr::string, PartialGroup>;
+
+  struct ParallelOutput {
+    struct SharedGrowthMemory {
+      explicit SharedGrowthMemory(size_t limit) : budget(limit) {}
+
+      void *try_allocate(size_t bytes, size_t alignment, ResMgmt::AllocationFailure *failure) noexcept;
+      void deallocate(void *pointer, size_t bytes, size_t alignment) noexcept;
+
+      std::mutex mutex;
+      ResMgmt::BoundedMemoryResource budget;
+    };
+
+    class WorkerMemory final : public std::pmr::memory_resource {
+     public:
+      explicit WorkerMemory(std::shared_ptr<SharedGrowthMemory> shared) : m_shared(std::move(shared)) {}
+
+      size_t used() const noexcept { return m_used; }
+      ResMgmt::AllocationFailure last_failure() const noexcept { return m_last_failure; }
+
+     private:
+      void *do_allocate(size_t bytes, size_t alignment) override;
+      void do_deallocate(void *pointer, size_t bytes, size_t alignment) override;
+      bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override;
+
+      std::shared_ptr<SharedGrowthMemory> m_shared;
+      size_t m_used{0};
+      ResMgmt::AllocationFailure m_last_failure{ResMgmt::AllocationFailure::kNone};
+    };
+
+    struct WorkerGroups {
+      explicit WorkerGroups(std::shared_ptr<SharedGrowthMemory> shared)
+          : memory(std::move(shared)), group_pool(&memory), groups(std::in_place, &group_pool) {}
+
+      std::mutex mutex;
+      WorkerMemory memory;
+      // Per-partition small-block cache. Objects stay private to the partition
+      // (serialized by mutex during scan, single-threaded afterwards), so one
+      // pool chunk replaces dozens of contended global-pool allocations.
+      std::pmr::unsynchronized_pool_resource group_pool;
+      std::optional<PartialMap> groups;
+      // Node addresses survive unordered_map rehash, but not a partition flush.
+      std::pmr::vector<PartialGroup *> slots{&memory};
+      ResMgmt::BoundedMemoryResource::Reservation file_charge, retained_charge;
+      std::unique_ptr<HashSpillFile> file;
+    };
+
+    explicit ParallelOutput(ResMgmt::BoundedMemoryResource *memory)
+        : partitions(memory), order(memory), columns(memory) {}
+
+    std::pmr::list<WorkerGroups> partitions;
+    std::pmr::vector<const PartialGroup *> order;
+    std::pmr::vector<ColumnChunk> columns;
+  };
   std::unique_ptr<ParallelOutput> m_resident_partitions;
   int ReadPartitionGroup();
   bool m_parallel_output{false};
-  struct OrderedGroups;
+  // Each index worker owns a monotonically increasing subsequence of the
+  // index ordinals. Keep a partial per contiguous group in each input batch.
+  // The first value is the representative row for the SQL output slice.
+  struct OrderedGroups {
+    struct Partial {
+      int128_t total;
+      int32_t key;
+      uchar first[8];
+    };
+    // One allocation per block instead of one per group. Start a fresh block at
+    // every batch boundary, since another worker can own the gap.
+    struct Block {
+      explicit Block(uint64_t first) : ordinal(first) {}
+
+      uint64_t ordinal;
+      size_t size{0};
+      Partial groups[128];
+    };
+    struct Stream {
+      explicit Stream(std::shared_ptr<ParallelOutput::SharedGrowthMemory> budget)
+          : memory(std::move(budget)), blocks(&memory) {}
+
+      ParallelOutput::WorkerMemory memory;
+      std::pmr::list<Block> blocks;
+      size_t rows{0};
+    };
+    explicit OrderedGroups(std::pmr::memory_resource *memory) : streams(memory), order(memory) {}
+
+    std::pmr::list<Stream> streams;
+    std::pmr::vector<const Block *> order;
+    size_t block{0}, offset{0};
+  };
   std::unique_ptr<OrderedGroups> m_ordered_groups;
   int TryOrderedGroups();
   int ReadOrderedGroup();
