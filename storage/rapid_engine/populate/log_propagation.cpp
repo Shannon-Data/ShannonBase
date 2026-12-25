@@ -37,16 +37,20 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <future>
 #include <limits>
 #include <mutex>
 #include <numeric>
+#include <span>
 #include <sstream>
 #include <thread>
 
 #include "current_thd.h"
 #include "include/os0event.h"
+#include "include/scope_guard.h"
 #include "sql/sql_class.h"
 
 #include "storage/innobase/handler/ha_innodb.h"  // thd_to_trx
@@ -75,25 +79,41 @@ LogParser::ChangeApplyResult LogParser::make_result(const change_record_buff_t &
   ChangeApplyResult result;
   result.stale_reason = stale_reason;
   result.parsed_bytes = parsed_bytes;
-  if (parsed_bytes == record.m_size)
+  if (permanent_failure)
+    result.status = LogParser::ChangeApplyResult::Status::PERMANENT;
+  else if (parsed_bytes == record.m_size)
     result.status = LogParser::ChangeApplyResult::Status::APPLIED;
   else
-    result.status = permanent_failure ? LogParser::ChangeApplyResult::Status::PERMANENT
-                                      : LogParser::ChangeApplyResult::Status::RETRYABLE;
+    result.status = LogParser::ChangeApplyResult::Status::RETRYABLE;
   return result;
 }
 
 void LogParser::reset_context(Rapid_load_context &context) {
   context.m_trx = nullptr;
-  context.m_extra_info.m_trxid = 0;
-  context.m_extra_info.m_scn = 0;
+  context.m_table = nullptr;
+  context.m_local_dict = nullptr;
+  context.m_table_id = 0;
+  context.m_detached_row_image = false;
   context.m_offpage_data0 = nullptr;
   context.m_offpage_data1 = nullptr;
-#ifndef NDEBUG
   context.m_schema_name.clear();
   context.m_table_name.clear();
   context.m_sch_tb_name.clear();
-#endif
+
+  auto &extra = context.m_extra_info;
+  extra.m_trxid = 0;
+  extra.m_scn = 0;
+  extra.m_algo = Compress::ENCODING_TYPE::SORTED;
+  extra.m_keynr = MAX_FIELDS;
+  extra.m_key_name.clear();
+  extra.m_find_flag = HA_READ_INVALID;
+  extra.m_key_len = 0;
+  extra.m_key_buff.reset();
+  extra.m_partition_infos.clear();
+  extra.m_part_key.clear();
+  extra.m_old_part_key.clear();
+  extra.m_change_id = 0;
+  extra.m_oper = Rapid_context::extra_info_t::OperType::PROPAGATION;
 }
 
 void LogParser::prepare_context(Rapid_load_context &context, change_record_buff_t &record, uint64_t change_id,
@@ -173,23 +193,45 @@ static inline void SignalPropagationBarrier(const std::shared_ptr<table_pop_buff
   tbuf->barrier_cv.notify_all();
 }
 
-static inline void MarkPropagationBufferBroken(const std::shared_ptr<table_pop_buffer_t> &tbuf) {
-  if (!tbuf) return;
+static void retire_change(const change_record_buff_t &record) {
+  if (record.m_source_trx_id)
+    PropagationTransactionTracker::instance().on_change_applied(record.m_source_trx_id, record.m_table_id);
+}
 
-  tbuf->broken.store(true, std::memory_order_release);
+static void abandon_inflight(table_pop_buffer_t &buffer, std::span<const change_candidate_t> batch) {
+  size_t bytes{0};
+  for (const auto &candidate : batch) {
+    bytes += candidate.record.payload_bytes();
+    retire_change(candidate.record);
+  }
+  if (bytes) buffer.inflight_size.fetch_sub(bytes, std::memory_order_acq_rel);
+}
+
+// The buffer is fenced. Drain without allocating or holding the enqueue lock across callbacks.
+static void drain_buffer(const std::shared_ptr<table_pop_buffer_t> &tbuf) {
+  std::unique_lock lock(tbuf->enqueue_mutex);
+  const size_t queued = tbuf->data_size.exchange(0, std::memory_order_acq_rel);
+  if (queued) propagation_state().data_size.fetch_sub(queued, std::memory_order_relaxed);
+  change_candidate_t candidate;
+  while (tbuf->candidates.try_pop(candidate)) {
+    lock.unlock();
+    retire_change(candidate.record);
+    lock.lock();
+  }
+  lock.unlock();
   SignalPropagationBarrier(tbuf);
 }
 
-static inline void DetachPropagationBuffer(const std::shared_ptr<table_pop_buffer_t> &tbuf) {
+static void MarkPropagationBufferBroken(const std::shared_ptr<table_pop_buffer_t> &tbuf) {
   if (!tbuf) return;
+  tbuf->broken.store(true, std::memory_order_release);
+  drain_buffer(tbuf);
+}
 
-  std::lock_guard queue_guard(tbuf->enqueue_mutex);
+static void DetachPropagationBuffer(const std::shared_ptr<table_pop_buffer_t> &tbuf) {
+  if (!tbuf) return;
   tbuf->detached.store(true, std::memory_order_release);
-
-  const size_t queued = tbuf->data_size.exchange(0, std::memory_order_acq_rel);
-  if (queued > 0) propagation_state().data_size.fetch_sub(queued, std::memory_order_relaxed);
-
-  SignalPropagationBarrier(tbuf);
+  drain_buffer(tbuf);
 }
 
 /**
@@ -257,13 +299,7 @@ static void abandon_table_work(table_worker_context *ctx) {
     abandoned.swap(ctx->pending_change_candidates);
     ctx->pending_size.store(0, std::memory_order_release);
   }
-  size_t bytes{0};
-  for (const auto &candidate : abandoned) {
-    bytes += candidate.record.payload_bytes();
-    SourceTxnTracker::instance().on_change_applied(static_cast<Transaction::ID>(candidate.record.m_source_trx_id),
-                                                   candidate.record.m_table_id);
-  }
-  if (bytes && ctx->buffer) ctx->buffer->inflight_size.fetch_sub(bytes, std::memory_order_acq_rel);
+  abandon_inflight(*ctx->buffer, abandoned);
 }
 
 uint64_t get_populator_loop_counter() noexcept { return shannon_rpd_loop_counter; }
@@ -308,7 +344,11 @@ void QuarantinePropagationTable(table_id_t table_id) noexcept {
   auto *manager = table ? table->recovery_manager() : nullptr;
   if (manager) {
     manager->require_recovery();
-    if (!manager->revoke_fast_recovery()) {
+    if (manager->recovery_tainted()) {
+      // The durable fence is already present; avoid rewriting/fsyncing the
+      // taint marker for every subsequent quarantined row.
+      if (auto *capture = manager->notifications()) capture->invalidate();
+    } else if (!manager->revoke_fast_recovery()) {
       sql_print_error("Rapid could not durably revoke fast recovery for table %llu; restart requires primary reload",
                       static_cast<unsigned long long>(table_id));
     }
@@ -351,8 +391,7 @@ ResourceSnapshot resource_snapshot() {
     for (const auto &[id, buffer] : shard.buffers) {
       if (!buffer || buffer->detached.load()) continue;
       ++out.buffers;
-      std::lock_guard queue_guard(buffer->enqueue_mutex);
-      out.ring_storage_bytes += sizeof(buffer->candidates) + buffer->candidates.size() * sizeof(change_candidate_t);
+      out.ring_storage_bytes += buffer->candidates.storage_bytes();
       out.queued_bytes += buffer->data_size.load();
       out.inflight_bytes += buffer->inflight_size.load();
     }
@@ -378,20 +417,26 @@ uint64_t get_populator_worker_pending_bytes() noexcept {
   return pending;
 }
 
-// Forward declaration — trampoline calls table_worker_func below.
 static void table_worker_func(table_worker_context *ctx);
 
-struct table_worker_trampoline {
-  std::shared_ptr<table_worker_context> ctx;
-
-  static void *launch(void *arg) {
-    auto *self = static_cast<table_worker_trampoline *>(arg);
-    auto ctx = std::move(self->ctx);
-    delete self;
+static void run_table_worker(std::shared_ptr<table_worker_context> ctx) {
+  const char *reason;
+  try {
     table_worker_func(ctx.get());
-    return nullptr;
+    return;
+  } catch (const std::bad_alloc &) {
+    reason = "allocation failure";
+  } catch (...) {
+    reason = "unhandled exception";
   }
-};
+
+  ctx->should_stop.store(true, std::memory_order_release);
+  MarkPropagationBufferBroken(ctx->buffer);
+  abandon_table_work(ctx.get());
+  QuarantinePropagationTable(ctx->table_key);
+  sql_print_error("Rapid propagation worker for table %llu failed (%s); table quarantined",
+                  static_cast<unsigned long long>(ctx->table_key), reason);
+}
 
 static void table_worker_func(table_worker_context *ctx) {
   ResMgmt::WorkerRegistration resource_registration;
@@ -419,20 +464,7 @@ static void table_worker_func(table_worker_context *ctx) {
 #endif
 
   THD *thd = create_internal_thd();
-  if (!thd) {
-    // Losing a worker after the coordinator has moved records out of the ring
-    // must not silently clear the lag fence. Quarantine the table so queries
-    // stay on the primary engine until reload.
-    MarkPropagationBufferBroken(ctx->buffer);
-    if (ctx->pooled) {
-      ctx->should_stop.store(true);
-      return;
-    }
-    std::unique_lock<std::shared_mutex> lk(table_workers_mutex);
-    auto it = table_workers.find(ctx->table_key);
-    if (it != table_workers.end() && it->second.get() == ctx) table_workers.erase(it);
-    return;
-  }
+  if (!thd) throw std::bad_alloc();
   thd->system_thread = SYSTEM_THREAD_BACKGROUND;
   thd->security_context()->skip_grants();
   thd->store_globals();
@@ -541,9 +573,17 @@ static void table_worker_func(table_worker_context *ctx) {
         ctx->pending_size.fetch_sub(bytes, std::memory_order_release);
       }
     }
-    if (applying.empty()) continue;
+    if (applying.empty()) break;
 
-    if (ctx->buffer && ctx->buffer->broken.load(std::memory_order_acquire)) break;
+    // The local batch owns the unapplied suffix until it is requeued.
+    std::span<const change_candidate_t> remaining(applying);
+    auto retire = create_scope_guard([&] {
+      if (remaining.empty()) return;
+      ctx->buffer->broken.store(true, std::memory_order_release);
+      abandon_inflight(*ctx->buffer, remaining);
+    });
+    DBUG_EXECUTE_IF("rapid_apply_batch_bad_alloc", { throw std::bad_alloc(); });
+    if (ctx->buffer->broken.load(std::memory_order_acquire)) break;
 
     size_t failed_at = applying.size();
     uint32_t failed_retry{0};
@@ -578,6 +618,7 @@ static void table_worker_func(table_worker_context *ctx) {
       }
 
       if (result.status == LogParser::ChangeApplyResult::Status::APPLIED) {
+        remaining = remaining.subspan(1);
         ctx->retry_counts.erase(candidate.change_id);
 
         if (ctx->buffer) {
@@ -609,7 +650,10 @@ static void table_worker_func(table_worker_context *ctx) {
       const char *da_msg =
           thd->is_error() ? thd->get_stmt_da()->message_text() : "no error set on propagation worker THD";
       if (permanent_failure) {
-        MarkPropagationBufferBroken(ctx->buffer);
+        // Permanently failing apply must durably fence fast recovery as well
+        // as stop this in-memory buffer; otherwise a restart could restore an
+        // image whose apply state is uncertain.
+        QuarantinePropagationTable(ctx->table_key);
         // Give the quarantine a visible terminal state.  Without this the table keeps reading as AVAIL_RPDGSTABSTATE
         // in performance_schema.rpd_tables while its changes are no longer being applied.
         RpdMirror::Registry::mark_stale(static_cast<uint>(ctx->table_key), result.stale_reason);
@@ -644,6 +688,10 @@ static void table_worker_func(table_worker_context *ctx) {
       break;
     }
 
+    if (permanent_failure) {
+      ctx->should_stop.store(true, std::memory_order_release);
+      break;
+    }
     if (failed_at < applying.size()) {
       size_t retry_sz{0};
       for (size_t i = failed_at; i < applying.size(); ++i) retry_sz += applying[i].record.payload_bytes();
@@ -659,16 +707,10 @@ static void table_worker_func(table_worker_context *ctx) {
             std::make_move_iterator(applying.end()));
         ctx->pending_size.fetch_add(retry_sz, std::memory_order_release);
 
-        if (permanent_failure)
-          ctx->should_stop.store(true, std::memory_order_release);
-        else
-          ctx->cv.notify_one();
+        retire.release();
       }
-
-      if (!permanent_failure) {
-        const uint32_t backoff_ms = 1U << std::min<uint32_t>(failed_retry, 6);
-        std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
-      }
+      const uint32_t backoff_ms = 1U << std::min<uint32_t>(failed_retry, 6);
+      std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
     }
 
     {
@@ -678,25 +720,7 @@ static void table_worker_func(table_worker_context *ctx) {
     // One bounded batch per turn; a hot table goes to the ready queue tail.
     if (ctx->pooled) break;
   }
-  if (ctx->pooled && !ctx->should_stop.load() && !ctx->buffer->broken.load() && !ctx->buffer->detached.load()) return;
-
-  std::vector<change_candidate_t> abandoned;
-  {
-    std::lock_guard<std::mutex> lk(ctx->mtx);
-    abandoned.swap(ctx->pending_change_candidates);
-    ctx->pending_size.store(0, std::memory_order_release);
-  }
-  if (!abandoned.empty()) {
-    size_t abandoned_bytes{0};
-    for (const auto &candidate : abandoned) {
-      abandoned_bytes += candidate.record.payload_bytes();
-      SourceTxnTracker::instance().on_change_applied(static_cast<Transaction::ID>(candidate.record.m_source_trx_id),
-                                                     candidate.record.m_table_id);
-    }
-    // The coordinator moved these bytes into inflight_size when it handed them
-    // over; nothing else takes them back out.
-    if (ctx->buffer) ctx->buffer->inflight_size.fetch_sub(abandoned_bytes, std::memory_order_acq_rel);
-  }
+  if (!ctx->pooled) abandon_table_work(ctx);
 }
 
 static void shared_apply_worker() {
@@ -716,19 +740,18 @@ static void shared_apply_worker() {
     }
     // All THD/TABLE cleanup completes before making the table eligible again.
     // A batch-local THD prevents table state from being transferred across workers.
-    table_worker_func(ctx.get());
+    run_table_worker(ctx);
     bool scheduling_failed{false};
     {
       std::unique_lock lock(table_workers_mutex);
       ctx->running = false;
       if (!apply_stopping && !ctx->should_stop.load() && !ctx->buffer->broken.load() && !ctx->buffer->detached.load() &&
           ctx->pending_size.load() && !ctx->scheduled) {
-        bool force_failure{false};
-        DBUG_EXECUTE_IF("rapid_apply_pool_schedule_oom", { force_failure = true; });
-        if (!force_failure) {
+        try {
+          DBUG_EXECUTE_IF("rapid_apply_pool_schedule_oom", { throw std::bad_alloc(); });
           apply_ready.push_back(ctx);
           ctx->scheduled = true;
-        } else {
+        } catch (const std::bad_alloc &) {
           ctx->should_stop.store(true);
           MarkPropagationBufferBroken(ctx->buffer);
           scheduling_failed = true;
@@ -751,16 +774,14 @@ void table_worker_context::dispatch_to_table_worker(const table_id_t &table_key,
                                                     std::vector<change_candidate_t> &&batch, size_t bytes) {
   if (batch.empty()) return;
 
+  auto retire = create_scope_guard([&] {
+    if (!buffer->detached.load()) buffer->broken.store(true, std::memory_order_release);
+    abandon_inflight(*buffer, batch);
+  });
   {
     std::unique_lock lock(table_workers_mutex);
-    if (buffer->detached.load() || buffer->broken.load()) {
-      buffer->inflight_size.fetch_sub(bytes);
-      for (const auto &candidate : batch) {
-        SourceTxnTracker::instance().on_change_applied(static_cast<Transaction::ID>(candidate.record.m_source_trx_id),
-                                                       candidate.record.m_table_id);
-      }
-      return;
-    }
+    if (buffer->detached.load() || buffer->broken.load()) return;
+    DBUG_EXECUTE_IF("rapid_dispatch_batch_bad_alloc", { throw std::bad_alloc(); });
     const bool pooled = ResMgmt::limits_execution(ResMgmt::work_governor().mode());
     std::shared_ptr<table_worker_context> ctx;
     auto it = table_workers.find(table_key);
@@ -768,11 +789,6 @@ void table_worker_context::dispatch_to_table_worker(const table_id_t &table_key,
       ctx = it->second;
       if (ctx->buffer != buffer || ctx->should_stop.load()) {
         MarkPropagationBufferBroken(buffer);
-        buffer->inflight_size.fetch_sub(bytes);
-        for (const auto &candidate : batch) {
-          SourceTxnTracker::instance().on_change_applied(static_cast<Transaction::ID>(candidate.record.m_source_trx_id),
-                                                         candidate.record.m_table_id);
-        }
         return;
       }
     } else {
@@ -780,17 +796,9 @@ void table_worker_context::dispatch_to_table_worker(const table_id_t &table_key,
       ctx->pooled = pooled;
       table_workers[table_key] = ctx;
       if (!pooled) {
-        auto *tramp = new table_worker_trampoline{ctx};
-        ctx->thread_handle = os_thread_create(rapid_populate_thread_key, 0, table_worker_trampoline::launch, tramp);
+        ctx->thread_handle = os_thread_create(rapid_populate_thread_key, 0, run_table_worker, ctx);
         ctx->thread_handle.start();
       }
-    }
-    {
-      std::lock_guard queue_lock(ctx->mtx);
-      ctx->pending_change_candidates.insert(ctx->pending_change_candidates.end(),
-                                            std::make_move_iterator(batch.begin()),
-                                            std::make_move_iterator(batch.end()));
-      ctx->pending_size.fetch_add(bytes, std::memory_order_release);
     }
     if (pooled) {
       if (apply_threads.empty()) {
@@ -810,17 +818,25 @@ void table_worker_context::dispatch_to_table_worker(const table_id_t &table_key,
         apply_ready.push_back(ctx);
         ctx->scheduled = true;
       }
-      apply_cv.notify_one();
-    } else {
-      ctx->cv.notify_one();
     }
+    // Schedule before transferring ownership. The pool cannot consume the
+    // ready entry until table_workers_mutex is released.
+    {
+      std::lock_guard queue_lock(ctx->mtx);
+      ctx->pending_change_candidates.insert(ctx->pending_change_candidates.end(),
+                                            std::make_move_iterator(batch.begin()),
+                                            std::make_move_iterator(batch.end()));
+      ctx->pending_size.fetch_add(bytes, std::memory_order_release);
+    }
+    retire.release();
+    if (pooled)
+      apply_cv.notify_one();
+    else
+      ctx->cv.notify_one();
   }
 }
 
-/**
- * main entry of pop thread. it monitors shannon_pop_buff, a new mtr_log_rect_t
- * is coming, then it starts a new worker to dealing with this mtr_log_rec_t.
- */
+// Flush table queues and finalize committed COPY_INFO transactions.
 static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
   ResMgmt::WorkerRegistration resource_registration;
 #ifdef SHANNON_POSIX_PLATFORM
@@ -880,7 +896,7 @@ static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
       continue;
     }
-    SourceTxnTracker::instance().finalize_committed();
+    PropagationTransactionTracker::instance().finalize_committed();
 
     if (++health_tick >= PROPAGATION_HEALTH_REFRESH_TICKS) {
       health_tick = 0;
@@ -891,51 +907,69 @@ static void parse_log_func_main(log_t *log_ptr [[maybe_unused]]) {
     std::vector<FlushEntry> tables_to_flush;
     for (auto &shard : propagation_state().shards) {
       std::shared_lock<std::shared_mutex> lk(shard.mutex);
-      for (auto &[key, tbuf] : shard.buffers)
-        if (tbuf->pending_flush.exchange(false, std::memory_order_acq_rel)) tables_to_flush.emplace_back(key, tbuf);
+      for (auto &[key, tbuf] : shard.buffers) {
+        if (!tbuf->pending_flush.exchange(false, std::memory_order_acq_rel)) continue;
+        try {
+          tables_to_flush.emplace_back(key, tbuf);
+        } catch (const std::bad_alloc &) {
+          // No records have moved yet. Leave this table for the next pass.
+          tbuf->pending_flush.store(true, std::memory_order_release);
+          break;
+        }
+      }
     }
     if (tables_to_flush.empty()) continue;
     DBUG_SIGNAL_WAIT_FOR(coordinator_session.thd(), "rapid_pause_before_queue_handoff", "rapid_queue_selected",
                          "rapid_queue_continue");
 
-    for (auto &[table_key, tbuf] : tables_to_flush) {
-      std::vector<change_candidate_t> batch_vec;
-      batch_vec.reserve(BATCH_PROCESS_NUM);
+    for (auto &[table_key, tbuf] : tables_to_flush) try {
+        std::vector<change_candidate_t> batch_vec;
+        batch_vec.reserve(BATCH_PROCESS_NUM);
 
-      bool remaining{false};
-      if (tbuf->broken.load(std::memory_order_acquire)) continue;
+        bool remaining{false};
+        if (tbuf->broken.load(std::memory_order_acquire)) continue;
 
-      size_t moved_bytes{0};
-      {
-        // Pair ring removal with its accounting transfer against producer's
-        // ring insertion + watermark publication. The lock is table-local and
-        // held only for the in-memory queue handoff; worker apply remains fully
-        // asynchronous.
-        std::unique_lock<std::mutex> queue_guard(tbuf->enqueue_mutex);
-        if (tbuf->detached.load(std::memory_order_acquire)) continue;
-        auto &queue = tbuf->candidates;
-        while (!queue.empty() && batch_vec.size() < BATCH_PROCESS_NUM) {
-          moved_bytes += queue.front().record.payload_bytes();
-          batch_vec.push_back(std::move(queue.front()));
-          queue.pop_front();
+        size_t moved_bytes{0};
+        {
+          // Pair queue removal with its accounting transfer against producer's
+          // queue insertion + watermark publication. The lock is table-local and
+          // held only for the in-memory queue handoff; worker apply remains fully
+          // asynchronous.
+          std::unique_lock<std::mutex> queue_guard(tbuf->enqueue_mutex);
+          if (tbuf->detached.load() || tbuf->broken.load()) continue;
+          auto &ring = tbuf->candidates;
+          while (batch_vec.size() < BATCH_PROCESS_NUM) {
+            auto *candidate = ring.peek();
+            if (!candidate) break;
+            moved_bytes += candidate->record.payload_bytes();
+            batch_vec.push_back(std::move(*candidate));
+            ring.consume();
+          }
+          remaining = !ring.empty();
+          tbuf->data_size.fetch_sub(moved_bytes, std::memory_order_relaxed);
+          propagation_state().data_size.fetch_sub(moved_bytes, std::memory_order_relaxed);
+          tbuf->inflight_size.fetch_add(moved_bytes, std::memory_order_acq_rel);
         }
-        remaining = !queue.empty();
-        tbuf->data_size.fetch_sub(moved_bytes, std::memory_order_relaxed);
-        propagation_state().data_size.fetch_sub(moved_bytes, std::memory_order_relaxed);
-        tbuf->inflight_size.fetch_add(moved_bytes, std::memory_order_acq_rel);
-      }
 
-      if (remaining) {
-        tbuf->pending_flush.store(true, std::memory_order_release);
-        NotifyCoordinator();
-      }
-      if (batch_vec.empty()) continue;
+        if (remaining) {
+          tbuf->pending_flush.store(true, std::memory_order_release);
+          NotifyCoordinator();
+        }
+        if (batch_vec.empty()) continue;
 
-      // Once a record leaves the ring it is still "pending" until the worker
-      // successfully applies it.  This closes the optimizer visibility gap
-      // between coordinator pop and worker apply.
-      table_worker_context::dispatch_to_table_worker(table_key, tbuf, std::move(batch_vec), moved_bytes);
-    }
+        // Once a record leaves the queue it is still "pending" until the worker
+        // successfully applies it.  This closes the optimizer visibility gap
+        // between coordinator pop and worker apply.
+        table_worker_context::dispatch_to_table_worker(table_key, tbuf, std::move(batch_vec), moved_bytes);
+      } catch (const std::bad_alloc &) {
+        QuarantinePropagationTable(table_key);
+        sql_print_error("Rapid coordinator allocation failure for table %llu; table quarantined",
+                        static_cast<unsigned long long>(table_key));
+      } catch (...) {
+        QuarantinePropagationTable(table_key);
+        sql_print_error("Rapid coordinator unhandled exception for table %llu; table quarantined",
+                        static_cast<unsigned long long>(table_key));
+      }
 
     shannon_rpd_loop_counter++;
   }
@@ -1016,9 +1050,6 @@ void Populator::unload(const table_id_t &table_id) {
  */
 void Populator::shutdown() { get_impl()->end_impl(); }
 
-/**
- * write log buffer to remote.
- */
 int Populator::write(FILE *file, uint64_t start_lsn, change_record_buff *changed_rec) {
   return get_impl()->write_impl(file, start_lsn, changed_rec);
 }
@@ -1041,7 +1072,7 @@ void PopulatorImpl::start_impl() {
   static std::mutex start_mutex;
   std::lock_guard<std::mutex> guard(start_mutex);
   if (!active_impl() && loaded_tables()->size()) {
-    SourceTxnTracker::instance().start();
+    PropagationTransactionTracker::instance().start();
     {
       std::lock_guard<std::mutex> lk(coordinator_event_mutex);
       if (!shannon_coordinator_event) shannon_coordinator_event = os_event_create();
@@ -1054,7 +1085,7 @@ void PopulatorImpl::start_impl() {
 }
 
 void PopulatorImpl::unload_impl(const table_id_t &table_id) {
-  SourceTxnTracker::instance().forget_table(table_id);
+  PropagationTransactionTracker::instance().forget_table(table_id);
   if (unlikely(!active_impl() || !loaded_tables()->size())) return;
 
   auto &shard = get_pop_shard(table_id);
@@ -1165,7 +1196,10 @@ void PopulatorImpl::end_impl() {
   // Step 5: clear all status
   shannon_rpd_loop_counter = 0;
   RedoLog::RedoLogParser::clear_index_cache();
-  propagation_state().tables.clear();
+  {
+    std::unique_lock<std::shared_mutex> tables_lock(propagation_state().tables_mutex);
+    propagation_state().tables.clear();
+  }
 
   for (auto &shard : propagation_state().shards) {
     std::unique_lock<std::shared_mutex> lk(shard.mutex);
@@ -1175,7 +1209,7 @@ void PopulatorImpl::end_impl() {
     }
     shard.buffers.clear();
   }
-  SourceTxnTracker::instance().shutdown();
+  PropagationTransactionTracker::instance().shutdown();
 
   // Last step: no coordinator or producer can signal once the registry is empty.
   {
@@ -1189,6 +1223,10 @@ void PopulatorImpl::end_impl() {
 }
 
 int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, change_record_buff *changed_rec) {
+  if (file != nullptr) {
+    sql_print_warning("Rapid remote propagation stream output is not implemented");
+    return static_cast<int>(PROPAGATION_FAILED::WRITE_REJECTED);
+  }
   if (!changed_rec || !loaded_tables()->size()) return SHANNON_SUCCESS;
 
   const table_id_t table_key = changed_rec->m_table_id;
@@ -1227,6 +1265,8 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
   // as marking the buffer broken. (REDO_LOG records are produced under log latches
   // where durable file I/O must not run, so they only mark the buffer.)
   const auto quarantine_dropped = [&]() {
+    // The binlog reader fences the entire failed batch after releasing its mutex.
+    if (committed_binlog) return;
     if (record_source == Source::COPY_INFO)
       QuarantinePropagationTable(table_key);
     else
@@ -1271,9 +1311,9 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
   if (tbuf->broken.load(std::memory_order_acquire) || tbuf->detached.load(std::memory_order_acquire))
     return static_cast<int>(PROPAGATION_FAILED::WRITE_REJECTED);
 
-  // Serialize only each actual ring insertion attempt for this table.  The
-  // lock is never held while waiting for a full ring to drain.  A change id is
-  // assigned inside this critical section, so successful ring order and
+  // Serialize only each actual queue insertion attempt for this table.  The
+  // lock is never held while waiting for a full queue to drain.  A change id is
+  // assigned inside this critical section, so successful queue order and
   // table-local change-id order are identical and applied_change_id is a sound
   // watermark. Normal DML never waits for Rapid apply.
   change_candidate_t item(0, start_lsn, std::move(*changed_rec));
@@ -1284,13 +1324,13 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
   bool enqueued{false};
   bool allocation_failed{false};
   bool crossed_global_buffer{false};
-  bool ring_high_water{false};
+  bool queue_high_water{false};
   {
     std::unique_lock<std::mutex> enqueue_guard(tbuf->enqueue_mutex);
     if (tbuf->broken.load(std::memory_order_acquire) || tbuf->detached.load(std::memory_order_acquire))
       return static_cast<int>(PROPAGATION_FAILED::WRITE_REJECTED);
 
-    // IDs consumed by a failed full-ring attempt are harmless gaps. What matters is that every successful insertion
+    // IDs consumed by a failed full-queue attempt are harmless gaps. What matters is that every successful insertion
     // gets its id while holding the same table-local enqueue lock.
     const uint64_t assigned_change_id = shannon_change_id.fetch_add(1, std::memory_order_relaxed);
     item.change_id = assigned_change_id;
@@ -1299,18 +1339,15 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
     const auto cap = RpdEngineConfig::Configuration().pop_buff_sz_max;
     const auto outstanding = tbuf->data_size.load() + tbuf->inflight_size.load();
     uint64 old_global = propagation_state().data_size.load(std::memory_order_relaxed);
-    if (!force_full && rec_sz <= cap && outstanding <= cap - rec_sz &&
-        tbuf->candidates.size() < table_pop_buffer_t::kMaxCandidates) {
+    if (!force_full && rec_sz <= cap && outstanding <= cap - rec_sz && !tbuf->candidates.full()) {
       while (old_global <= cap - rec_sz) {
         if (propagation_state().data_size.compare_exchange_weak(old_global, old_global + rec_sz,
                                                                 std::memory_order_relaxed)) {
-          try {
-            DBUG_EXECUTE_IF("rapid_committed_enqueue_bad_alloc", {
-              if (committed_binlog) throw std::bad_alloc();
-            });
-            tbuf->candidates.push_back(std::move(item));
-            enqueued = true;
-          } catch (const std::bad_alloc &) {
+          // Capacity was checked under enqueue_mutex. Only chunk allocation
+          // can fail here, and try_put leaves the rejected record intact.
+          enqueued = !DBUG_EVALUATE_IF("rapid_committed_enqueue_bad_alloc", committed_binlog, false) &&
+                     tbuf->candidates.try_put(std::move(item));
+          if (!enqueued) {
             propagation_state().data_size.fetch_sub(rec_sz, std::memory_order_relaxed);
             allocation_failed = true;
           }
@@ -1320,19 +1357,19 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
     }
     if (enqueued) {
       tbuf->data_size.fetch_add(rec_sz, std::memory_order_relaxed);
-      // Publish the query-visible watermark only after the record is physically owned by the ring. release/acquire
+      // Publish the query-visible watermark only after the record is physically owned by the queue. release/acquire
       // pairs this with query capture.
       tbuf->enqueued_change_id.store(assigned_change_id, std::memory_order_release);
 
       crossed_global_buffer = old_global < CHANGE_PROPAGATION_BUFFER_TRIGGER_BYTES &&
                               old_global + rec_sz >= CHANGE_PROPAGATION_BUFFER_TRIGGER_BYTES;
-      ring_high_water = tbuf->candidates.size() >= table_pop_buffer_t::kMaxCandidates * 3 / 4;
+      queue_high_water = tbuf->candidates.size() >= table_pop_buffer_t::kMaxCandidates * 3 / 4;
     }
   }
 
   if (enqueued) {
     if (crossed_global_buffer) RequestAllBufferedTablesFlush();
-    if (ring_high_water) {
+    if (queue_high_water) {
       tbuf->pending_flush.store(true, std::memory_order_release);
       NotifyCoordinator();
     }
@@ -1345,7 +1382,7 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
 
   if (allocation_failed && committed_binlog) return static_cast<int>(PROPAGATION_FAILED::ALLOCATION_FAILED);
 
-  // The ring is full and the commit path is not allowed to wait for it.  DML on
+  // The queue is full and the commit path is not allowed to wait for it.  DML on
   // the primary must never be delayed by change propagation, so the invariant is
   // held by degrading the replica rather than by pushing back on the writer:
   // ask for a flush, quarantine the table, and let the session commit.  The
@@ -1374,7 +1411,16 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
   return static_cast<int>(PROPAGATION_FAILED::BUFFER_FULL);
 }
 
-void PopulatorImpl::print_info_impl(FILE *file) { /* in: output stream */ }
+void PopulatorImpl::print_info_impl(FILE *file) {
+  if (file == nullptr) return;
+  const auto snap = resource_snapshot();
+  std::fprintf(file,
+               "Rapid populator: buffers=%zu ring_bytes=%zu queued_bytes=%zu inflight_bytes=%zu "
+               "logical_workers=%zu physical_workers=%zu ready_tables=%zu running_tables=%zu loop=%llu\n",
+               snap.buffers, snap.ring_storage_bytes, snap.queued_bytes, snap.inflight_bytes, snap.logical_workers,
+               snap.physical_workers, snap.ready_tables, snap.running_tables,
+               static_cast<unsigned long long>(get_populator_loop_counter()));
+}
 
 bool PopulatorImpl::is_loaded_table_impl(std::string sch_name, std::string table_name) {
   auto share = ShannonBase::loaded_tables()->get(sch_name.c_str(), table_name.c_str());
@@ -1492,8 +1538,7 @@ Populator::TablePropagationWaitResult PopulatorImpl::wait_table_applied_for_impl
   }
 
   // The watermark belongs to a buffer that has since been replaced (unload + reload under the same table_id).
-  if (buffer_generation != 0 && tbuf->generation != buffer_generation)
-    return Populator::TablePropagationWaitResult::GONE;
+  if (tbuf->generation != buffer_generation) return Populator::TablePropagationWaitResult::GONE;
 
   auto completed = [&]() {
     return tbuf->detached.load(std::memory_order_acquire) || tbuf->broken.load(std::memory_order_acquire) ||

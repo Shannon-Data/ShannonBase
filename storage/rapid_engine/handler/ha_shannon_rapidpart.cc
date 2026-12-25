@@ -47,6 +47,7 @@ Copyright (c) 2023, Shannon Data AI and/or its affiliates.
 #endif
 
 #include "include/mysqld_error.h"
+#include "include/scope_guard.h"
 #include "my_dbug.h"
 #include "my_thread.h"
 #include "sql/histograms/table_histograms.h"
@@ -570,7 +571,14 @@ int ha_rapidpart::load_table(const TABLE &table, bool *skip_metadata_update) {
   if (context.m_trx == nullptr) return fail_secondary("cannot start a Rapid transaction for the load");
   context.m_trx->begin_stmt();
   context.m_extra_info.m_trxid = context.m_trx->get_id();
-  context.m_extra_info.m_scn = TransactionCoordinator::instance().allocate_scn();  // see the comment on RpdTable load.
+  auto &coordinator = TransactionCoordinator::instance();
+  const uint64_t load_scn = coordinator.allocate_scn();
+  if (!load_scn) {
+    context.m_trx->rollback_stmt();
+    return fail_secondary("cannot allocate the Rapid load SCN");
+  }
+  auto abandon_scn = create_scope_guard([&] { coordinator.abandon_commit_scn(load_scn); });
+  context.m_extra_info.m_scn = load_scn;
 
   collect_load_partitions(table, table_list, is_partition_load, context);
 
@@ -608,6 +616,9 @@ int ha_rapidpart::load_table(const TABLE &table, bool *skip_metadata_update) {
   }
   RpdMirror::update_rpd_meta_info(&context, &table, RpdMirror::LoadMetaStage::END);
   if (context.m_trx->commit()) return fail_secondary("cannot commit the Rapid load transaction");
+
+  coordinator.observe_commit_scn(load_scn);
+  abandon_scn.release();
 
   // For partition-level loads on an already-loaded table, the share and
   // loaded-table entry already exist — don't replace them.

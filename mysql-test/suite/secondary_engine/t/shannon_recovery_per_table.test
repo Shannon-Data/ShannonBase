@@ -7,7 +7,8 @@ CALL mtr.add_suppression("RecoveryManager: a source change reached sh_storage_re
 CREATE TABLE healthy (id INT PRIMARY KEY, v INT) SECONDARY_ENGINE=rapid;
 INSERT INTO healthy VALUES (1,100);
 ALTER TABLE healthy SECONDARY_LOAD;
---file_exists $datadir/rapid_snapshots/sh_storage_recovery/healthy/checkpoints/checkpoint-1.manifest 60
+--let $checkpoint_dir = $datadir/rapid_snapshots/sh_storage_recovery/healthy/checkpoints
+--source suite/secondary_engine/include/wait_native_checkpoint.inc
 # Establish both source-log anchors after the load DDL has committed. The first
 # image may precede SECONDARY_LOAD's binlog event, which replay rejects as DDL.
 --let $restart_parameters = restart: --rapid_reload_on_restart=ON
@@ -15,11 +16,16 @@ ALTER TABLE healthy SECONDARY_LOAD;
 USE sh_storage_recovery;
 --let $wait_condition = SELECT COUNT(*)=2 FROM performance_schema.rpd_table_id WHERE SCHEMA_NAME='sh_storage_recovery'
 --source include/wait_condition.inc
---file_exists $datadir/rapid_snapshots/sh_storage_recovery/t/checkpoints/checkpoint-1.manifest 60
---file_exists $datadir/rapid_snapshots/sh_storage_recovery/healthy/checkpoints/checkpoint-1.manifest 60
+--let $checkpoint_dir = $datadir/rapid_snapshots/sh_storage_recovery/t/checkpoints
+--source suite/secondary_engine/include/wait_native_checkpoint.inc
+--let $checkpoint_dir = $datadir/rapid_snapshots/sh_storage_recovery/healthy/checkpoints
+--source suite/secondary_engine/include/wait_native_checkpoint.inc
 SET sql_log_bin=OFF;
 UPDATE t SET v=11 WHERE id=1;
 SET sql_log_bin=ON;
+# Revocation fences restart, while the live image still follows source DML.
+--let $assert_digest = SELECT GROUP_CONCAT(CONCAT(id,':',v) ORDER BY id) FROM t
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 UPDATE healthy SET v=101 WHERE id=1;
 --let $restart_parameters = restart: --rapid_reload_on_restart=ON
 --source include/kill_and_restart_mysqld.inc

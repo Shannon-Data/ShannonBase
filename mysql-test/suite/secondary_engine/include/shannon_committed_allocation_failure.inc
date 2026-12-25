@@ -4,6 +4,10 @@ CREATE TABLE cb_alloc (id INT PRIMARY KEY,v INT) SECONDARY_ENGINE=rapid;
 INSERT INTO cb_alloc VALUES (1,10);
 --eval SET GLOBAL debug='+d,$allocation_hook'
 ALTER TABLE cb_alloc SECONDARY_LOAD;
+if ($checkpoint_dir) {
+  # Establish a durable image before injecting the notification failure.
+  --source suite/secondary_engine/include/wait_native_checkpoint.inc
+}
 INSERT INTO cb_alloc VALUES (2,20);
 SET use_secondary_engine=FORCED;
 --error ER_SECONDARY_ENGINE

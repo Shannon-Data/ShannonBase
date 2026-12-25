@@ -25,5 +25,8 @@ COUNT(*)	SUM(v)
 400	400
 SET use_secondary_engine=OFF;
 ALTER TABLE t SECONDARY_UNLOAD;
+SELECT COUNT(*),SUM(v) FROM t;
+COUNT(*)	SUM(v)
+400	404
 DROP DATABASE ri_pool_fail;
 SET GLOBAL rapid_resource_isolation=OFF;
