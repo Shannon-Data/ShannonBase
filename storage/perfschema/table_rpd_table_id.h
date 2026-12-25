@@ -80,7 +80,7 @@ class table_rpd_table_id : public PFS_engine_table {
   /// Per-instance snapshot of the loaded-table registry.  make_row() used to
   /// call LoadedTables::snapshot() once per row, which both rebuilt the whole
   /// vector for every row and let the row set shift underneath a scan.
-  std::vector<ShannonBase::LoadedTableInfo> m_loaded_tables;
+  std::vector<ShannonBase::LoadedTables::LoadedTableInfo> m_loaded_tables;
 
   /// Row count of this scan's snapshot; get_row_count() is static and can only
   /// return a global estimate.

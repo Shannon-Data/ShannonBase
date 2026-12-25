@@ -44,7 +44,7 @@
 #include "sql/sql_base.h"
 #include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/include/rapid_context.h"  //Rapid_load_context
-#include "storage/rapid_engine/include/rapid_notification_tracker.h"
+#include "storage/rapid_engine/populate/log_change_notification.h"
 #include "storage/rapid_engine/populate/log_commons.h"  //change_record_buff_t::OperType
 #include "storage/rapid_engine/trx/transaction.h"       //TransactionSubscriber
 #include "storage/rapid_engine/utils/utils.h"

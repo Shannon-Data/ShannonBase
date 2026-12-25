@@ -177,9 +177,9 @@ int table_rpd_mirror::make_row(uint index) {
   m_row.last_queried_in_rpd_timestamp = to_milliseconds_timestamp(rpd_mirr_table.last_queried_time_in_rpd);
   m_row.last_queried_timestamp = to_milliseconds_timestamp(rpd_mirr_table.last_queried_time);
 
-  m_row.state = (rpd_mirr_table.state == ShannonBase::table_access_stats_t::LOADED) ? 1 : 0;
+  m_row.state = (rpd_mirr_table.state == ShannonBase::TableInfo::table_access_stats_t::LOADED) ? 1 : 0;
 
-  m_row.recommend_thr_num = (rpd_mirr_table.state == ShannonBase::table_access_stats_t::LOADED)
+  m_row.recommend_thr_num = (rpd_mirr_table.state == ShannonBase::TableInfo::table_access_stats_t::LOADED)
                                 ? rpd_mirr_table.meta_info.recommended_read_threads
                                 : (current_thd ? thd_parallel_read_threads(current_thd) : 0);
   m_row.query_partitions = partition_name_set_to_json(rpd_mirr_table.queried_partitions);

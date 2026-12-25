@@ -24,71 +24,71 @@
    The fundmental code for imcs.
 */
 /**
- * IMCS Auto-Load/Unload Management System
+ * Autopilot Self-Load Management
  *
- * Overview:
- * This subsystem implements intelligent automatic loading and unloading of tables
- * in the In-Memory Column Store (IMCS) based on usage patterns. The system
- * dynamically optimizes memory usage by keeping frequently accessed tables in memory
- * while evicting cold data.
+ * Owns the background self-loader that automatically loads tables into Rapid
+ * (IMCS) based on query activity and evicts cold self-loaded tables when memory
+ * is needed. Tables loaded explicitly with SECONDARY_LOAD (load_type_t::USER)
+ * are never evicted by this subsystem.
  *
- * Key Components:
- * 1. Access Statistics Tracker:
- *    - Records table access frequency from both MySQL and IMCS
- *    - Calculates table importance scores based on:
- *      * Access frequency
- *      * Query execution time
- *      * Table size
- *    - Implements exponential decay for historical data
+ * Components:
  *
- * 2. Decision Engine:
- *    - Periodically evaluates table importance (default: 24h interval)
- *    - Maintains two priority queues:
- *      * Load queue: Sorted by descending importance
- *      * Unload queue: Sorted by ascending importance
- *    - Implements memory threshold protection (default: 70% of allocated IMCS memory)
+ * 1. RpdMirror::Registry (shared with DDL, propagation, recovery and
+ *    performance_schema): owns per-table metadata and access statistics --
+ *    importance, last-query time, load state/type, estimated size, propagation
+ *    health. It outlives the self-loader so rpd_mirror / rpd_tables still report
+ *    tables when self-load is disabled.
  *
- * 3. Execution Controller:
- *    - Performs actual load/unload operations during system quiet periods
- *    - Ensures user-loaded tables take precedence over auto-loaded ones
- *    - Maintains atomic operation state to prevent conflicts
+ * 2. Access statistics: the handler's post-SELECT hook calls
+ *    update_table_stats(). Importance is derived from the table's size ratio
+ *    and query execution time, blended into the running value with
+ *    UPDATE_WEIGHT (0.2). Primary-engine and Rapid executions receive different
+ *    weights, and importance decays exponentially per idle day
+ *    (IMPORTANCE_DECAY_FACTOR^days, floored to zero below IMPORTANCE_THRESHOLD).
  *
- * Operational Characteristics:
- * - Auto-loaded tables are clearly distinguished from user-loaded ones
- * - System automatically recovers after restarts using persisted statistics
- * - Minimal runtime overhead through:
- *   * Sampling-based statistics collection
- *   * Lock-free data structures for hot paths
- *   * Asynchronous background processing
+ * 3. Selection and eviction: when rapid_self_load_enabled is ON and the system
+ *    is quiet (unless rapid_self_load_skip_quiet_check is ON), the worker runs
+ *    at rapid_self_load_interval_seconds. Each pass:
+ *      - applies importance decay,
+ *      - unloads cold self-loaded tables (zero importance and untouched for
+ *        COLD_TABLE_DAYS),
+ *      - ranks unloaded tables with importance > 0 by descending importance
+ *        (load queue) and loaded self-owned tables by ascending importance
+ *        (unload queue),
+ *      - loads candidates while retained memory stays under the pool threshold
+ *        (memory_pool_size_bytes * self_load_base_relation_fill_percentage),
+ *        evicting the least-important self-loaded tables to make room.
  *
- * Configuration:
- * - rapid_auto_load_enabled: ON/OFF master switch
- * - rapid_auto_load_interval: Tuning frequency (seconds)
- * - rapid_auto_load_memory_threshold: Max memory utilization (%)
+ * 4. Execution integration: loads/unloads run under a background session.
+ *    Restart recovery in progress blocks self-load; a table whose recovery
+ *    image is required/tainted must be reloaded explicitly. Propagation
+ *    failures reconcile through reconcile_propagation_state() /
+ *    dispatch_propagation_reload().
  *
- * Safety Mechanisms:
- * - Never unload tables actively involved in transactions
- * - Preserves user-loaded tables during memory pressure
- * - Graceful degradation under system stress
+ * Configuration (system variables):
+ * - rapid_self_load_enabled                        (default OFF)
+ * - rapid_self_load_interval_seconds               (default 86400 s / 24 h)
+ * - rapid_self_load_base_relation_fill_percentage  (default 70%)
+ * - rapid_self_load_skip_quiet_check               (default OFF)
  *
  * Monitoring:
- * - Provides real-time visibility through:
- *   information_schema.rapid_auto_load_status
- *   performance_schema.rapid_auto_load_history
- *
- * Note: This feature requires the Autopilot component for accurate table size
- * estimation and optimal encoding selection.
+ * - performance_schema.rpd_mirror
+ * - performance_schema.rpd_tables
+ * - performance_schema.rpd_columns / rpd_column_id / rpd_preload_stats
  */
 
 #ifndef __SHANNONBASE_AUTOPILOT_LOADER_H__
 #define __SHANNONBASE_AUTOPILOT_LOADER_H__
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>  // once_flag
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <vector>
@@ -96,6 +96,7 @@
 #include "sql/handler.h"
 #include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/include/rapid_table_info.h"
+#include "storage/rapid_engine/include/rapid_types.h"
 
 class Field;
 class THD;
@@ -104,6 +105,14 @@ struct TABLE;
 class IB_thread;
 
 namespace ShannonBase {
+
+class Rapid_load_context;
+
+namespace RpdMirror {
+enum class LoadMetaStage { BEGIN, END };
+
+bool update_rpd_meta_info(const Rapid_load_context *context, const TABLE *table,
+                          LoadMetaStage stage = LoadMetaStage::BEGIN);
 /**
  * Backing store of performance_schema.rpd_mirror / performance_schema.rpd_tables:
  * one entry per tracked table.
@@ -115,10 +124,29 @@ namespace ShannonBase {
  * be the public data source of a perfschema table whose rows must survive
  * `rapid_self_load_enabled=OFF` and outlive the self-loader's own lifecycle.
  */
-namespace RpdMirror {
 class Registry final {
  public:
   Registry() = delete;
+
+  // Immutable value copy of one RPD Mirror entry.  performance_schema readers
+  // (rpd_tables, rpd_mirror) iterate a vector of these instead of borrowing
+  // TableInfo* out of the registry: the registry can concurrently unload a
+  // table and free the TableInfo while a scan is still in flight.
+  struct TableInfoSnapshot {
+    uint tid{0};
+    std::string schema_name, table_name;
+
+    // Copied out of table_access_stats_t (whose atomics/mutex make it non-copyable).
+    uint64_t mysql_access_count{0};
+    uint64_t heatwave_access_count{0};
+    double importance{1.0};
+    std::chrono::system_clock::time_point last_queried_time;
+    std::chrono::system_clock::time_point last_queried_time_in_rpd;
+    TableInfo::table_access_stats_t::State state{TableInfo::table_access_stats_t::NOT_LOADED};
+
+    std::set<std::string> queried_partitions;
+    rpd_table_meta_info_t meta_info;
+  };
 
   /// DDL CREATE TABLE (or SECONDARY_LOAD of an existing table): insert the entry,
   /// or refresh the fields a re-creation can change.  The table becomes
@@ -139,8 +167,8 @@ class Registry final {
 
   /// Record the lifecycle state and the ownership (user vs self loaded) of a
   /// tracked table.
-  static int set_state(const std::string &schema, const std::string &table, table_access_stats_t::State state,
-                       ShannonBase::load_type_t load_type);
+  static int set_state(const std::string &schema, const std::string &table,
+                       TableInfo::table_access_stats_t::State state, ShannonBase::load_type_t load_type);
 
   /// Quarantine the table carrying in-memory id @a tid: it stays visible in
   /// rpd_tables with a terminal state instead of reading as available.  A no-op
@@ -176,6 +204,7 @@ class Registry final {
     for (auto &entry : m_tables) {
       if (entry.second && fn(entry.first, *entry.second)) return true;
     }
+
     return false;
   }
 
@@ -193,7 +222,6 @@ class Registry final {
 /// is non-null, tables stale due to ERROR_CLUSTER_OOM are appended to it for
 /// automatic recovery; pass nullptr to only refresh the reported state.
 void refresh_propagation_health(std::vector<std::pair<std::string, std::string>> *self_loaded_stale);
-
 }  // namespace RpdMirror
 }  // namespace ShannonBase
 
@@ -212,11 +240,13 @@ inline bool fits_memory_budget(uint64_t used, uint64_t requested, uint64_t thres
 }  // namespace detail
 
 enum class loader_state_t {
-  LOADER_STATE_RUN, /*!< self-loader thread should be running */
-  LOADER_STATE_EXIT /*!< self-loader thread has been shutdown */
+  LOADER_STATE_RUN = 0,  /*!< self-loader thread should be running */
+  LOADER_STATE_EXIT = 1, /*!< self-loader thread has been shutdown */
+  LOADER_STATE_STOP = 2, /*!< self-loader thread should stop and wait for a signal to resume */
+  LOADER_STATE_PAUSE = 3 /*!< self-loader thread should pause and wait for a signal to resume */
 };
 
-class SelfLoadManager {
+class SelfLoadManager : public MemoryObject {
  public:
   static SelfLoadManager *instance() {
     std::call_once(one, [] { m_instance = std::make_unique<SelfLoadManager>(); });
@@ -250,6 +280,7 @@ class SelfLoadManager {
   bool reconcile_propagation_state();
   static void notify_propagation_failure();
   void dispatch_propagation_reload();
+
   static std::atomic<bool> m_reload_pending;
   static uint64_t m_reload_generation;
   static std::mutex m_worker_lifecycle_mutex;
@@ -280,7 +311,6 @@ class SelfLoadManager {
   int deinitialize();
 
   // Self-Load jobs.
-
   void decay_importance();
   void unload_cold_tables();
   void run_load_unload_algorithm();

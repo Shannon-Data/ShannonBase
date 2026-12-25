@@ -24,6 +24,7 @@
    The fundmental code for recovery.
 */
 #include "storage/rapid_engine/recovery/recovery.h"
+#include "storage/rapid_engine/autopilot/loader.h"
 
 #include <algorithm>
 #include <cctype>
@@ -866,7 +867,7 @@ bool RecoveryJob::try_snapshot_recovery(THD *thd) {
   rpd_table->update_statistics(true);
   published = register_in_loaded_tables(thd, patched_src, rpd_table.get());
   if (published) {
-    Utils::Util::update_rpd_meta_info(&ctx, patched_src, Utils::Util::STAGE::END);
+    RpdMirror::update_rpd_meta_info(&ctx, patched_src, RpdMirror::LoadMetaStage::END);
     auto mirror = RpdMirror::Registry::find(info.schema_name + "." + info.table_name);
     if (mirror)
       mirror->with_meta([&](rpd_table_meta_info_t &meta) {
@@ -996,7 +997,7 @@ bool RecoveryJob::reload_normal_table(THD *thd) {
   // Bulk source loads create committed baseline rows without DML journals.
   context.m_extra_info.m_oper = ShannonBase::Rapid_context::extra_info_t::OperType::LOAD;
 
-  Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::BEGIN);
+  RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::BEGIN);
   int result = ha_rapid::load_table(&context, source);
   if (result == SHANNON_SUCCESS) {
     TransactionCoordinator::instance().observe_commit_scn(context.m_extra_info.m_scn);
@@ -1005,7 +1006,7 @@ bool RecoveryJob::reload_normal_table(THD *thd) {
     if (!table || !register_in_loaded_tables(thd, source, table.get())) {
       result = HA_ERR_GENERIC;
     } else {
-      Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::END);
+      RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::END);
     }
   }
   return (result == SHANNON_SUCCESS);
@@ -1040,7 +1041,7 @@ bool RecoveryJob::reload_partitioned_table(THD *thd) {
   context.m_extra_info.m_trxid = context.m_trx->get_id();
   context.m_extra_info.m_scn = TransactionCoordinator::instance().allocate_scn();
 
-  Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::BEGIN);
+  RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::BEGIN);
   int result = ha_rapidpart::load_table(&context, source);
 
   bool success = (result == SHANNON_SUCCESS);
@@ -1058,7 +1059,7 @@ bool RecoveryJob::reload_partitioned_table(THD *thd) {
     auto table =
         Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(context.m_table_id);
     success = table && register_in_loaded_tables(thd, source, table.get());
-    if (success) Utils::Util::update_rpd_meta_info(&context, source, Utils::Util::STAGE::END);
+    if (success) RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::END);
   }
 
   return success;

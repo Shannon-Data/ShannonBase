@@ -23,15 +23,96 @@
 */
 #ifndef __SHANNON_LOG_CHANGE_NOTIFICATION_H__
 #define __SHANNON_LOG_CHANGE_NOTIFICATION_H__
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
 #include "my_inttypes.h"
 #include "sql/field.h"
 #include "sql/table.h"
+
+#include "storage/rapid_engine/populate/log_change_record.h"
 
 class THD;
 class COPY_INFO;
 
 namespace ShannonBase {
 namespace Populate {
+// Volatile rendezvous only: no file, append, redo flush or durable commit marker.
+// The gate orders notification/enqueue, apply, outcomes and checkpoint freezing.
+class NotificationTracker {
+ public:
+  // RESET reuses filenames. Keep existing trackers disabled until a fresh load;
+  // clearing outstanding transactions here would falsely certify quiescence.
+  static void source_reset() noexcept { s_source_epoch.fetch_add(1, std::memory_order_acq_rel); }
+
+  std::recursive_mutex &mutex() { return m_mutex; }
+
+  uint64_t notify(uint64_t transaction) {
+    std::lock_guard lock(m_mutex);
+    if (disabled()) return 0;
+
+    const auto seq = ++m_last;
+    m_pending.insert(seq);
+    m_active.try_emplace(transaction, std::chrono::steady_clock::now());
+    return seq;
+  }
+
+  // Caller holds source MDL excluding writers across load and publication.
+  void initialize(const BinlogPosition &position) {
+    std::lock_guard lock(m_mutex);
+    if (!disabled() && m_active.empty() && m_pending.empty()) m_position = position;
+  }
+  void committed(uint64_t transaction, const BinlogPosition &position);
+  void advance_quiescent(const BinlogPosition &position);
+  void aborted(uint64_t transaction) {
+    std::lock_guard lock(m_mutex);
+    m_active.erase(transaction);
+  }
+
+  void applied(uint64_t sequence) {
+    std::lock_guard lock(m_mutex);
+    m_pending.erase(sequence);
+  }
+
+  void invalidate() {
+    std::lock_guard lock(m_mutex);
+    m_disabled = true;
+  }
+
+  bool disabled() const { return m_disabled || m_source_epoch != s_source_epoch.load(std::memory_order_acquire); }
+  bool quiescent() const { return !disabled() && m_active.empty() && m_pending.empty(); }
+
+  bool needs_checkpoint() {
+    std::lock_guard lock(m_mutex);
+    return !disabled() && m_position.valid() && m_last != m_checkpointed;
+  }
+
+  BinlogPosition position() const { return m_position; }
+  uint64_t sequence() const { return m_last; }
+
+  void checkpoint_published(uint64_t boundary) {
+    std::lock_guard lock(m_mutex);
+    m_checkpointed = boundary;
+  }
+  void reset();
+  std::string checkpoint_blockers();
+
+ private:
+  inline static std::atomic<uint64_t> s_source_epoch{0};
+  uint64_t m_source_epoch{s_source_epoch.load(std::memory_order_acquire)};
+  std::recursive_mutex m_mutex;
+  std::unordered_set<uint64_t> m_pending;
+  std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_active;
+  BinlogPosition m_position;
+  uint64_t m_last{0}, m_checkpointed{~uint64_t{0}};
+  bool m_disabled{false};
+};
+
 /**
  * @brief Read and copy BLOB-type off-page data from table
  *

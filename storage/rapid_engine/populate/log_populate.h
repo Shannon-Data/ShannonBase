@@ -51,8 +51,8 @@
 #include "storage/innobase/include/trx0types.h"
 
 #include "storage/rapid_engine/include/rapid_const.h"
-#include "storage/rapid_engine/include/rapid_notification_tracker.h"
 #include "storage/rapid_engine/include/rapid_types.h"
+#include "storage/rapid_engine/populate/log_change_notification.h"
 #include "storage/rapid_engine/populate/log_commons.h"
 #include "storage/rapid_engine/trx/transaction.h"
 

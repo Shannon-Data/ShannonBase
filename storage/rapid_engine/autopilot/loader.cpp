@@ -24,18 +24,18 @@
    Copyright (c) 2023, 2024, 2025 Shannon Data AI and/or its affiliates.
 */
 #include "storage/rapid_engine/autopilot/loader.h"
+#include "storage/innobase/include/ha_prototypes.h"  // thd_parallel_read_threads
+#include "storage/rapid_engine/include/rapid_column_info.h"
+
 #include "storage/rapid_engine/populate/log_commons.h"
 #ifdef SHANNON_POSIX_PLATFORM
 #include <pthread.h>  // For pthread_setname_np
 #else
 #include <Windows.h>  // For SetThreadDescription
 #endif
-
 #include <limits.h>
-
 #include <algorithm>
 #include <limits>
-
 #include <optional>
 #include <queue>
 #include <regex>
@@ -49,6 +49,7 @@
 #include "sql/dd/types/table.h"
 #include "sql/debug_sync.h"
 #include "sql/log.h"  // LogErr
+#include "sql/mdl.h"
 #include "sql/mysqld.h"
 #include "sql/partition_info.h"
 #include "sql/sql_base.h"
@@ -62,7 +63,6 @@
 #include "storage/innobase/include/srv0shutdown.h"
 #include "storage/innobase/include/srv0srv.h"
 
-#include "sql/mdl.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapidpart.h"
 #include "storage/rapid_engine/imcs/imcs.h"
@@ -75,6 +75,7 @@
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
+namespace RpdMirror {
 /**
  * Backing store of performance_schema.rpd_mirror / rpd_tables.
  *
@@ -82,7 +83,6 @@ namespace ShannonBase {
  * propagation, the self-loader) and three read them (perfschema, the optimizer,
  * recovery), so the storage cannot belong to any one of them.  See loader.h.
  */
-namespace RpdMirror {
 std::shared_mutex Registry::m_mutex;
 std::unordered_map<std::string, std::shared_ptr<TableInfo>> Registry::m_tables;
 
@@ -99,8 +99,9 @@ int Registry::upsert(uint tid, const std::string &schema, const std::string &tab
     info->secondary_engine = secondary_engine;
     info->partitioned = is_partition;
     info->excluded_from_self_load = false;  // freshly created: the self-loader may pick it up
-    info->stats.state = ShannonBase::loaded_tables()->get(schema, table) ? table_access_stats_t::State::LOADED
-                                                                         : table_access_stats_t::State::NOT_LOADED;
+    info->stats.state = ShannonBase::loaded_tables()->get(schema, table)
+                            ? TableInfo::table_access_stats_t::State::LOADED
+                            : TableInfo::table_access_stats_t::State::NOT_LOADED;
     info->meta_info.load_type = ShannonBase::load_type_t::USER;
     m_tables.emplace(full_name, std::move(info));
     return SHANNON_SUCCESS;
@@ -108,8 +109,9 @@ int Registry::upsert(uint tid, const std::string &schema, const std::string &tab
 
   // An entry already exists (re-created or newly loaded table): it is user-owned now.
   if (!it->second) return SHANNON_SUCCESS;
+
   it->second->tid = tid;
-  it->second->stats.state = table_access_stats_t::State::LOADED;
+  it->second->stats.state = TableInfo::table_access_stats_t::State::LOADED;
   it->second->with_meta([](rpd_table_meta_info_t &meta) { meta.load_type = ShannonBase::load_type_t::USER; });
   it->second->excluded_from_self_load = true;
   return SHANNON_SUCCESS;
@@ -129,8 +131,9 @@ void Registry::seed(uint tid, const std::string &schema, const std::string &tabl
   info->partitioned = is_partition;
   info->estimated_size = estimated_size;
   info->excluded_from_self_load = false;
-  info->stats.state = ShannonBase::loaded_tables()->get(schema, table) ? table_access_stats_t::State::LOADED
-                                                                       : table_access_stats_t::State::NOT_LOADED;
+  info->stats.state = ShannonBase::loaded_tables()->get(schema, table)
+                          ? TableInfo::table_access_stats_t::State::LOADED
+                          : TableInfo::table_access_stats_t::State::NOT_LOADED;
   info->meta_info.load_type = ShannonBase::load_type_t::USER;
   m_tables.emplace(full_name, std::move(info));
 }
@@ -147,7 +150,7 @@ int Registry::mark_unloaded(const std::string &schema, const std::string &table)
   if (it == m_tables.end() || !it->second) return SHANNON_SUCCESS;
 
   auto &info = it->second;
-  info->stats.state = table_access_stats_t::State::NOT_LOADED;
+  info->stats.state = TableInfo::table_access_stats_t::State::NOT_LOADED;
   // stats.state and meta_info.load_status record the same fact and must not
   // drift: leaving load_status at AVAIL made an unloaded table keep reporting
   // itself as loaded in performance_schema.rpd_tables.
@@ -158,8 +161,8 @@ int Registry::mark_unloaded(const std::string &schema, const std::string &table)
   return SHANNON_SUCCESS;
 }
 
-int Registry::set_state(const std::string &schema, const std::string &table, table_access_stats_t::State state,
-                        ShannonBase::load_type_t load_type) {
+int Registry::set_state(const std::string &schema, const std::string &table,
+                        TableInfo::table_access_stats_t::State state, ShannonBase::load_type_t load_type) {
   std::unique_lock lock(m_mutex);
   auto it = m_tables.find(schema + "." + table);
   if (it == m_tables.end() || !it->second) return SHANNON_SUCCESS;
@@ -179,13 +182,13 @@ void Registry::mark_stale(uint tid, stale_reason_t reason) {
       // Repeated quarantine must preserve a more specific failure category.
       if (reason != stale_reason_t::RELOAD_REQUIRED || meta.stale_reason == stale_reason_t::OK)
         meta.stale_reason = reason;
-      meta.pool_type = pool_type_t::SNAPSHOT;
+      meta.pool_type = rpd_table_meta_info_t::pool_type_t::SNAPSHOT;
     });
     return;
   }
 }
 
-std::vector<TableInfoSnapshot> Registry::snapshot() {
+std::vector<Registry::TableInfoSnapshot> Registry::snapshot() {
   std::shared_lock lock(m_mutex);
   std::vector<TableInfoSnapshot> result;
   result.reserve(m_tables.size());
@@ -240,7 +243,7 @@ void refresh_propagation_health(std::vector<std::pair<std::string, std::string>>
 
   std::vector<Probe> probes;
   Registry::for_each([&probes](const std::string &full_name, TableInfo &info) {
-    if (info.stats.state != table_access_stats_t::LOADED) return;
+    if (info.stats.state != TableInfo::table_access_stats_t::LOADED) return;
     probes.push_back({full_name, info.tid});
   });
 
@@ -256,13 +259,13 @@ void refresh_propagation_health(std::vector<std::pair<std::string, std::string>>
     table_info->with_meta([&](rpd_table_meta_info_t &meta) {
       if (broken) {
         meta.load_status = load_status_t::STALE_RPDGSTABSTATE;
-        meta.pool_type = pool_type_t::SNAPSHOT;
+        meta.pool_type = rpd_table_meta_info_t::pool_type_t::SNAPSHOT;
         report_stale = (meta.stale_reason == stale_reason_t::ERROR_CLUSTER_OOM);
       } else if (meta.load_status == load_status_t::STALE_RPDGSTABSTATE) {
         // Change Propagation recovered; the table is loaded and healthy again.
         meta.load_status = load_status_t::AVAIL_RPDGSTABSTATE;
         meta.stale_reason = stale_reason_t::OK;
-        meta.pool_type = pool_type_t::TRANSACTIONAL;
+        meta.pool_type = rpd_table_meta_info_t::pool_type_t::TRANSACTIONAL;
       }
     });
 
@@ -272,6 +275,112 @@ void refresh_propagation_health(std::vector<std::pair<std::string, std::string>>
         self_loaded_stale->emplace_back(probe.full_name.substr(0, pos), probe.full_name.substr(pos + 1));
     }
   }
+}
+
+bool update_rpd_meta_info(const Rapid_load_context *context, const TABLE *table, LoadMetaStage stage) {
+  // add the mete info into 'rpd_column_id' and 'rpd_columns tables', etc.
+  // to check whether it has been loaded or not. here, we dont use field_ptr != nullptr
+  // because the ghost column.
+  // Add meta info into 'rpd_column_id' and 'rpd_columns' tables, etc.
+  // To check whether it has been loaded or not. Here we don't use field_ptr != nullptr
+  // because of ghost columns.
+
+  if (!context || !table) return true;  // Return error for invalid inputs
+
+  // Registry::find() takes and releases the registry lock; borrowing the whole
+  // map out of it left this function walking it with no lock at all, and the
+  // upsert() on DDL takes that same lock exclusively.
+  auto table_info = ShannonBase::RpdMirror::Registry::find(context->m_sch_tb_name);
+  if (table_info == nullptr) {
+    DBUG_PRINT("recovery", ("update_rpd_meta_info: skip %s — not in the RPD Mirror", context->m_sch_tb_name.c_str()));
+    return false;
+  }
+
+  if (stage == LoadMetaStage::BEGIN) {
+    // BEGIN stage: initialize metadata for load start
+    table->file->info(HA_STATUS_VARIABLE | HA_STATUS_NO_LOCK);
+    const uint64 nrows = table->file->stats.records;
+    table_info->with_meta([&](rpd_table_meta_info_t &meta) {
+      meta.snapshot_scn = context->m_extra_info.m_scn;
+      meta.persisted_scn = 0;
+      meta.nrows = nrows;
+      meta.size_bytes = nrows * table->s->rec_buff_length;
+      meta.load_start_stamp = std::chrono::system_clock::now();
+      meta.loading_progress = 0.1;
+      if (context->m_thd) meta.recommended_read_threads = thd_parallel_read_threads(context->m_thd);
+    });
+  } else {
+    // END stage: populate column metadata and finalize
+    const auto &db_name = table->s->db;
+    const auto &tb_name = table->s->table_name;
+
+    // Pre-reserve space for efficiency if possible
+    ShannonBase::RpdColumnRegistry::Instance().reserve(table->s->fields);
+    for (uint index = 0; index < table->s->fields; ++index) {
+      auto field_ptr = table->field[index];
+      if (!field_ptr || field_ptr->is_flag_set(NOT_SECONDARY_FLAG)) continue;
+
+      ShannonBase::rpd_column_info_t row_rpd_columns = {};
+      // Copy schema name with bounds checking
+      strncpy(row_rpd_columns.schema_name, db_name.str,
+              std::min(db_name.length, sizeof(row_rpd_columns.schema_name) - 1));
+
+      // Copy table name with bounds checking
+      strncpy(row_rpd_columns.table_name, tb_name.str,
+              std::min(tb_name.length, sizeof(row_rpd_columns.table_name) - 1));
+
+      row_rpd_columns.table_id = context->m_table_id;
+      row_rpd_columns.column_id = field_ptr->field_index();
+
+      // Copy column name with bounds checking
+      strncpy(row_rpd_columns.column_name, field_ptr->field_name, sizeof(row_rpd_columns.column_name) - 1);
+
+      // Determine encoding based on column comment
+      const std::string comment(field_ptr->comment.str, field_ptr->comment.length);
+      memset(row_rpd_columns.encoding, 0, NAME_LEN);
+
+      if (comment.find("SORTED") != std::string::npos)
+        strncpy(row_rpd_columns.encoding, "SORTED", strlen("SORTED") + 1);
+      else if (comment.find("VARLEN") != std::string::npos)
+        strncpy(row_rpd_columns.encoding, "VARLEN", strlen("VARLEN") + 1);
+      else
+        strncpy(row_rpd_columns.encoding, "N/A", strlen("N/A") + 1);
+
+      row_rpd_columns.ndv = 0;
+      row_rpd_columns.avg_byte_width_inc_null = field_ptr->pack_length();
+      ShannonBase::RpdColumnRegistry::Instance().push_back(row_rpd_columns);
+    }
+
+    // Record the table in the RPD Mirror: the load path resolves its per-table
+    // state through it, and perfschema.rpd_mirror reports it.
+    ShannonBase::RpdMirror::Registry::upsert(context->m_table_id, context->m_schema_name, context->m_table_name, "",
+                                             false);
+
+    // Row count first, so the whole finalization is one locked update.
+    uint64 nrows{0};
+    if (auto *rpd_table = ShannonBase::Imcs::Imcs::instance()->get_rpd_table(context->m_table_id)) {
+      nrows = rpd_table->count_total_rows();
+    } else {
+      ha_rows total{0};
+      ShannonBase::Imcs::Imcs::instance()->for_each_table([&](ShannonBase::Imcs::RpdTable *t) {
+        const auto &m = t->meta();
+        if (m.db_name == context->m_schema_name && m.table_name == context->m_table_name) total += m.active_rows();
+      });
+      nrows = total;
+    }
+
+    table_info->with_meta([&](rpd_table_meta_info_t &meta) {
+      meta.load_end_stamp = std::chrono::system_clock::now();
+      meta.load_status = load_status_t::AVAIL_RPDGSTABSTATE;
+      // The table is now a live change-propagation target.  HeatWave reports that
+      // through POOL_TYPE, where TRANSACTIONAL means propagation is enabled.
+      meta.pool_type = rpd_table_meta_info_t::pool_type_t::TRANSACTIONAL;
+      meta.loading_progress = 1.0;
+      meta.nrows = nrows;
+      meta.size_bytes = nrows * table->s->rec_buff_length;
+    });
+  }
+  return false;  // Success
 }
 }  // namespace RpdMirror
 }  // namespace ShannonBase
@@ -857,13 +966,13 @@ bool SelfLoadManager::reconcile_propagation_state() {
     };
     // Execute the normal SQL paths, including table locks and partition load
     // handling. A failed load remains eligible for the next idle check.
-    if (entry.state == table_access_stats_t::LOADED && !execute(" SECONDARY_UNLOAD")) continue;
+    if (entry.state == TableInfo::table_access_stats_t::LOADED && !execute(" SECONDARY_UNLOAD")) continue;
 
     if (!execute(" SECONDARY_LOAD")) {
       RpdMirror::Registry::mark_stale(entry.tid, stale_reason_t::ERROR_CLUSTER_OOM);
       continue;
     }
-    RpdMirror::Registry::set_state(entry.schema_name, entry.table_name, table_access_stats_t::LOADED,
+    RpdMirror::Registry::set_state(entry.schema_name, entry.table_name, TableInfo::table_access_stats_t::LOADED,
                                    entry.meta_info.load_type);
     if (auto info = RpdMirror::Registry::find(entry.schema_name + "." + entry.table_name); info) {
       info->with_meta([](rpd_table_meta_info_t &meta) {
@@ -929,8 +1038,8 @@ void SelfLoadManager::unload_cold_tables() {
 
     // Check if it's a cold self-loaded table
     if (table_info.load_type() == ShannonBase::load_type_t::SELF &&
-        table_info.stats.state == table_access_stats_t::LOADED && table_info.stats.importance.load() == 0.0 &&
-        table_info.stats.last_queried_time < cold_threshold) {
+        table_info.stats.state == TableInfo::table_access_stats_t::LOADED &&
+        table_info.stats.importance.load() == 0.0 && table_info.stats.last_queried_time < cold_threshold) {
       tables_to_unload.push_back(full_name);
     }
   });
@@ -959,13 +1068,14 @@ void SelfLoadManager::run_load_unload_algorithm() {
       return;
 
     std::unique_lock stats_lock(table_info.stats.stats_mutex);
-    if (table_info.stats.state == table_access_stats_t::NOT_LOADED && table_info.stats.importance.load() > 0.0) {
+    if (table_info.stats.state == TableInfo::table_access_stats_t::NOT_LOADED &&
+        table_info.stats.importance.load() > 0.0) {
       LoadCandidate candidate;
       candidate.full_name = full_name;
       candidate.importance = table_info.stats.importance.load();
       candidate.estimated_size = table_info.estimated_size;
       load_queue.push(candidate);
-    } else if (table_info.stats.state == table_access_stats_t::LOADED &&
+    } else if (table_info.stats.state == TableInfo::table_access_stats_t::LOADED &&
                table_info.load_type() == ShannonBase::load_type_t::SELF) {
       UnloadCandidate candidate;
       candidate.full_name = full_name;
@@ -1079,7 +1189,7 @@ int SelfLoadManager::perform_self_load(const std::string &schema, const std::str
   int result{SHANNON_SUCCESS};
   // Check if memory is sufficient
   if (!can_load_table(table_info->estimated_size)) {
-    RpdMirror::Registry::set_state(schema, table, table_access_stats_t::INSUFFICIENT_MEMORY,
+    RpdMirror::Registry::set_state(schema, table, TableInfo::table_access_stats_t::INSUFFICIENT_MEMORY,
                                    ShannonBase::load_type_t::SELF);
     return HA_ERR_GENERIC;
   }
@@ -1150,17 +1260,18 @@ int SelfLoadManager::perform_self_load(const std::string &schema, const std::str
   table_guard.close();
 
   if (result == SHANNON_SUCCESS) {
-    RpdMirror::Registry::set_state(schema, table, table_access_stats_t::LOADED, ShannonBase::load_type_t::SELF);
+    RpdMirror::Registry::set_state(schema, table, TableInfo::table_access_stats_t::LOADED,
+                                   ShannonBase::load_type_t::SELF);
 
     table_info->with_meta([](rpd_table_meta_info_t &meta) {
       meta.load_type = load_type_t::SELF;
       meta.load_end_stamp = std::chrono::system_clock::now();
       meta.load_status = load_status_t::AVAIL_RPDGSTABSTATE;
-      meta.pool_type = pool_type_t::TRANSACTIONAL;
+      meta.pool_type = rpd_table_meta_info_t::pool_type_t::TRANSACTIONAL;
     });
   } else {
     // failed，set the state to INSUFFICIENT_MEMORY.
-    RpdMirror::Registry::set_state(schema, table, table_access_stats_t::INSUFFICIENT_MEMORY,
+    RpdMirror::Registry::set_state(schema, table, TableInfo::table_access_stats_t::INSUFFICIENT_MEMORY,
                                    ShannonBase::load_type_t::SELF);
 
     // The load did not happen, so the table is not loaded. Leaving load_status at LOADING_RPDGSTABSTATE would make
@@ -1179,9 +1290,10 @@ int SelfLoadManager::perform_self_unload(const std::string &schema, const std::s
   auto table_info = RpdMirror::Registry::find(schema + "." + table);
 
   if (table_info && table_info->load_type() == ShannonBase::load_type_t::USER &&
-      table_info->stats.state == table_access_stats_t::LOADED) {
+      table_info->stats.state == TableInfo::table_access_stats_t::LOADED) {
     // User-loaded tables are downgraded to self-loaded but not actually unloaded
-    RpdMirror::Registry::set_state(schema, table, table_access_stats_t::LOADED, ShannonBase::load_type_t::SELF);
+    RpdMirror::Registry::set_state(schema, table, TableInfo::table_access_stats_t::LOADED,
+                                   ShannonBase::load_type_t::SELF);
 
     sql_print_warning(
         "Self-Load feature is enabled: table `%s`.`%s` "
@@ -1223,7 +1335,8 @@ int SelfLoadManager::perform_self_unload(const std::string &schema, const std::s
     loaded_tables()->erase(schema.c_str(), table.c_str());
   if (result == SHANNON_SUCCESS) {
     // update state to unloaded.
-    RpdMirror::Registry::set_state(schema, table, table_access_stats_t::NOT_LOADED, ShannonBase::load_type_t::SELF);
+    RpdMirror::Registry::set_state(schema, table, TableInfo::table_access_stats_t::NOT_LOADED,
+                                   ShannonBase::load_type_t::SELF);
   }
   return result;
 }

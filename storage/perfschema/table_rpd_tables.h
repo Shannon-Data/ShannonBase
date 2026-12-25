@@ -42,7 +42,7 @@
 #include "mysql_com.h"
 #include "sql-common/json_dom.h"
 #include "sql/sql_const.h"                        // UUID_LENGTH
-#include "storage/rapid_engine/include/rapid_table_info.h"  // TableInfo
+#include "storage/rapid_engine/autopilot/loader.h"  // Registry::TableInfoSnapshot
 #include "storage/perfschema/pfs_engine_table.h"  // json.
 
 /**
@@ -108,7 +108,7 @@ class table_rpd_tables : public PFS_engine_table {
   /// sessions scanning rpd_tables concurrently clobbered each other (the
   /// second session's destructor cleared the map the first was still
   /// iterating), and an unload could free a TableInfo mid-scan.
-  std::vector<ShannonBase::TableInfoSnapshot> m_tables;
+  std::vector<ShannonBase::RpdMirror::Registry::TableInfoSnapshot> m_tables;
  protected:
   /**
     Read the current row values.

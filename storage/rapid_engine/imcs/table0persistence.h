@@ -37,7 +37,7 @@
 #include "my_base.h"
 #include "storage/rapid_engine/imcs/cu.h"
 #include "storage/rapid_engine/include/rapid_const.h"
-#include "storage/rapid_engine/include/rapid_notification_tracker.h"
+#include "storage/rapid_engine/populate/log_change_notification.h"
 #include "storage/rapid_engine/recovery/checkpoint_store.h"
 #include "storage/rapid_engine/recovery/durable_fs.h"
 
@@ -113,7 +113,7 @@ class TablePersistenceManager {
 
   bool enable_notifications() { return reset_epoch(); }
 
-  NotificationTracker *notifications() { return &m_notifications; }
+  Populate::NotificationTracker *notifications() { return &m_notifications; }
 
   // Serialize recovery jobs for this table; source callbacks do not take it.
   std::mutex &recovery_mutex() { return m_recovery_mutex; }
@@ -171,7 +171,7 @@ class TablePersistenceManager {
   std::filesystem::path m_partition_dir, m_recovery_taint_root;
   mutable std::mutex m_checkpoint_mutex;
   std::shared_ptr<Recovery::CheckpointStore> m_store;
-  NotificationTracker m_notifications;
+  Populate::NotificationTracker m_notifications;
   std::atomic<bool> m_recovery_required{false};
 };
 }  // namespace Imcs

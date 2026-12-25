@@ -225,10 +225,6 @@ class Util {
   // to check whether this type is supported or not.
   static bool is_support_type(enum_field_types type);
 
-  enum class STAGE { BEGIN = 0, END };
-  static bool update_rpd_meta_info(const ShannonBase::Rapid_load_context *context, const TABLE *table,
-                                   Util::STAGE stage = Util::STAGE::BEGIN);
-
   template <typename T>
   static T get_field_numeric(Field *field, const uchar *data_ptr, const Compress::Dictionary *dict,
                              bool db_low_byte_first = false);

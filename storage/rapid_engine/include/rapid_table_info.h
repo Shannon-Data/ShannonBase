@@ -43,50 +43,45 @@
 namespace ShannonBase {
 struct RapidShare;
 
-namespace Autopilot {
-class SelfLoadManager;
-}
-
-enum class pool_type_t { SNAPSHOT = 0, TRANSACTIONAL, VOLATILE };
-
-enum class load_type_t { USER = 0, SELF };
-
-enum class load_status_t {
-  NOLOAD_RPDGSTABSTATE = 0,
-  LOADING_RPDGSTABSTATE,
-  AVAIL_RPDGSTABSTATE,
-  UNLOADING_RPDGSTABSTATE,
-  INRECOVERY_RPDGSTABSTATE,
-  STALE_RPDGSTABSTATE,
-  UNAVAIL_RPDGSTABSTATE,
-  RECOVERYFAILED_RPDGSTABSTATE
-};
-
-enum class recovery_source_t { MYSQL_INNODB = 0, OBJECT_STORAGE };
-
 // Reason a table became stale, mirroring HeatWave's rpd_tables.STALE_REASON.
 // OK is the steady state; the remaining values are kept in the documented
 // order so the SQL ENUM ordinal matches the C++ enumerator.
 enum class stale_reason_t {
-  OK = 0,
-  ERROR_CLUSTER_OOM,
-  ERROR_PKEY_NOT_FOUND,
-  ERROR_UU_OVERLAP,
-  ERROR_INVALID_CP_PACKET,
-  ERROR_UU_TOO_LARGE,
-  DECOMPRESSION_TIMEOUT,
-  ERROR_CLUSTER_OTHER,
-  TABLE_TYPE_MISMATCH,
-  RPD_CP_RESET,
-  DROP_PARTITION_FAILED,
-  ADD_PARTITION_FAILED,
-  ALTER_PARTITION_FAILED,
-  PARTITION_UNLOAD_FAILED,
-  PARTITION_LOAD_FAILED,
-  RELOAD_REQUIRED,
-  RPD_PARSING_OOM,
-  RPD_PARSER_ERROR,
-  UNIDENTIFIED_ERROR
+  OK = 0,                   // Steady state: table image is not stale.
+  ERROR_CLUSTER_OOM,        // Out of memory while loading/applying, preventing a valid image.
+  ERROR_PKEY_NOT_FOUND,     // No primary key found for the table.
+  ERROR_UU_OVERLAP,         // Unique/primary key overlap conflict detected.
+  ERROR_INVALID_CP_PACKET,  // Corrupt or invalid checkpoint packet.
+  ERROR_UU_TOO_LARGE,       // Key or unique constraint exceeds supported size.
+  DECOMPRESSION_TIMEOUT,    // Decompression/replay timed out.
+  ERROR_CLUSTER_OTHER,      // Other cluster/apply error.
+  TABLE_TYPE_MISMATCH,      // Table definition/type changed incompatibly with the loaded image.
+  RPD_CP_RESET,             // Checkpoint was reset; prior image cannot be certified.
+  DROP_PARTITION_FAILED,    // Dropping a partition failed.
+  ADD_PARTITION_FAILED,     // Adding a partition failed.
+  ALTER_PARTITION_FAILED,   // Altering a partition failed.
+  PARTITION_UNLOAD_FAILED,  // Unloading a partition failed.
+  PARTITION_LOAD_FAILED,    // Loading a partition failed.
+  RELOAD_REQUIRED,          // Image invalidated; explicit reload from the primary is required.
+  RPD_PARSING_OOM,          // Out of memory while parsing binlog/redo records.
+  RPD_PARSER_ERROR,         // Binlog/redo parsing failed.
+  UNIDENTIFIED_ERROR        // Unknown failure reason.
+};
+
+enum class load_type_t {
+  USER = 0,  // Loaded explicitly via SECONDARY_LOAD; never self-evicted.
+  SELF       // Loaded automatically by the Autopilot self-loader; evictable when cold.
+};
+
+enum class load_status_t {
+  NOLOAD_RPDGSTABSTATE = 0,     // Not loaded into IMCS.
+  LOADING_RPDGSTABSTATE,        // Load from the primary engine is in progress.
+  AVAIL_RPDGSTABSTATE,          // Loaded and available for queries.
+  UNLOADING_RPDGSTABSTATE,      // Unload is in progress.
+  INRECOVERY_RPDGSTABSTATE,     // Restart recovery (snapshot/binlog or reload) is in progress.
+  STALE_RPDGSTABSTATE,          // Image invalidated (see stale_reason); explicit reload required.
+  UNAVAIL_RPDGSTABSTATE,        // Loaded state is unavailable/unusable.
+  RECOVERYFAILED_RPDGSTABSTATE  // Restart recovery failed; explicit reload required.
 };
 
 struct logical_part_loaded_t {
@@ -97,10 +92,15 @@ struct logical_part_loaded_t {
 };
 
 struct rpd_table_meta_info_t {
+  // The load pool type of the table.
+  enum class pool_type_t { SNAPSHOT = 0, TRANSACTIONAL, VOLATILE };
+
+  // Provenance of the last successful table recovery.
+  enum class recovery_source_t { MYSQL_INNODB = 0, OBJECT_STORAGE };
+
   // The system change number (SCN) of the table snapshot. and The SCN up to which changes are persisted.
   uint64_t snapshot_scn{0}, persisted_scn{0};
 
-  // The load pool type of the table.
   pool_type_t pool_type{pool_type_t::SNAPSHOT};
 
   // The data placement type.
@@ -163,24 +163,6 @@ struct rpd_table_meta_info_t {
   stale_reason_t stale_reason{stale_reason_t::OK};
 };
 
-struct SHANNON_ALIGNAS table_access_stats_t {
-  std::atomic<uint64_t> mysql_access_count{0};
-  std::atomic<uint64_t> heatwave_access_count{0};
-
-  std::atomic<double> importance{1.0};
-
-  std::chrono::system_clock::time_point last_queried_time;
-  std::chrono::system_clock::time_point last_queried_time_in_rpd;
-
-  enum State { NOT_LOADED = 0, LOADED, INSUFFICIENT_MEMORY } state{NOT_LOADED};
-
-  std::shared_mutex stats_mutex;
-
-  table_access_stats_t()
-      : last_queried_time(std::chrono::system_clock::now()),
-        last_queried_time_in_rpd(std::chrono::system_clock::now()) {}
-};
-
 struct SHANNON_ALIGNAS TableInfo {
   uint tid{0};
 
@@ -192,7 +174,23 @@ struct SHANNON_ALIGNAS TableInfo {
 
   bool excluded_from_self_load{false};
 
-  table_access_stats_t stats;
+  struct SHANNON_ALIGNAS table_access_stats_t {
+    std::atomic<uint64_t> mysql_access_count{0};
+    std::atomic<uint64_t> heatwave_access_count{0};
+
+    std::atomic<double> importance{1.0};
+
+    std::chrono::system_clock::time_point last_queried_time;
+    std::chrono::system_clock::time_point last_queried_time_in_rpd;
+
+    enum State { NOT_LOADED = 0, LOADED, INSUFFICIENT_MEMORY } state{NOT_LOADED};
+
+    std::shared_mutex stats_mutex;
+
+    table_access_stats_t()
+        : last_queried_time(std::chrono::system_clock::now()),
+          last_queried_time_in_rpd(std::chrono::system_clock::now()) {}
+  } stats;
 
   /**
     Guards every read and write of meta_info.
@@ -244,45 +242,6 @@ struct SHANNON_ALIGNAS TableInfo {
   std::string full_name() const { return schema_name + "." + table_name; }
 };
 
-// Immutable value copy of one RPD Mirror entry.  performance_schema readers
-// (rpd_tables, rpd_mirror) iterate a vector of these instead of borrowing
-// TableInfo* out of the registry: the registry can concurrently unload a
-// table and free the TableInfo while a scan is still in flight.
-struct TableInfoSnapshot {
-  uint tid{0};
-  std::string schema_name, table_name;
-
-  // Copied out of table_access_stats_t (whose atomics/mutex make it non-copyable).
-  uint64_t mysql_access_count{0};
-  uint64_t heatwave_access_count{0};
-  double importance{1.0};
-  std::chrono::system_clock::time_point last_queried_time;
-  std::chrono::system_clock::time_point last_queried_time_in_rpd;
-  table_access_stats_t::State state{table_access_stats_t::NOT_LOADED};
-
-  std::set<std::string> queried_partitions;
-  rpd_table_meta_info_t meta_info;
-};
-
-// Structured key identifying a loaded table. Avoids stringifying "db.table"
-// and then re-parsing the components back out of a delimiter-joined string.
-struct TableKey {
-  std::string schema;
-  std::string table;
-
-  bool operator==(const TableKey &rhs) const { return schema == rhs.schema && table == rhs.table; }
-
-  bool operator<(const TableKey &rhs) const { return std::tie(schema, table) < std::tie(rhs.schema, rhs.table); }
-};
-
-// Immutable metadata snapshot of a single loaded table, used by monitors and
-// SHOW STATUS. Callers consume this outside the registry lock.
-struct LoadedTableInfo {
-  ulonglong table_id{0};
-  std::string schema;
-  std::string table;
-};
-
 // Registry of tables loaded into the Rapid engine.
 //
 // Ownership: the registry owns each RapidShare through std::shared_ptr. A
@@ -292,6 +251,14 @@ struct LoadedTableInfo {
 class LoadedTables {
  public:
   using SharePtr = std::shared_ptr<RapidShare>;
+
+  // Immutable metadata snapshot of a single loaded table, used by monitors and
+  // SHOW STATUS. Callers consume this outside the registry lock.
+  struct LoadedTableInfo {
+    ulonglong table_id{0};
+    std::string schema;
+    std::string table;
+  };
 
   LoadedTables() = default;
   LoadedTables(const LoadedTables &) = delete;
@@ -325,6 +292,16 @@ class LoadedTables {
   [[nodiscard]] std::vector<LoadedTableInfo> snapshot() const;
 
  private:
+  // Structured key identifying a loaded table. Avoids stringifying "db.table"
+  // and then re-parsing the components back out of a delimiter-joined string.
+  struct TableKey {
+    std::string schema;
+    std::string table;
+
+    bool operator==(const TableKey &rhs) const { return schema == rhs.schema && table == rhs.table; }
+    bool operator<(const TableKey &rhs) const { return std::tie(schema, table) < std::tie(rhs.schema, rhs.table); }
+  };
+
   std::map<TableKey, SharePtr> m_tables;
   mutable std::shared_mutex m_mutex;
 };
