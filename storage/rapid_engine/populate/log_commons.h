@@ -40,7 +40,7 @@
  *      (notify_after_insert/update/delete) capture primary row images directly.
  *      Records are enqueued immediately with commit_scn == 0, meaning ACTIVE in
  *      Rapid MVCC. The source transaction's COMMIT/ROLLBACK is observed by
- *      SourceTxnTracker, which finalizes each version to a Rapid commit SCN or
+ *      PropagationTransactionTracker, which finalizes each version to a Rapid commit SCN or
  *      aborts it. SQL visibility always follows the primary InnoDB ReadView.
  *
  *   b) COMMITTED_BINLOG. Hooks do not capture rows; after_commit publishes the
@@ -74,7 +74,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
-#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -209,14 +208,14 @@ inline uint64_t next_buffer_generation() noexcept {
 }
 
 typedef struct SHANNON_ALIGNAS table_pop_buffer_t {
-  static constexpr size_t kMaxCandidates = 1U << 18;
+  static constexpr size_t kMaxCandidates = Ringbuffer<change_candidate_t>::capacity;
 
   // Multiple client THDs may notify the same table concurrently. This short
-  // queue-transfer lock serializes producer ring insertion/watermark publication
-  // with coordinator ring removal/accounting, making table-local successful
+  // queue-transfer lock serializes producer queue insertion/watermark publication
+  // with coordinator queue removal/accounting, making table-local successful
   // insertion order identical to change_id order. It never covers Rapid apply.
   std::mutex enqueue_mutex;
-  std::deque<change_candidate_t> candidates;  // Protected by enqueue_mutex.
+  Ringbuffer<change_candidate_t> candidates;  // Protected by enqueue_mutex.
 
   std::atomic<bool> queried{false};        // legacy query hint; retained for compatibility
   std::atomic<bool> pending_flush{false};  // coordinator should flush this table now
@@ -243,7 +242,7 @@ typedef struct SHANNON_ALIGNAS table_pop_buffer_t {
   }
 } table_pop_buffer;
 
-class Populator {
+class Populator : public MemoryObject {
  public:
   enum class TablePropagationWaitResult : uint8_t { APPLIED = 0, PENDING, BROKEN, GONE };
 

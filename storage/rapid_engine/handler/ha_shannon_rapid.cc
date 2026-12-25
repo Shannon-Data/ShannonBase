@@ -45,6 +45,7 @@
 
 #include "current_thd.h"
 #include "include/lock0lock.h"
+#include "include/scope_guard.h"
 #include "lex_string.h"
 #include "my_alloc.h"
 #include "my_compiler.h"
@@ -388,9 +389,6 @@ int ha_rapid::records(ha_rows *num_rows) {
     auto *trx = ShannonBase::Transaction::get_or_create_trx(thd);
     if (trx == nullptr || trx->begin() != ShannonBase::SHANNON_SUCCESS) return false;
 
-    trans_register_ha(thd, false, ShannonBase::shannon_rapid_hton(), nullptr);
-    if (!rpd_thd_trx_is_auto_commit(thd)) trans_register_ha(thd, true, ShannonBase::shannon_rapid_hton(), nullptr);
-
     scan_context.m_thd = thd;
     scan_context.m_trx = trx;
     scan_context.m_extra_info.m_trxid = trx->get_id();
@@ -543,10 +541,16 @@ int ha_rapid::load_table(const TABLE &table_arg, bool *skip_metadata_update [[ma
   if (context.m_trx == nullptr)
     return secondary_error("Rapid: cannot get the primary InnoDB transaction information", HA_ERR_GENERIC);
 
-  ShannonBase::TransactionGuard guard(context.m_trx);
+  // A failed internal load must not publish a SQL rollback to subscribers.
+  auto rollback_load = create_scope_guard([&] { context.m_trx->reconcile_on_external_abort(); });
   context.m_extra_info.m_trxid = context.m_trx->get_id();
   // A non-zero SCN at load time means "committed after insert with explicit begin/commit".
-  context.m_extra_info.m_scn = TransactionCoordinator::instance().allocate_scn();
+  auto &coordinator = TransactionCoordinator::instance();
+  const uint64_t load_scn = coordinator.allocate_scn();
+  if (!load_scn) return secondary_error("Rapid: cannot allocate load SCN", HA_ERR_OUT_OF_MEM);
+
+  auto abandon_scn = create_scope_guard([&] { coordinator.abandon_commit_scn(load_scn); });
+  context.m_extra_info.m_scn = load_scn;
 
   RpdMirror::update_rpd_meta_info(&context, &table_arg, RpdMirror::LoadMetaStage::BEGIN);
   if (Imcs::Imcs::instance()->load_table(&context, table))
@@ -554,7 +558,12 @@ int ha_rapid::load_table(const TABLE &table_arg, bool *skip_metadata_update [[ma
 
   RpdMirror::update_rpd_meta_info(&context, &table_arg, RpdMirror::LoadMetaStage::END);
 
-  guard.commit();
+  if (context.m_trx->commit() != SHANNON_SUCCESS)
+    return secondary_error("Rapid: cannot commit load transaction", HA_ERR_GENERIC);
+
+  rollback_load.release();
+  coordinator.observe_commit_scn(load_scn);
+  abandon_scn.release();
 
   m_share = std::make_shared<RapidShare>(table_arg);
   m_share->is_partitioned = false;
@@ -959,11 +968,12 @@ static int rapid_rollback(handlerton *hton,    /*!< in: handlerton */
 
   auto *trx = ShannonBase::Transaction::find_trx(thd);
   if (trx != nullptr) {
-    final_rollback ? trx->rollback() : trx->rollback_stmt();
+    const int result = final_rollback ? trx->rollback() : trx->rollback_stmt();
     if (trx->isolation_level() <= ShannonBase::Transaction::ISOLATION_LEVEL::READ_COMMITTED) {
       innobase_end_secondary_read_statement(thd);
       trx->release_snapshot();
     }
+    return result;
   }
 
   return ShannonBase::SHANNON_SUCCESS;
@@ -1034,10 +1044,11 @@ static int rapid_close_connection(handlerton *hton, /*!< in: handlerton */
   DBUG_TRACE;
   ut_a(hton == ShannonBase::shannon_rapid_hton());
   // Defensive cleanup only. Normal transaction rollback publishes from
-  // se_before_rollback; this covers connection teardown with unresolved
-  // propagation participation and is idempotent after a terminal callback.
+  // se_before_rollback; connection teardown must neither certify an ABORTED
+  // outcome nor leave a Rapid physical transaction registered. The tracker
+  // quarantines unresolved participation from Transaction::on_transaction_detach.
   if (auto *trx = ShannonBase::Transaction::find_trx(thd); trx != nullptr) {
-    trx->rollback();
+    trx->reconcile_on_external_abort();
   }
   ShannonBase::Transaction::free_trx_from_thd(thd);
   return ShannonBase::SHANNON_SUCCESS;

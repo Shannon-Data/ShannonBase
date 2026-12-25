@@ -196,6 +196,15 @@ class Ringbuffer {
 
   size_t available() const noexcept { return capacity - size(); }
 
+  // Popping a record releases its payload but retains the chunk for reuse.
+  size_t storage_bytes() const noexcept {
+    size_t bytes = sizeof(*this);
+    for (const auto &chunk : chunks_) {
+      if (chunk.load(std::memory_order_relaxed)) bytes += chunk_size * sizeof(Storage);
+    }
+    return bytes;
+  }
+
   void clear() noexcept {
     T dummy;
     while (try_pop(dummy)) {

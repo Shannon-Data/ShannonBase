@@ -170,7 +170,7 @@ row_id_t Imcu::insert_row(const Rapid_load_context *context, const RowBuffer &ro
     entry.scn = scn;
     entry.timestamp = std::chrono::system_clock::now();
 
-    m_header.txn_journal->add_entry(std::move(entry));
+    if (!m_header.txn_journal->add_entry(std::move(entry))) return INVALID_ROW_ID;
 
     m_header.insert_count.fetch_add(1);
   }
@@ -297,7 +297,7 @@ int Imcu::delete_row(const Rapid_load_context *context, row_id_t local_row_id, b
     entry.status = (scn > 0) ? TransactionJournal::COMMITTED : TransactionJournal::ACTIVE;
     entry.scn = scn;
     entry.timestamp = std::chrono::system_clock::now();
-    m_header.txn_journal->add_entry(std::move(entry));
+    if (!m_header.txn_journal->add_entry(std::move(entry))) return HA_ERR_OUT_OF_MEM;
 
     set_tombstone_locked(local_row_id);
   }
@@ -344,7 +344,7 @@ size_t Imcu::delete_rows(const Rapid_load_context *context, const std::vector<ro
       entry.status = (scn > 0) ? TransactionJournal::EntryStatus::COMMITTED : TransactionJournal::EntryStatus::ACTIVE;
       entry.scn = scn;
       entry.timestamp = std::chrono::system_clock::now();
-      m_header.txn_journal->add_entry(std::move(entry));
+      if (!m_header.txn_journal->add_entry(std::move(entry))) break;
 
       set_tombstone_locked(local_row_id);
       ++deleted;
@@ -443,6 +443,7 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
     }
   }
 
+  bool journal_added{false};
   {
     std::unique_lock lock(m_header_mutex);
 
@@ -456,8 +457,12 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
 
     for (const auto &[col_idx, value] : updates) entry.modified_columns.set(col_idx);
 
-    m_header.txn_journal->add_entry(std::move(entry));
-    m_header.update_count.fetch_add(1);
+    journal_added = m_header.txn_journal->add_entry(std::move(entry));
+    if (journal_added) m_header.update_count.fetch_add(1);
+  }
+  if (!journal_added) {
+    rollback_applied();
+    return HA_ERR_OUT_OF_MEM;
   }
 
   increment_version();
@@ -1178,16 +1183,16 @@ bool Imcu::rollback_transaction(Transaction::ID txn_id) {
   // been restored, so every externally observable intermediate state is at
   // least as old as the aborting transaction.
   size_t tombstones_created{0};
-  if (m_header.txn_journal) {
-    // An aborted DELETE clears a bit, so an existing bitmap must always reach
-    // the journal; only an aborted INSERT needs one allocated for it.
-    bit_array_t *tombstones{nullptr};
-    {
-      std::shared_lock header_lock(m_header_mutex);
-      tombstones = m_header.del_mask.get();
-    }
+  // Keep the journal active on partial failure. The next attempt must
+  // revisit the remaining CU versions instead of taking has_transaction's
+  // early exit. Already restored cells still need pruning invalidation.
+  if (ok && m_header.txn_journal) {
+    // The del_mask is shared by rows from different journal shards (bitmap
+    // bytes are packed), so the header lock must cover the whole abort bitmap
+    // reconciliation, not just pointer/bit accesses.
+    std::unique_lock header_lock(m_header_mutex);
+    bit_array_t *tombstones = m_header.del_mask.get();
     if (tombstones == nullptr && m_header.txn_journal->has_insert_entries(txn_id)) {
-      std::unique_lock header_lock(m_header_mutex);
       tombstones = ensure_del_mask_locked();
     }
 
@@ -1196,15 +1201,9 @@ bool Imcu::rollback_transaction(Transaction::ID txn_id) {
     // is_fully_visible() fast path would otherwise mistake for "no deletions".
     // Aborted DELETEs only clear bits, and the counter is intentionally
     // monotonic, so nothing is rolled back here.
-    if (tombstones_created > 0) {
-      std::unique_lock header_lock(m_header_mutex);
-      add_tombstones_locked(tombstones_created);
-    }
+    if (tombstones_created > 0) add_tombstones_locked(tombstones_created);
 #ifndef NDEBUG
-    {
-      std::shared_lock header_lock(m_header_mutex);
-      assert_tombstone_counter_consistent();
-    }
+    assert_tombstone_counter_consistent();
 #endif
   }
 

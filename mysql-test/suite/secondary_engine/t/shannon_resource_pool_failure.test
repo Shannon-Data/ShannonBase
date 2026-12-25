@@ -50,5 +50,29 @@ SELECT COUNT(*),SUM(v) FROM t;
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 SET use_secondary_engine=OFF;
 ALTER TABLE t SECONDARY_UNLOAD;
+# Both queue handoffs transfer ownership before the injected allocation failure.
+# Verify accounting before unload can discard the table buffer.
+--disable_query_log
+CALL mtr.add_suppression('Rapid coordinator allocation failure for table .*; table quarantined');
+CALL mtr.add_suppression('Rapid propagation worker for table .* failed .*; table quarantined');
+let $handoff=2;
+while ($handoff) {
+  let $hook=rapid_dispatch_batch_bad_alloc;
+  if ($handoff == 1) {
+    let $hook=rapid_apply_batch_bad_alloc;
+  }
+  --eval SET GLOBAL debug='+d,$hook'
+  ALTER TABLE t SECONDARY_LOAD;
+  UPDATE t SET v=v+1 WHERE id IN (1,2);
+  let $wait_condition= SELECT COUNT(*)=1 FROM performance_schema.rpd_tables t JOIN performance_schema.rpd_table_id i ON t.ID=i.ID WHERE i.NAME='ri_pool_fail.t' AND t.STALE_REASON='RELOAD_REQUIRED';
+  --source include/wait_condition.inc
+  let $wait_condition= SELECT VARIABLE_VALUE LIKE '%queued_row_bytes=0 inflight_row_bytes=0 %' FROM performance_schema.global_status WHERE VARIABLE_NAME='rapid_resource_plan';
+  --source include/wait_condition.inc
+  --eval SET GLOBAL debug='-d,$hook'
+  ALTER TABLE t SECONDARY_UNLOAD;
+  dec $handoff;
+}
+--enable_query_log
+SELECT COUNT(*),SUM(v) FROM t;
 DROP DATABASE ri_pool_fail;
 SET GLOBAL rapid_resource_isolation=OFF;
