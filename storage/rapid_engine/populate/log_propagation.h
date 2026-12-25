@@ -61,10 +61,8 @@ class dict_index_t;
 
 namespace ShannonBase {
 namespace LogSerivce {
-
-class buf_block_t;
-
 // used for aurora-style compuate-storage disaggregated architecture.
+class buf_block_t;
 class RedoLogService {
  public:
   // send redo log to the remote storage node.
@@ -78,17 +76,6 @@ class RedoLogService {
 
 namespace ShannonBase {
 namespace Populate {
-
-// Stack-owned preparation for one load operation; THD/TABLE remain borrowed.
-struct Populator::LoadState {
- private:
-  friend class Populator;
-  THD *thd{nullptr};
-  TABLE *table{nullptr};
-  CopyInfoMode mode{CopyInfoMode::NOTIFICATION};
-  BinlogPosition baseline;
-};
-
 /** a buffer to store redo log records, then parses these records. if we
 use std::map, that will occure corruption at rb tree reblance. if we impl
 copy cotr or assingment cotr, it's still corruption, due to access
@@ -297,9 +284,10 @@ class PopulatorImpl : public Populator::Impl {
    * @note This function should not be called from within a write lock context
    *       on `g_processing_table_mutex`, as it would cause potential deadlocks.
    */
-  PropagationBarrier request_table_barrier_impl(const table_id_t &table_id) override;
-  TablePropagationWaitResult wait_table_applied_for_impl(const table_id_t &table_id, uint64_t required_change_id,
-                                                         uint64_t wait_ms, uint64_t buffer_generation) override;
+  Populator::PropagationBarrier request_table_barrier_impl(const table_id_t &table_id) override;
+  Populator::TablePropagationWaitResult wait_table_applied_for_impl(const table_id_t &table_id,
+                                                                    uint64_t required_change_id, uint64_t wait_ms,
+                                                                    uint64_t buffer_generation) override;
   bool mark_table_required_impl(const table_id_t &table_id) override;
 };
 }  // namespace Populate

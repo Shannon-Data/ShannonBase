@@ -105,10 +105,10 @@
 #include "storage/rapid_engine/optimizer/optimizer.h"
 #include "storage/rapid_engine/optimizer/path/access_path.h"
 #include "storage/rapid_engine/optimizer/utils.h"
-#include "storage/rapid_engine/populate/log_binlog_parser.h"
+#include "storage/rapid_engine/populate/log_binlog.h"
 #include "storage/rapid_engine/populate/log_commons.h"
-#include "storage/rapid_engine/populate/log_dml_notification.h"  // DML notification capture side
-#include "storage/rapid_engine/populate/log_populate.h"
+#include "storage/rapid_engine/populate/log_copy_info.h"  // DML notification capture side
+#include "storage/rapid_engine/populate/log_propagation.h"
 #include "storage/rapid_engine/recovery/recovery.h"  // CheckpointScheduler
 #include "storage/rapid_engine/trx/transaction.h"    //transaction
 #include "storage/rapid_engine/utils/binlog_position.h"
@@ -326,8 +326,8 @@ unsigned long ha_rapid::index_flags(unsigned int idx, unsigned int part, bool al
 
 namespace {
 using ShannonBase::Populate::Populator;
-using ShannonBase::Populate::TablePropagationState;
-using ShannonBase::Populate::TablePropagationWaitResult;
+using TablePropagationState = ShannonBase::Populate::Populator::PropagationBarrier::State;
+using TablePropagationWaitResult = ShannonBase::Populate::Populator::TablePropagationWaitResult;
 using Barrier = decltype(Populator::request_table_barrier(table_id_t{}));
 
 enum class RapidErrMsgIndex {

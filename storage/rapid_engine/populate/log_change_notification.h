@@ -35,7 +35,7 @@
 #include "sql/field.h"
 #include "sql/table.h"
 
-#include "storage/rapid_engine/populate/log_change_record.h"
+#include "storage/rapid_engine/populate/log_commons.h"
 
 class THD;
 class COPY_INFO;

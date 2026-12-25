@@ -23,19 +23,27 @@
 
    Committed binary-log change propagation.
 */
-#include "storage/rapid_engine/populate/log_binlog_parser.h"
+#include "storage/rapid_engine/populate/log_binlog.h"
 #include "storage/rapid_engine/utils/background_session.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
+
 #include "include/scope_guard.h"
 #include "sql/binlog.h"
 #include "sql/binlog/decompressing_event_object_istream.h"
@@ -48,19 +56,12 @@
 #include "sql/sql_class.h"
 #include "sql/table.h"
 #include "storage/rapid_engine/include/rapid_config.h"
-#include "storage/rapid_engine/populate/log_populate.h"
+#include "storage/rapid_engine/populate/log_propagation.h"
 #include "storage/rapid_engine/utils/binlog_position.h"
 #ifdef SHANNON_POSIX_PLATFORM
 #include <sys/stat.h>
 #endif
 
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <cstdio>
-#include <mutex>
-#include <thread>
 #include "sql/log.h"
 #include "sql/mysqld.h"
 #include "sql/rpl_filter.h"
@@ -74,7 +75,7 @@
 #include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/imcs/table0persistence.h"
 #include "storage/rapid_engine/include/rapid_context.h"
-#include "storage/rapid_engine/populate/log_dml_notification.h"
+#include "storage/rapid_engine/populate/log_copy_info.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
@@ -172,7 +173,7 @@ static bool resolve_change_partitions(TABLE *table, ShannonBase::Populate::chang
   using OperType = ShannonBase::Populate::change_record_buff_t::OperType;
 
   partition_info *part_info = table->part_info;
-  assert(part_info != nullptr);
+  ut_a(part_info != nullptr);
 
   uint32 part_id{NOT_A_PARTITION_ID}, old_part_id{NOT_A_PARTITION_ID};
   longlong func_value{0};
@@ -249,6 +250,7 @@ bool BinlogParser::read_batch(THD *thd, const std::vector<BinlogTableBinding> &b
       prefix_stream.open(scan.log_file_name, std::ios::binary);
       if (!prefix_stream) return false;
     }
+
     uint64_t offset = start.offset;
     for (;;) {
       if (cancel && cancel->load()) return false;
@@ -358,8 +360,10 @@ bool BinlogParser::read_batch(THD *thd, const std::vector<BinlogTableBinding> &b
           auto *rows = static_cast<Rows_log_event *>(event.get());
           auto found = maps.find(static_cast<uint64_t>(rows->get_table_id()));
           if (found == maps.end()) break;
+
           const auto &binding = *found->second.binding;
           if (covered(binding.floor, file, end_offset)) break;
+
           auto *table = binding.table;
           auto &map = *found->second.event;
           try {
@@ -376,6 +380,7 @@ bool BinlogParser::read_batch(THD *thd, const std::vector<BinlogTableBinding> &b
                   DBUG_EVALUATE_IF("rapid_committed_row_image_unavailable", SIZE_MAX, table->s->rec_buff_length);
               change_record_buff_t record(Source::COPY_INFO, image_size);
               if (!record.has_row_image()) return allocation_failed();
+
               record.m_copy_info_mode = CopyInfoMode::COMMITTED_BINLOG;
               record.m_table_id = binding.id;
               const auto type = event->get_type_code();
@@ -526,28 +531,6 @@ CommitPosition commit_position(const char *file, uint64_t offset) noexcept {
 
 CommitPosition commit_position(const Position &pos) { return commit_position(pos.file.c_str(), pos.offset); }
 
-class CommitWatermark {
- public:
-  CommitPosition load() {
-    std::lock_guard lock(mutex);
-    return value;
-  }
-
-  void store(CommitPosition next) {
-    std::lock_guard lock(mutex);
-    value = next;
-  }
-
-  void advance(CommitPosition next) {
-    std::lock_guard lock(mutex);
-    value = std::max(value, next);
-  }
-
- private:
-  std::mutex mutex;
-  CommitPosition value{};
-};
-
 std::string schema_signature(const TABLE *table) {
   std::string result = std::to_string(table->s->rec_buff_length);
   for (uint i = 0; i < table->s->fields; ++i) {
@@ -560,30 +543,68 @@ std::string schema_signature(const TABLE *table) {
   return result;
 }
 
-struct Loaded {
-  table_id_t id;
-  uint64_t generation;
-  std::string db, table, schema;
-  Position floor;
-  const char *failure_reason{nullptr};
-  Clock::time_point open_failed_since{};
-};
-
+// Process-wide state shared by the CommittedBinlog API, the after_commit hook
+// and the background binlog reader. Catalog fields are guarded by mutex;
+// lifecycle operations (attach/detach/shutdown) additionally hold lifecycle.
 struct Consumer {
-  std::recursive_mutex lifecycle;
-  std::mutex mutex;
-  std::condition_variable cv;
-  std::unordered_map<table_id_t, Loaded> loaded;
-  IB_thread worker;
+  // One attached source table. generation changes on every attach so queued
+  // work and old handles cannot affect a reload of the same table id.
+  struct Loaded {
+    table_id_t id;
+    uint64_t generation;
+    std::string db, table;
+    std::string schema;                     // Column signature validated before each pass.
+    Position floor;                         // Binlog position captured when the table was attached.
+    const char *failure_reason{nullptr};    // Quarantine reason, if any.
+    Clock::time_point open_failed_since{};  // Start of transient open failure.
+  };
+
+  std::recursive_mutex lifecycle;                 // Serializes attach/detach/shutdown/start.
+  std::mutex mutex;                               // Guards loaded, cursor, prefix, failure state.
+  std::condition_variable cv;                     // Wakes attach/detach and retry waits.
+  std::unordered_map<table_id_t, Loaded> loaded;  // Attached source tables.
+  IB_thread worker;                               // Background reader thread.
+  // stop terminates the worker; fault fences every query; reset distinguishes a
+  // source binlog reset from other faults; demand asks the worker for a pass.
   std::atomic<bool> stop{false}, fault{false}, reset{false}, demand{false};
-  CommitWatermark committed, assembled;
-  CommitPosition visible{};
-  uint64_t next_generation{0}, view_scn{0};
-  Position cursor;
-  const char *failure_reason{nullptr};
-  std::shared_ptr<void> publication_pin;
-  std::string prefix;
-  bool running{false};
+
+  // Mutex-protected committed binlog position shared by the commit hook, the
+  // background propagation reader and query synchronization.
+  struct CommitWatermark {
+   public:
+    CommitPosition load() {
+      std::lock_guard lock(mutex);
+      return value;
+    }
+
+    // Unconditional replacement, used when attaching or restarting a consumer.
+    void store(CommitPosition next) {
+      std::lock_guard lock(mutex);
+      value = next;
+    }
+
+    // Publish forward progress only; a late older commit cannot move it back.
+    void advance(CommitPosition next) {
+      std::lock_guard lock(mutex);
+      value = std::max(value, next);
+    }
+
+   private:
+    std::mutex mutex;
+    CommitPosition value{};
+  };
+  CommitWatermark committed;  // Authoritative watermark from after_commit.
+  CommitWatermark assembled;  // Watermark of completely decoded input.
+
+  CommitPosition visible{};     // Last position published to AP queries.
+  uint64_t next_generation{0};  // Monotone attachment generation counter.
+  uint64_t view_scn{0};         // SCN pinned by publication_pin.
+
+  Position cursor;                        // Next binlog position for the reader.
+  const char *failure_reason{nullptr};    // Fatal worker failure for queries.
+  std::shared_ptr<void> publication_pin;  // Keeps view_scn visible to AP scans.
+  std::string prefix;                     // Binlog file prefix for position formatting.
+  bool running{false};                    // Worker thread has been started.
 
   // Coalesce requests without taking the catalog mutex on the commit path.
   // Atomic wait observes requests published before the worker starts waiting.
@@ -592,9 +613,7 @@ struct Consumer {
   }
 
   ~Consumer() { CommittedBinlog::shutdown(); }
-};
-
-Consumer consumer;
+} consumer;
 
 Position position(CommitPosition value, const std::string &prefix) {
   char suffix[24] = {0};
@@ -602,13 +621,13 @@ Position position(CommitPosition value, const std::string &prefix) {
   return {prefix + suffix, value.second, {}};
 }
 
-bool still_loaded(const Loaded &entry) {
+bool still_loaded(const Consumer::Loaded &entry) {
   std::lock_guard lock(consumer.mutex);
   auto it = consumer.loaded.find(entry.id);
   return it != consumer.loaded.end() && it->second.generation == entry.generation;
 }
 
-void quarantine(std::span<const Loaded> loaded, const char *reason) {
+void quarantine(std::span<const Consumer::Loaded> loaded, const char *reason) {
   for (const auto &table : loaded) {
     std::lock_guard lock(consumer.mutex);
     auto it = consumer.loaded.find(table.id);
@@ -635,7 +654,7 @@ const char *global_configuration() {
 // Row decoding needs a stable definition, not a primary-engine data read.
 // MDL_SHARED excludes DDL but is compatible with LOCK TABLES WRITE, so a
 // locked unrelated table cannot stall propagation for the whole catalog.
-TABLE *open_decode_table(THD *thd, const Loaded &entry) {
+TABLE *open_decode_table(THD *thd, const Consumer::Loaded &entry) {
   const char *db = strmake_root(thd->mem_root, entry.db.c_str(), entry.db.size());
   const char *name = strmake_root(thd->mem_root, entry.table.c_str(), entry.table.size());
   auto *ref = new (thd->mem_root) Table_ref(db, name, TL_READ);
@@ -650,8 +669,9 @@ TABLE *open_decode_table(THD *thd, const Loaded &entry) {
 // One propagation pass. Returns a quarantine reason, or nullptr when the pass
 // ended deliberately (stop, retry backoff, or nothing to do).
 static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &session,
-                                                     const std::vector<Loaded> &catalog, const Position &start,
-                                                     const std::string &prefix, CommitPosition target);
+                                                     const std::vector<Consumer::Loaded> &catalog,
+                                                     const Position &start, const std::string &prefix,
+                                                     CommitPosition target);
 
 // Returns false when the consumer must be fenced for every query.
 static bool committed_binlog_propagation_loop() {
@@ -659,9 +679,10 @@ static bool committed_binlog_propagation_loop() {
     consumer.demand.wait(false);
     consumer.demand.store(false);
     if (consumer.stop.load()) return true;
+
     // Initialize MySQL thread-local state before catalog allocation or DBUG hooks.
     Utils::BackgroundSession session;
-    std::vector<Loaded> catalog;
+    std::vector<Consumer::Loaded> catalog;
     Position start;
     std::string prefix;
     CommitPosition target{};
@@ -676,6 +697,7 @@ static bool committed_binlog_propagation_loop() {
     } catch (const std::bad_alloc &) {
       return false;
     }
+
     if (catalog.empty()) continue;
     if (consumer.fault.load()) {
       quarantine(catalog, consumer.reset.load()
@@ -683,11 +705,14 @@ static bool committed_binlog_propagation_loop() {
                               : "Source configuration or commit position is unsupported; unload and reload the table");
       continue;
     }
+
     if (const char *config_error = global_configuration()) {
       quarantine(catalog, config_error);
       continue;
     }
+
     if (target <= commit_position(start)) continue;
+
     if (const char *failure = committed_binlog_propagation_pass(session, catalog, start, prefix, target)) {
       // Ordinary quarantine may allocate for durable invalidation. An allocation
       // failure instead uses the worker's allocation-free terminal fence.
@@ -700,8 +725,9 @@ static bool committed_binlog_propagation_loop() {
 }
 
 static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &session,
-                                                     const std::vector<Loaded> &catalog, const Position &start,
-                                                     const std::string &prefix, CommitPosition target) {
+                                                     const std::vector<Consumer::Loaded> &catalog,
+                                                     const Position &start, const std::string &prefix,
+                                                     CommitPosition target) {
   // Source metadata is opened BEFORE any apply/queue lock. Never block DDL
   // or unload while holding those locks. Each batch closes its TABLEs.
   if (DBUG_EVALUATE_IF("rapid_committed_reader_stall", true, false)) return nullptr;
@@ -721,7 +747,9 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
   auto metadata_guard = create_scope_guard(close_metadata);
   thd->variables.lock_wait_timeout = 1;
   thd->variables.use_secondary_engine = SECONDARY_ENGINE_OFF;
-  std::vector<BinlogTableBinding> bindings;
+  // BinlogTableBinding/BinlogTransaction are nested in BinlogParser, so the
+  // anonymous-namespace helpers below must qualify them.
+  std::vector<BinlogParser::BinlogTableBinding> bindings;
   bool retry{false};
   for (const auto &entry : catalog) {
     TABLE *source = open_decode_table(thd, entry);
@@ -731,8 +759,10 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
         std::lock_guard lock(consumer.mutex);
         auto found = consumer.loaded.find(entry.id);
         if (found == consumer.loaded.end() || found->second.generation != entry.generation) continue;
+
         auto &since = found->second.open_failed_since;
         if (since == Clock::time_point{}) since = Clock::now();
+
         expired =
             Clock::now() - since >= std::chrono::milliseconds(RpdEngineConfig::Configuration().query_sync_timeout_ms);
       }
@@ -778,7 +808,7 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
     return nullptr;
   }
 
-  std::vector<BinlogTransaction> batch;
+  std::vector<BinlogParser::BinlogTransaction> batch;
   Position assembled;
   const char *failure_reason{nullptr};
   Position committed_end;
@@ -787,6 +817,7 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
   } catch (const std::bad_alloc &) {
     return kAllocationFailure;
   }
+
   if (!BinlogParser::read_batch(thd, bindings, start, committed_end, batch, assembled, &failure_reason,
                                 &consumer.stop)) {
     if (consumer.stop.load()) return nullptr;
@@ -806,8 +837,8 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
       DBUG_EXECUTE_IF("rapid_committed_prepare_bad_alloc", { throw std::bad_alloc(); });
 
       for (auto &record : transaction.changes) {
-        auto found =
-            std::find_if(catalog.begin(), catalog.end(), [&](const Loaded &t) { return t.id == record.m_table_id; });
+        auto found = std::find_if(catalog.begin(), catalog.end(),
+                                  [&](const Consumer::Loaded &t) { return t.id == record.m_table_id; });
 
         if (found == catalog.end() || !still_loaded(*found) || IsPropagationBroken(record.m_table_id)) continue;
 
@@ -843,6 +874,7 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
 
   try {
     BeginCommittedTransactionPublish(touched);
+
     DBUG_EXECUTE_IF("rapid_committed_buffer_bad_alloc", { throw std::bad_alloc(); });
   } catch (const std::bad_alloc &) {
     EndCommittedTransactionPublish(touched);
@@ -851,7 +883,7 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
   // Caller holds consumer.mutex. Pair every post-decode queue operation
   // with the attachment generation: unload/reload can reuse the table id.
   auto current_entry = [&](table_id_t id) {
-    auto old = std::find_if(catalog.begin(), catalog.end(), [id](const Loaded &t) { return t.id == id; });
+    auto old = std::find_if(catalog.begin(), catalog.end(), [id](const Consumer::Loaded &t) { return t.id == id; });
     auto now = consumer.loaded.find(id);
     return old != catalog.end() && now != consumer.loaded.end() && old->generation == now->second.generation;
   };
@@ -869,8 +901,10 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
   // Records own detached row images. Release source metadata before queue
   // admission or apply waits, so SECONDARY_UNLOAD cannot deadlock with them.
   close_metadata();
+
   if (!touched.empty())
     DBUG_SIGNAL_WAIT_FOR(thd, "rapid_pause_committed_enqueue", "rapid_batch_decoded", "rapid_enqueue_continue");
+
   auto enqueue_current = [&](change_record_buff_t &record) {
     std::lock_guard lock(consumer.mutex);
     return current_entry(record.m_table_id) ? EnqueueRowChange(record) : SHANNON_SUCCESS;
@@ -916,12 +950,13 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
   finish_publish();
   fenced = false;
   for (auto id : touched) {
-    PropagationBarrier barrier;
+    Populator::PropagationBarrier barrier;
     {
       std::lock_guard lock(consumer.mutex);
       if (!current_entry(id)) continue;
       barrier = Populator::request_table_barrier(id);
     }
+
     last_progress = Clock::now();
     auto progress = barrier.applied_change_id;
     while (success && barrier.needs_wait()) {
@@ -929,8 +964,9 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
 
       const auto result = Populator::wait_table_applied_for(id, barrier.required_change_id,
                                                             QUERY_PROPAGATION_WAIT_SLICE_MS, barrier.buffer_generation);
-      if (result == TablePropagationWaitResult::APPLIED) break;
-      if (result == TablePropagationWaitResult::BROKEN || result == TablePropagationWaitResult::GONE) {
+      if (result == Populator::TablePropagationWaitResult::APPLIED) break;
+      if (result == Populator::TablePropagationWaitResult::BROKEN ||
+          result == Populator::TablePropagationWaitResult::GONE) {
         std::lock_guard lock(consumer.mutex);
         // Deliberate unload retires this participant, not the other tables.
         if (current_entry(id)) success = false;
@@ -949,7 +985,7 @@ static const char *committed_binlog_propagation_pass(Utils::BackgroundSession &s
       }
     }
 
-    if (barrier.state == TablePropagationState::BROKEN) success = false;
+    if (barrier.state == Populator::Populator::PropagationBarrier::State::BROKEN) success = false;
   }
 
   if (!success) {
@@ -1014,10 +1050,12 @@ static void committed_binlog_propagation_worker() noexcept {
     std::lock_guard lock(consumer.mutex);
     consumer.failure_reason = kAllocationFailure;
     consumer.fault.store(true);
+
     for (auto &[id, entry] : consumer.loaded) {
       entry.failure_reason = kAllocationFailure;
       auto table = Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<Imcs::RpdTable>>(id);
       if (!table) continue;
+
       table->quarantine_propagation();
       RpdMirror::Registry::mark_stale(static_cast<uint>(id), stale_reason_t::RPD_PARSING_OOM);
       if (auto *manager = table->recovery_manager()) {
@@ -1061,7 +1099,9 @@ bool BinlogReplay::replay(THD *thd, TABLE *table, const BinlogPosition &start,
   if (mysql_bin_log.get_current_log(&current) || current.encrypted_header_size) return false;
 
   const BinlogPosition stop{basename(current.log_file_name), current.pos, {}};
-  const std::vector<BinlogTableBinding> bindings{{table, table->file->get_table_id(), start}};
+  // Bind decoded changes to the restored table; replay applies them directly
+  // instead of enqueueing them for background propagation.
+  const std::vector<BinlogParser::BinlogTableBinding> bindings{{table, table->file->get_table_id(), start}};
   auto cursor = start;
   const auto anchor_valid = [&] {
     auto anchor = start;
@@ -1073,7 +1113,7 @@ bool BinlogReplay::replay(THD *thd, TABLE *table, const BinlogPosition &start,
   while (cursor.file != stop.file || cursor.offset != stop.offset) {
     if (thd->killed) return false;
 
-    std::vector<BinlogTransaction> batch;
+    std::vector<BinlogParser::BinlogTransaction> batch;
     BinlogPosition end;
     if (!BinlogParser::read_batch(thd, bindings, cursor, stop, batch, end, nullptr, nullptr, true)) return false;
 
@@ -1205,8 +1245,9 @@ void CommittedBinlog::notify_dml(THD *thd, TABLE *table, table_id_t table_id) no
 
   static thread_local Seen seen;
   if (seen.thd != thd || seen.query != thd->query_id) seen = {thd, thd->query_id, {}, 0};
-  for (unsigned i = 0; i < seen.count; ++i)
+  for (unsigned i = 0; i < seen.count; ++i) {
     if (seen.tables[i] == table) return;
+  }
 
   if (seen.count < seen.tables.size()) seen.tables[seen.count++] = table;
   // The authoritative commit hook wakes the consumer after logging completes;
@@ -1225,6 +1266,7 @@ void CommittedBinlog::notify_dml(THD *thd, TABLE *table, table_id_t table_id) no
     if (it != consumer.loaded.end())
       it->second.failure_reason = "source DML was not covered by ROW/FULL binlog logging; unload and reload the table";
   }
+
   QuarantinePropagationTable(table_id);
 }
 
@@ -1292,11 +1334,13 @@ uint64_t CommittedBinlog::query_scn(THD *thd) {
     auto *context = dynamic_cast<Rapid_execution_context *>(thd->lex->secondary_engine_execution_context());
     if (context && context->m_committed_binlog_view) return context->m_committed_binlog_scn;
   }
+
   if (thd && configured_change_propagation_mode.load() == CopyInfoMode::COMMITTED_BINLOG &&
       thd->secondary_engine_optimization() == Secondary_engine_optimization::SECONDARY) {
     my_error(ER_SECONDARY_ENGINE, MYF(0), "missing committed-binlog query snapshot");
     return 0;
   }
+
   // Primary loads/recovery are internal readers and have no secondary context.
   return TransactionCoordinator::instance().get_current_scn();
 }

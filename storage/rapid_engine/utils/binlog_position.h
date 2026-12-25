@@ -24,7 +24,7 @@
 #ifndef __SHANNON_BINLOG_POSITION_H__
 #define __SHANNON_BINLOG_POSITION_H__
 #include <iosfwd>
-#include "storage/rapid_engine/populate/log_change_record.h"
+#include "storage/rapid_engine/populate/log_binlog.h"
 
 namespace ShannonBase {
 namespace Utils {

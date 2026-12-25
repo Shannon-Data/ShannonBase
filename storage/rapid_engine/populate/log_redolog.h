@@ -61,15 +61,14 @@ class Rapid_load_context;
 namespace ShannonBase {
 namespace Populate {
 namespace RedoLog {
-
 /**
  * To parse the redo log file, it used to populate the changes from ionnodb
  * to rapid.
  */
-class LogParser {
+class RedoLogParser : public LogParser {
  public:
-  LogParser() = default;
-  ~LogParser() = default;
+  RedoLogParser() = default;
+  ~RedoLogParser() override = default;
 
   //store the field infor in mysql format. return parsed bytes.
   uint parse_redo(Rapid_load_context* context, byte *ptr, byte *end_ptr);
@@ -82,13 +81,14 @@ class LogParser {
    * propagation worker only routes the record here and acts on the returned
    * status; it never prepares redo context state itself.
    */
-  ChangeApplyResult apply_change(Rapid_load_context &context, change_record_buff_t &record);
+  ChangeApplyResult apply_change(Rapid_load_context &context, change_record_buff_t &record,
+                                 uint64_t change_id) override;
 
   /**
    * Producer-side check: does this buffered record satisfy the redo source's
    * format invariants? REDO records need an ordering position (a non-zero LSN).
    */
-  static bool validate_record(const change_record_buff_t &record, uint64_t start_lsn);
+  bool validate_record(const change_record_buff_t &record, uint64_t start_lsn) const override;
 
   /**
    * mysql.indexes cache for find_index(), filled here because this parser is

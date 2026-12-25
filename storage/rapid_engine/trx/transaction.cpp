@@ -29,7 +29,7 @@
 #include "storage/rapid_engine/trx/transaction.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
 #include "storage/rapid_engine/include/rapid_config.h"
-#include "storage/rapid_engine/populate/log_binlog_parser.h"
+#include "storage/rapid_engine/populate/log_binlog.h"
 #include "storage/rapid_engine/populate/log_commons.h"
 
 #include <new>

@@ -27,8 +27,8 @@
    The fundmental code for imcs. The chunk is used to store the data which
    transfer from row-based format to column-based format.
 */
-#ifndef __SHANNONBASE_LOG_DML_NOTIFICATION_H__
-#define __SHANNONBASE_LOG_DML_NOTIFICATION_H__
+#ifndef __SHANNONBASE_LOG_COPY_INFO_H__
+#define __SHANNONBASE_LOG_COPY_INFO_H__
 
 #include <atomic>
 #include <condition_variable>
@@ -37,20 +37,25 @@
 #include <mutex>
 #include <new>
 #include <queue>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "my_inttypes.h"
 #include "sql/sql_base.h"
 #include "storage/rapid_engine/include/rapid_const.h"
-#include "storage/rapid_engine/include/rapid_context.h"  //Rapid_load_context
-#include "storage/rapid_engine/populate/log_change_notification.h"
-#include "storage/rapid_engine/populate/log_commons.h"  //change_record_buff_t::OperType
-#include "storage/rapid_engine/trx/transaction.h"       //TransactionSubscriber
+#include "storage/rapid_engine/populate/log_commons.h"
+#include "storage/rapid_engine/trx/transaction.h"  //TransactionSubscriber
 #include "storage/rapid_engine/utils/utils.h"
 
+class THD;
+
 namespace ShannonBase {
+class Rapid_load_context;
 namespace Populate {
+struct BinlogPosition;
+struct change_record_buff_t;
 
 // Addresses distinguish participants that share the same partition-local ID.
 // Ownership retains each registered object until its source transaction is finalized.
@@ -93,11 +98,10 @@ class TableParticipantSet {
  */
 class SourceTxnTracker final : public TransactionSubscriber {
  public:
-  enum class Outcome : uint8_t { ACTIVE = 0, COMMITTED, ABORTED };
+  enum class State : uint8_t { ACTIVE = 0, COMMITTED, ABORTED };
 
   struct Registration {
     Transaction::ID source_trx_id{0};
-
     explicit operator bool() const noexcept { return source_trx_id != 0; }
   };
 
@@ -121,7 +125,7 @@ class SourceTxnTracker final : public TransactionSubscriber {
                                 reason != nullptr ? reason : "ROLLBACK TO SAVEPOINT after DML was already propagated");
   }
 
-  Outcome get_outcome(Transaction::ID txn_id, uint64_t *commit_scn = nullptr);
+  State get_outcome(Transaction::ID txn_id, uint64_t *commit_scn = nullptr);
   void finalize_committed();
   void on_change_applied(Transaction::ID txn_id, table_id_t table_id);
   bool on_imcu_applied(Transaction::ID txn_id, table_id_t table_id, const std::shared_ptr<Imcs::Imcu> &imcu);
@@ -157,7 +161,7 @@ class SourceTxnTracker final : public TransactionSubscriber {
   };
 
   struct TxnProgress {
-    Outcome outcome{Outcome::ACTIVE};
+    State outcome{State::ACTIVE};
     uint64_t commit_scn{0};
     std::unordered_map<table_id_t, TableProgress> tables;
   };
@@ -169,8 +173,8 @@ class SourceTxnTracker final : public TransactionSubscriber {
   void publish_commit(Transaction::ID txn_id, uint64_t commit_scn);
   void publish_rollback(Transaction::ID txn_id);
   void quarantine_participant(THD *thd, bool require_statement_change, const char *reason);
-  void finalize_table(Transaction::ID txn_id, table_id_t table_id, Outcome outcome, uint64_t commit_scn);
-  static bool finalize_imcu(Transaction::ID txn_id, table_id_t table_id, Outcome outcome, uint64_t commit_scn,
+  void finalize_table(Transaction::ID txn_id, table_id_t table_id, State outcome, uint64_t commit_scn);
+  static bool finalize_imcu(Transaction::ID txn_id, table_id_t table_id, State outcome, uint64_t commit_scn,
                             const std::shared_ptr<Imcs::Imcu> &imcu);
   void erase_if_complete_locked(Transaction::ID txn_id);
 
@@ -186,15 +190,58 @@ class SourceTxnTracker final : public TransactionSubscriber {
   bool m_commit_scan_needed{false};  // allocation-failure fallback, guarded by m_mutex
 };
 
+/**
+ * @brief Capture side of the change-propagation path.
+ *
+ * A change source builds a change record out of the row images it holds and
+ * hands it over to EnqueueCopyInfo() below: today the primary engine's DML
+ * notifier (ha_shannon_rapid.cc: NotifyAfterInsert / NotifyAfterUpdate /
+ * NotifyAfterDelete), and in the future the redo-log parser as well. Everything
+ * after that point - the transaction identity stamped on the record, the queue
+ * it enters and the primary COMMIT/ROLLBACK outcome that publishes or undoes it
+ * - is owned here, so a source is left with nothing but building row images.
+ *
+ * These two deliberately live in Populate rather than Populate::DML so that the
+ * redo-log parsing path can reuse them without depending on the COPY_INFO
+ * specific machinery.
+ */
+
+/**
+ * @brief Register Rapid as a statement participant of the current THD, and for
+ *        an explicit transaction also as a final transaction participant.
+ *
+ * Must run before the first change record of the statement is enqueued: the
+ * registration preserves the statement/transaction lifecycle. A separately
+ * registered Trans_observer publishes source COMMIT/ROLLBACK outcomes only at
+ * the corresponding server transaction boundary.
+ *
+ * @param[in] thd  thread whose transaction takes part in the propagation.
+ */
+void RegisterCopyInfoParticipant(THD *thd);
+
+/**
+ * @brief Stamp the transaction identity on a change record and enqueue it for
+ *        the population worker.
+ *
+ * The record leaves this call carrying the real primary InnoDB creator id and
+ * commit_scn == 0, i.e. it enters Rapid MVCC as an ACTIVE notification version;
+ * the outcome published on primary COMMIT/ROLLBACK is what finalizes it.
+ *
+ * @param[in]     thd     thread the DML statement runs on.
+ * @param[in,out] record  change record to enqueue; consumed on success.
+ * @return SHANNON_SUCCESS on success; otherwise a propagation error code.
+ *         PROPAGATION_FAILED::BUFFER_FULL indicates that the ring buffer has no space.
+ */
+int EnqueueCopyInfo(THD *thd, change_record_buff_t &&record);
 namespace DML {
 /**
  * To parse the copy_info, it used to populate the changes from ionnodb
  * to rapid.
  */
-class CopyInfoParser {
+class CopyInfoParser : public LogParser {
  public:
   CopyInfoParser() = default;
-  ~CopyInfoParser() = default;
+  ~CopyInfoParser() override = default;
 
   /**
    * @brief Parse and apply change records from a binary copy buffer.
@@ -238,8 +285,8 @@ class CopyInfoParser {
    * @threadsafe Not thread-safe; caller must ensure single-threaded access to the
    *              provided `Rapid_load_context` instance.
    */
-  uint parse_copy_info(Rapid_load_context *context, table_id_t &table_id, change_record_buff_t::OperType oper_type,
-                       byte *start, byte *end_ptr, byte *new_start, byte *new_end_ptr, bool &permanent_failure);
+  uint parse_copy_info(Rapid_load_context *context, table_id_t &table_id, OperType oper_type, byte *start,
+                       byte *end_ptr, byte *new_start, byte *new_end_ptr, bool &permanent_failure);
 
   /**
    * Apply one buffered COPY_INFO change record.
@@ -254,14 +301,15 @@ class CopyInfoParser {
    * @param change_id process-local change id of @a record, used to skip changes
    *                  a partition's load already read out of the primary engine.
    */
-  ChangeApplyResult apply_change(Rapid_load_context &context, change_record_buff_t &record, uint64_t change_id);
+  ChangeApplyResult apply_change(Rapid_load_context &context, change_record_buff_t &record,
+                                 uint64_t change_id) override;
 
   /**
    * Producer-side check: does this buffered record satisfy the COPY_INFO
    * format invariants? Row-image propagation must carry the real primary
    * InnoDB creator id (commit_scn == 0 is a valid ACTIVE version).
    */
-  static bool validate_record(const change_record_buff_t &record);
+  bool validate_record(const change_record_buff_t &record, uint64_t start_lsn) const override;
 
  private:
   /**
@@ -289,7 +337,7 @@ class CopyInfoParser {
    *
    * @note
    *   - This function only consumes records tagged `Source::COPY_INFO`.
-   *   - `Source::REDO_LOG` is dispatched to `LogParser` by the population
+   *   - `Source::REDO_LOG` is dispatched to `RedoLog::RedoLogParser` by the population
    *     worker and must never be interpreted as a MySQL row image.
    */
   int parse_and_apply_update(Rapid_load_context *context, table_id_t &table_id, const byte *old_start,
@@ -355,50 +403,6 @@ void rapid_after_commit(void *arg);
  */
 void rapid_before_rollback(void *arg);
 }  // namespace DML
-
-/**
- * @brief Capture side of the change-propagation path.
- *
- * A change source builds a change record out of the row images it holds and
- * hands it over to EnqueueCopyInfo() below: today the primary engine's DML
- * notifier (ha_shannon_rapid.cc: NotifyAfterInsert / NotifyAfterUpdate /
- * NotifyAfterDelete), and in the future the redo-log parser as well. Everything
- * after that point - the transaction identity stamped on the record, the queue
- * it enters and the primary COMMIT/ROLLBACK outcome that publishes or undoes it
- * - is owned here, so a source is left with nothing but building row images.
- *
- * These two deliberately live in Populate rather than Populate::DML so that the
- * redo-log parsing path can reuse them without depending on the COPY_INFO
- * specific machinery.
- */
-
-/**
- * @brief Register Rapid as a statement participant of the current THD, and for
- *        an explicit transaction also as a final transaction participant.
- *
- * Must run before the first change record of the statement is enqueued: the
- * registration preserves the statement/transaction lifecycle. A separately
- * registered Trans_observer publishes source COMMIT/ROLLBACK outcomes only at
- * the corresponding server transaction boundary.
- *
- * @param[in] thd  thread whose transaction takes part in the propagation.
- */
-void RegisterCopyInfoParticipant(THD *thd);
-
-/**
- * @brief Stamp the transaction identity on a change record and enqueue it for
- *        the population worker.
- *
- * The record leaves this call carrying the real primary InnoDB creator id and
- * commit_scn == 0, i.e. it enters Rapid MVCC as an ACTIVE notification version;
- * the outcome published on primary COMMIT/ROLLBACK is what finalizes it.
- *
- * @param[in]     thd     thread the DML statement runs on.
- * @param[in,out] record  change record to enqueue; consumed on success.
- * @return SHANNON_SUCCESS on success; otherwise a propagation error code.
- *         PROPAGATION_FAILED::BUFFER_FULL indicates that the ring buffer has no space.
- */
-int EnqueueCopyInfo(THD *thd, change_record_buff_t &&record);
 }  // namespace Populate
 }  // namespace ShannonBase
-#endif  //__SHANNONBASE_LOG_DML_NOTIFICATION_H__
+#endif  //__SHANNONBASE_LOG_COPY_INFO_H__
