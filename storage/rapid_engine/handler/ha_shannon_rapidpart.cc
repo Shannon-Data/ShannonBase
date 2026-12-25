@@ -69,7 +69,7 @@ Copyright (c) 2023, Shannon Data AI and/or its affiliates.
 #include "storage/rapid_engine/include/rapid_column_info.h"
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/include/rapid_context.h"
-#include "storage/rapid_engine/populate/log_populate.h"
+#include "storage/rapid_engine/populate/log_propagation.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 #include "storage/rapid_engine/utils/binlog_position.h"
 #include "storage/rapid_engine/utils/utils.h"
@@ -151,7 +151,7 @@ void collect_load_partitions(const TABLE &table, Table_ref *table_list, bool is_
 // partition while a reload creates a fresh object for the same partition key.
 int drain_table_changes(THD *thd, table_id_t table_id) {
   using Populate::Populator;
-  using Populate::TablePropagationWaitResult;
+  using TablePropagationWaitResult = Populator::TablePropagationWaitResult;
 
   auto barrier = Populator::request_table_barrier(table_id);
   while (barrier.needs_wait()) {

@@ -59,11 +59,10 @@
 #include "storage/rapid_engine/include/rapid_config.h"  // RpdEngineConfig::Configuration()
 #include "storage/rapid_engine/include/rapid_context.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"  // recovery counters
-#include "storage/rapid_engine/populate/log_binlog_parser.h"
+#include "storage/rapid_engine/populate/log_binlog.h"
 #include "storage/rapid_engine/populate/log_commons.h"
-#include "storage/rapid_engine/populate/log_dml_notification.h"
-#include "storage/rapid_engine/populate/log_populate.h"  // Populator::start
-#include "storage/rapid_engine/populate/log_propagation_config.h"
+#include "storage/rapid_engine/populate/log_copy_info.h"
+#include "storage/rapid_engine/populate/log_propagation.h"  // Populator::start
 #include "storage/rapid_engine/recovery/recovery_load.h"
 #include "storage/rapid_engine/trx/transaction.h"  // Transaction, TransactionCoordinator
 #include "storage/rapid_engine/utils/background_session.h"
@@ -837,7 +836,7 @@ bool RecoveryJob::try_snapshot_recovery(THD *thd) {
       Populate::BinlogReplay::replay(thd, patched_src, manifest.binlog, [&](Populate::change_record_buff_t &record) {
         record.m_table_id = table_id;
         record.m_source_trx_id = 0;  // recovered committed system version, not a live writer
-        return parser.apply_change(ctx, record, 0).status == Populate::ChangeApplyResult::Status::APPLIED;
+        return parser.apply_change(ctx, record, 0).status == Populate::LogParser::ChangeApplyResult::Status::APPLIED;
       });
   if (!replayed) return false;
 

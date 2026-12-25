@@ -25,7 +25,7 @@
    Copyright (c) 2023, 2024, Shannon Data AI and/or its affiliates.
 */
 
-#include "storage/rapid_engine/populate/log_populate.h"
+#include "storage/rapid_engine/populate/log_propagation.h"
 #include "sql/debug_sync.h"
 #include "storage/rapid_engine/utils/background_session.h"
 
@@ -61,14 +61,64 @@
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/include/rapid_context.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
-#include "storage/rapid_engine/populate/log_binlog_parser.h"
-#include "storage/rapid_engine/populate/log_dml_notification.h"
+#include "storage/rapid_engine/populate/log_binlog.h"
+#include "storage/rapid_engine/populate/log_copy_info.h"
 #include "storage/rapid_engine/populate/log_redolog.h"
 #include "storage/rapid_engine/trx/transaction.h"
 #include "storage/rapid_engine/utils/binlog_position.h"
 
 namespace ShannonBase {
 namespace Populate {
+
+LogParser::ChangeApplyResult LogParser::make_result(const change_record_buff_t &record, size_t parsed_bytes,
+                                                    bool permanent_failure, stale_reason_t stale_reason) {
+  ChangeApplyResult result;
+  result.stale_reason = stale_reason;
+  result.parsed_bytes = parsed_bytes;
+  if (parsed_bytes == record.m_size)
+    result.status = LogParser::ChangeApplyResult::Status::APPLIED;
+  else
+    result.status = permanent_failure ? LogParser::ChangeApplyResult::Status::PERMANENT
+                                      : LogParser::ChangeApplyResult::Status::RETRYABLE;
+  return result;
+}
+
+void LogParser::reset_context(Rapid_load_context &context) {
+  context.m_trx = nullptr;
+  context.m_extra_info.m_trxid = 0;
+  context.m_extra_info.m_scn = 0;
+  context.m_offpage_data0 = nullptr;
+  context.m_offpage_data1 = nullptr;
+#ifndef NDEBUG
+  context.m_schema_name.clear();
+  context.m_table_name.clear();
+  context.m_sch_tb_name.clear();
+#endif
+}
+
+void LogParser::prepare_context(Rapid_load_context &context, change_record_buff_t &record, uint64_t change_id,
+                                uint64_t scn) {
+  reset_context(context);
+  context.m_table_id = record.m_table_id;
+  context.m_extra_info.m_trxid = record.m_source_trx_id;
+  context.m_extra_info.m_scn = scn;
+#ifndef NDEBUG
+  context.m_schema_name = record.m_schema_name;
+  context.m_table_name = record.m_table_name;
+  context.m_sch_tb_name = context.m_schema_name + "." + context.m_table_name;
+#endif
+  // Both images are detached copies; their in-row blob pointers are dead.
+  context.m_detached_row_image = true;
+  context.m_offpage_data0 = record.m_offpage_data0.empty() ? nullptr : &record.m_offpage_data0;
+  context.m_offpage_data1 = record.m_offpage_data1.empty() ? nullptr : &record.m_offpage_data1;
+  // Physical partition routing resolved by the capture side; empty for a
+  // non-partitioned table.
+  context.m_extra_info.m_part_key = record.m_part_key;
+  context.m_extra_info.m_old_part_key = record.m_old_part_key;
+  // Identifies the change so a partition loaded after it can recognize it as
+  // already folded into its rows (RpdTable::load_watermark()).
+  context.m_extra_info.m_change_id = change_id;
+}
 
 constexpr uint32_t MAX_RETRY_COUNT{3};
 
@@ -405,7 +455,7 @@ static void table_worker_func(table_worker_context *ctx) {
     }
   } thd_guard(thd, !ctx->pooled);
 
-  SHANNON_THREAD_LOCAL RedoLog::LogParser redo_log;
+  SHANNON_THREAD_LOCAL RedoLog::RedoLogParser redo_log;
   SHANNON_THREAD_LOCAL DML::CopyInfoParser copy_info_log;
   SHANNON_THREAD_LOCAL Rapid_load_context context;
   context.m_thd = thd;
@@ -510,10 +560,10 @@ static void table_worker_func(table_worker_context *ctx) {
       // That module prepares Rapid_load_context, parses/applies the record and
       // classifies the outcome; this loop owns only the queue, the retry policy
       // and the quarantine decision.
-      ChangeApplyResult result;
+      LogParser::ChangeApplyResult result;
       switch (rec.m_source) {
         case Source::REDO_LOG:
-          result = redo_log.apply_change(context, rec);
+          result = redo_log.apply_change(context, rec, candidate.change_id);
           break;
         case Source::COPY_INFO:
           result = copy_info_log.apply_change(context, rec, candidate.change_id);
@@ -522,12 +572,12 @@ static void table_worker_func(table_worker_context *ctx) {
         default:
           // Never guess a record format. An unknown source quarantines this
           // table rather than risking corruption by invoking the wrong parser.
-          result.status = ChangeApplyResult::Status::PERMANENT;
+          result.status = LogParser::ChangeApplyResult::Status::PERMANENT;
           result.stale_reason = stale_reason_t::UNIDENTIFIED_ERROR;
           break;
       }
 
-      if (result.status == ChangeApplyResult::Status::APPLIED) {
+      if (result.status == LogParser::ChangeApplyResult::Status::APPLIED) {
         ctx->retry_counts.erase(candidate.change_id);
 
         if (ctx->buffer) {
@@ -543,7 +593,7 @@ static void table_worker_func(table_worker_context *ctx) {
       }
 
       failed_at = i;
-      if (result.status == ChangeApplyResult::Status::RETRYABLE) {
+      if (result.status == LogParser::ChangeApplyResult::Status::RETRYABLE) {
         failed_retry = ++ctx->retry_counts[candidate.change_id];
         permanent_failure = !rec.is_committed_binlog() && failed_retry > MAX_RETRY_COUNT;
       } else {
@@ -1114,7 +1164,7 @@ void PopulatorImpl::end_impl() {
 
   // Step 5: clear all status
   shannon_rpd_loop_counter = 0;
-  RedoLog::LogParser::clear_index_cache();
+  RedoLog::RedoLogParser::clear_index_cache();
   propagation_state().tables.clear();
 
   for (auto &shard : propagation_state().shards) {
@@ -1189,11 +1239,11 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
     case Source::COPY_INFO:
       // Row-image propagation must keep the real primary creator transaction.
       // commit_scn==0 is valid: it represents an ACTIVE Rapid MVCC version.
-      invalid_record = invalid_record || !DML::CopyInfoParser::validate_record(*changed_rec);
+      invalid_record = invalid_record || !DML::CopyInfoParser{}.validate_record(*changed_rec, start_lsn);
       break;
     case Source::REDO_LOG:
       // REDO records need an ordering position and serialized redo bytes.
-      invalid_record = invalid_record || !RedoLog::LogParser::validate_record(*changed_rec, start_lsn);
+      invalid_record = invalid_record || !RedoLog::RedoLogParser{}.validate_record(*changed_rec, start_lsn);
       break;
     case Source::UN_KNOWN:
     default:
@@ -1331,11 +1381,11 @@ bool PopulatorImpl::is_loaded_table_impl(std::string sch_name, std::string table
   return (share) ? true : false;
 }
 
-PropagationBarrier PopulatorImpl::request_table_barrier_impl(const table_id_t &table_id) {
-  PropagationBarrier barrier;
+Populator::PropagationBarrier PopulatorImpl::request_table_barrier_impl(const table_id_t &table_id) {
+  Populator::PropagationBarrier barrier;
 
   DBUG_EXECUTE_IF("secondary_engine_rapid_barrier_force_pending", {
-    barrier.state = TablePropagationState::PENDING;
+    barrier.state = Populator::Populator::PropagationBarrier::State::PENDING;
     barrier.required_change_id = 0;
     return barrier;
   });
@@ -1347,7 +1397,7 @@ PropagationBarrier PopulatorImpl::request_table_barrier_impl(const table_id_t &t
   // afterwards is applied underneath it. Forcing READY is simply how a test
   // reaches that window deterministically instead of by timing.
   DBUG_EXECUTE_IF("secondary_engine_rapid_barrier_force_ready", {
-    barrier.state = TablePropagationState::READY;
+    barrier.state = Populator::Populator::PropagationBarrier::State::READY;
     return barrier;
   });
 
@@ -1357,7 +1407,7 @@ PropagationBarrier PopulatorImpl::request_table_barrier_impl(const table_id_t &t
     // being exercised on any re-run or second use within one test while still
     // passing.
     DBUG_SET("-d,secondary_engine_rapid_barrier_stale_generation_once");
-    barrier.state = TablePropagationState::PENDING;
+    barrier.state = Populator::Populator::PropagationBarrier::State::PENDING;
     // Unreachable on purpose. A small id is already applied, so without the
     // generation check the wait would simply report APPLIED and the test would
     // pass either way -- it has to be a watermark that only the generation
@@ -1368,7 +1418,7 @@ PropagationBarrier PopulatorImpl::request_table_barrier_impl(const table_id_t &t
   });
 
   if (IsPropagationBroken(table_id)) {
-    barrier.state = TablePropagationState::BROKEN;
+    barrier.state = Populator::Populator::PropagationBarrier::State::BROKEN;
     return barrier;
   }
 
@@ -1386,7 +1436,7 @@ PropagationBarrier PopulatorImpl::request_table_barrier_impl(const table_id_t &t
   // process-global but a replacement buffer restarts them at 0, so a reader must not wait on a watermark the current
   // buffer can never reach.
   if (tbuf->detached.load(std::memory_order_acquire)) {
-    barrier.state = TablePropagationState::GONE;
+    barrier.state = Populator::Populator::PropagationBarrier::State::GONE;
     return barrier;
   }
 
@@ -1395,7 +1445,7 @@ PropagationBarrier PopulatorImpl::request_table_barrier_impl(const table_id_t &t
   barrier.buffer_generation = tbuf->generation;
 
   if (tbuf->broken.load(std::memory_order_acquire)) {
-    barrier.state = TablePropagationState::BROKEN;
+    barrier.state = Populator::Populator::PropagationBarrier::State::BROKEN;
     return barrier;
   }
 
@@ -1405,7 +1455,7 @@ PropagationBarrier PopulatorImpl::request_table_barrier_impl(const table_id_t &t
                        tbuf->inflight_size.load(std::memory_order_acquire) > 0;
   if (!pending) return barrier;
 
-  barrier.state = TablePropagationState::PENDING;
+  barrier.state = Populator::Populator::PropagationBarrier::State::PENDING;
 
   // Query-demand trigger: do not wait for the normal 200ms batch timer. If the
   // target is already inflight, the worker itself will signal barrier_cv.
@@ -1416,16 +1466,17 @@ PropagationBarrier PopulatorImpl::request_table_barrier_impl(const table_id_t &t
   return barrier;
 }
 
-TablePropagationWaitResult PopulatorImpl::wait_table_applied_for_impl(const table_id_t &table_id,
-                                                                      uint64_t required_change_id, uint64_t wait_ms,
-                                                                      uint64_t buffer_generation) {
+Populator::TablePropagationWaitResult PopulatorImpl::wait_table_applied_for_impl(const table_id_t &table_id,
+                                                                                 uint64_t required_change_id,
+                                                                                 uint64_t wait_ms,
+                                                                                 uint64_t buffer_generation) {
   DBUG_EXECUTE_IF("secondary_engine_rapid_barrier_gone_once", {
     // Was a function-local static, which fires only once per process: under
     // --repeat, or any run that reuses the server, the GONE branch stopped
     // being tested while the test kept passing. Self-disabling makes it fire
     // once per enable instead.
     DBUG_SET("-d,secondary_engine_rapid_barrier_gone_once");
-    return TablePropagationWaitResult::GONE;
+    return Populator::TablePropagationWaitResult::GONE;
   });
 
   auto &shard = get_pop_shard(table_id);
@@ -1434,13 +1485,15 @@ TablePropagationWaitResult PopulatorImpl::wait_table_applied_for_impl(const tabl
     std::shared_lock<std::shared_mutex> lk(shard.mutex);
     auto it = shard.buffers.find(table_id);
     if (it == shard.buffers.end() || !it->second)
-      return required_change_id == 0 ? TablePropagationWaitResult::APPLIED : TablePropagationWaitResult::GONE;
+      return required_change_id == 0 ? Populator::TablePropagationWaitResult::APPLIED
+                                     : Populator::TablePropagationWaitResult::GONE;
 
     tbuf = it->second;
   }
 
   // The watermark belongs to a buffer that has since been replaced (unload + reload under the same table_id).
-  if (buffer_generation != 0 && tbuf->generation != buffer_generation) return TablePropagationWaitResult::GONE;
+  if (buffer_generation != 0 && tbuf->generation != buffer_generation)
+    return Populator::TablePropagationWaitResult::GONE;
 
   auto completed = [&]() {
     return tbuf->detached.load(std::memory_order_acquire) || tbuf->broken.load(std::memory_order_acquire) ||
@@ -1453,19 +1506,19 @@ TablePropagationWaitResult PopulatorImpl::wait_table_applied_for_impl(const tabl
     if (!completed()) tbuf->barrier_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), completed);
   }
 
-  if (tbuf->detached.load(std::memory_order_acquire)) return TablePropagationWaitResult::GONE;
+  if (tbuf->detached.load(std::memory_order_acquire)) return Populator::TablePropagationWaitResult::GONE;
 
-  if (tbuf->broken.load(std::memory_order_acquire)) return TablePropagationWaitResult::BROKEN;
+  if (tbuf->broken.load(std::memory_order_acquire)) return Populator::TablePropagationWaitResult::BROKEN;
 
   if (tbuf->applied_change_id.load(std::memory_order_acquire) >= required_change_id &&
       tbuf->publish_fence.load(std::memory_order_acquire) == 0)
-    return TablePropagationWaitResult::APPLIED;
+    return Populator::TablePropagationWaitResult::APPLIED;
 
-  return TablePropagationWaitResult::PENDING;
+  return Populator::TablePropagationWaitResult::PENDING;
 }
 
 bool PopulatorImpl::mark_table_required_impl(const table_id_t &table_id) {
-  return request_table_barrier_impl(table_id).state != TablePropagationState::READY;
+  return request_table_barrier_impl(table_id).state != Populator::Populator::PropagationBarrier::State::READY;
 }
 }  // namespace Populate
 }  // namespace ShannonBase

@@ -43,9 +43,9 @@
 #include "storage/rapid_engine/imcs/imcs.h"
 #include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/include/rapid_table_info.h"
-#include "storage/rapid_engine/populate/log_binlog_parser.h"
-#include "storage/rapid_engine/populate/log_dml_notification.h"
-#include "storage/rapid_engine/populate/log_populate.h"
+#include "storage/rapid_engine/populate/log_binlog.h"
+#include "storage/rapid_engine/populate/log_copy_info.h"
+#include "storage/rapid_engine/populate/log_propagation.h"
 #include "storage/rapid_engine/recovery/recovery.h"
 #include "storage/rapid_engine/utils/utils.h"
 

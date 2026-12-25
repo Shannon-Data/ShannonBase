@@ -27,7 +27,7 @@
 #include "storage/rapid_engine/executor/iterators/record_iterator.h"
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
-#include "storage/rapid_engine/populate/log_binlog_parser.h"
+#include "storage/rapid_engine/populate/log_binlog.h"
 
 #include <algorithm>
 #include <array>
@@ -48,7 +48,7 @@
 
 #include "storage/rapid_engine/include/rapid_context.h"
 #include "storage/rapid_engine/populate/log_commons.h"  //shannon_pop_buff
-#include "storage/rapid_engine/populate/log_populate.h"
+#include "storage/rapid_engine/populate/log_propagation.h"
 
 #include "storage/innobase/include/mach0data.h"
 #include "storage/rapid_engine/trx/transaction.h"  //Transaction
@@ -132,7 +132,7 @@ int RapidCursor::init() {
   auto *execution = dynamic_cast<Rapid_execution_context *>(current_thd->lex->secondary_engine_execution_context());
   if (!execution || !execution->m_committed_binlog_view) {
     const auto barrier = ShannonBase::Populate::Populator::request_table_barrier(table_id);
-    if (barrier.state == ShannonBase::Populate::TablePropagationState::BROKEN) {
+    if (barrier.state == ShannonBase::Populate::Populator::PropagationBarrier::State::BROKEN) {
       my_error(ER_SECONDARY_ENGINE, MYF(0),
                "Rapid table has failed DML propagation and must be reloaded before secondary-engine reads");
       return HA_ERR_GENERIC;
@@ -163,15 +163,15 @@ int RapidCursor::init() {
         const auto wait_result = ShannonBase::Populate::Populator::wait_table_applied_for(
             table_id, barrier.required_change_id, wait_ms, barrier.buffer_generation);
 
-        if (wait_result == ShannonBase::Populate::TablePropagationWaitResult::APPLIED) break;
+        if (wait_result == ShannonBase::Populate::Populator::TablePropagationWaitResult::APPLIED) break;
 
-        if (wait_result == ShannonBase::Populate::TablePropagationWaitResult::BROKEN) {
+        if (wait_result == ShannonBase::Populate::Populator::TablePropagationWaitResult::BROKEN) {
           my_error(ER_SECONDARY_ENGINE, MYF(0),
                    "Rapid table DML propagation failed while waiting for the query watermark; reload required");
           return HA_ERR_GENERIC;
         }
 
-        if (wait_result == ShannonBase::Populate::TablePropagationWaitResult::GONE) {
+        if (wait_result == ShannonBase::Populate::Populator::TablePropagationWaitResult::GONE) {
           my_error(ER_SECONDARY_ENGINE, MYF(0), "Rapid table was unloaded while waiting for DML propagation");
           return HA_ERR_GENERIC;
         }

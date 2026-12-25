@@ -31,18 +31,10 @@
 
 #include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/include/rapid_table_info.h"
-#include "storage/rapid_engine/populate/log_propagation_config.h"
 #include "storage/rapid_engine/utils/row_image_buffer.h"
 
 namespace ShannonBase {
 namespace Populate {
-struct BinlogPosition {
-  std::string file;
-  uint64_t offset{0};
-  std::string prefix_digest;
-
-  bool valid() const { return !file.empty() && offset >= 4; }
-};
 
 // it's an iterterface struct to store all the info of changed data. such as where it comes from
 // data and its length, etc.
@@ -51,9 +43,12 @@ typedef struct SHANNON_ALIGNAS change_record_buff_t {
       std::map<size_t, std::pair<size_t, std::shared_ptr<uchar[]>>>;  //<field_id, <length, off_page_data>>
   Source m_source;                                                    // data source
   CopyInfoMode m_copy_info_mode{CopyInfoMode::NOTIFICATION};
+
   size_t m_size;
   size_t m_accounted_bytes{0};
-  enum class OperType : uint8 { UNSET = 0, INSERT, DELETE, UPDATE } m_oper{OperType::UNSET};  // oper type
+
+  using OperType = ShannonBase::Populate::OperType;
+  OperType m_oper{OperType::UNSET};  // oper type
   table_id_t m_table_id{0};
 
   // COPY_INFO transaction metadata. Row notifications are queued immediately
@@ -137,28 +132,6 @@ typedef struct SHANNON_ALIGNAS change_record_buff_t {
   inline long use_count_buff1() const { return m_buff1.use_count(); }
 } change_record_buff;
 
-/**
- * Result of offering one buffered change record to the module that owns its
- * record format (log_redolog.cc / log_dml_notification.cc).
- *
- * The propagation worker uses this to decide whether to advance the apply
- * watermark, retry the same record in place, or quarantine the table. Keeping
- * that classification here, rather than re-deriving it from Source inside the
- * worker, is what lets the worker stay free of per-source knowledge.
- */
-struct SHANNON_ALIGNAS ChangeApplyResult {
-  enum class Status : uint8_t {
-    APPLIED = 0, /** record fully consumed; the apply watermark may advance */
-    RETRYABLE,   /** transient failure; retry the same record in place */
-    PERMANENT    /** unrecoverable; the table must be quarantined */
-  };
-
-  Status status{Status::RETRYABLE};
-  size_t parsed_bytes{0};
-  // Why the table goes stale if this result ends in quarantine. A retryable
-  // failure that exhausts the retry budget also reuses this reason.
-  stale_reason_t stale_reason{stale_reason_t::UNIDENTIFIED_ERROR};
-};
 }  // namespace Populate
 }  // namespace ShannonBase
 #endif

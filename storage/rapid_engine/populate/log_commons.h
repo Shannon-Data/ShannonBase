@@ -29,77 +29,40 @@
 
 /*********************************************************************************************************************
  *
- * The current system employs two synchronization mechanisms to propagate data changes from InnoDB to the Rapid engine:
+ * Rapid change propagation has two synchronization mechanisms. Each record is
+ * self-describing through Source and CopyInfoMode; the shared per-table buffer
+ * and apply worker dispatch on that source without a separate global mode.
  *
- * (1) Real-time synchronization via Notification Hooks.
- * After a user executes a DML operation (such as INSERT, UPDATE, or DELETE), the system triggers registered
- * Notification Hooks to notify each storage engine to perform corresponding actions. For example:
+ * (1) COPY_INFO: detached MySQL row images (Source::COPY_INFO). Two producer
+ *     modes exist:
  *
- *     shannon_rapid_hton->notify_create_table = NotifyCreateTable;
- *     shannon_rapid_hton->notify_after_insert = NotifyAfterInsert;
- *     shannon_rapid_hton->notify_after_update = NotifyAfterUpdate;
- *     shannon_rapid_hton->notify_after_delete = NotifyAfterDelete;
+ *   a) NOTIFICATION (default). The storage-engine hooks
+ *      (notify_after_insert/update/delete) capture primary row images directly.
+ *      Records are enqueued immediately with commit_scn == 0, meaning ACTIVE in
+ *      Rapid MVCC. The source transaction's COMMIT/ROLLBACK is observed by
+ *      SourceTxnTracker, which finalizes each version to a Rapid commit SCN or
+ *      aborts it. SQL visibility always follows the primary InnoDB ReadView.
  *
+ *   b) COMMITTED_BINLOG. Hooks do not capture rows; after_commit publishes the
+ *      authoritative committed binlog position. A background reader decodes
+ *      complete local binlog transactions and enqueues COPY_INFO records tagged
+ *      with this mode. AP queries wait for their captured commit position and
+ *      pin the matching published SCN, so changes become visible only after
+ *      every affected table has applied. Requires ROW/FULL row images,
+ *      sync_binlog=1, innodb_flush_log_at_trx_commit=1 and binlog_order_commits=ON.
  *
- * This approach does not require redo log parsing. Instead, it analyzes records directly through COPY_INFO, allowing it
- * to capture DML behavior instantly and synchronize changes to the Rapid engine efficiently. It provides excellent
- * real-time performance with relatively simple implementation.
+ * (2) REDO_LOG: serialized InnoDB redo/mtr records (Source::REDO_LOG) parsed by
+ *     RedoLog::RedoLogParser. The dispatch entry is retained so a redo producer can
+ *     feed the same buffer independently or alongside COPY_INFO records.
  *
- * (2) Asynchronous synchronization via Redo Logs.
- * REDO capture may be enabled independently by its producer. The unified
- * propagation buffer does not carry a second global "mode" state: each
- * change_record_buff_t is self-describing through Source::COPY_INFO or
- * Source::REDO_LOG and the worker dispatches directly from that source.
+ * A COPY_INFO record must never be interpreted as redo, and REDO_LOG must never
+ * be interpreted as a MySQL row image. An unknown Source quarantines the table.
  *
- * COPY_INFO row images can be produced by notification hooks or committed
- * binlog decoding. CopyInfoMode travels with each record and preserves its
- * transaction and backpressure semantics independently of the configured backend.
- * The REDO parser/dispatch entry is
- * retained so redo-based or mixed-source propagation can be connected without
- * changing the buffer ABI. If both producers feed the buffer, the resulting
- * stream is naturally hybrid; no separate HYBRID mode state is required.
- *
- *     ┌─────────────────────────────────────────────────────────┐
- *     │                    MySQL/InnoDB                         │
- *     │  ┌──────────┐      ┌──────────┐      ┌──────────┐       │
- *     │  │  INSERT  │      │  UPDATE  │      │  DELETE  │       │
- *     │  └────┬─────┘      └────┬─────┘      └────┬─────┘       │
- *     │       │                 │                  │            │
- *     │       ├─────────────────┼──────────────────┤            │
- *     │       │ (Hook Point)    │                  │            │
- *     │       ▼                 ▼                  ▼            │
- *     │ ....................................................... |
- *     | . ┌──────────────────────┐            ┌────────────┐  . │
- *     │ . │ xxx_hton->notify_xxx │            |  redo log  |  . │
- *     │ . └─────────────────┬────┘            └─────|──────┘  . │
- *     | ....................................................... |
- *     └──────────────┼───────────────────────|──────────────────┘
- *                    │                       |
- *          ┌─────────┴───────────────────────┴──────────┐
- *     way1: directly │                       │ way2: Redo Log
- *        (realtime)  │                       │  （decoupled ）
- *       low lentency ▼                       ▼    architect
- *          ┌─────────────┐               ┌─────────────┐
- *          │DirectCapture│               │   RedoLog   │
- *          │   Handler   │               │   Handler   │
- *          └─────┬───────┘               └──────┬──────┘
- *                │                              │
- *                └───────────────┬──────────────┘
- *                                ▼
- *                      ┌────────────────┐
- *                      │ UnifiedChange  │
- *                      │    Buffer      │
- *                      └────────┬───────┘
- *                               ▼
- *                      ┌────────────────┐
- *                      │   Processing   │
- *                      │     Thread     │
- *                      └────────┬───────┘
- *                               ▼
- *                      ┌────────────────┐
- *                      │  Rapid Engine  │
- *                      │     (IMCS)     │
- *                      └────────────────┘
+ *     DML hooks (/NOTIFICATION) ----------------+
+ *                                               |
+ *     binlog reader (/COMMITTED_BINLOG) --------+--> per-table buffer --> apply worker
+ *                                               |                      (COPY_INFO / REDO_LOG)
+ *     redo producer (/REDO_LOG) ----------------+
  *
  *******************************************************************************************************************/
 #ifndef __SHANNONBASE_LOG_COMMONS_H__
@@ -124,16 +87,105 @@
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
 #include "storage/rapid_engine/include/rapid_const.h"       // SHANNON_ALIGNAS
 #include "storage/rapid_engine/include/rapid_table_info.h"  // stale_reason_t
+#include "storage/rapid_engine/include/rapid_types.h"       // MemoryObject
+#include "storage/rapid_engine/populate/log_binlog.h"
 #include "storage/rapid_engine/populate/log_buffer.h"
+
+namespace ShannonBase {
+namespace Populate {
+// Source selects which parser owns a change record's payload.
+enum class Source : uint8 {
+  UN_KNOWN = 0, /** unset/invalid; quarantines the table */
+  REDO_LOG,     /** serialized InnoDB redo/mtr records */
+  COPY_INFO     /** detached MySQL row images from notification or committed binlog */
+};
+
+// COPY_INFO producer mode carried by each record. NOTIFICATION captures row
+// images in the DML hooks; COMMITTED_BINLOG decodes committed binlog instead.
+enum class CopyInfoMode : uint8 { NOTIFICATION = 0, COMMITTED_BINLOG };
+
+// Row operation carried by a COPY_INFO change record.
+enum class OperType : uint8 { UNSET = 0, INSERT, DELETE, UPDATE };
+
+// Loads and unloads hold shared ownership through publication or worker shutdown.
+// A mode change takes exclusive ownership and requires no loaded tables or active
+// propagation. try_lock in the sysvar callbacks avoids waiting while holding
+// MySQL global system-variable locks.
+inline std::shared_mutex propagation_mode_mutex;
+
+// The configured backend is sampled at load admission and stays fixed until
+// all tables have been unloaded and propagation has stopped.
+inline std::atomic<CopyInfoMode> configured_change_propagation_mode{CopyInfoMode::NOTIFICATION};
+
+constexpr bool propagation_query_supported(CopyInfoMode mode, bool autocommit, bool explicit_transaction) {
+  return mode == CopyInfoMode::NOTIFICATION || (autocommit && !explicit_transaction);
+}
+
+constexpr bool propagation_backend_available(CopyInfoMode mode) {
+  return mode == CopyInfoMode::NOTIFICATION || mode == CopyInfoMode::COMMITTED_BINLOG;
+}
+}  // namespace Populate
+}  // namespace ShannonBase
+
+// Change record types use the propagation enums above.
 #include "storage/rapid_engine/populate/log_change_record.h"
 
 class THD;
 struct TABLE;
 
 namespace ShannonBase {
+class Rapid_load_context;
 namespace Populate {
+// Common interface and shared result/context handling for buffered change
+// record parsers owned by source-specific subclasses.
+class LogParser : public MemoryObject {
+ public:
+  /**
+   * Result of offering one buffered change record to the module that owns its
+   * record format (log_redolog.cc / log_copy_info.cc).
+   *
+   * The propagation worker uses this to decide whether to advance the apply
+   * watermark, retry the same record in place, or quarantine the table. Keeping
+   * that classification here, rather than re-deriving it from Source inside the
+   * worker, is what lets the worker stay free of per-source knowledge.
+   */
+  struct SHANNON_ALIGNAS ChangeApplyResult {
+    enum class Status : uint8_t {
+      APPLIED = 0, /** record fully consumed; the apply watermark may advance */
+      RETRYABLE,   /** transient failure; retry the same record in place */
+      PERMANENT    /** unrecoverable; the table must be quarantined */
+    };
 
-// running flag of pop thread.
+    Status status{Status::RETRYABLE};
+    size_t parsed_bytes{0};
+    // Why the table goes stale if this result ends in quarantine. A retryable
+    // failure that exhausts the retry budget also reuses this reason.
+    stale_reason_t stale_reason{stale_reason_t::UNIDENTIFIED_ERROR};
+  };
+
+  virtual ~LogParser() = default;
+
+  // Parses and applies one buffered change record. change_id is the
+  // process-local identity used for partition load-watermark skipping.
+  virtual ChangeApplyResult apply_change(Rapid_load_context &context, change_record_buff_t &record,
+                                         uint64_t change_id) = 0;
+
+  // Producer-side invariant check for the record format owned by this parser.
+  // start_lsn is the ordering position when the source provides one (0 otherwise).
+  virtual bool validate_record(const change_record_buff_t &record, uint64_t start_lsn) const = 0;
+
+ protected:
+  // Build the worker-facing result from consumed bytes and failure mode.
+  static ChangeApplyResult make_result(const change_record_buff_t &record, size_t parsed_bytes, bool permanent_failure,
+                                       stale_reason_t stale_reason);
+
+  // Reset the fields shared by all record formats before applying a record.
+  static void reset_context(Rapid_load_context &context);
+
+  // reset_context() plus the row-image fields carried by a buffered record.
+  static void prepare_context(Rapid_load_context &context, change_record_buff_t &record, uint64_t change_id,
+                              uint64_t scn);
+};
 
 struct SHANNON_ALIGNAS change_candidate_t {
   uint64_t change_id{0};  // process-local unique id; never overload LSN as identity
@@ -151,26 +203,6 @@ struct SHANNON_ALIGNAS change_candidate_t {
   change_candidate_t &operator=(change_candidate_t &&) = default;
 };
 
-enum class TablePropagationState : uint8_t { READY = 0, PENDING, BROKEN, GONE };
-
-enum class TablePropagationWaitResult : uint8_t { APPLIED = 0, PENDING, BROKEN, GONE };
-
-/**
- * Query-side physical propagation barrier.
- *
- * required_change_id is captured only after the primary InnoDB ReadView has
- * been acquired.  A Rapid scan may start once every table has physically
- * resolved through that watermark; later DML is intentionally not chased.
- */
-struct PropagationBarrier {
-  TablePropagationState state{TablePropagationState::READY};
-  uint64_t required_change_id{0};
-  uint64_t applied_change_id{0};
-  uint64_t buffer_generation{0};
-
-  bool needs_wait() const noexcept { return state == TablePropagationState::PENDING; }
-};
-
 inline uint64_t next_buffer_generation() noexcept {
   static std::atomic<uint64_t> counter{0};
   return counter.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -178,13 +210,13 @@ inline uint64_t next_buffer_generation() noexcept {
 
 typedef struct SHANNON_ALIGNAS table_pop_buffer_t {
   static constexpr size_t kMaxCandidates = 1U << 18;
-  std::deque<change_candidate_t> candidates;  // Protected by enqueue_mutex.
 
   // Multiple client THDs may notify the same table concurrently. This short
   // queue-transfer lock serializes producer ring insertion/watermark publication
   // with coordinator ring removal/accounting, making table-local successful
   // insertion order identical to change_id order. It never covers Rapid apply.
   std::mutex enqueue_mutex;
+  std::deque<change_candidate_t> candidates;  // Protected by enqueue_mutex.
 
   std::atomic<bool> queried{false};        // legacy query hint; retained for compatibility
   std::atomic<bool> pending_flush{false};  // coordinator should flush this table now
@@ -213,6 +245,25 @@ typedef struct SHANNON_ALIGNAS table_pop_buffer_t {
 
 class Populator {
  public:
+  enum class TablePropagationWaitResult : uint8_t { APPLIED = 0, PENDING, BROKEN, GONE };
+
+  /**
+   * Query-side physical propagation barrier.
+   *
+   * required_change_id is captured only after the primary InnoDB ReadView has
+   * been acquired.  A Rapid scan may start once every table has physically
+   * resolved through that watermark; later DML is intentionally not chased.
+   */
+  struct PropagationBarrier {
+    enum class State : uint8_t { READY = 0, PENDING, BROKEN, GONE };
+    State state{State::READY};
+    uint64_t required_change_id{0};
+    uint64_t applied_change_id{0};
+    uint64_t buffer_generation{0};
+
+    bool needs_wait() const noexcept { return state == State::PENDING; }
+  };
+
   /**
    * Whether the log pop main thread is active or not. true is alive, false dead.
    */
@@ -223,7 +274,15 @@ class Populator {
    */
   static void start();
 
-  struct LoadState;
+  // Stack-owned preparation for one load operation; THD/TABLE remain borrowed.
+  struct LoadState {
+   private:
+    friend class Populator;
+    THD *thd{nullptr};
+    TABLE *table{nullptr};
+    CopyInfoMode mode{CopyInfoMode::NOTIFICATION};
+    BinlogPosition baseline;
+  };
 
   // Call before copying rows, then start(state) after publishing the loaded table.
   // Keep propagation_mode_mutex shared and the source MDL until start returns;

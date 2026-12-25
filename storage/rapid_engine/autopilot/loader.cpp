@@ -69,7 +69,7 @@
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/include/rapid_context.h"
-#include "storage/rapid_engine/populate/log_populate.h"
+#include "storage/rapid_engine/populate/log_propagation.h"
 #include "storage/rapid_engine/recovery/recovery.h"
 #include "storage/rapid_engine/utils/memory_pool.h"
 #include "storage/rapid_engine/utils/utils.h"
@@ -249,7 +249,7 @@ void refresh_propagation_health(std::vector<std::pair<std::string, std::string>>
 
   for (const auto &probe : probes) {
     const auto barrier = ShannonBase::Populate::Populator::request_table_barrier(probe.tid);
-    const bool broken = (barrier.state == ShannonBase::Populate::TablePropagationState::BROKEN);
+    const bool broken = (barrier.state == ShannonBase::Populate::Populator::PropagationBarrier::State::BROKEN);
 
     // The table may have been unloaded while the barrier was being taken.
     auto table_info = Registry::find(probe.full_name);

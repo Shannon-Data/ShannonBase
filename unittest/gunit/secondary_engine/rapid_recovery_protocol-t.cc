@@ -39,7 +39,7 @@
 #include "storage/rapid_engine/include/rapid_types.h"
 #include "storage/rapid_engine/populate/log_change_notification.h"
 #include "storage/rapid_engine/populate/log_commons.h"
-#include "storage/rapid_engine/populate/log_populate.h"
+#include "storage/rapid_engine/populate/log_propagation.h"
 #include "storage/rapid_engine/recovery/checkpoint_store.h"
 #include "storage/rapid_engine/recovery/recovery.h"
 #include "storage/rapid_engine/recovery/recovery_load.h"

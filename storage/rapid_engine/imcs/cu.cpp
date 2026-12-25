@@ -29,7 +29,7 @@
 #include "storage/rapid_engine/imcs/cu.h"
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
-#include "storage/rapid_engine/populate/log_binlog_parser.h"
+#include "storage/rapid_engine/populate/log_binlog.h"
 #include "storage/rapid_engine/populate/log_commons.h"
 
 #include <limits.h>

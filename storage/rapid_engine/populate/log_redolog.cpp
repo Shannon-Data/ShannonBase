@@ -57,7 +57,7 @@
 #include "storage/rapid_engine/imcs/index/encoder.h"
 #include "storage/rapid_engine/imcs/table.h"             //RapidTable
 #include "storage/rapid_engine/include/rapid_context.h"  //Rapid_load_context
-#include "storage/rapid_engine/populate/log_populate.h"
+#include "storage/rapid_engine/populate/log_propagation.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
@@ -65,7 +65,7 @@ namespace ShannonBase {
 namespace Populate {
 namespace RedoLog {
 namespace {
-// Index cache for LogParser::find_index(), which resolves an index id from a
+// Index cache for RedoLogParser::find_index(), which resolves an index id from a
 // redo record back to its dict_index_t and (db, table). Private to this module:
 // the redo parser is its only consumer, and DIRECT_NOTIFICATION propagation
 // carries that identity in the COPY_INFO record instead.
@@ -81,7 +81,7 @@ std::shared_mutex shannon_indexes_cache_mutex;
 int load_index_caches();
 }  // namespace
 
-const dict_index_t *LogParser::find_index(uint64 idx_id, std::string &db_name, std::string &table_name) {
+const dict_index_t *RedoLogParser::find_index(uint64 idx_id, std::string &db_name, std::string &table_name) {
   std::shared_lock slock(shannon_indexes_cache_mutex);
   auto cache_it = shannon_indexes_cache.find(idx_id);
   if (cache_it == shannon_indexes_cache.end()) return nullptr;
@@ -106,7 +106,7 @@ const dict_index_t *LogParser::find_index(uint64 idx_id, std::string &db_name, s
              : nullptr;
 }
 
-void LogParser::ensure_index_cache() {
+void RedoLogParser::ensure_index_cache() {
   // Per worker thread: the scan covers the whole DD table, and a worker is the
   // unit that parses redo records. end_impl() joins the workers before it
   // clears the cache, so a fresh worker always refills.
@@ -117,7 +117,7 @@ void LogParser::ensure_index_cache() {
   }
 }
 
-void LogParser::clear_index_cache() {
+void RedoLogParser::clear_index_cache() {
   std::unique_lock<std::shared_mutex> lock(shannon_indexes_cache_mutex);
   shannon_indexes_cache.clear();
   shannon_indexes_name.clear();
@@ -205,9 +205,9 @@ const std::unordered_map<std::string, SYS_FIELD_TYPE_ID> &current_sys_field_map(
 }
 }  // namespace
 
-alignas(CACHE_LINE_SIZE) SHANNON_THREAD_LOCAL uchar LogParser::mysql_field_data_1[MAX_FIELD_WIDTH] = {0};
+alignas(CACHE_LINE_SIZE) SHANNON_THREAD_LOCAL uchar RedoLogParser::mysql_field_data_1[MAX_FIELD_WIDTH] = {0};
 
-ShannonBase::Utils::SimpleRatioAdjuster LogParser::m_adaptive_ratio(0.3);
+ShannonBase::Utils::SimpleRatioAdjuster RedoLogParser::m_adaptive_ratio(0.3);
 
 static inline bool is_system_tablespace(space_id_t space_id) {
   auto is_sys_space = (space_id == 0) ? true : false;
@@ -218,7 +218,7 @@ static inline bool is_system_tablespace(space_id_t space_id) {
   return is_sys_space || is_dict || is_sys_temp || is_undo;
 }
 
-uint LogParser::get_trxid(const rec_t *rec, const dict_index_t *index, const ulint *offsets, uchar *trx_id) {
+uint RedoLogParser::get_trxid(const rec_t *rec, const dict_index_t *index, const ulint *offsets, uchar *trx_id) {
   uint pk_len{0};
   auto trx_id_pos = index->get_sys_col_pos(DATA_TRX_ID);
 
@@ -248,8 +248,8 @@ uint LogParser::get_trxid(const rec_t *rec, const dict_index_t *index, const uli
   return pk_len;
 }
 
-bool LogParser::check_key_field(std::unordered_map<std::string, ShannonBase::key_meta_t> &keys,
-                                const char *field_name) {
+bool RedoLogParser::check_key_field(std::unordered_map<std::string, ShannonBase::key_meta_t> &keys,
+                                    const char *field_name) {
   std::string fld_name(field_name);
   for (auto &key : keys) {
     for (auto &fld : key.second.second) {
@@ -264,8 +264,8 @@ bool LogParser::check_key_field(std::unordered_map<std::string, ShannonBase::key
   return false;
 }
 
-int LogParser::store_field_in_mysql_format(const dict_index_t *index, const dict_col_t *col, const byte *dest,
-                                           const byte *src, ulint mlen, ulint plen) {
+int RedoLogParser::store_field_in_mysql_format(const dict_index_t *index, const dict_col_t *col, const byte *dest,
+                                               const byte *src, ulint mlen, ulint plen) {
   mysql_row_templ_t templ;
   templ.col_no = col->ind;
   templ.rec_field_no = col->get_phy_pos();
@@ -299,7 +299,7 @@ int LogParser::store_field_in_mysql_format(const dict_index_t *index, const dict
   return ShannonBase::SHANNON_SUCCESS;
 }
 
-byte *LogParser::advance_parseMetadataLog(table_id_t id, uint64_t version, byte *ptr, byte *end) {
+byte *RedoLogParser::advance_parseMetadataLog(table_id_t id, uint64_t version, byte *ptr, byte *end) {
   if (ptr + 2 > end) {
     /* At least we should get type byte and another one byte for data,
        if not, it's an incomplete log */
@@ -326,8 +326,8 @@ byte *LogParser::advance_parseMetadataLog(table_id_t id, uint64_t version, byte 
   return ptr + consumed;
 }
 
-byte *LogParser::parse_tablespace_redo_rename(byte *ptr, const byte *end, const page_id_t &page_id, ulint parsed_bytes,
-                                              bool parse_only [[maybe_unused]]) {
+byte *RedoLogParser::parse_tablespace_redo_rename(byte *ptr, const byte *end, const page_id_t &page_id,
+                                                  ulint parsed_bytes, bool parse_only [[maybe_unused]]) {
   ut_a(parse_only);
   // in mlog pageid == 0. see `fil_op_write_log`
   /* We never recreate the system tablespace. */
@@ -414,8 +414,8 @@ byte *LogParser::parse_tablespace_redo_rename(byte *ptr, const byte *end, const 
   return ptr;
 }
 
-byte *LogParser::parse_tablespace_redo_delete(byte *ptr, const byte *end, const page_id_t &page_id, ulint parsed_bytes,
-                                              bool parse_only) {
+byte *RedoLogParser::parse_tablespace_redo_delete(byte *ptr, const byte *end, const page_id_t &page_id,
+                                                  ulint parsed_bytes, bool parse_only) {
   ut_a(parse_only);
   /* We never recreate the system tablespace. */
   ut_a(page_id.space() != TRX_SYS_SPACE);
@@ -454,8 +454,8 @@ byte *LogParser::parse_tablespace_redo_delete(byte *ptr, const byte *end, const 
   return ptr;
 }
 
-byte *LogParser::parse_tablespace_redo_create(byte *ptr, const byte *end, const page_id_t &page_id, ulint parsed_bytes,
-                                              bool parse_only) {
+byte *RedoLogParser::parse_tablespace_redo_create(byte *ptr, const byte *end, const page_id_t &page_id,
+                                                  ulint parsed_bytes, bool parse_only) {
   ut_a(parse_only);
   /* We never recreate the system tablespace. */
   ut_a(page_id.space() != TRX_SYS_SPACE);
@@ -496,8 +496,8 @@ byte *LogParser::parse_tablespace_redo_create(byte *ptr, const byte *end, const 
   return ptr;
 }
 
-byte *LogParser::parse_tablespace_redo_extend(byte *ptr, const byte *end, const page_id_t &page_id, ulint parsed_bytes,
-                                              bool parse_only) {
+byte *RedoLogParser::parse_tablespace_redo_extend(byte *ptr, const byte *end, const page_id_t &page_id,
+                                                  ulint parsed_bytes, bool parse_only) {
   ut_a(parse_only);
   /* We never recreate the system tablespace. */
   ut_a(page_id.space() != TRX_SYS_SPACE);
@@ -525,9 +525,9 @@ byte *LogParser::parse_tablespace_redo_extend(byte *ptr, const byte *end, const 
   return ptr;
 }
 
-bool LogParser::rec_to_mysql_format(Rapid_load_context *context, mem_heap_t *heap, const rec_t *rec,
-                                    const dict_index_t *index, const ulint *offsets, uchar **mysql_rec_out,
-                                    size_t *rec_len_out) {
+bool RedoLogParser::rec_to_mysql_format(Rapid_load_context *context, mem_heap_t *heap, const rec_t *rec,
+                                        const dict_index_t *index, const ulint *offsets, uchar **mysql_rec_out,
+                                        size_t *rec_len_out) {
   // 1. calc MySQL record length
   size_t mysql_rec_len{0};
   for (ulint i = 0; i < index->n_fields; i++) {
@@ -586,10 +586,11 @@ bool LogParser::rec_to_mysql_format(Rapid_load_context *context, mem_heap_t *hea
   return true;
 }
 
-bool LogParser::rec_field_parse(Rapid_load_context *context, mem_heap_t *heap, Imcs::RpdTable *rpd_table,
-                                const rec_t *rec, const dict_index_t *index, const ulint *offsets,
-                                const dict_index_t *real_index, const ulint *real_offsets, size_t idx,
-                                std::mutex &field_mutex, std::unordered_map<std::string, mysql_field_t> &field_values) {
+bool RedoLogParser::rec_field_parse(Rapid_load_context *context, mem_heap_t *heap, Imcs::RpdTable *rpd_table,
+                                    const rec_t *rec, const dict_index_t *index, const ulint *offsets,
+                                    const dict_index_t *real_index, const ulint *real_offsets, size_t idx,
+                                    std::mutex &field_mutex,
+                                    std::unordered_map<std::string, mysql_field_t> &field_values) {
   /**
    * in mlog_parse_index_v1, we can found that it does not bring the true type of that col
    * into, just only use tow types: DATA_BINARY : DATA_FIXBINARY (`parse_index_fields(...)`)
@@ -719,11 +720,10 @@ bool LogParser::rec_field_parse(Rapid_load_context *context, mem_heap_t *heap, I
 }
 
 // identical to parse_rec_field impl, but it used in co-routine.
-boost::asio::awaitable<void> LogParser::co_parse_field(Rapid_load_context *context, const rec_t *rec,
-                                                       const dict_index_t *index, const ulint *offsets,
-                                                       const dict_index_t *real_index, std::mutex &field_mutex,
-                                                       size_t idx,
-                                                       std::unordered_map<std::string, mysql_field_t> &field_values) {
+boost::asio::awaitable<void> RedoLogParser::co_parse_field(
+    Rapid_load_context *context, const rec_t *rec, const dict_index_t *index, const ulint *offsets,
+    const dict_index_t *real_index, std::mutex &field_mutex, size_t idx,
+    std::unordered_map<std::string, mysql_field_t> &field_values) {
   // switch async context.
   co_await boost::asio::post(boost::asio::use_awaitable);
 
@@ -742,7 +742,7 @@ boost::asio::awaitable<void> LogParser::co_parse_field(Rapid_load_context *conte
   co_return;
 }
 
-boost::asio::awaitable<int> LogParser::parse_rec_fields_async(
+boost::asio::awaitable<int> RedoLogParser::parse_rec_fields_async(
     Rapid_load_context *context, const rec_t *rec, const dict_index_t *index, const ulint *offsets,
     const dict_index_t *real_index, std::unordered_map<std::string, mysql_field_t> &field_values) {
   auto log_parser_pool = ShannonBase::Imcs::Imcs::pool();
@@ -773,9 +773,9 @@ boost::asio::awaitable<int> LogParser::parse_rec_fields_async(
   co_return result;
 }
 
-int LogParser::parse_rec_fields(Rapid_load_context *context, const rec_t *rec, const dict_index_t *index,
-                                const ulint *offsets, const dict_index_t *real_index,
-                                std::unordered_map<std::string, mysql_field_t> &field_values) {
+int RedoLogParser::parse_rec_fields(Rapid_load_context *context, const rec_t *rec, const dict_index_t *index,
+                                    const ulint *offsets, const dict_index_t *real_index,
+                                    std::unordered_map<std::string, mysql_field_t> &field_values) {
   ut_ad(rec);
   ut_ad(rec_validate(rec, offsets));
   ut_ad(rec_offs_validate(rec, index, offsets));
@@ -812,15 +812,16 @@ int LogParser::parse_rec_fields(Rapid_load_context *context, const rec_t *rec, c
   return ShannonBase::SHANNON_SUCCESS;
 }
 
-row_id_t LogParser::find_matched_row(Rapid_load_context *context, std::map<std::string, key_info_t> &keys) {
+row_id_t RedoLogParser::find_matched_row(Rapid_load_context *context, std::map<std::string, key_info_t> &keys) {
   // now that, it use sequentail scan all the chunks to find the match rows.
   // in next, ART will be introduced to accelerate the row finding via index scan.
   return INVALID_ROW_ID;
 }
 
-int LogParser::parse_cur_rec_change_apply_low(Rapid_load_context *context, const rec_t *rec, const dict_index_t *index,
-                                              const dict_index_t *real_index, const ulint *offsets, mlog_id_t type,
-                                              bool all, page_zip_des_t *page_zip, const upd_t *upd, trx_id_t trxid) {
+int RedoLogParser::parse_cur_rec_change_apply_low(Rapid_load_context *context, const rec_t *rec,
+                                                  const dict_index_t *index, const dict_index_t *real_index,
+                                                  const ulint *offsets, mlog_id_t type, bool all,
+                                                  page_zip_des_t *page_zip, const upd_t *upd, trx_id_t trxid) {
   ut_ad(rec);
   ut_ad(rec_validate(rec, offsets));
   ut_ad(rec_offs_validate(rec, index, offsets));
@@ -907,11 +908,11 @@ int LogParser::parse_cur_rec_change_apply_low(Rapid_load_context *context, const
   return res;
 }
 
-byte *LogParser::parse_cur_and_apply_delete_mark_rec(Rapid_load_context *context, byte *ptr, /*!< in: buffer */
-                                                     byte *end_ptr,                          /*!< in: buffer end */
-                                                     buf_block_t *block,                     /*!< in: page or NULL */
-                                                     dict_index_t *index, /*!< in: record descriptor */
-                                                     mtr_t *mtr) {        /*!< in: mtr or NULL */
+byte *RedoLogParser::parse_cur_and_apply_delete_mark_rec(Rapid_load_context *context, byte *ptr, /*!< in: buffer */
+                                                         byte *end_ptr,                          /*!< in: buffer end */
+                                                         buf_block_t *block,  /*!< in: page or NULL */
+                                                         dict_index_t *index, /*!< in: record descriptor */
+                                                         mtr_t *mtr) {        /*!< in: mtr or NULL */
   ulint pos;
   trx_id_t trx_id;
   roll_ptr_t roll_ptr;
@@ -983,11 +984,11 @@ byte *LogParser::parse_cur_and_apply_delete_mark_rec(Rapid_load_context *context
   return (ptr);
 }
 
-byte *LogParser::parse_cur_and_apply_delete_rec(Rapid_load_context *context, byte *ptr, /*!< in: buffer */
-                                                byte *end_ptr,                          /*!< in: buffer end */
-                                                buf_block_t *block,                     /*!< in: page or NULL */
-                                                dict_index_t *index,                    /*!< in: record descriptor */
-                                                mtr_t *mtr) {                           /*!< in: mtr or NULL */
+byte *RedoLogParser::parse_cur_and_apply_delete_rec(Rapid_load_context *context, byte *ptr, /*!< in: buffer */
+                                                    byte *end_ptr,                          /*!< in: buffer end */
+                                                    buf_block_t *block,                     /*!< in: page or NULL */
+                                                    dict_index_t *index, /*!< in: record descriptor */
+                                                    mtr_t *mtr) {        /*!< in: mtr or NULL */
 
   ulint offset;
   page_cur_t cursor;
@@ -1046,15 +1047,15 @@ byte *LogParser::parse_cur_and_apply_delete_rec(Rapid_load_context *context, byt
   return (ptr);
 }
 
-byte *LogParser::parse_cur_and_apply_insert_rec(Rapid_load_context *context,
-                                                bool is_short,            /*!< in: true if short inserts */
-                                                const byte *ptr,          /*!< in: buffer */
-                                                const byte *end_ptr,      /*!< in: buffer end */
-                                                buf_block_t *block,       /*!< in: block or NULL */
-                                                page_t *page,             /*!< in: page or NULL */
-                                                page_zip_des_t *page_zip, /*!< in: page or NULL */
-                                                dict_index_t *index,      /*!< in: record descriptor */
-                                                mtr_t *mtr) {             /*!< in: mtr or NULL */
+byte *RedoLogParser::parse_cur_and_apply_insert_rec(Rapid_load_context *context,
+                                                    bool is_short,            /*!< in: true if short inserts */
+                                                    const byte *ptr,          /*!< in: buffer */
+                                                    const byte *end_ptr,      /*!< in: buffer end */
+                                                    buf_block_t *block,       /*!< in: block or NULL */
+                                                    page_t *page,             /*!< in: page or NULL */
+                                                    page_zip_des_t *page_zip, /*!< in: page or NULL */
+                                                    dict_index_t *index,      /*!< in: record descriptor */
+                                                    mtr_t *mtr) {             /*!< in: mtr or NULL */
 
   ulint origin_offset = 0; /* remove warning */
   ulint end_seg_len;
@@ -1187,7 +1188,7 @@ finish:
   return (const_cast<byte *>(ptr + end_seg_len));
 }
 
-byte *LogParser::parse_and_apply_upd_rec_in_place(
+byte *RedoLogParser::parse_and_apply_upd_rec_in_place(
     Rapid_load_context *context,    /*!< in: context */
     rec_t *rec,                     /*!< in/out: record where replaced */
     const dict_index_t *index,      /*!< in: the index the record belongs to */
@@ -1217,12 +1218,13 @@ byte *LogParser::parse_and_apply_upd_rec_in_place(
   return rec;
 }
 
-byte *LogParser::parse_cur_update_in_place_and_apply(Rapid_load_context *context, byte *ptr, /*!< in: buffer */
-                                                     byte *end_ptr,                          /*!< in: buffer end */
-                                                     buf_block_t *block,                     /*!< in: block or NULL */
-                                                     page_t *page,                           /*!< in: page or NULL */
-                                                     page_zip_des_t *page_zip, /*!< in/out: compressed page, or NULL */
-                                                     dict_index_t *index) {    /*!< in: index corresponding to page */
+byte *RedoLogParser::parse_cur_update_in_place_and_apply(
+    Rapid_load_context *context, byte *ptr, /*!< in: buffer */
+    byte *end_ptr,                          /*!< in: buffer end */
+    buf_block_t *block,                     /*!< in: block or NULL */
+    page_t *page,                           /*!< in: page or NULL */
+    page_zip_des_t *page_zip,               /*!< in/out: compressed page, or NULL */
+    dict_index_t *index) {                  /*!< in: index corresponding to page */
   ulint flags{0};
   rec_t *rec{nullptr};
   upd_t *update{nullptr};
@@ -1287,13 +1289,13 @@ func_exit:
 
 /** Parses a log record of copying a record list end to a new created page.
  @return end of log record or NULL */
-byte *LogParser::parse_copy_rec_list_to_created_page(Rapid_load_context *context, byte *ptr, /*!< in: buffer */
-                                                     byte *end_ptr,                          /*!< in: buffer end */
-                                                     buf_block_t *block,                     /*!< in: block or NULL */
-                                                     page_t *page,                           /*!< in: page or NULL */
-                                                     page_zip_des_t *page_zip,               /*!< in: page or NULL */
-                                                     dict_index_t *index, /*!< in: record descriptor */
-                                                     mtr_t *mtr) {        /*!< in: mtr or NULL */
+byte *RedoLogParser::parse_copy_rec_list_to_created_page(Rapid_load_context *context, byte *ptr, /*!< in: buffer */
+                                                         byte *end_ptr,                          /*!< in: buffer end */
+                                                         buf_block_t *block,       /*!< in: block or NULL */
+                                                         page_t *page,             /*!< in: page or NULL */
+                                                         page_zip_des_t *page_zip, /*!< in: page or NULL */
+                                                         dict_index_t *index,      /*!< in: record descriptor */
+                                                         mtr_t *mtr) {             /*!< in: mtr or NULL */
 
   byte *rec_end;
   ulint log_data_len;
@@ -1319,12 +1321,12 @@ byte *LogParser::parse_copy_rec_list_to_created_page(Rapid_load_context *context
 
 /** Parses a redo log record of reorganizing a page.
  @return end of log record or NULL */
-byte *LogParser::parse_btr_page_reorganize(byte *ptr,           /*!< in: buffer */
-                                           byte *end_ptr,       /*!< in: buffer end */
-                                           dict_index_t *index, /*!< in: record descriptor */
-                                           bool compressed,     /*!< in: true if compressed page */
-                                           buf_block_t *block,  /*!< in: page to be reorganized, or NULL */
-                                           mtr_t *mtr) {        /*!< in: mtr or NULL */
+byte *RedoLogParser::parse_btr_page_reorganize(byte *ptr,           /*!< in: buffer */
+                                               byte *end_ptr,       /*!< in: buffer end */
+                                               dict_index_t *index, /*!< in: record descriptor */
+                                               bool compressed,     /*!< in: true if compressed page */
+                                               buf_block_t *block,  /*!< in: page to be reorganized, or NULL */
+                                               mtr_t *mtr) {        /*!< in: mtr or NULL */
   ulint level;
 
   ut_ad(index != nullptr);
@@ -1351,10 +1353,10 @@ byte *LogParser::parse_btr_page_reorganize(byte *ptr,           /*!< in: buffer 
   return (ptr);
 }
 
-byte *LogParser::parse_btr_cur_del_mark_set_sec_rec(byte *ptr,     /*!< in: buffer */
-                                                    byte *end_ptr, /*!< in: buffer end */
-                                                    page_t *page,  /*!< in/out: page or NULL */
-                                                    page_zip_des_t *page_zip) {
+byte *RedoLogParser::parse_btr_cur_del_mark_set_sec_rec(byte *ptr,     /*!< in: buffer */
+                                                        byte *end_ptr, /*!< in: buffer end */
+                                                        page_t *page,  /*!< in/out: page or NULL */
+                                                        page_zip_des_t *page_zip) {
   if (end_ptr < ptr + 3) return (nullptr);
 
   auto val [[maybe_unused]] = mach_read_from_1(ptr);
@@ -1381,9 +1383,9 @@ byte *LogParser::parse_btr_cur_del_mark_set_sec_rec(byte *ptr,     /*!< in: buff
 
 /** Parses a redo log record of adding an undo log record.
  @return end of log record or NULL */
-byte *LogParser::parse_trx_undo_add_undo_rec(byte *ptr,      /*!< in: buffer */
-                                             byte *end_ptr,  /*!< in: buffer end */
-                                             page_t *page) { /*!< in: page or NULL */
+byte *RedoLogParser::parse_trx_undo_add_undo_rec(byte *ptr,      /*!< in: buffer */
+                                                 byte *end_ptr,  /*!< in: buffer end */
+                                                 page_t *page) { /*!< in: page or NULL */
   ulint len;
 
   if (end_ptr < ptr + 2) return (nullptr);
@@ -1398,7 +1400,7 @@ byte *LogParser::parse_trx_undo_add_undo_rec(byte *ptr,      /*!< in: buffer */
   return (ptr + len);
 }
 
-byte *LogParser::parse_page_header(mlog_id_t type, const byte *ptr, const byte *end_ptr, page_t *page, mtr_t *mtr) {
+byte *RedoLogParser::parse_page_header(mlog_id_t type, const byte *ptr, const byte *end_ptr, page_t *page, mtr_t *mtr) {
   trx_id_t trx_id [[maybe_unused]] = mach_u64_parse_compressed(&ptr, end_ptr);
 
   if (ptr != nullptr && page != nullptr) {
@@ -1416,12 +1418,12 @@ byte *LogParser::parse_page_header(mlog_id_t type, const byte *ptr, const byte *
   return (const_cast<byte *>(ptr));
 }
 
-byte *LogParser::advance_mlog_parse_nbytes(mlog_id_t type,      /*!< in: log record type: MLOG_1BYTE, ... */
-                                           const byte *ptr,     /*!< in: buffer */
-                                           const byte *end_ptr, /*!< in: buffer end */
-                                           byte *page,          /*!< in: page where to apply the log
-                                                                record, or NULL */
-                                           void *page_zip)      /*!< in/out: compressed page, or NULL */
+byte *RedoLogParser::advance_mlog_parse_nbytes(mlog_id_t type,      /*!< in: log record type: MLOG_1BYTE, ... */
+                                               const byte *ptr,     /*!< in: buffer */
+                                               const byte *end_ptr, /*!< in: buffer end */
+                                               byte *page,          /*!< in: page where to apply the log
+                                                                    record, or NULL */
+                                               void *page_zip)      /*!< in/out: compressed page, or NULL */
 {
   ulint offset;
 
@@ -1448,9 +1450,9 @@ byte *LogParser::advance_mlog_parse_nbytes(mlog_id_t type,      /*!< in: log rec
   return const_cast<byte *>(ptr);
 }
 
-byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_id_t type, byte *ptr, byte *end_ptr,
-                                             space_id_t space_id, page_no_t page_no, buf_block_t *block, mtr_t *mtr,
-                                             lsn_t start_lsn) {
+byte *RedoLogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_id_t type, byte *ptr, byte *end_ptr,
+                                                 space_id_t space_id, page_no_t page_no, buf_block_t *block, mtr_t *mtr,
+                                                 lsn_t start_lsn) {
   /*same as the recv_add_to_hash_table does. dont not add the the system opers
     mlogs when pop thread has been started. such as mlogs of `LOG_DUMMY` table.
   */
@@ -2027,8 +2029,8 @@ byte *LogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, mlog_i
   return ptr;
 }
 
-ulint LogParser::parse_log_rec(Rapid_load_context *context, mlog_id_t *type, byte *ptr, byte *end_ptr,
-                               space_id_t *space_id, page_no_t *page_no, byte **body) {
+ulint RedoLogParser::parse_log_rec(Rapid_load_context *context, mlog_id_t *type, byte *ptr, byte *end_ptr,
+                                   space_id_t *space_id, page_no_t *page_no, byte **body) {
   byte *new_ptr;
 
   *body = nullptr;
@@ -2100,7 +2102,7 @@ ulint LogParser::parse_log_rec(Rapid_load_context *context, mlog_id_t *type, byt
   return new_ptr - ptr;
 }
 
-ulint LogParser::parse_single_rec(Rapid_load_context *context, byte *ptr, byte *end_ptr) {
+ulint RedoLogParser::parse_single_rec(Rapid_load_context *context, byte *ptr, byte *end_ptr) {
   /* Try to parse a log record, fetching its type, space id,
   page no, and a pointer to the body of the log record */
 
@@ -2113,7 +2115,7 @@ ulint LogParser::parse_single_rec(Rapid_load_context *context, byte *ptr, byte *
   return ret;
 }
 
-ulint LogParser::parse_multi_rec(Rapid_load_context *context, byte *ptr, byte *end_ptr) {
+ulint RedoLogParser::parse_multi_rec(Rapid_load_context *context, byte *ptr, byte *end_ptr) {
   ut_a(end_ptr >= ptr);
   ulint parsed_bytes{0}, n_recs{0};
 
@@ -2168,7 +2170,7 @@ ulint LogParser::parse_multi_rec(Rapid_load_context *context, byte *ptr, byte *e
 }
 
 // handle single mtr
-uint LogParser::parse_redo(Rapid_load_context *context, byte *ptr, byte *end_ptr) {
+uint RedoLogParser::parse_redo(Rapid_load_context *context, byte *ptr, byte *end_ptr) {
   /**
    * after secondary_load command excuted, all the data read from data file. the
    * last checkpoint lsn makes all the data lsn is samller than it were written
@@ -2195,34 +2197,22 @@ uint LogParser::parse_redo(Rapid_load_context *context, byte *ptr, byte *end_ptr
   return (single_rec) ? parse_single_rec(context, ptr, end_ptr) : parse_multi_rec(context, ptr, end_ptr);
 }
 
-ChangeApplyResult LogParser::apply_change(Rapid_load_context &context, change_record_buff_t &record) {
-  ChangeApplyResult result;
-  result.stale_reason = stale_reason_t::RPD_PARSER_ERROR;
-
-  LogParser::ensure_index_cache();
+LogParser::ChangeApplyResult RedoLogParser::apply_change(Rapid_load_context &context, change_record_buff_t &record,
+                                                         uint64_t change_id) {
+  (void)change_id;
+  RedoLogParser::ensure_index_cache();
 
   // Source is the record-format contract. REDO records are routed only to
-  // LogParser and never through COPY_INFO transaction semantics.
-  context.m_trx = nullptr;
-  context.m_extra_info.m_trxid = 0;
-  context.m_extra_info.m_scn = 0;
-  context.m_offpage_data0 = nullptr;
-  context.m_offpage_data1 = nullptr;
-#ifndef NDEBUG
-  context.m_schema_name.clear();
-  context.m_table_name.clear();
-  context.m_sch_tb_name.clear();
-#endif
+  // RedoLogParser and never through COPY_INFO transaction semantics.
+  reset_context(context);
 
   byte *start = record.m_buff0.get();
   byte *end = start + record.m_size;
-  result.parsed_bytes = parse_redo(&context, start, end);
-  result.status = (result.parsed_bytes == record.m_size) ? ChangeApplyResult::Status::APPLIED
-                                                         : ChangeApplyResult::Status::RETRYABLE;
-  return result;
+  const size_t parsed = parse_redo(&context, start, end);
+  return make_result(record, parsed, false, stale_reason_t::RPD_PARSER_ERROR);
 }
 
-bool LogParser::validate_record(const change_record_buff_t &record, uint64_t start_lsn) {
+bool RedoLogParser::validate_record(const change_record_buff_t &record, uint64_t start_lsn) const {
   (void)record;
   // REDO records need an ordering position and serialized redo bytes; the size
   // and buffer checks live in the generic producer validation.

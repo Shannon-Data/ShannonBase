@@ -52,10 +52,11 @@
 #ifndef __SHANNONBASE_LOG_BINLOG_PARSER_H__
 #define __SHANNONBASE_LOG_BINLOG_PARSER_H__
 
+#include <atomic>
 #include <functional>
+#include <string>
 #include <vector>
-#include "storage/rapid_engine/populate/log_change_notification.h"
-#include "storage/rapid_engine/populate/log_commons.h"
+#include "storage/rapid_engine/include/rapid_const.h"
 
 class THD;
 struct TABLE;
@@ -63,27 +64,42 @@ struct LEX;
 
 namespace ShannonBase {
 namespace Populate {
-struct BinlogTableBinding {
-  TABLE *table;
-  table_id_t id;
-  BinlogPosition floor;
-  const char *db{nullptr};
-  const char *name{nullptr};
-};
+struct change_record_buff_t;
 
-struct BinlogTransaction {
-  BinlogPosition end;
-  std::vector<change_record_buff_t> changes;
+struct BinlogPosition {
+  std::string file;
+  uint64_t offset{0};
+  std::string prefix_digest;
+
+  bool valid() const { return !file.empty() && offset >= 4; }
 };
 
 // One bounded, ordered read of the local binlog. No SQL or replication apply is
 // executed. Only complete source transactions at or below committed_end escape.
 class BinlogParser {
  public:
+  // Identifies which opened source TABLE a decoded row change belongs to.
+  struct BinlogTableBinding {
+    TABLE *table;          // Opened source handle; stays open for the whole batch.
+    table_id_t id;         // Source table id recorded in each change record.
+    BinlogPosition floor;  // Earliest binlog position pending for this table.
+    const char *db{nullptr};
+    const char *name{nullptr};
+  };
+
+  // One complete source transaction and the position just past its commit.
+  struct BinlogTransaction {
+    BinlogPosition end;
+    std::vector<change_record_buff_t> changes;
+  };
+
   static bool read_batch(THD *, const std::vector<BinlogTableBinding> &, const BinlogPosition &start,
                          const BinlogPosition &committed_end, std::vector<BinlogTransaction> &,
                          BinlogPosition &assembled_end, const char **failure_reason = nullptr,
                          const std::atomic<bool> *cancel = nullptr, bool recovery = false) noexcept;
+
+  // True when row changes can be decoded and applied: the table has a primary
+  // key, no foreign keys, and no generated or array columns.
   static bool supports(const TABLE *);
 };
 
@@ -105,8 +121,10 @@ class CommittedBinlog {
   static const char *check_configuration(THD *);
   static bool attach(THD *, TABLE *, const BinlogPosition &baseline);
   static void detach(table_id_t);
+
   static void shutdown();
   static void notify_dml(THD *, TABLE *, table_id_t) noexcept;
+
   // Called only from the authoritative after_commit observer. No row capture,
   // allocation, disk I/O, queue-space wait or Rapid transaction participant.
   // after_commit supplies this transaction's end, never get_current_log().
