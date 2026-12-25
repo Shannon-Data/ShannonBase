@@ -87,10 +87,25 @@ CREATE TABLE keep_bg(id INT PRIMARY KEY) SECONDARY_ENGINE=rapid;
 INSERT INTO keep_bg VALUES (1);
 ALTER TABLE keep_bg SECONDARY_LOAD;
 SET DEBUG_SYNC='RESET';
+# Apply one participant before commit. Removing the other must finish this
+# transaction even when the commit queue has already been processed.
+BEGIN;
+INSERT INTO keep_bg VALUES (0);
+--connect(observer,localhost,root,,sh_bufgen)
+SET use_secondary_engine=FORCED;
+--let $visible = `SELECT COUNT(*) FROM keep_bg`
+if ($visible != 1) {
+  --die Uncommitted participant is visible
+}
+--disconnect observer
+--connection default
 SET GLOBAL debug='+d,rapid_pause_before_queue_handoff';
 INSERT INTO t_bg VALUES (8,80);
 SET DEBUG_SYNC='now WAIT_FOR rapid_queue_selected';
+COMMIT;
+SET debug='+d,rapid_unload_last_pending_table';
 ALTER TABLE t_bg SECONDARY_UNLOAD;
+SET debug='-d,rapid_unload_last_pending_table';
 SET GLOBAL debug='-d,rapid_pause_before_queue_handoff';
 SET DEBUG_SYNC='now SIGNAL rapid_queue_continue';
 INSERT INTO keep_bg VALUES (2);

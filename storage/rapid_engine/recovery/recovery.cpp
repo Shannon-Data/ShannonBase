@@ -992,14 +992,17 @@ bool RecoveryJob::reload_normal_table(THD *thd) {
   context.m_thd = thd;
   context.m_table = source;
   context.m_table_id = source->file->get_table_id();
-  context.m_extra_info.m_scn = TransactionCoordinator::instance().allocate_scn();
+  auto &coordinator = TransactionCoordinator::instance();
+  const uint64_t load_scn = coordinator.allocate_scn();
+  if (!load_scn) return false;
+  auto abandon_scn = create_scope_guard([&] { coordinator.abandon_commit_scn(load_scn); });
+  context.m_extra_info.m_scn = load_scn;
   // Bulk source loads create committed baseline rows without DML journals.
   context.m_extra_info.m_oper = ShannonBase::Rapid_context::extra_info_t::OperType::LOAD;
 
   RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::BEGIN);
   int result = ha_rapid::load_table(&context, source);
   if (result == SHANNON_SUCCESS) {
-    TransactionCoordinator::instance().observe_commit_scn(context.m_extra_info.m_scn);
     auto table =
         Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(context.m_table_id);
     if (!table || !register_in_loaded_tables(thd, source, table.get())) {
@@ -1008,7 +1011,10 @@ bool RecoveryJob::reload_normal_table(THD *thd) {
       RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::END);
     }
   }
-  return (result == SHANNON_SUCCESS);
+  if (result != SHANNON_SUCCESS) return false;
+  coordinator.observe_commit_scn(load_scn);
+  abandon_scn.release();
+  return true;
 }
 
 bool RecoveryJob::reload_partitioned_table(THD *thd) {
@@ -1036,9 +1042,13 @@ bool RecoveryJob::reload_partitioned_table(THD *thd) {
     sql_print_error("RecoveryJob: cannot start a Rapid transaction for %s", context.m_sch_tb_name.c_str());
     return false;
   }
+  auto &coordinator = TransactionCoordinator::instance();
+  const uint64_t load_scn = coordinator.allocate_scn();
+  if (!load_scn) return false;
+  auto abandon_scn = create_scope_guard([&] { coordinator.abandon_commit_scn(load_scn); });
   context.m_trx->begin_stmt();
   context.m_extra_info.m_trxid = context.m_trx->get_id();
-  context.m_extra_info.m_scn = TransactionCoordinator::instance().allocate_scn();
+  context.m_extra_info.m_scn = load_scn;
 
   RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::BEGIN);
   int result = ha_rapidpart::load_table(&context, source);
@@ -1061,7 +1071,10 @@ bool RecoveryJob::reload_partitioned_table(THD *thd) {
     if (success) RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::END);
   }
 
-  return success;
+  if (!success) return false;
+  coordinator.observe_commit_scn(load_scn);
+  abandon_scn.release();
+  return true;
 }
 
 bool DDWorker::start() {

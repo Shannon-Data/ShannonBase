@@ -214,30 +214,11 @@ class RedoLogParser : public LogParser {
   ////parse the multi log rec. retunr parsed byte size.
   ulint parse_multi_rec(Rapid_load_context* context, byte *ptr, byte *end_ptr);
 
-  // gets blocks by page no and space id
-  inline buf_block_t *get_block(space_id_t space_id, page_no_t page_no) {
-    buf_block_t *block{nullptr};
-    const page_id_t page_id(space_id, page_no);
-    bool found;
-    const page_size_t page_size = fil_space_get_page_size(space_id, &found);
-    if (found && buf_page_peek(page_id)) {
-      mtr_t mtr_p;
-      mtr_start(&mtr_p);
-      block = buf_page_get_gen(page_id, page_size, RW_SX_LATCH, nullptr, Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE,
-                              &mtr_p);
-      mtr_commit(&mtr_p);
-    }
-    return block;
-  }
+  // is a valid data record (not a node pointer or infimum/supremum sentinel).
+  inline bool is_data_rec(rec_t* rec) { return rec_get_status(rec) == REC_STATUS_ORDINARY; }
 
-  //is a valid data record.
-  inline bool is_data_rec(rec_t* rec) {
-    auto status = rec_get_status(rec);
-    return (status == REC_STATUS_ORDINARY || status == REC_STATUS_INFIMUM || status == REC_STATUS_SUPREMUM) ? true : false;
-  }
-
-  inline bool check_key_field(std::unordered_map<std::string, ShannonBase::key_meta_t>& keys,
-                              const char* field_name);
+  bool check_key_field(std::unordered_map<std::string, ShannonBase::key_meta_t>& keys,
+                       const char* field_name);
 
   byte *advance_parseMetadataLog(table_id_t id, uint64_t version, byte *ptr,
                                  byte *end);
@@ -299,9 +280,8 @@ class RedoLogParser : public LogParser {
                         std::unordered_map<std::string, mysql_field_t> &field_values);
  private:
   alignas(CACHE_LINE_SIZE) static SHANNON_THREAD_LOCAL uchar mysql_field_data_1[MAX_FIELD_WIDTH];
-  static SHANNON_THREAD_LOCAL uchar padding[CACHE_LINE_SIZE - (MAX_FIELD_WIDTH % CACHE_LINE_SIZE)]; // padding
   // to indicate whether to use co-routine if # of fields is over this threshold.
-  static ShannonBase::Utils::SimpleRatioAdjuster m_adaptive_ratio;
+  static SHANNON_THREAD_LOCAL ShannonBase::Utils::SimpleRatioAdjuster m_adaptive_ratio;
 };
 }  // namespace RedoLog
 }  // namespace Populate

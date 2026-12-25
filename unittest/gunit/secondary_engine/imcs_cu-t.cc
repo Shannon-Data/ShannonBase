@@ -260,6 +260,73 @@ TEST_F(ImcuRebuild, SnapshotPredatingDeleteKeepsBaseValue) {
   EXPECT_FALSE(imcu->get_transaction_journal()->is_row_visible(2, 0, 100, false));
 }
 
+TEST_F(ImcuRebuild, RowAndCellRespectPrimaryVisibilityBeforeAndAfterPublication) {
+  struct Reader : Transaction {
+    Reader() : Transaction(nullptr) {}
+    bool has_snapshot() const override { return true; }
+    bool changes_visible(ID id, const char *) override { return id == 42 && sees_writer; }
+    bool sees_writer{false};
+  } reader;
+  Rapid_load_context writer;
+  writer.m_extra_info.m_trxid = 42;
+  writer.m_extra_info.m_scn = 0;
+  ASSERT_EQ(imcu->delete_row(&writer, 2), SHANNON_SUCCESS);
+  auto *cu = imcu->get_cu(1);
+  int32 value = 17;
+  ASSERT_EQ(cu->write(nullptr, 0, pointer_cast<const uchar *>(&value), sizeof(value)), SHANNON_SUCCESS);
+  value = 29;
+  ASSERT_EQ(cu->update(&writer, 0, pointer_cast<const uchar *>(&value), sizeof(value)), SHANNON_SUCCESS);
+
+  auto check = [&] {
+    for (bool visible : {false, true}) {
+      reader.sees_writer = visible;
+      // Deliberately put the physical SCN on the opposite side of the commit.
+      const uint64_t scn = visible ? 1 : 100;
+      EXPECT_EQ(imcu->get_transaction_journal()->is_row_visible(2, 0, scn, false, &reader, nullptr), !visible);
+      VisibleCell cell;
+      ASSERT_TRUE(cu->get_visible_cell(0, false, 0, scn, &reader, nullptr, cell));
+      ASSERT_NE(cell.slot, nullptr);
+      int32 observed;
+      std::memcpy(&observed, cell.slot, sizeof(observed));
+      EXPECT_EQ(observed, visible ? 29 : 17);
+    }
+  };
+  check();
+  imcu->commit_transaction(42, 50);
+  check();
+}
+
+TEST_F(ImcuRebuild, FailedUndoKeepsJournalUntilRetryRestoresCell) {
+  Rapid_load_context writer;
+  writer.m_extra_info.m_scn = 0;
+  std::unordered_map<uint32, RowBuffer::ColumnValue> updates;
+  int32 value = 72;
+  ASSERT_EQ(imcu->get_cu(1)->write(nullptr, 0, pointer_cast<const uchar *>(&value), sizeof(value)), SHANNON_SUCCESS);
+  value = 73;
+  auto &column = updates[1];
+  column.data = pointer_cast<const uchar *>(&value);
+  column.length = sizeof(value);
+  column.flags.is_null = false;
+  writer.m_extra_info.m_trxid = 42;
+  ASSERT_EQ(imcu->update_row(&writer, 0, updates), SHANNON_SUCCESS);
+  writer.m_extra_info.m_trxid = 43;
+  value = 74;
+  ASSERT_EQ(imcu->update_row(&writer, 0, updates), SHANNON_SUCCESS);
+
+  // The newer writer owns the head. Undo of 42 must fail without
+  // discarding the journal registration needed to retry its column undo.
+  auto *journal = imcu->get_transaction_journal();
+  ASSERT_FALSE(imcu->rollback_transaction(42));
+  EXPECT_TRUE(journal->has_transaction(42));
+  ASSERT_TRUE(imcu->rollback_transaction(43));
+  ASSERT_TRUE(imcu->rollback_transaction(42));
+  EXPECT_FALSE(journal->has_transaction(42));
+  EXPECT_EQ(imcu->get_cu(1)->get_version_count(nullptr), 0u);
+  int32 restored;
+  std::memcpy(&restored, imcu->get_cu(1)->get_data_address(0), sizeof(restored));
+  EXPECT_EQ(restored, 72);
+}
+
 TEST_F(ImcuRebuild, BeforeImageRequiresBothGarbageCollectionFences) {
   CU *cu = imcu->get_cu(1);
   Rapid_load_context context;

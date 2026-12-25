@@ -33,6 +33,8 @@
 
 #include "storage/rapid_engine/populate/log_redolog.h"
 #include <algorithm>
+#include <limits>
+#include <memory>
 #include <set>
 
 #include "current_thd.h"
@@ -74,7 +76,30 @@ namespace {
 // to accelerate it.
 std::unordered_map<uint64, const dict_index_t *> shannon_indexes_cache;
 std::unordered_map<uint64, std::pair<std::string, std::string>> shannon_indexes_name;
+std::unordered_map<uint64, std::shared_ptr<dict_table_t>> shannon_indexes_tables;
 std::shared_mutex shannon_indexes_cache_mutex;
+
+// RAII bookkeeping for the autopilot's propagation-delay check. Key format
+// matches RpdMirror's "schema.table" full_name.
+class PropagationTableScope {
+ public:
+  explicit PropagationTableScope(std::string key) : m_key(std::move(key)) {
+    std::unique_lock<std::shared_mutex> lock(propagation_state().tables_mutex);
+    propagation_state().tables.emplace(m_key);
+  }
+
+  ~PropagationTableScope() {
+    std::unique_lock<std::shared_mutex> lock(propagation_state().tables_mutex);
+    auto it = propagation_state().tables.find(m_key);
+    if (it != propagation_state().tables.end()) propagation_state().tables.erase(it);
+  }
+
+  PropagationTableScope(const PropagationTableScope &) = delete;
+  PropagationTableScope &operator=(const PropagationTableScope &) = delete;
+
+ private:
+  std::string m_key;
+};
 
 // Scan mysql.indexes and cache every user index. Incremental: ids already
 // cached are kept, so a later call only adds indexes created since.
@@ -118,9 +143,15 @@ void RedoLogParser::ensure_index_cache() {
 }
 
 void RedoLogParser::clear_index_cache() {
-  std::unique_lock<std::shared_mutex> lock(shannon_indexes_cache_mutex);
-  shannon_indexes_cache.clear();
-  shannon_indexes_name.clear();
+  std::unordered_map<uint64, std::shared_ptr<dict_table_t>> tables;
+  {
+    std::unique_lock<std::shared_mutex> lock(shannon_indexes_cache_mutex);
+    shannon_indexes_cache.clear();
+    shannon_indexes_name.clear();
+    tables.swap(shannon_indexes_tables);
+  }
+  // Release the retained table references outside the cache lock.
+  tables.clear();
 }
 
 namespace {
@@ -161,10 +192,29 @@ int load_index_caches() {
         slock.unlock();
         std::unique_lock<std::shared_mutex> ex_lock(shannon_indexes_cache_mutex);
         if (shannon_indexes_cache.find(index_rec->id) == shannon_indexes_cache.end()) {  // double check
-          shannon_indexes_cache[index_rec->id] = index_rec;
           std::string db_name, table_name;
           index_rec->table->get_table_name(db_name, table_name);
-          shannon_indexes_name[index_rec->id] = std::make_pair(db_name, table_name);
+
+          // Retain an open reference to the table so cached index pointers
+          // cannot dangle when the temporary DD handle below is closed.
+          std::string full_name = db_name + "/" + table_name;
+          dict_table_t *held = dict_table_open_on_name(full_name.c_str(), true, false, DICT_ERR_IGNORE_NONE);
+          const dict_index_t *index_to_cache{nullptr};
+          if (held != nullptr) {
+            for (const dict_index_t *candidate = held->first_index(); candidate != nullptr;
+                 candidate = candidate->next()) {
+              if (candidate->id == index_rec->id) {
+                index_to_cache = candidate;
+                break;
+              }
+            }
+          }
+          if (held != nullptr && index_to_cache != nullptr) {
+            shannon_indexes_cache[index_rec->id] = index_to_cache;
+            shannon_indexes_name[index_rec->id] = std::make_pair(db_name, table_name);
+            shannon_indexes_tables[index_rec->id] =
+                std::shared_ptr<dict_table_t>(held, [](dict_table_t *table) { dict_table_close(table, false, false); });
+          }
         }
       }
     }
@@ -205,9 +255,9 @@ const std::unordered_map<std::string, SYS_FIELD_TYPE_ID> &current_sys_field_map(
 }
 }  // namespace
 
-alignas(CACHE_LINE_SIZE) SHANNON_THREAD_LOCAL uchar RedoLogParser::mysql_field_data_1[MAX_FIELD_WIDTH] = {0};
+alignas(CACHE_LINE_SIZE) SHANNON_THREAD_LOCAL uchar RedoLogParser::mysql_field_data_1[MAX_FIELD_WIDTH]{};
 
-ShannonBase::Utils::SimpleRatioAdjuster RedoLogParser::m_adaptive_ratio(0.3);
+SHANNON_THREAD_LOCAL ShannonBase::Utils::SimpleRatioAdjuster RedoLogParser::m_adaptive_ratio(0.3);
 
 static inline bool is_system_tablespace(space_id_t space_id) {
   auto is_sys_space = (space_id == 0) ? true : false;
@@ -266,7 +316,7 @@ bool RedoLogParser::check_key_field(std::unordered_map<std::string, ShannonBase:
 
 int RedoLogParser::store_field_in_mysql_format(const dict_index_t *index, const dict_col_t *col, const byte *dest,
                                                const byte *src, ulint mlen, ulint plen) {
-  mysql_row_templ_t templ;
+  mysql_row_templ_t templ{};
   templ.col_no = col->ind;
   templ.rec_field_no = col->get_phy_pos();
   templ.clust_rec_field_no = col->get_phy_pos();
@@ -311,7 +361,7 @@ byte *RedoLogParser::advance_parseMetadataLog(table_id_t id, uint64_t version, b
   ut_ad(dict_persist->persisters != nullptr);
 
   Persister *persister = dict_persist->persisters->get(type);
-  if (persister == nullptr) return ptr;
+  if (persister == nullptr) return nullptr;
 
   ptr++;
 
@@ -319,6 +369,7 @@ byte *RedoLogParser::advance_parseMetadataLog(table_id_t id, uint64_t version, b
   bool corrupt;
   ulint consumed = persister->read(new_entry, ptr, end - ptr, &corrupt);
 
+  if (consumed > static_cast<ulint>(end - ptr)) return nullptr;
   if (corrupt) return ptr + consumed;
 
   if (consumed == 0) return nullptr;
@@ -341,10 +392,11 @@ byte *RedoLogParser::parse_tablespace_redo_rename(byte *ptr, const byte *end, co
   /* Read and check the RENAME FROM_NAME. */
   ulint from_len = mach_read_from_2(ptr);
   ptr += 2;
-  char *from_name = reinterpret_cast<char *>(ptr);
 
   /* Check if the 'from' file name is valid. */
   if (end < ptr + from_len) return nullptr;
+  const byte *from_ptr = ptr;
+  const std::string from_name(reinterpret_cast<const char *>(from_ptr), from_len);
 
   std::string whats_wrong;
   constexpr char more_than_five[] = "The length must be >= 5.";
@@ -353,13 +405,9 @@ byte *RedoLogParser::parse_tablespace_redo_rename(byte *ptr, const byte *end, co
   if (from_len < 5) {
     err_found = true;
     whats_wrong.assign(more_than_five);
-  } else {
-    std::string name{from_name};
-
-    if (!Fil_path::has_suffix(IBD, name)) {
-      err_found = true;
-      whats_wrong.assign(end_with_ibd);
-    }
+  } else if (!Fil_path::has_suffix(IBD, from_name)) {
+    err_found = true;
+    whats_wrong.assign(end_with_ibd);
   }
 
   if (err_found) {
@@ -369,23 +417,22 @@ byte *RedoLogParser::parse_tablespace_redo_rename(byte *ptr, const byte *end, co
   }
 
   ptr += from_len;
-  Fil_path::normalize(from_name);
+  if (end < ptr + 2) return nullptr;
 
   /* Read and check the RENAME TO_NAME. */
   ulint to_len = mach_read_from_2(ptr);
   ptr += 2;
-  char *to_name = reinterpret_cast<char *>(ptr);
 
   /* Check if the 'to' file name is valid. */
   if (end < ptr + to_len) return nullptr;
+  const byte *to_ptr = ptr;
+  const std::string to_name(reinterpret_cast<const char *>(to_ptr), to_len);
 
   if (to_len < 5) {
     err_found = true;
     whats_wrong.assign(more_than_five);
   } else {
-    std::string name{to_name};
-
-    if (!Fil_path::has_suffix(IBD, name)) {
+    if (!Fil_path::has_suffix(IBD, to_name)) {
       err_found = true;
       whats_wrong.assign(end_with_ibd);
     }
@@ -398,13 +445,8 @@ byte *RedoLogParser::parse_tablespace_redo_rename(byte *ptr, const byte *end, co
   }
 
   ptr += to_len;
-  Fil_path::normalize(to_name);
 
-  /* Update filename with correct partition case, if needed. */
-  std::string to_name_str(to_name);
-  std::string space_name;
-
-  if (from_len == to_len && strncmp(to_name, from_name, to_len) == 0) {
+  if (from_len == to_len && from_name == to_name) {
     ib::error(ER_IB_MSG_360) << "MLOG_FILE_RENAME: The from and to name are the" << " same: '" << from_name << "', '"
                              << to_name << "'";
 
@@ -431,10 +473,9 @@ byte *RedoLogParser::parse_tablespace_redo_delete(byte *ptr, const byte *end, co
 
   /* Do we have the full/valid file name. */
   if (end < ptr + len || len < 5) {
-    if (len < 5) {
-      char name[6];
-
-      snprintf(name, sizeof(name), "%.*s", (int)len, ptr);
+    if (len < 5 && end >= ptr) {
+      const size_t available = std::min<size_t>(len, static_cast<size_t>(end - ptr));
+      const std::string name(reinterpret_cast<const char *>(ptr), available);
 
       ib::error(ER_IB_MSG_362) << "MLOG_FILE_DELETE : Invalid file name." << " Length (" << len << ") must be >= 5"
                                << " and end in '.ibd'. File name in the" << " redo log is '" << name << "'";
@@ -443,10 +484,7 @@ byte *RedoLogParser::parse_tablespace_redo_delete(byte *ptr, const byte *end, co
     return nullptr;
   }
 
-  char *name = reinterpret_cast<char *>(ptr);
-
-  Fil_path::normalize(name);
-
+  const std::string name(reinterpret_cast<const char *>(ptr), len);
   ptr += len;
 
   if (!(Fil_path::has_suffix(IBD, name) || fsp_is_undo_tablespace(page_id.space()))) return nullptr;
@@ -473,10 +511,9 @@ byte *RedoLogParser::parse_tablespace_redo_create(byte *ptr, const byte *end, co
 
   /* Do we have the full/valid file name. */
   if (end < ptr + len || len < 5) {
-    if (len < 5) {
-      char name[6];
-
-      snprintf(name, sizeof(name), "%.*s", (int)len, ptr);
+    if (len < 5 && end >= ptr) {
+      const size_t available = std::min<size_t>(len, static_cast<size_t>(end - ptr));
+      const std::string name(reinterpret_cast<const char *>(ptr), available);
 
       ib::error(ER_IB_MSG_355) << "MLOG_FILE_CREATE : Invalid file name." << " Length (" << len << ") must be >= 5"
                                << " and end in '.ibd'. File name in the" << " redo log is '" << name << "'";
@@ -485,13 +522,10 @@ byte *RedoLogParser::parse_tablespace_redo_create(byte *ptr, const byte *end, co
     return nullptr;
   }
 
-  char *name = reinterpret_cast<char *>(ptr);
-
-  Fil_path::normalize(name);
-
+  const std::string name(reinterpret_cast<const char *>(ptr), len);
   ptr += len;
 
-  if (!(Fil_path::has_suffix(IBD, name))) return nullptr;
+  if (!(Fil_path::has_suffix(IBD, name) || fsp_is_undo_tablespace(page_id.space()))) return nullptr;
 
   return ptr;
 }
@@ -528,27 +562,48 @@ byte *RedoLogParser::parse_tablespace_redo_extend(byte *ptr, const byte *end, co
 bool RedoLogParser::rec_to_mysql_format(Rapid_load_context *context, mem_heap_t *heap, const rec_t *rec,
                                         const dict_index_t *index, const ulint *offsets, uchar **mysql_rec_out,
                                         size_t *rec_len_out) {
+  if (context == nullptr || heap == nullptr || rec == nullptr || index == nullptr || index->table == nullptr ||
+      offsets == nullptr || mysql_rec_out == nullptr || rec_len_out == nullptr)
+    return false;
+
+  // The mlog-parsed index owns a synthetic table that is not linked into a
+  // real dictionary table. row_create_prebuilt() requires a populated
+  // first_index(); refuse rather than dereferencing a null index in InnoDB.
+  if (index->table->first_index() == nullptr) return false;
+
   // 1. calc MySQL record length
   size_t mysql_rec_len{0};
   for (ulint i = 0; i < index->n_fields; i++) {
     const dict_col_t *col = index->get_col(i);
-    mysql_rec_len += col->get_max_size();
-    if (col->mtype == DATA_VARCHAR) mysql_rec_len += (col->len > 255) ? 2 : 1;
+    const size_t extra = (col->mtype == DATA_VARCHAR) ? ((col->len > 255) ? 2 : 1) : 0;
+    const size_t max_size = col->get_max_size();
+    if (mysql_rec_len > std::numeric_limits<size_t>::max() - max_size - extra) return false;
+    mysql_rec_len += max_size + extra;
   }
 
   // NULL bitmap space.
+  if (mysql_rec_len > std::numeric_limits<size_t>::max() - UT_BITS_IN_BYTES(index->n_nullable)) return false;
   mysql_rec_len += UT_BITS_IN_BYTES(index->n_nullable);
 
   // 2. allocate MySQL format rec buffer.
   uchar *mysql_rec = static_cast<uchar *>(mem_heap_alloc(heap, mysql_rec_len));
+  if (mysql_rec == nullptr) return false;
   memset(mysql_rec, 0, mysql_rec_len);
 
   // 3. create row_prebuilt_t
   row_prebuilt_t *prebuilt = row_create_prebuilt(index->table, mysql_rec_len);
   if (!prebuilt) return false;
+  if (prebuilt->n_template == 0) {
+    // No template was built for this synthetic index; conversion would
+    // silently produce an empty row. Fail closed.
+    prebuilt->table = nullptr;
+    row_prebuilt_free(prebuilt, false);
+    return false;
+  }
 
-  // 4. convert
-  mem_heap_t *blob_heap{nullptr};
+  // 4. convert. Blob allocations stay in caller's heap so the returned row
+  // remains valid until the caller finishes applying it.
+  mem_heap_t *blob_heap = heap;
   bool success = row_sel_store_mysql_rec(mysql_rec,  // MySQL format rec
                                          prebuilt,   // prebuilt
                                          rec,        // InnoDB format rec
@@ -563,16 +618,21 @@ bool RedoLogParser::rec_to_mysql_format(Rapid_load_context *context, mem_heap_t 
   );
 
   if (!success) {
-    row_prebuilt_free(prebuilt, true);
-    if (blob_heap) mem_heap_free(blob_heap);
+    prebuilt->table = nullptr;
+    row_prebuilt_free(prebuilt, false);
     return false;
   }
 
   // 5. get TRX_ID(if needed)
   ulint trx_id_col = dict_table_get_sys_col_no(index->table, DATA_TRX_ID);
   if (trx_id_col != ULINT_UNDEFINED) {
-    // get TRX_ID from MySQL rec
-    const uchar *trx_id_ptr = mysql_rec + prebuilt->mysql_prefix_len;
+    const size_t prefix = prebuilt->mysql_prefix_len;
+    const uchar *trx_id_ptr = mysql_rec + prefix;
+    if (trx_id_col > prebuilt->n_template) {
+      prebuilt->table = nullptr;
+      row_prebuilt_free(prebuilt, false);
+      return false;
+    }
     for (ulint i = 0; i < trx_id_col; i++) trx_id_ptr += prebuilt->mysql_template[i].mysql_col_len;
     context->m_extra_info.m_trxid = mach_read_from_6(trx_id_ptr);
   }
@@ -581,8 +641,8 @@ bool RedoLogParser::rec_to_mysql_format(Rapid_load_context *context, mem_heap_t 
   *mysql_rec_out = mysql_rec;
   *rec_len_out = mysql_rec_len;
 
-  row_prebuilt_free(prebuilt, true);
-  if (blob_heap) mem_heap_free(blob_heap);
+  prebuilt->table = nullptr;
+  row_prebuilt_free(prebuilt, false);
   return true;
 }
 
@@ -664,6 +724,20 @@ bool RedoLogParser::rec_field_parse(Rapid_load_context *context, mem_heap_t *hea
     data = lob::btr_rec_copy_externally_stored_field_func(nullptr, real_index, rec, real_offsets, page_size, idx,
                                                           &local_len, nullptr,
                                                           IF_DEBUG(dict_index_is_sdi(real_index), ) heap, true);
+    if (data != nullptr) {
+      if (local_len > MAX_FIELD_WIDTH) {
+        mysql_field_data.reset(new uchar[local_len]);
+        field_data_ptr = mysql_field_data.get();
+      }
+      std::memcpy(field_data_ptr, data, local_len);
+      mysql_fld_len = local_len;
+      field_value.mlength = local_len;
+      field_value.plength = physical_fld_len;
+      if (local_len > 0) {
+        field_value.data = std::make_unique<uchar[]>(local_len);
+        std::memcpy(field_value.data.get(), data, local_len);
+      }
+    }
   } else {                                                 // store internal.
     if (UNIV_LIKELY(physical_fld_len != UNIV_SQL_NULL)) {  // Not null
       // 1 : gets the data from innodb format to mysql format.
@@ -752,6 +826,8 @@ boost::asio::awaitable<int> RedoLogParser::parse_rec_fields_async(
   auto result_promise = std::make_shared<ShannonBase::Utils::shared_promise<int>>();
   auto field_values_ptr = &field_values;
 
+  if (index->n_fields == 0) co_return ShannonBase::SHANNON_SUCCESS;
+
   uint max_batch_sz = m_adaptive_ratio.getMaxBatchSize();
   for (auto idx = 0u; idx < index->n_fields; idx += max_batch_sz) {
     size_t end = std::min(idx + max_batch_sz, index->n_fields);
@@ -804,7 +880,6 @@ int RedoLogParser::parse_rec_fields(Rapid_load_context *context, const rec_t *re
      * about `DB_TRX_ID`.
      */
     memset(mysql_field_data_1, 0x0, MAX_FIELD_WIDTH);
-    mem_heap_empty(heap_ptr);
 
     rec_field_parse(context, heap_ptr, rpd_table, rec, index, offsets, real_index, real_offsets, idx, *field_mutex,
                     field_values);
@@ -827,8 +902,8 @@ int RedoLogParser::parse_cur_rec_change_apply_low(Rapid_load_context *context, c
   ut_ad(rec_offs_validate(rec, index, offsets));
   ut_ad(rec_offs_size(offsets));
 
-  ut_a(offsets);
-  ut_a(rec == nullptr || rec_get_n_fields(rec, index) >= rec_offs_n_fields(offsets));
+  if (rec == nullptr || offsets == nullptr || rec_get_n_fields(rec, index) < rec_offs_n_fields(offsets))
+    return HA_ERR_GENERIC;
 
   // only leave nodes.
   if (rec_get_status(rec) == REC_STATUS_NODE_PTR) return ShannonBase::SHANNON_SUCCESS;
@@ -847,14 +922,16 @@ int RedoLogParser::parse_cur_rec_change_apply_low(Rapid_load_context *context, c
 #endif /* UNIV_DEBUG_VALGRIND */
   auto imcs_instance = ShannonBase::Imcs::Imcs::instance();
   ut_a(imcs_instance);
-  auto rpd_tb = imcs_instance->get_rpd_table(real_index->table->id);
+  auto rpd_tb_guard = imcs_instance->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(real_index->table->id);
+  auto *rpd_tb = rpd_tb_guard.get();
+  if (rpd_tb == nullptr) return HA_ERR_GENERIC;
   // no user defined index.
   if (!strncmp(real_index->name(), innobase_index_reserve_name, strlen(innobase_index_reserve_name))) {
     context->m_extra_info.m_key_buff = std::make_unique<uchar[]>(SHANNON_DATA_DB_ROW_ID_LEN);
     context->m_extra_info.m_key_len = SHANNON_DATA_DB_ROW_ID_LEN;
   } else {
     auto key_len = context->m_extra_info.m_key_len;
-    context->m_extra_info.m_key_buff = std::make_unique<uchar[]>(key_len);
+    context->m_extra_info.m_key_buff = key_len > 0 ? std::make_unique<uchar[]>(key_len) : nullptr;
     context->m_extra_info.m_key_len = key_len;
   }
 
@@ -864,7 +941,7 @@ int RedoLogParser::parse_cur_rec_change_apply_low(Rapid_load_context *context, c
   auto heap_ptr = heap.get();
   uchar *mysql_rec{nullptr};
   size_t mysql_rec_len{0};
-  if (rec_to_mysql_format(context, heap_ptr, rec, index, offsets, &mysql_rec, &mysql_rec_len)) return HA_ERR_GENERIC;
+  if (!rec_to_mysql_format(context, heap_ptr, rec, index, offsets, &mysql_rec, &mysql_rec_len)) return HA_ERR_GENERIC;
 
   switch (type) {
     case MLOG_REC_DELETE: {
@@ -877,8 +954,9 @@ int RedoLogParser::parse_cur_rec_change_apply_low(Rapid_load_context *context, c
       res = rpd_tb->insert_row(context, mysql_rec);
     } break;
     case MLOG_REC_UPDATE_IN_PLACE: {
-      ut_a(upd);
+      if (upd == nullptr) return HA_ERR_GENERIC;
       auto global_row_id = rpd_tb->locate_row(context, mysql_rec);
+      if (global_row_id == INVALID_ROW_ID) return HA_ERR_GENERIC;
 
       // step 1: to parse the changed fields. <changed col id, new_value>
       auto n_cols = rpd_tb->meta().num_columns;
@@ -902,7 +980,7 @@ int RedoLogParser::parse_cur_rec_change_apply_low(Rapid_load_context *context, c
         res = rpd_tb->update_row(context, global_row_id, updates);
     } break;
     default:
-      assert(false);
+      res = HA_ERR_GENERIC;
       break;
   }
   return res;
@@ -938,9 +1016,12 @@ byte *RedoLogParser::parse_cur_and_apply_delete_mark_rec(Rapid_load_context *con
   offset = mach_read_from_2(ptr);
   ptr += 2;
 
-  if (offset > UNIV_PAGE_SIZE) return (nullptr);
+  if (offset >= UNIV_PAGE_SIZE) return (nullptr);
 
   if (index->table->is_system_schema()) return (ptr);
+
+  // A zero delete-mark bit is an unmark, not a row deletion.
+  if (val == 0) return (ptr);
 
   if (page) {
     auto index_id = mach_read_from_8(page + PAGE_HEADER + PAGE_INDEX_ID);
@@ -965,17 +1046,9 @@ byte *RedoLogParser::parse_cur_and_apply_delete_mark_rec(Rapid_load_context *con
        */
       auto all = (page[PAGE_HEADER + PAGE_N_HEAP + 1] == PAGE_HEAP_NO_USER_LOW) ? true : false;
       auto offsets = rec_get_offsets(rec, index, offsets_, ULINT_UNDEFINED, UT_LOCATION_HERE, &heap);
-      {
-        std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
-        propagation_state().tables.emplace(context->m_schema_name + "/" + context->m_table_name);
-      }
+      PropagationTableScope propagation_scope(context->m_schema_name + "." + context->m_table_name);
       auto ret = parse_cur_rec_change_apply_low(context, rec, index, real_tb_index, offsets, MLOG_REC_DELETE, all,
                                                 nullptr, nullptr, trx_id);
-      {
-        std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
-        auto it = propagation_state().tables.find(context->m_schema_name + "/" + context->m_table_name);
-        if (it != propagation_state().tables.end()) propagation_state().tables.erase(it);
-      }
       if (UNIV_LIKELY_NULL(heap)) mem_heap_free(heap);
       if (ret) return nullptr;
     }
@@ -999,13 +1072,14 @@ byte *RedoLogParser::parse_cur_and_apply_delete_rec(Rapid_load_context *context,
   offset = mach_read_from_2(ptr);
   ptr += 2;
 
-  if (offset > UNIV_PAGE_SIZE) return (nullptr);
+  if (offset >= UNIV_PAGE_SIZE) return (nullptr);
 
   if (index->table->is_system_schema()) return (ptr);
 
   if (block) {
     // may the page in this block not used by any one, it could be evicted.???
     page_t *page = ((buf_frame_t *)block->frame);
+    if (page == nullptr) return (ptr);
     ut_ad(!page || page_is_comp(page) == dict_table_is_comp(index->table));
 
     mem_heap_t *heap{nullptr};
@@ -1023,17 +1097,9 @@ byte *RedoLogParser::parse_cur_and_apply_delete_rec(Rapid_load_context *context,
          */
         auto all = (page[PAGE_HEADER + PAGE_N_HEAP + 1] == PAGE_HEAP_NO_USER_LOW) ? true : false;
         auto offsets = rec_get_offsets(rec, index, offsets_, ULINT_UNDEFINED, UT_LOCATION_HERE, &heap);
-        {
-          std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
-          propagation_state().tables.emplace(context->m_schema_name + "/" + context->m_table_name);
-        }
+        PropagationTableScope propagation_scope(context->m_schema_name + "." + context->m_table_name);
         auto ret = parse_cur_rec_change_apply_low(context, rec, index, real_tb_index, offsets, MLOG_REC_DELETE, all,
                                                   nullptr, nullptr);
-        {
-          std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
-          auto it = propagation_state().tables.find(context->m_schema_name + "/" + context->m_table_name);
-          if (it != propagation_state().tables.end()) propagation_state().tables.erase(it);
-        }
         if (ret) {
           if (UNIV_LIKELY_NULL(heap)) mem_heap_free(heap);
           return nullptr;
@@ -1072,6 +1138,7 @@ byte *RedoLogParser::parse_cur_and_apply_insert_rec(Rapid_load_context *context,
   rec_offs_init(offsets_);
 
   if (is_short) {
+    if (page == nullptr) return (nullptr);
     cursor_rec = page_rec_get_prev(page_get_supremum_rec(page));
   } else {
     ulint offset;
@@ -1083,9 +1150,8 @@ byte *RedoLogParser::parse_cur_and_apply_insert_rec(Rapid_load_context *context,
     offset = mach_read_from_2(ptr);
     ptr += 2;
 
-    if (page != nullptr) cursor_rec = page + offset;
-
     if (offset >= UNIV_PAGE_SIZE) return (nullptr);
+    if (page != nullptr) cursor_rec = page + offset;
   }
 
   end_seg_len = mach_parse_compressed(&ptr, end_ptr);
@@ -1115,44 +1181,61 @@ byte *RedoLogParser::parse_cur_and_apply_insert_rec(Rapid_load_context *context,
     if (mismatch_index >= UNIV_PAGE_SIZE) return (nullptr);
   }
 
-  if (end_ptr < ptr + (end_seg_len >> 1)) return (nullptr);
+  const ulint data_len = end_seg_len >> 1;
+  if (end_ptr < ptr + data_len) return (nullptr);
+
+  if (!block || page == nullptr || cursor_rec == nullptr) return (const_cast<byte *>(ptr + data_len));
 
   /**real_b_index 0 means it's system dict table, otherwise, users. or the record status is
    * NOT REC_STATUS_ORDINARY, means it can be leave nodes. dict_index_is_spatial(index) not support. */
   std::string db_name, tb_name;
   auto index_id = mach_read_from_8(page + PAGE_HEADER + PAGE_INDEX_ID);
-  real_tb_index = page ? find_index(index_id, db_name, tb_name) : nullptr;
-  if (!block || !real_tb_index || !is_data_rec(cursor_rec)) return (const_cast<byte *>(ptr + (end_seg_len >> 1)));
+  real_tb_index = find_index(index_id, db_name, tb_name);
+  if (!real_tb_index || !is_data_rec(cursor_rec)) return (const_cast<byte *>(ptr + data_len));
 
   ut_ad(page_is_comp(page) == dict_table_is_comp(index->table));
   ut_ad(!buf_block_get_page_zip(block) || page_is_comp(page));
 
   /* Read from the log the inserted index record end segment which  differs from the cursor record */
 
-  if ((end_seg_len & 0x1UL) && mismatch_index == 0) {
-    /* This is a record has nothing common to cursor record. */
-  } else {
+  if (!((end_seg_len & 0x1UL) && mismatch_index == 0)) {
     offsets = rec_get_offsets(cursor_rec, index, offsets, ULINT_UNDEFINED, UT_LOCATION_HERE, &heap);
+    if (offsets == nullptr) return (nullptr);
 
     if (!(end_seg_len & 0x1UL)) {
       info_and_status_bits = rec_get_info_and_status_bits(cursor_rec, page_is_comp(page));
       origin_offset = rec_offs_extra_size(offsets);
-      mismatch_index = rec_offs_size(offsets) - (end_seg_len >> 1);
+      const ulint source_size = rec_offs_size(offsets);
+      if (data_len > source_size) return (nullptr);
+      mismatch_index = source_size - data_len;
     }
   }
 
-  if (UNIV_UNLIKELY(mismatch_index >= UNIV_PAGE_SIZE)) goto finish;
+  if (UNIV_UNLIKELY(mismatch_index >= UNIV_PAGE_SIZE)) {
+    if (UNIV_LIKELY_NULL(heap)) mem_heap_free(heap);
+    return (nullptr);
+  }
+  const ulint buf_size = mismatch_index + data_len;
+  if (UNIV_UNLIKELY(buf_size < data_len || origin_offset >= buf_size)) {
+    if (UNIV_LIKELY_NULL(heap)) mem_heap_free(heap);
+    return (nullptr);
+  }
 
-  end_seg_len >>= 1;
-
-  if (mismatch_index + end_seg_len < sizeof buf1)
+  if (buf_size < sizeof buf1)
     buf = buf1;
   else
-    buf = static_cast<byte *>(ut::malloc_withkey(UT_NEW_THIS_FILE_PSI_KEY, mismatch_index + end_seg_len));
+    buf = static_cast<byte *>(ut::malloc_withkey(UT_NEW_THIS_FILE_PSI_KEY, buf_size));
+  if (buf == nullptr) {
+    if (UNIV_LIKELY_NULL(heap)) mem_heap_free(heap);
+    return (nullptr);
+  }
 
   /* Build the inserted record to buf */
-  if (mismatch_index) ut_memcpy(buf, rec_get_start(cursor_rec, offsets), mismatch_index);
-  ut_memcpy(buf + mismatch_index, ptr, end_seg_len);
+  if (mismatch_index) {
+    if (mismatch_index > rec_offs_size(offsets)) goto finish;
+    ut_memcpy(buf, rec_get_start(cursor_rec, offsets), mismatch_index);
+  }
+  ut_memcpy(buf + mismatch_index, ptr, data_len);
 
   if (page_is_comp(page))
     rec_set_info_and_status_bits(buf + origin_offset, info_and_status_bits);
@@ -1164,28 +1247,23 @@ byte *RedoLogParser::parse_cur_and_apply_insert_rec(Rapid_load_context *context,
   offsets = rec_get_offsets(buf + origin_offset, index, offsets, ULINT_UNDEFINED, UT_LOCATION_HERE, &heap);
 
   {
-    std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
-    propagation_state().tables.emplace(db_name + "/" + tb_name);
-  }
-
-  {
+    PropagationTableScope propagation_scope(db_name + "." + tb_name);
     context->m_schema_name = db_name;
     context->m_table_name = tb_name;
-    parse_cur_rec_change_apply_low(context, buf + origin_offset, index, real_tb_index, offsets, MLOG_REC_INSERT, false,
-                                   page_zip);
-  }
-
-  {
-    std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
-    auto it = propagation_state().tables.find(db_name + "/" + tb_name);
-    if (it != propagation_state().tables.end()) propagation_state().tables.erase(it);
+    auto ret = parse_cur_rec_change_apply_low(context, buf + origin_offset, index, real_tb_index, offsets,
+                                              MLOG_REC_INSERT, false, page_zip);
+    if (ret != ShannonBase::SHANNON_SUCCESS) {
+      if (buf && buf != buf1) ut::free(buf);
+      if (UNIV_LIKELY_NULL(heap)) mem_heap_free(heap);
+      return (nullptr);
+    }
   }
 finish:
   if (buf && buf != buf1) ut::free(buf);
 
   if (UNIV_LIKELY_NULL(heap)) mem_heap_free(heap);
 
-  return (const_cast<byte *>(ptr + end_seg_len));
+  return (const_cast<byte *>(ptr + data_len));
 }
 
 byte *RedoLogParser::parse_and_apply_upd_rec_in_place(
@@ -1200,17 +1278,9 @@ byte *RedoLogParser::parse_and_apply_upd_rec_in_place(
     trx_id_t trx_id) {
   ut_ad(rec_offs_validate(rec, index, offsets));
   ut_ad(!index->table->skip_alter_undo);
-  {
-    std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
-    propagation_state().tables.emplace(context->m_schema_name + "/" + context->m_table_name);
-  }
+  PropagationTableScope propagation_scope(context->m_schema_name + "." + context->m_table_name);
   auto ret = parse_cur_rec_change_apply_low(context, rec, index, real_index, offsets, MLOG_REC_UPDATE_IN_PLACE, false,
                                             page_zip, update, trx_id);
-  {
-    std::unique_lock<std::shared_mutex> lk(propagation_state().tables_mutex);
-    auto it = propagation_state().tables.find(context->m_schema_name + "/" + context->m_table_name);
-    if (it != propagation_state().tables.end()) propagation_state().tables.erase(it);
-  }
   /*now, we dont want to support zipped page now. how to deal with pls ref to:
     page_zip_write_rec(page_zip, rec, index, offsets, 0); */
   if (ret) return nullptr;
@@ -1252,7 +1322,7 @@ byte *RedoLogParser::parse_cur_update_in_place_and_apply(
   rec_offset = mach_read_from_2(ptr);
   ptr += 2;
 
-  if (rec_offset > UNIV_PAGE_SIZE) return (nullptr);
+  if (rec_offset >= UNIV_PAGE_SIZE) return (nullptr);
 
   heap = mem_heap_create(256, UT_LOCATION_HERE);
 
@@ -1280,7 +1350,8 @@ byte *RedoLogParser::parse_cur_update_in_place_and_apply(
 
   // get field length from rapid
   offsets = rec_get_offsets(rec, index, nullptr, ULINT_UNDEFINED, UT_LOCATION_HERE, &heap);
-  parse_and_apply_upd_rec_in_place(context, rec, index, tb_index, offsets, update, page_zip, trx_id);
+  if (!parse_and_apply_upd_rec_in_place(context, rec, index, tb_index, offsets, update, page_zip, trx_id))
+    ptr = nullptr;
 func_exit:
   mem_heap_free(heap);
 
@@ -1312,10 +1383,12 @@ byte *RedoLogParser::parse_copy_rec_list_to_created_page(Rapid_load_context *con
 
   if (!block) return (rec_end);
 
-  while (ptr < rec_end)
-    ptr = parse_cur_and_apply_insert_rec(context, true, ptr, end_ptr, block, page, page_zip, index, mtr);
+  while (ptr < rec_end) {
+    ptr = parse_cur_and_apply_insert_rec(context, true, ptr, rec_end, block, page, page_zip, index, mtr);
+    if (ptr == nullptr) return nullptr;
+  }
 
-  ut_a(ptr == rec_end);
+  if (ptr != rec_end) return nullptr;
   return (rec_end);
 }
 
@@ -1365,7 +1438,7 @@ byte *RedoLogParser::parse_btr_cur_del_mark_set_sec_rec(byte *ptr,     /*!< in: 
   auto offset = mach_read_from_2(ptr);
   ptr += 2;
 
-  // ut_a(offset <= UNIV_PAGE_SIZE);
+  if (offset >= UNIV_PAGE_SIZE) return (nullptr);
 
   if (page) {
     auto rec [[maybe_unused]] = page + offset;
@@ -1410,9 +1483,8 @@ byte *RedoLogParser::parse_page_header(mlog_id_t type, const byte *ptr, const by
       case MLOG_UNDO_HDR_REUSE:
         return (const_cast<byte *>(ptr));
       default:
-        break;
+        return nullptr;
     }
-    ut_d(ut_error);
   }
 
   return (const_cast<byte *>(ptr));
@@ -1429,7 +1501,7 @@ byte *RedoLogParser::advance_mlog_parse_nbytes(mlog_id_t type,      /*!< in: log
 
   if (type > MLOG_8BYTES) return (nullptr);
 
-  ut_a(!page || !page_zip || !fil_page_index_page_check(page));
+  if (page != nullptr && page_zip != nullptr && !fil_page_index_page_check(page)) return nullptr;
 
   if (end_ptr < ptr + 2) return (nullptr);
 
@@ -1518,33 +1590,48 @@ byte *RedoLogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, ml
   dict_index_t *index{nullptr};
   [[maybe_unused]] page_type_t page_type{FIL_PAGE_TYPE_ALLOCATED};
 
-  /**
-   * Here, the page perhaps reomved when delete all records opers delivered.
-   * a blank page got. we also can get the page from mtr's memo because if we in async mode,
-   * the trx may be committed or rollback, does not existed anymore.
-   */
-  class BlockGuard {
-   public:
-    BlockGuard(buf_block_t *block) : m_block(block) {}
-
-    ~BlockGuard() {
-      if (m_block) buf_block_unfix(m_block);
+  struct IndexCleanup {
+    dict_index_t *&index;
+    explicit IndexCleanup(dict_index_t *&slot) : index(slot) {}
+    ~IndexCleanup() {
+      if (index != nullptr) {
+        dict_table_t *table = index->table;
+        dict_mem_index_free(index);
+        dict_mem_table_free(table);
+        index = nullptr;
+      }
     }
+  } index_cleanup{index};
 
-    buf_block_t *m_block;
-  };
+  // Upstream recv_parse_or_apply_log_rec_body uses the caller's block/mtr
+  // when applying redo and parses page-less otherwise. This parser is called
+  // without those (log_redolog.cpp::parse_log_rec); in that case fetch the
+  // live page and hold its latch for the whole parse so offsets/fields stay
+  // stable while decoding.
+  if (block != nullptr && mtr == nullptr) return nullptr;
 
-  block = get_block(space_id, page_no);
-  BlockGuard block_gaurd(block);
+  mtr_t local_mtr;
+  const bool fetch_page = (block == nullptr && mtr == nullptr);
+  if (fetch_page) mtr_start(&local_mtr);
+  auto mtr_guard = create_scope_guard([&] {
+    if (fetch_page) mtr_commit(&local_mtr);
+  });
+
+  if (fetch_page) {
+    bool found{false};
+    const page_id_t page_id(space_id, page_no);
+    const page_size_t page_size = fil_space_get_page_size(space_id, &found);
+    if (found && buf_page_peek(page_id)) {
+      block = buf_page_get_gen(page_id, page_size, RW_SX_LATCH, nullptr, Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE,
+                               &local_mtr);
+    }
+  }
   if (block) {  // page_no != 0;
     ut_ad(buf_page_in_file(&block->page));
 
-    buf_block_fix(block);
-    page = block ? buf_block_get_frame(block) : nullptr;
+    page = buf_block_get_frame(block);
     page_type = page ? fil_page_get_type(page) : FIL_PAGE_TYPE_ALLOCATED;
-
     page_zip = buf_block_get_page_zip(block);
-    // TODO: make a copy of page and page_zip. after the page and page_zip parsed, free them.
   } else {
     DBUG_PRINT("ib_log the bloc is nullptr", ("type:%s", get_mlog_string(type)));
   }
@@ -1557,7 +1644,7 @@ byte *RedoLogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, ml
 #endif /* UNIV_LOG_LSN_DEBUG */
     case MLOG_4BYTES:
 
-      ut_ad(page == nullptr || end_ptr > ptr + 2);
+      if (page != nullptr && end_ptr < ptr + 2) return nullptr;
 
       /* Most FSP flags can only be changed by CREATE or ALTER with
       ALGORITHM=COPY, so they do not change once the file
@@ -1587,14 +1674,15 @@ byte *RedoLogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, ml
         ulint offs = mach_read_from_2(ptr);
 
         fil_space_t *space = fil_space_acquire(space_id);
-        ut_ad(space != nullptr);
-        ulint offset = fsp_header_get_encryption_progress_offset(page_size_t(space->flags));
+        if (space != nullptr) {
+          ulint offset = fsp_header_get_encryption_progress_offset(page_size_t(space->flags));
 
-        if (offs == offset) {
-          ptr = const_cast<byte *>(advance_mlog_parse_nbytes(MLOG_1BYTE, ptr, end_ptr, page, page_zip));
-          // ignore the opers, just advance the pointer.
+          if (offs == offset) {
+            ptr = const_cast<byte *>(advance_mlog_parse_nbytes(MLOG_1BYTE, ptr, end_ptr, page, page_zip));
+            // ignore the opers, just advance the pointer.
+          }
+          fil_space_release(space);
         }
-        fil_space_release(space);
       }
 
       [[fallthrough]];
@@ -1934,6 +2022,7 @@ byte *RedoLogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, ml
 
       ut_ad(!page || fil_page_type_is_index(page_type));
 
+      if (end_ptr < ptr + (2 + 2 + BTR_EXTERN_FIELD_REF_SIZE)) return nullptr;
       // just advance the ptr, do nothing. no need to pop to rapid.
       ptr = (ptr + (2 + 2 + BTR_EXTERN_FIELD_REF_SIZE));
 
@@ -2019,13 +2108,6 @@ byte *RedoLogParser::parse_or_apply_log_rec_body(Rapid_load_context *context, ml
       ptr = nullptr;
   }
 
-  if (index != nullptr) {
-    dict_table_t *table = index->table;
-
-    dict_mem_index_free(index);
-    dict_mem_table_free(table);
-  }
-
   return ptr;
 }
 
@@ -2040,7 +2122,7 @@ ulint RedoLogParser::parse_log_rec(Rapid_load_context *context, mlog_id_t *type,
   UNIV_MEM_INVALID(page_no, sizeof *page_no);
   UNIV_MEM_INVALID(body, sizeof *body);
 
-  if (ptr == end_ptr) return 0;
+  if (ptr >= end_ptr) return 0;
 
   switch (*ptr) {
 #ifdef UNIV_LOG_LSN_DEBUG
@@ -2096,9 +2178,9 @@ ulint RedoLogParser::parse_log_rec(Rapid_load_context *context, mlog_id_t *type,
    */
   new_ptr = parse_or_apply_log_rec_body(context, *type, new_ptr, end_ptr, *space_id, *page_no, nullptr, nullptr, 0);
 
-  if (new_ptr == nullptr)  // skip the current mlog, go to next. means this corruption.
-    return (end_ptr - ptr);
+  if (new_ptr == nullptr) return 0;
 
+  if (new_ptr < ptr || new_ptr > end_ptr) return 0;
   return new_ptr - ptr;
 }
 
@@ -2125,9 +2207,12 @@ ulint RedoLogParser::parse_multi_rec(Rapid_load_context *context, byte *ptr, byt
     byte *body;
     page_no_t page_no{0};
 
+    if (ptr >= end_ptr) return 0;
     ulint len = parse_log_rec(context, &type, ptr, end_ptr, &space_id, &page_no, &body);
     if (len == 0) {
       return parsed_bytes;
+    } else if (len > static_cast<ulint>(end_ptr - ptr)) {
+      return 0;
     } else if ((*ptr & MLOG_SINGLE_REC_FLAG)) {
       // Single-rec flag inside a multi-rec group: stop; the caller quarantines.
       // report_corrupt_log(ptr, type, space_id, page_no);
@@ -2176,7 +2261,7 @@ uint RedoLogParser::parse_redo(Rapid_load_context *context, byte *ptr, byte *end
    * last checkpoint lsn makes all the data lsn is samller than it were written
    * to data file.
    */
-  if (ptr == end_ptr) return 0;
+  if (ptr == nullptr || end_ptr == nullptr || ptr >= end_ptr) return 0;
 
   bool single_rec;
   switch (*ptr) {
@@ -2190,10 +2275,6 @@ uint RedoLogParser::parse_redo(Rapid_load_context *context, byte *ptr, byte *end
       single_rec = !!(*ptr & MLOG_SINGLE_REC_FLAG);
   }
 
-  uint32 space_id = mach_read_from_4(ptr + 1);  // lay out[type + sapce_id + page_id.]
-  if (is_system_tablespace(space_id))           // skip it, go to next. dont parse the body.
-    return (std::ptrdiff_t(end_ptr - ptr));
-
   return (single_rec) ? parse_single_rec(context, ptr, end_ptr) : parse_multi_rec(context, ptr, end_ptr);
 }
 
@@ -2206,10 +2287,15 @@ LogParser::ChangeApplyResult RedoLogParser::apply_change(Rapid_load_context &con
   // RedoLogParser and never through COPY_INFO transaction semantics.
   reset_context(context);
 
+  if (!record.has_row_image() || record.m_buff0 == nullptr || record.m_size == 0)
+    return make_result(record, 0, true, stale_reason_t::RPD_PARSER_ERROR);
+
   byte *start = record.m_buff0.get();
   byte *end = start + record.m_size;
   const size_t parsed = parse_redo(&context, start, end);
-  return make_result(record, parsed, false, stale_reason_t::RPD_PARSER_ERROR);
+  // Redo parsing is deterministic: a partial parse cannot become valid on
+  // retry, so report it as a permanent parser failure.
+  return make_result(record, parsed, parsed != record.m_size, stale_reason_t::RPD_PARSER_ERROR);
 }
 
 bool RedoLogParser::validate_record(const change_record_buff_t &record, uint64_t start_lsn) const {

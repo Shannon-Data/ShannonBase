@@ -54,7 +54,7 @@ typedef struct SHANNON_ALIGNAS change_record_buff_t {
   // COPY_INFO transaction metadata. Row notifications are queued immediately
   // with the real primary InnoDB creator id and commit_scn == 0, which means
   // ACTIVE in Rapid MVCC. Primary COMMIT/ROLLBACK publishes only the outcome;
-  // SourceTxnTracker later finalizes the version to a Rapid commit
+  // PropagationTransactionTracker later finalizes the version to a Rapid commit
   // SCN or aborts it. SQL visibility always uses the primary InnoDB ReadView.
   uint64_t m_source_trx_id{0};
   uint64_t m_notification_sequence{0};  // volatile notification identity

@@ -1,6 +1,9 @@
 --source include/have_debug.inc
 --source include/have_debug_sync.inc
 --source include/no_ps_protocol.inc
+# Finish the startup DD scan before adding any secondary-loaded tables.
+--let $wait_condition = SELECT COUNT(*)>0 FROM performance_schema.error_log WHERE DATA LIKE '%RecoveryFramework: no tables to reload%'
+--source include/wait_condition.inc
 CREATE DATABASE sh_apply_progress;
 USE sh_apply_progress;
 SET use_secondary_engine=OFF;

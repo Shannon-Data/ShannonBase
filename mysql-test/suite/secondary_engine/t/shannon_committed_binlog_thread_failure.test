@@ -31,6 +31,8 @@ SET use_secondary_engine=OFF;
 ALTER TABLE cb_thread SECONDARY_UNLOAD;
 DROP TABLE cb_thread;
 # Exercise participant registration, buffer creation, queue admission and pins.
+--let $allocation_hook = rapid_committed_scn_bad_alloc
+--source suite/secondary_engine/include/shannon_committed_allocation_failure.inc
 --let $allocation_hook = rapid_committed_prepare_bad_alloc
 --source suite/secondary_engine/include/shannon_committed_allocation_failure.inc
 --let $allocation_hook = rapid_committed_buffer_bad_alloc
@@ -38,6 +40,21 @@ DROP TABLE cb_thread;
 --let $allocation_hook = rapid_committed_enqueue_bad_alloc
 --source suite/secondary_engine/include/shannon_committed_allocation_failure.inc
 --let $allocation_hook = rapid_committed_publish_bad_alloc
+--source suite/secondary_engine/include/shannon_committed_allocation_failure.inc
+SET GLOBAL rapid_change_propagation_mode=CAPTURE;
+SET GLOBAL debug=@saved_debug;
+# Notification registration exists only with the checkpoint scheduler enabled.
+--let $restart_parameters = restart: --rapid_reload_on_restart=ON
+--source include/restart_mysqld.inc
+--let $wait_condition = SELECT COUNT(*)>0 FROM performance_schema.error_log WHERE DATA LIKE '%RecoveryFramework: no tables to reload%'
+--source include/wait_condition.inc
+SET @saved_debug=@@GLOBAL.debug;
+SET GLOBAL debug='-d,rapid_committed_catalog_bad_alloc';
+SET use_secondary_engine=OFF;
+SET GLOBAL rapid_change_propagation_mode=COMMITTED_BINLOG;
+--let $allocation_hook = rapid_committed_notify_bad_alloc
+--let $datadir = `SELECT @@datadir`
+--let $checkpoint_dir = $datadir/rapid_snapshots/test/cb_alloc/checkpoints
 --source suite/secondary_engine/include/shannon_committed_allocation_failure.inc
 SET GLOBAL rapid_change_propagation_mode=CAPTURE;
 SET GLOBAL debug=@saved_debug;

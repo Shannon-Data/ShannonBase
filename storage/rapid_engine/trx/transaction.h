@@ -29,13 +29,13 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <shared_mutex>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include "sql/current_thd.h"
 
@@ -101,91 +101,10 @@ class Transaction : public MemoryObject {
   using ID = uint64_t;
   static constexpr ID MAX_ID = std::numeric_limits<uint64_t>::max();
 
-  enum class CoordState : uint8_t { UNREGISTERED = 0, ACTIVE, FINALIZING };
-
-  class VersionManager {
-   public:
-    static VersionManager &instance() {
-      static VersionManager vm;
-      return vm;
-    }
-
-    VersionManager(const VersionManager &) = delete;
-    VersionManager &operator=(const VersionManager &) = delete;
-
-    inline uint64_t get_current_scn() const { return m_global_scn.load(std::memory_order_acquire); }
-
-    inline uint64_t allocate_scn() { return m_global_scn.fetch_add(1, std::memory_order_acq_rel); }
-
-    // Recovery observes SCNs from a previous process. Never allocate below
-    // that frontier when replaying or accepting subsequent source commits.
-    void observe_scn(uint64_t scn) {
-      const uint64_t next = scn == UINT64_MAX ? scn : scn + 1;
-      uint64_t current = m_global_scn.load(std::memory_order_relaxed);
-      while (current < next && !m_global_scn.compare_exchange_weak(current, next, std::memory_order_acq_rel)) {
-      }
-    }
-
-    /**
-     * Update minimum active SCN (called when transaction commits/aborts)
-     * @param active_txns Current active transaction list with their start SCNs
-     */
-    void update_min_active_scn(const std::unordered_map<Transaction::ID, uint64_t> &active_txns) {
-      if (active_txns.empty()) {
-        m_min_active_scn.store(get_current_scn(), std::memory_order_release);
-        return;
-      }
-
-      uint64_t min_scn{UINT64_MAX};
-      for (const auto &[txn_id, start_scn] : active_txns) {
-        if (start_scn < min_scn) min_scn = start_scn;
-      }
-
-      m_min_active_scn.store(min_scn, std::memory_order_release);
-    }
-
-    /**
-     * Publish the GC floor already computed by TransactionCoordinator.
-     *
-     * SQL snapshot visibility is owned by InnoDB ReadView, so the coordinator
-     * must include both write transactions and read-only ReadViews when deriving
-     * this floor. VersionManager only stores the resulting watermark.
-     */
-    inline void set_min_active_scn(uint64_t min_scn) { m_min_active_scn.store(min_scn, std::memory_order_release); }
-
-    inline uint64_t get_min_active_scn() const { return m_min_active_scn.load(std::memory_order_acquire); }
-
-    struct Statistics {
-      uint64_t current_scn;
-      uint64_t min_active_scn;
-      uint64_t scn_range;  // current_scn - min_active_scn
-    };
-
-    Statistics get_statistics() const {
-      Statistics stats;
-      stats.current_scn = get_current_scn();
-      stats.min_active_scn = get_min_active_scn();
-      stats.scn_range = stats.current_scn - stats.min_active_scn;
-      return stats;
-    }
-
-   private:
-    VersionManager() : m_global_scn(1), m_min_active_scn(UINT64_MAX) {}
-
-    // Global SCN counter (monotonically increasing)
-    // This is the SINGLE SOURCE OF TRUTH for SCN allocation
-    std::atomic<uint64_t> m_global_scn;
-
-    // Minimum active SCN (for garbage collection watermark)
-    std::atomic<uint64_t> m_min_active_scn;
-  };
-
   Transaction(THD *thd = current_thd);
   virtual ~Transaction();
 
   enum class ISOLATION_LEVEL : uint8 { READ_UNCOMMITTED = 0, READ_COMMITTED, READ_REPEATABLE, SERIALIZABLE };
-
-  enum class STATUS : uint8 { NOT_START = 0, ACTIVE, PREPARED, COMMITTED_IN_MEMORY };
 
   static Transaction *get_or_create_trx(THD *thd);
 
@@ -224,6 +143,8 @@ class Transaction : public MemoryObject {
   virtual ::ReadView *acquire_snapshot();
   virtual int release_snapshot();
   virtual bool changes_visible(Transaction::ID trx_id, const char *table_name);
+  static bool is_version_visible(Transaction *reader, ID reader_id, uint64_t reader_scn, ID creator_id,
+                                 uint64_t version_scn, bool committed, const char *table_name);
   virtual bool has_snapshot() const;
   virtual ::ReadView *get_snapshot() const;
 
@@ -231,7 +152,7 @@ class Transaction : public MemoryObject {
 
   virtual bool is_active() const { return m_primary_trx != nullptr && trx_is_started(m_primary_trx); }
 
-  void register_imcu_modification(std::shared_ptr<ShannonBase::Imcs::Imcu> imcu);
+  bool register_imcu_modification(std::shared_ptr<ShannonBase::Imcs::Imcu> imcu);
 
   void reconcile_on_external_abort();
 
@@ -241,12 +162,12 @@ class Transaction : public MemoryObject {
 
  private:
   friend class TransactionCoordinator;
-  friend class TransactionGuard;
 
-  int commit_internal();
   int rollback_internal();
-  void sync_coordinator_state(CoordState intent);
-  CoordState m_coord_state{CoordState::UNREGISTERED};
+  void reset_physical_state(uint64_t commit_scn);
+  void finish_transaction(uint64_t commit_scn = 0);
+
+  bool has_physical_transaction() const { return m_physical_txn_id.load(std::memory_order_acquire) != 0; }
 
   THD *m_thd{nullptr};
 
@@ -261,7 +182,6 @@ class Transaction : public MemoryObject {
   bool m_stmt_active{false};
   // begin() can be called by several cursors in the same SQL statement.
   uint64_t m_read_statement_id{0};
-  bool m_read_only{true};
 
   uint64_t m_start_scn{0};
   uint64_t m_commit_scn{0};
@@ -272,11 +192,8 @@ class Transaction : public MemoryObject {
   // get_id(); physical finalization uses this captured source writer identity.
   std::atomic<Transaction::ID> m_physical_txn_id{0};
 
-  // GC protection for the active InnoDB ReadView. Read-only RR transactions
-  // are intentionally not registered as Rapid write transactions, but their
-  // snapshots still have to keep Rapid before-images alive.
+  // Only COMMITTED_BINLOG readers need an exact physical SCN fence.
   bool m_snapshot_registered{false};
-  uint64_t m_snapshot_scn{0};
 };
 
 class TransactionCoordinator {
@@ -287,9 +204,11 @@ class TransactionCoordinator {
     uint64_t start_scn{0};
     uint64_t commit_scn{0};
     std::chrono::system_clock::time_point start_time{};
-    std::chrono::system_clock::time_point commit_time{};
 
-    enum Status { ACTIVE, PREPARING, COMMITTED, ABORTED } status{ACTIVE};
+    // PREPARING is set once the modified IMCUs are copied for finalization, so
+    // a late register_imcu_modification() cannot append an IMCU that the
+    // commit/rollback loop has already passed.
+    enum Status { ACTIVE, PREPARING } status{ACTIVE};
 
     std::vector<std::shared_ptr<ShannonBase::Imcs::Imcu>> modified_imcus;
   };
@@ -310,7 +229,7 @@ class TransactionCoordinator {
   TransactionCoordinator(const TransactionCoordinator &) = delete;
   TransactionCoordinator &operator=(const TransactionCoordinator &) = delete;
 
-  uint64_t register_transaction(Transaction *trx, Transaction::ISOLATION_LEVEL iso_level);
+  uint64_t register_transaction(Transaction *trx);
 
   bool commit_transaction(Transaction *trx);
 
@@ -318,25 +237,36 @@ class TransactionCoordinator {
 
   void unregister_transaction(Transaction *trx);
 
-  void register_imcu_modification(Transaction::ID txn_id, std::shared_ptr<ShannonBase::Imcs::Imcu> imcu);
+  // Durably quarantine every table touched by the transaction's Rapid IMCUs.
+  void quarantine_transaction_tables(Transaction *trx);
+
+  bool register_imcu_modification(Transaction::ID txn_id, std::shared_ptr<ShannonBase::Imcs::Imcu> imcu);
 
   // Register the SQL snapshot lifetime. COMMITTED_BINLOG retains its exact
   // SCN, and CAPTURE uses the native InnoDB creator horizon for GC.
-  void register_snapshot(Transaction *trx, uint64_t snapshot_scn);
+  // Atomic capture of the current SCN while registering the snapshot.
+  uint64_t register_snapshot(Transaction *trx);
+  // Register an explicit SCN; fails when the GC floor has already moved past it.
+  bool register_snapshot(Transaction *trx, uint64_t snapshot_scn);
   void unregister_snapshot(Transaction *trx);
   // Exact SCN lifetime fence for committed-binlog publication and queries.
   std::shared_ptr<void> pin_scn(uint64_t scn);
 
-  inline uint64_t get_current_scn() const { return m_max_observed_commit_scn.load(std::memory_order_acquire); }
+  inline uint64_t get_current_scn() const { return m_published_commit_scn.load(std::memory_order_acquire); }
 
-  inline uint64_t allocate_scn() { return Transaction::VersionManager::instance().allocate_scn(); }
+  // Returns zero on allocation failure. Each reservation must be observed
+  // after publication or abandoned if its work fails.
+  uint64_t allocate_scn();
 
   // Notification propagation commits outside the legacy Transaction* physical
   // coordinator. Publish those commit SCNs into the same physical clock so GC
   // and non-SQL internal readers never lag behind COPY_INFO commits.
   void observe_commit_scn(uint64_t commit_scn);
+  // Release an allocated SCN that will never be published (failed/aborted
+  // commit path) so it cannot hold the published watermark back.
+  void abandon_commit_scn(uint64_t commit_scn);
 
-  inline uint64_t get_min_active_scn() const { return Transaction::VersionManager::instance().get_min_active_scn(); }
+  inline uint64_t get_min_active_scn() const { return m_min_active_scn.load(std::memory_order_acquire); }
 
   uint64_t get_gc_safe_scn() const { return get_min_active_scn(); }
 
@@ -361,43 +291,44 @@ class TransactionCoordinator {
   TransactionCoordinator() = default;
   ~TransactionCoordinator() = default;
 
-  bool commit_transaction(Transaction *trx, uint64_t commit_scn);
+  bool finalize_transaction(Transaction *trx, bool commit);
 
   void update_min_active_scn();
 
-  bool commit_transaction_internal(Transaction *trx, uint64_t commit_scn);
+  // Caller holds m_txns_mutex exclusively.
+  void set_snapshot_locked(Transaction *trx, uint64_t snapshot_scn);
+  bool erase_snapshot_locked(Transaction *trx);
+
+  void active_scn_lock(uint64_t scn) { m_active_scns.insert(scn); }
+
+  void active_scn_unlock(uint64_t scn) {
+    auto it = m_active_scns.find(scn);
+    if (it != m_active_scns.end()) m_active_scns.erase(it);
+  }
+
+  void recompute_published_commit_scn_locked();
 
   // Transaction tracking
   mutable std::shared_mutex m_txns_mutex;
   std::unordered_map<Transaction::ID, TransactionInfo> m_active_txns;
-  std::unordered_map<Transaction *, uint64_t> m_active_snapshots;
-  std::unordered_map<const void *, uint64_t> m_scn_pins;
+  std::unordered_map<Transaction *, std::multiset<uint64_t>::iterator> m_active_snapshots;
+  // Ordered copies of the SCNs protected by active transactions/pins and
+  // snapshots so the GC floor lookup is O(1) instead of scanning all maps.
+  std::multiset<uint64_t> m_active_scns;
+  std::multiset<uint64_t> m_active_snapshot_scns;
 
   std::atomic<size_t> m_total_committed{0};
   std::atomic<size_t> m_total_aborted{0};
 
-  std::atomic<uint64_t> m_max_observed_commit_scn{0};
-};
-
-class TransactionGuard {
- public:
-  explicit TransactionGuard(Transaction *trx) : m_trx(trx) {}
-
-  ~TransactionGuard() {
-    // Guard covers Rapid-local physical work only; do not publish the SQL/source
-    // transaction outcome from an internal load/mutation scope.
-    if (m_trx && !m_finished) m_trx->rollback_internal();
-  }
-
-  void commit() {
-    if (m_trx && m_trx->commit_internal() == SHANNON_SUCCESS) m_finished = true;
-  }
-
-  Transaction *get() const { return m_trx; }
-
- private:
-  Transaction *m_trx;
-  bool m_finished{false};
+  // Commit-publication clock. SCNs are registered as pending when allocated;
+  // the published watermark only advances past them once observed, and never
+  // past the oldest still-pending commit SCN.
+  std::mutex m_commit_clock_mutex;
+  std::set<uint64_t> m_pending_commit_scns;
+  uint64_t m_next_scn{1};
+  uint64_t m_max_observed_commit_scn{0};
+  std::atomic<uint64_t> m_min_active_scn{UINT64_MAX};
+  std::atomic<uint64_t> m_published_commit_scn{0};
 };
 
 class TransactionJournal {
@@ -412,9 +343,9 @@ class TransactionJournal {
   // Number of shards for reducing lock contention on concurrent writes.
   static constexpr size_t NUM_JOURNAL_SHARDS{32};
 
-  TransactionJournal(size_t capacity) : m_capacity(capacity) {
-    m_shards = std::make_unique<JournalShard[]>(NUM_JOURNAL_SHARDS);
-  }
+  // Entries are reclaimed by purge() against the GC floor, never by an
+  // insertion cap, so the IMCU capacity is not stored here.
+  explicit TransactionJournal(size_t /*capacity*/) { m_shards = std::make_unique<JournalShard[]>(NUM_JOURNAL_SHARDS); }
 
   virtual ~TransactionJournal() { clear(); }
 
@@ -496,7 +427,7 @@ class TransactionJournal {
     }
   };
 
-  void add_entry(Entry &&entry);
+  bool add_entry(Entry &&entry);
 
   /**
     Newest writer that touched the SHANNON_BATCH_NUM-row chunk holding row_id.
@@ -563,9 +494,6 @@ class TransactionJournal {
    */
   bool all_entries_visible_to(Transaction *reader_trx) const;
 
-  void check_visibility_batch(row_id_t start_row, size_t count, Transaction::ID reader_txn_id, uint64_t reader_scn,
-                              bit_array_t &visibility_mask) const;
-
   ShannonBase::OPER_TYPE get_row_state_at_scn(row_id_t row_id, uint64_t target_scn,
                                               std::bitset<SHANNON_MAX_COLUMNS> *modified_columns = nullptr) const;
 
@@ -577,12 +505,10 @@ class TransactionJournal {
       std::unique_lock lock(m_shards[i].mutex);
       m_shards[i].entries.clear();
       m_shards[i].txn_entries.clear();
-      m_shards[i].active_txns.clear();
       m_shards[i].txn_entry_count.store(0, std::memory_order_release);
     }
     m_entry_count.store(0);
-    m_total_size.store(0);
-    m_aborted_count.store(0);
+    m_uncommitted_count.store(0);
     m_active_txn_total.store(0);
     for (auto &chunk_writer : m_chunk_max_writer) chunk_writer.store(0, std::memory_order_release);
   }
@@ -601,25 +527,12 @@ class TransactionJournal {
     return newest;
   }
 
-  inline size_t get_total_size() const { return m_total_size.load(); }
+  inline size_t get_total_size() const { return get_entry_count() * sizeof(Entry); }
 
-  inline size_t get_active_txn_count() const {
-    size_t count{0};
-    for (size_t i = 0; i < NUM_JOURNAL_SHARDS; ++i) {
-      std::shared_lock lock(m_shards[i].mutex);
-      count += m_shards[i].active_txns.size();
-    }
-    return count;
-  }
+  // A transaction touching multiple shards contributes once per shard.
+  inline size_t get_active_txn_count() const { return m_active_txn_total.load(std::memory_order_acquire); }
 
-  inline bool is_all_committed() const {
-    // Fast-path visibility check must not be used while aborted entries
-    // still exist in the journal — their presence means some rows have
-    // incorrect del_mask state (ABORTED INSERT rows are still physically
-    // present in CUs, ABORTED DELETE rows still have del_mask bits set).
-    if (m_aborted_count.load(std::memory_order_acquire) > 0) return false;
-    return m_active_txn_total.load(std::memory_order_acquire) == 0;
-  }
+  inline bool is_all_committed() const { return m_uncommitted_count.load(std::memory_order_acquire) == 0; }
 
   void dump(std::ostream &out) const;
 
@@ -628,7 +541,6 @@ class TransactionJournal {
     mutable std::shared_mutex mutex;
     std::unordered_map<row_id_t, std::unique_ptr<Entry>> entries;
     std::unordered_map<Transaction::ID, std::vector<Entry *>> txn_entries;
-    std::unordered_set<Transaction::ID> active_txns;
 
     /*
       txn_entries.size(), readable without taking the shard lock.
@@ -664,15 +576,14 @@ class TransactionJournal {
   static constexpr size_t kChunksPerImcu = (SHANNON_ROWS_IN_CHUNK + SHANNON_BATCH_NUM - 1) / SHANNON_BATCH_NUM;
   std::array<std::atomic<uint64_t>, kChunksPerImcu> m_chunk_max_writer{};
 
-  size_t m_capacity;
   std::unique_ptr<JournalShard[]> m_shards;
 
   std::atomic<size_t> m_entry_count{0};
-  std::atomic<size_t> m_total_size{0};
-  std::atomic<size_t> m_aborted_count{0};
+  // ACTIVE and ABORTED entries both block the base-image fast path. Abort
+  // leaves the count unchanged until purge removes the entry.
+  std::atomic<size_t> m_uncommitted_count{0};
 
-  // Sum of active_txns over all shards, maintained under each shard's lock, so
-  // is_all_committed() no longer takes 32 locks to answer.
+  // Sum of txn_entries.size() over the shards.
   std::atomic<size_t> m_active_txn_total{0};
 };
 
