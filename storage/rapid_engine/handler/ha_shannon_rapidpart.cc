@@ -592,7 +592,7 @@ int ha_rapidpart::load_table(const TABLE &table, bool *skip_metadata_update) {
       before_load.load_status = meta.load_status;
     });
 
-  Utils::Util::update_rpd_meta_info(&context, &table, Utils::Util::STAGE::BEGIN);
+  RpdMirror::update_rpd_meta_info(&context, &table, RpdMirror::LoadMetaStage::BEGIN);
   if (ha_rapidpart::load_table(&context, mutable_table)) {
     if (info)
       info->with_meta([&](rpd_table_meta_info_t &meta) {
@@ -606,7 +606,7 @@ int ha_rapidpart::load_table(const TABLE &table, bool *skip_metadata_update) {
     context.m_trx->rollback_stmt();
     return error;
   }
-  Utils::Util::update_rpd_meta_info(&context, &table, Utils::Util::STAGE::END);
+  RpdMirror::update_rpd_meta_info(&context, &table, RpdMirror::LoadMetaStage::END);
   if (context.m_trx->commit()) return fail_secondary("cannot commit the Rapid load transaction");
 
   // For partition-level loads on an already-loaded table, the share and

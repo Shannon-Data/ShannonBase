@@ -35,7 +35,7 @@
 #include "storage/rapid_engine/imcs/table0persistence.h"
 #include "storage/rapid_engine/include/rapid_column_info.h"
 #include "storage/rapid_engine/include/rapid_config.h"
-#include "storage/rapid_engine/include/rapid_notification_tracker.h"
+#include "storage/rapid_engine/populate/log_change_notification.h"
 #include "storage/rapid_engine/include/rapid_types.h"
 #include "storage/rapid_engine/populate/log_change_notification.h"
 #include "storage/rapid_engine/populate/log_commons.h"
@@ -50,7 +50,7 @@
 #include "storage/rapid_engine/utils/binlog_position.h"
 #include "storage/rapid_engine/utils/crc.h"
 using namespace ShannonBase::Recovery;
-using ShannonBase::NotificationTracker;
+using ShannonBase::Populate::NotificationTracker;
 TEST(NativeColumnStream, CannotReadTheFollowingColumn) {
   std::istringstream source("dataNEXT");
   NativeColumnStream slice(source.rdbuf(), 4);

@@ -189,11 +189,12 @@ bool Rapid_execution_context::BestPlanSoFar(const JOIN &join, double cost) {
   return cheaper;
 }
 
-std::vector<LoadedTableInfo> LoadedTables::snapshot() const {
+std::vector<LoadedTables::LoadedTableInfo> LoadedTables::snapshot() const {
   std::shared_lock<std::shared_mutex> lock(m_mutex);
-  std::vector<LoadedTableInfo> result;
+  std::vector<LoadedTables::LoadedTableInfo> result;
   result.reserve(m_tables.size());
-  for (const auto &[key, share] : m_tables) result.push_back(LoadedTableInfo{share->m_tableid, key.schema, key.table});
+  for (const auto &[key, share] : m_tables)
+    result.push_back(LoadedTables::LoadedTableInfo{share->m_tableid, key.schema, key.table});
   return result;
 }
 
@@ -541,16 +542,17 @@ int ha_rapid::load_table(const TABLE &table_arg, bool *skip_metadata_update [[ma
   context.m_trx = Transaction::get_or_create_trx(m_thd);
   if (context.m_trx == nullptr)
     return secondary_error("Rapid: cannot get the primary InnoDB transaction information", HA_ERR_GENERIC);
+
   ShannonBase::TransactionGuard guard(context.m_trx);
   context.m_extra_info.m_trxid = context.m_trx->get_id();
-
   // A non-zero SCN at load time means "committed after insert with explicit begin/commit".
   context.m_extra_info.m_scn = TransactionCoordinator::instance().allocate_scn();
 
-  Utils::Util::update_rpd_meta_info(&context, &table_arg, Utils::Util::STAGE::BEGIN);
+  RpdMirror::update_rpd_meta_info(&context, &table_arg, RpdMirror::LoadMetaStage::BEGIN);
   if (Imcs::Imcs::instance()->load_table(&context, table))
     return secondary_error(std::string(db) + "." + tbl + " load failed", HA_ERR_GENERIC);
-  Utils::Util::update_rpd_meta_info(&context, &table_arg, Utils::Util::STAGE::END);
+
+  RpdMirror::update_rpd_meta_info(&context, &table_arg, RpdMirror::LoadMetaStage::END);
 
   guard.commit();
 

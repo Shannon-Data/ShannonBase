@@ -63,7 +63,6 @@
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 namespace ShannonBase {
-
 namespace Utils {
 // This is a requested grant, not a claim on the same unreserved global
 // headroom by every operator. Constructors acquire an owning lease below.
@@ -222,111 +221,6 @@ int Util::close_table(THD *thd, TABLE *table) {
   }
 
   return SHANNON_SUCCESS;
-}
-
-bool Util::update_rpd_meta_info(const ShannonBase::Rapid_load_context *context, const TABLE *table, Util::STAGE stage) {
-  // add the mete info into 'rpd_column_id' and 'rpd_columns tables', etc.
-  // to check whether it has been loaded or not. here, we dont use field_ptr != nullptr
-  // because the ghost column.
-  // Add meta info into 'rpd_column_id' and 'rpd_columns' tables, etc.
-  // To check whether it has been loaded or not. Here we don't use field_ptr != nullptr
-  // because of ghost columns.
-
-  if (!context || !table) return true;  // Return error for invalid inputs
-
-  // Registry::find() takes and releases the registry lock; borrowing the whole
-  // map out of it left this function walking it with no lock at all, and the
-  // upsert() on DDL takes that same lock exclusively.
-  auto table_info = ShannonBase::RpdMirror::Registry::find(context->m_sch_tb_name);
-  if (table_info == nullptr) {
-    DBUG_PRINT("recovery", ("update_rpd_meta_info: skip %s — not in the RPD Mirror", context->m_sch_tb_name.c_str()));
-    return false;
-  }
-  if (stage == Util::STAGE::BEGIN) {
-    // BEGIN stage: initialize metadata for load start
-    table->file->info(HA_STATUS_VARIABLE | HA_STATUS_NO_LOCK);
-    const uint64 nrows = table->file->stats.records;
-    table_info->with_meta([&](rpd_table_meta_info_t &meta) {
-      meta.snapshot_scn = context->m_extra_info.m_scn;
-      meta.persisted_scn = 0;
-      meta.nrows = nrows;
-      meta.size_bytes = nrows * table->s->rec_buff_length;
-      meta.load_start_stamp = std::chrono::system_clock::now();
-      meta.loading_progress = 0.1;
-      if (context->m_thd) meta.recommended_read_threads = thd_parallel_read_threads(context->m_thd);
-    });
-  } else {
-    // END stage: populate column metadata and finalize
-    const auto &db_name = table->s->db;
-    const auto &tb_name = table->s->table_name;
-
-    // Pre-reserve space for efficiency if possible
-    ShannonBase::RpdColumnRegistry::Instance().reserve(table->s->fields);
-    for (uint index = 0; index < table->s->fields; ++index) {
-      auto field_ptr = table->field[index];
-      if (!field_ptr || field_ptr->is_flag_set(NOT_SECONDARY_FLAG)) continue;
-
-      ShannonBase::rpd_column_info_t row_rpd_columns = {};
-      // Copy schema name with bounds checking
-      strncpy(row_rpd_columns.schema_name, db_name.str,
-              std::min(db_name.length, sizeof(row_rpd_columns.schema_name) - 1));
-
-      // Copy table name with bounds checking
-      strncpy(row_rpd_columns.table_name, tb_name.str,
-              std::min(tb_name.length, sizeof(row_rpd_columns.table_name) - 1));
-
-      row_rpd_columns.table_id = context->m_table_id;
-      row_rpd_columns.column_id = field_ptr->field_index();
-
-      // Copy column name with bounds checking
-      strncpy(row_rpd_columns.column_name, field_ptr->field_name, sizeof(row_rpd_columns.column_name) - 1);
-
-      // Determine encoding based on column comment
-      const std::string comment(field_ptr->comment.str, field_ptr->comment.length);
-      memset(row_rpd_columns.encoding, 0, NAME_LEN);
-
-      if (comment.find("SORTED") != std::string::npos)
-        strncpy(row_rpd_columns.encoding, "SORTED", strlen("SORTED") + 1);
-      else if (comment.find("VARLEN") != std::string::npos)
-        strncpy(row_rpd_columns.encoding, "VARLEN", strlen("VARLEN") + 1);
-      else
-        strncpy(row_rpd_columns.encoding, "N/A", strlen("N/A") + 1);
-
-      row_rpd_columns.ndv = 0;
-      row_rpd_columns.avg_byte_width_inc_null = field_ptr->pack_length();
-      ShannonBase::RpdColumnRegistry::Instance().push_back(row_rpd_columns);
-    }
-
-    // Record the table in the RPD Mirror: the load path resolves its per-table
-    // state through it, and perfschema.rpd_mirror reports it.
-    ShannonBase::RpdMirror::Registry::upsert(context->m_table_id, context->m_schema_name, context->m_table_name, "",
-                                             false);
-
-    // Row count first, so the whole finalization is one locked update.
-    uint64 nrows{0};
-    if (auto *rpd_table = ShannonBase::Imcs::Imcs::instance()->get_rpd_table(context->m_table_id)) {
-      nrows = rpd_table->count_total_rows();
-    } else {
-      ha_rows total{0};
-      ShannonBase::Imcs::Imcs::instance()->for_each_table([&](ShannonBase::Imcs::RpdTable *t) {
-        const auto &m = t->meta();
-        if (m.db_name == context->m_schema_name && m.table_name == context->m_table_name) total += m.active_rows();
-      });
-      nrows = total;
-    }
-
-    table_info->with_meta([&](rpd_table_meta_info_t &meta) {
-      meta.load_end_stamp = std::chrono::system_clock::now();
-      meta.load_status = load_status_t::AVAIL_RPDGSTABSTATE;
-      // The table is now a live change-propagation target.  HeatWave reports that
-      // through POOL_TYPE, where TRANSACTIONAL means propagation is enabled.
-      meta.pool_type = pool_type_t::TRANSACTIONAL;
-      meta.loading_progress = 1.0;
-      meta.nrows = nrows;
-      meta.size_bytes = nrows * table->s->rec_buff_length;
-    });
-  }
-  return false;  // Success
 }
 
 std::map<std::string, std::unique_ptr<Compress::Dictionary>> loaded_dictionaries;

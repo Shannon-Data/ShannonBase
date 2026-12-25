@@ -23,8 +23,11 @@
 */
 #include "storage/rapid_engine/populate/log_change_notification.h"
 
+#include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <new>
+#include <string_view>
 
 #include "sql/dd/types/foreign_key.h"
 #include "sql/field.h"
@@ -397,6 +400,81 @@ void notify_delete(THD *thd, TABLE *table, const uchar *old_row) {
 
   (void)EnqueueNotificationChange(thd, table, loaded, RowChangeOper::DELETE, old_row, nullptr,
                                   "source partition of a DELETE");
+}
+
+void NotificationTracker::committed(uint64_t transaction, const BinlogPosition &position) {
+  std::lock_guard lock(m_mutex);
+  m_active.erase(transaction);
+  if (!position.valid()) {
+    m_disabled = true;
+    return;
+  }
+
+  if (!m_position.valid()) {
+    m_position = position;
+    return;
+  }
+
+  // The decimal suffix grows beyond six digits; lexical order is incorrect.
+  auto split = [](const std::string &file, std::string_view &prefix, uint64_t &number) {
+    const auto dot = file.rfind('.');
+    if (dot == std::string::npos) return false;
+
+    const auto slash = file.find_last_of("/\\");
+    const auto begin = slash == std::string::npos ? 0 : slash + 1;
+    if (dot < begin) return false;
+
+    prefix = std::string_view(file).substr(begin, dot - begin);
+    const auto *end = file.data() + file.size();
+    const auto result = std::from_chars(file.data() + dot + 1, end, number);
+    return result.ec == std::errc{} && result.ptr == end;
+  };
+
+  std::string_view old_prefix, new_prefix;
+  uint64_t old_number{}, new_number{};
+  if (!split(m_position.file, old_prefix, old_number) || !split(position.file, new_prefix, new_number) ||
+      old_prefix != new_prefix) {
+    m_disabled = true;  // a different source cannot certify this checkpoint
+    return;
+  }
+
+  if (new_number > old_number || (new_number == old_number && position.offset > m_position.offset))
+    m_position = position;
+}
+
+void NotificationTracker::advance_quiescent(const BinlogPosition &position) {
+  std::lock_guard lock(m_mutex);
+  if (!quiescent()) return;
+
+  const auto previous = m_position;
+  committed(0, position);
+  if (m_position.file != previous.file || m_position.offset != previous.offset) ++m_last;
+}
+
+void NotificationTracker::reset() {
+  std::lock_guard lock(m_mutex);
+  m_active.clear();
+  m_pending.clear();
+  m_position = {};
+  m_last = 0;
+  m_checkpointed = ~uint64_t{0};
+  m_source_epoch = s_source_epoch.load(std::memory_order_acquire);
+  m_disabled = false;
+}
+
+std::string NotificationTracker::checkpoint_blockers() {
+  std::lock_guard lock(m_mutex);
+  if (disabled()) return "source tracking disabled";
+
+  if (!m_active.empty()) {
+    auto oldest = std::chrono::steady_clock::now();
+    for (const auto &[id, started] : m_active) oldest = std::min(oldest, started);
+
+    const auto age = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - oldest);
+    return "active source transactions: " + std::to_string(m_active.size()) +
+           ", oldest age seconds: " + std::to_string(age.count());
+  }
+  return !m_pending.empty() ? "notifications pending apply" : "";
 }
 }  // namespace Populate
 }  // namespace ShannonBase

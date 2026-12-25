@@ -46,7 +46,6 @@
 #include "storage/perfschema/table_helper.h"
 
 #include "storage/rapid_engine/autopilot/loader.h"
-#include "storage/rapid_engine/include/rapid_table_info.h"
 /*
   Callbacks implementation for RPD_TABLES.
 */

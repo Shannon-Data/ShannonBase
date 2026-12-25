@@ -105,7 +105,7 @@ class table_rpd_mirror : public PFS_engine_table {
   /// just advance the iterator, so rnd_pos() (ORDER BY, join-buffer re-reads)
   /// returned whatever row the iterator happened to sit on, and the iterator
   /// could be dereferenced past end().
-  std::vector<ShannonBase::TableInfoSnapshot> m_tables;
+  std::vector<ShannonBase::RpdMirror::Registry::TableInfoSnapshot> m_tables;
 
  protected:
   /**

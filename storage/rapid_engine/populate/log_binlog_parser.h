@@ -54,7 +54,7 @@
 
 #include <functional>
 #include <vector>
-#include "storage/rapid_engine/include/rapid_notification_tracker.h"
+#include "storage/rapid_engine/populate/log_change_notification.h"
 #include "storage/rapid_engine/populate/log_commons.h"
 
 class THD;
