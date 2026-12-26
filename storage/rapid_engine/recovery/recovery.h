@@ -41,7 +41,6 @@
 #include <vector>
 
 #include "my_inttypes.h"
-#include "storage/innobase/include/os0thread.h"
 #include "storage/rapid_engine/imcs/table0persistence.h"  // per-table checkpoint storage
 #include "storage/rapid_engine/recovery/recovery_load.h"
 #include "storage/rapid_engine/recovery/source_validation.h"

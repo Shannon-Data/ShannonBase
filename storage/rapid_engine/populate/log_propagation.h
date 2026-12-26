@@ -57,34 +57,9 @@
 #include "storage/rapid_engine/trx/transaction.h"
 
 class IB_thread;
-class dict_index_t;
-
-namespace ShannonBase {
-namespace LogSerivce {
-// used for aurora-style compuate-storage disaggregated architecture.
-class buf_block_t;
-class RedoLogService {
- public:
-  // send redo log to the remote storage node.
-  void send_redo_to_storage_nodes(lsn_t lsn, const uchar *log_data, size_t size);
-
-  // read the data page from storage node.
-  buf_block_t *fetch_page_from_storage(space_id_t space, page_no_t page_no);
-};
-}  // namespace LogSerivce
-}  // namespace ShannonBase
 
 namespace ShannonBase {
 namespace Populate {
-/** a buffer to store redo log records, then parses these records. if we
-use std::map, that will occure corruption at rb tree reblance. if we impl
-copy cotr or assingment cotr, it's still corruption, due to access
-empty address. Therefore, here, we use hash map to store it, and other reason:
-the RB tree will do re-blancing when the size of items exceed a threshold,
-that's performance issue. in future, we will use co-rountine to process every
-item by a co-routine to promot the performance.
-*/
-
 // HeatWave-compatible normal change-propagation triggers:
 //   1) periodic batch every 200ms,
 //   2) global buffered bytes reaching 64MiB,
@@ -99,16 +74,6 @@ constexpr uint64 PROPAGATION_HEALTH_REFRESH_TICKS{25};
 constexpr uint64 QUERY_PROPAGATION_WAIT_SLICE_MS{200};
 constexpr uint64 TABLE_WORKER_IDLE_TIMEOUT = 5000;  // if 5s no incoming new data,the exit the table-level workers.
 constexpr uint16_t BATCH_PROCESS_NUM{256};
-/**
- * key, (uint64_t)lsn_t, start lsn of this mtr record. a change_record_buff_t is consisted of
- * serveral mlog records. Taking ISNERT as an instance, an insert operation is
- * leading by a MLOG_REC_INSERT mlog record, then a serials mlog records. if it's a
- * multi-record. And ending with a end type MLOG. In fact, a mtr_log_rec is a transaction
- * opers.
- * for populate the changes to rapid. we copy all DML opers mlog record into change_record_buff_t
- * when transaction commits. `mtr_t::Command::execute`. After that cp all change_record_buff_t to
- * shannon_pop_buff.
- */
 static constexpr size_t POP_SHARD_COUNT{16};
 
 struct SHANNON_ALIGNAS PopBufferShard {
@@ -183,107 +148,24 @@ void EndCommittedTransactionPublish(const std::vector<table_id_t> &table_ids);
 void QuarantinePropagationTable(table_id_t table_id) noexcept;
 void QuarantinePropagationTables(const std::vector<table_id_t> &table_ids);
 
-// True once the table's propagation buffer has been marked broken. A broken table
-// is never propagated or checkpointed again until reload, so journaling more of its
-// changes only costs an fsync and grows the journal.
+// A broken table requires a reload before propagation can resume.
 bool IsPropagationBroken(table_id_t table_id) noexcept;
-
-// how many data was in shannon_pop_buff?
 
 class PopulatorImpl : public Populator::Impl {
  public:
-  /**
-   * Whether the log pop main thread is active or not. true is alive, false dead.
-   */
   bool active_impl() override;
-
-  /**
-   * To launch log pop main thread.
-   */
   void start_impl() override;
-
-  /**
-   * To stop log pop main thread.
-   */
   void unload_impl(const table_id_t &table_id) override;
-
-  /**
-   * To stop log pop main thread.
-   */
   void end_impl() override;
 
-  /**
-   * @brief Write a parsed change record into the population buffer or a remote stream.
-   *
-   * This function serves as the main data ingestion entry point for the Rapid
-   * log population subsystem. Depending on the input target, it either:
-   *   - Appends the change record into the in-memory buffer (`shannon_pop_buff`),
-   *     to be consumed later by the background populator thread (`parse_log_func_main()`), or
-   *   - Sends the change record to a remote sink (e.g., distributed node, log replicator)
-   *     — currently marked as TODO.
-   *
-   * @param[in] file
-   *   Target output stream. If `nullptr`, the record will be pushed into
-   *   `shannon_pop_buff`. Otherwise, it represents a writable file handle or
-   *   network stream (future extension).
-   *
-   * @param[in] start_lsn
-   *   The starting LSN (Log Sequence Number) corresponding to this change
-   *   record. It serves as the unique key for indexing `shannon_pop_buff`.
-   *
-   * @param[in,out] changed_rec
-   *   The change record buffer, which contains serialized redo or copy-info
-   *   data produced by the log parsing or change-capture layer.
-   *   Ownership of the buffer is moved into the population subsystem.
-   *
-   * @return
-   *   `ShannonBase::SHANNON_SUCCESS` (always success currently),
-   *   since this function is synchronous and only performs local memory operations.
-   *
-   * @note
-   * - When `file == nullptr`, this function transfers ownership of `changed_rec`
-   *   into the global `shannon_pop_buff` and increases the global memory usage counter
-   *   `propagation_state().data_size` atomically.
-   * - The background thread (`rapid_log_coordinator`) periodically monitors
-   *   the buffer size and launches worker threads to process and propagate
-   *   these buffered changes.
-   * - Thread safety is guaranteed by the per-table `enqueue_mutex` and the
-   *   shard lock when the buffer is concurrently consumed and modified.
-   * - When remote propagation is implemented, care must be taken to preserve
-   *   LSN ordering guarantees and ensure durability.
-   */
+  // Queue a detached change locally. COMMITTED_BINLOG retains the record on
+  // BUFFER_FULL so its reader can retry without blocking the primary writer.
   int write_impl(FILE *to, uint64_t start_lsn, change_record_buff *changed_rec) override;
 
-  /**
-   * To print thread infos.
-   */
   void print_info_impl(FILE *file) override;
-
-  /**
-   * To test the table is loaded or not.
-   */
   bool is_loaded_table_impl(std::string sch_name, std::string table_name) override;
 
-  /**
-   * @brief Check whether a given table is currently in the population process, if
-   * it was, then set to required by queries.
-   *
-   * This method is used to determine whether a specific table (identified by
-   * its fully qualified name `"schema_name:table_name"`) is still being populated
-   * by the background populator subsystem.
-   * Typical use cases include:
-   * - Query planning: deciding whether to route a query to ShannonBase or InnoDB.
-   * - Status monitoring: reporting progress of background population tasks.
-   *
-   * @param sch_table_name A fully qualified table identifier
-   *
-   * @return `true` if the table is currently being populated, and then mark it required by qureies,
-   *          `false` otherwise.
-   *
-   * @threadsafe Uses `std::shared_lock<std::shared_mutex>` to allow concurrent reads.
-   * @note This function should not be called from within a write lock context
-   *       on `g_processing_table_mutex`, as it would cause potential deadlocks.
-   */
+  // Capture the table's enqueue watermark and request a flush for the reader.
   Populator::PropagationBarrier request_table_barrier_impl(const table_id_t &table_id) override;
   Populator::TablePropagationWaitResult wait_table_applied_for_impl(const table_id_t &table_id,
                                                                     uint64_t required_change_id, uint64_t wait_ms,

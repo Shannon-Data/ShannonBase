@@ -26,7 +26,10 @@
 
 #include <gtest/gtest.h>
 #include <limits>
+#include <thread>
 
+#include "include/my_dbug.h"
+#include "include/scope_guard.h"
 #include "storage/rapid_engine/trx/transaction.h"
 
 using namespace ShannonBase;
@@ -283,6 +286,179 @@ TEST(TransactionJournalFastPath, AbortedEntriesBlockTheBaseImage) {
   journal.abort_transaction(100);
   EXPECT_FALSE(journal.all_entries_visible_to(nullptr));
 }
+
+// An aborted transaction that inserted then deleted the same row must hide the
+// row after its aborted entries are purged. Undo has to run newest-first: the
+// DELETE undo clears the tombstone and the INSERT undo sets it again.
+TEST(TransactionJournalAbort, InsertThenDeleteKeepsAbortedRowHidden) {
+  TransactionJournal journal(1024);
+  bit_array_t del_mask(1024);
+
+  ASSERT_TRUE(journal.add_entry(make_entry(1, ShannonBase::OPER_TYPE::OPER_INSERT, 300)));
+  ASSERT_TRUE(journal.add_entry(make_entry(1, ShannonBase::OPER_TYPE::OPER_DELETE, 300)));
+  // Physical state of the row before abort: the DELETE set the tombstone bit.
+  Utils::Util::bit_array_set(&del_mask, 1);
+
+  const size_t created = journal.abort_transaction(300, &del_mask);
+  EXPECT_EQ(1u, created);
+  EXPECT_TRUE(Utils::Util::bit_array_get(&del_mask, 1));
+
+  EXPECT_EQ(2u, journal.purge(0));
+  EXPECT_EQ(0u, journal.get_entry_count());
+
+  // After purge the row falls back to the physical tombstone bitmap; it must
+  // remain deleted because the transaction that created it aborted.
+  EXPECT_TRUE(Utils::Util::bit_array_get(&del_mask, 1));
+  const bool physical_visible = !Utils::Util::bit_array_get(&del_mask, 1);
+  EXPECT_FALSE(journal.is_row_visible(1, 0, 0, physical_visible));
+}
+
+// Commit publication must not advance past a still-pending lower commit SCN.
+TEST(TransactionCoordinatorScn, PublishStaysBelowOldestPendingCommit) {
+  auto &coordinator = TransactionCoordinator::instance();
+  const uint64_t first = coordinator.allocate_scn();
+  const uint64_t second = coordinator.allocate_scn();
+  ASSERT_LT(first, second);
+
+  coordinator.observe_commit_scn(second);
+  EXPECT_LT(coordinator.get_current_scn(), second);
+
+  coordinator.observe_commit_scn(first);
+  EXPECT_GE(coordinator.get_current_scn(), second);
+}
+
+TEST(TransactionJournalFastPath, MixedOutcomesBlockUntilLastAbortedEntryIsPurged) {
+  TransactionJournal journal(1024);
+  ASSERT_TRUE(journal.add_entry(make_entry(1, OPER_TYPE::OPER_INSERT, 10)));
+  ASSERT_TRUE(journal.add_entry(make_entry(1, OPER_TYPE::OPER_DELETE, 10)));
+  ASSERT_TRUE(journal.add_entry(make_entry(2, OPER_TYPE::OPER_UPDATE, 10)));
+  ASSERT_TRUE(journal.add_entry(make_entry(3, OPER_TYPE::OPER_UPDATE, 11)));
+  EXPECT_EQ(journal.get_active_txn_count(), 3u);
+  journal.abort_transaction(10);
+  EXPECT_EQ(journal.get_active_txn_count(), 1u);
+  journal.commit_transaction(11, 5);
+  EXPECT_EQ(journal.get_active_txn_count(), 0u);
+  EXPECT_EQ(journal.purge(0, 2), 2u);
+  EXPECT_FALSE(journal.is_all_committed());
+  EXPECT_EQ(journal.purge(0), 1u);
+  EXPECT_TRUE(journal.is_all_committed());
+  EXPECT_EQ(journal.get_total_size(), sizeof(TransactionJournal::Entry));
+}
+
+TEST(TransactionJournalFastPath, ConcurrentAbortAndPurgeDrainAllShards) {
+  TransactionJournal journal(1024);
+  for (size_t row = 0; row < 1024; ++row)
+    ASSERT_TRUE(journal.add_entry(make_entry(row, OPER_TYPE::OPER_UPDATE, 10)));
+
+  std::thread abort([&] { journal.abort_transaction(10); });
+  journal.purge(0);
+  abort.join();
+  journal.purge(0);
+  EXPECT_EQ(journal.get_entry_count(), 0u);
+  EXPECT_EQ(journal.get_active_txn_count(), 0u);
+  EXPECT_TRUE(journal.is_all_committed());
+}
+
+TEST(TransactionCleanup, OnlyTransactionEndReleasesSnapshot) {
+  struct Reader : Transaction {
+    Reader() : Transaction(nullptr) {}
+    int release_snapshot() override {
+      ++releases;
+      return Transaction::release_snapshot();
+    }
+    int releases{0};
+  } reader;
+
+  EXPECT_EQ(reader.commit_stmt(), SHANNON_SUCCESS);
+  EXPECT_EQ(reader.rollback_stmt(), SHANNON_SUCCESS);
+  EXPECT_EQ(reader.rollback_to_savepoint(nullptr), SHANNON_SUCCESS);
+  EXPECT_EQ(reader.releases, 0);
+
+  EXPECT_EQ(reader.commit(), SHANNON_SUCCESS);
+  EXPECT_EQ(reader.releases, 1);
+  EXPECT_EQ(reader.rollback(), SHANNON_SUCCESS);
+  EXPECT_EQ(reader.releases, 2);
+  reader.reconcile_on_external_abort();
+  EXPECT_EQ(reader.releases, 3);
+}
+
+TEST(TransactionCoordinatorScn, AbandonedLoadReleasesLaterPublication) {
+  auto &coordinator = TransactionCoordinator::instance();
+  uint64_t published;
+  {
+    const auto load = coordinator.allocate_scn();
+    ASSERT_NE(load, 0u);
+    auto abandon = create_scope_guard([&] { coordinator.abandon_commit_scn(load); });
+    published = coordinator.allocate_scn();
+    ASSERT_GT(published, load);
+    coordinator.observe_commit_scn(published);
+    EXPECT_LT(coordinator.get_current_scn(), load);
+  }
+  EXPECT_EQ(coordinator.get_current_scn(), published);
+  EXPECT_EQ(coordinator.get_gc_safe_scn(), published);
+}
+
+TEST(TransactionCoordinatorScn, ConcurrentReservationsNeverFallBehindPublication) {
+  auto &coordinator = TransactionCoordinator::instance();
+  auto writer = [&] {
+    for (int i = 0; i < 1000; ++i) {
+      const auto before = coordinator.get_current_scn();
+      const auto pending = coordinator.allocate_scn();
+      const auto current = coordinator.get_current_scn();
+      EXPECT_GE(current, before);
+      EXPECT_LT(current, pending);
+      coordinator.observe_commit_scn(pending);
+    }
+  };
+  std::thread other(writer);
+  writer();
+  other.join();
+}
+
+#ifndef NDEBUG
+TEST(TransactionCoordinatorScn, AllocationFailureLeavesNoReservation) {
+  auto &coordinator = TransactionCoordinator::instance();
+  DBUG_SET("+d,rapid_commit_scn_bad_alloc");
+  EXPECT_EQ(coordinator.allocate_scn(), 0u);
+  DBUG_SET("-d,rapid_commit_scn_bad_alloc");
+  const auto next = coordinator.allocate_scn();
+  ASSERT_NE(next, 0u);
+  coordinator.observe_commit_scn(next);
+  EXPECT_EQ(coordinator.get_current_scn(), next);
+}
+
+TEST(TransactionJournalRegistration, FailedAppendPreservesOtherEntries) {
+  TransactionJournal journal(1024);
+  ASSERT_TRUE(journal.add_entry(make_entry(1, OPER_TYPE::OPER_INSERT, 10)));
+  DBUG_SET("+d,rapid_journal_entry_bad_alloc");
+  EXPECT_FALSE(journal.add_entry(make_entry(1, OPER_TYPE::OPER_DELETE, 10)));
+  EXPECT_FALSE(journal.add_entry(make_entry(2, OPER_TYPE::OPER_INSERT, 11)));
+  DBUG_SET("-d,rapid_journal_entry_bad_alloc");
+  EXPECT_TRUE(journal.has_transaction(10));
+  EXPECT_FALSE(journal.has_transaction(11));
+  EXPECT_EQ(journal.get_entry_count(), 1u);
+  EXPECT_EQ(journal.get_active_txn_count(), 1u);
+  journal.commit_transaction(10, 5);
+  EXPECT_TRUE(journal.is_all_committed());
+  EXPECT_TRUE(journal.is_row_visible(1, 0, 5, false));
+  EXPECT_FALSE(journal.is_row_visible(2, 0, 5, false));
+}
+
+TEST(TransactionCoordinatorScn, FailedDuplicatePinPreservesOriginalFence) {
+  auto &coordinator = TransactionCoordinator::instance();
+  const auto snapshot = coordinator.get_current_scn();
+  auto live = coordinator.pin_scn(snapshot);
+  const auto later = coordinator.allocate_scn();
+  ASSERT_GT(later, snapshot);
+  coordinator.observe_commit_scn(later);
+  DBUG_SET("+d,rapid_pin_scn_bad_alloc");
+  EXPECT_THROW(coordinator.pin_scn(snapshot), std::bad_alloc);
+  DBUG_SET("-d,rapid_pin_scn_bad_alloc");
+  EXPECT_EQ(coordinator.get_gc_safe_scn(), snapshot);
+  live.reset();
+  EXPECT_GT(coordinator.get_gc_safe_scn(), snapshot);
+}
+#endif
 
 // The active-transaction counter behind is_all_committed() must return to zero
 // after the writer finishes, whatever the outcome.

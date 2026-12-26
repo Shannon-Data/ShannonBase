@@ -161,7 +161,7 @@ TEST(RingbufferTest, WrapAroundMultiProducerSingleConsumer) {
 
   std::atomic<size_t> produced{0};
   std::atomic<size_t> consumed{0};
-  std::atomic<bool> done{false};
+  std::atomic<size_t> done_count{0};
 
   // We use per-producer counter to avoid head-of-line blocking issues
   std::vector<std::thread> producers;
@@ -174,17 +174,13 @@ TEST(RingbufferTest, WrapAroundMultiProducerSingleConsumer) {
         }
         produced.fetch_add(1, std::memory_order_relaxed);
       }
-      // Last producer signals done
-      static std::atomic<size_t> done_count{0};
-      if (done_count.fetch_add(1) + 1 == kNumProducers) {
-        done.store(true);
-      }
+      done_count.fetch_add(1);
     });
   }
 
   // Single consumer
   std::thread consumer([&]() {
-    while (!done.load() || !rb.empty()) {
+    while (done_count.load() != kNumProducers || !rb.empty()) {
       int val = -1;
       if (rb.try_pop(val)) {
         consumed.fetch_add(1, std::memory_order_relaxed);
@@ -219,6 +215,41 @@ TEST(RingbufferTest, FullBufferDoesNotLoseData) {
     }
     EXPECT_TRUE(rb.empty());
   }
+}
+
+TEST(RingbufferTest, FullPropagationRingPreservesRetryAndReusesStorage) {
+  using namespace ShannonBase::Populate;
+  Ringbuffer<change_candidate_t, 512> ring;
+  const auto initial = ring.storage_bytes();
+  EXPECT_EQ(initial, sizeof(ring));
+  for (size_t i = 0; i < ring.capacity; ++i)
+    ASSERT_TRUE(ring.try_put(change_candidate_t(i, 0, change_record_buff_t{})));
+  const auto allocated = ring.storage_bytes();
+  EXPECT_EQ(allocated, initial + ring.capacity * sizeof(change_candidate_t));
+
+  change_candidate_t retry(ring.capacity, 0, change_record_buff_t(Source::COPY_INFO, 128));
+  retry.record.m_copy_info_mode = CopyInfoMode::COMMITTED_BINLOG;
+  ASSERT_TRUE(retry.record.has_row_image());
+  retry.record.m_buff1[0] = 73;
+  EXPECT_FALSE(ring.try_put(std::move(retry)));
+  ASSERT_TRUE(retry.record.has_row_image());
+  EXPECT_EQ(retry.record.m_buff1[0], 73);
+
+  // The coordinator consumes the oldest slot before the reader retries.
+  ASSERT_NE(ring.peek(), nullptr);
+  EXPECT_EQ(ring.peek()->change_id, 0u);
+  ring.consume();
+  ASSERT_TRUE(ring.try_put(std::move(retry)));
+  change_candidate_t item;
+  for (size_t i = 1; i <= ring.capacity; ++i) {
+    ASSERT_TRUE(ring.try_pop(item));
+    ASSERT_EQ(item.change_id, i);
+  }
+  EXPECT_TRUE(item.record.is_committed_binlog());
+  ASSERT_TRUE(item.record.has_row_image());
+  EXPECT_EQ(item.record.m_buff1[0], 73);
+  EXPECT_TRUE(ring.empty());
+  EXPECT_EQ(ring.storage_bytes(), allocated);
 }
 
 TEST(RingbufferTest, ConsumeMethodMatchesTryPop) {

@@ -30,7 +30,6 @@
 #include <sstream>
 #include <thread>
 #include "sql/mysqld.h"
-#include "storage/innobase/include/os0thread.h"
 #include "storage/rapid_engine/cost/cost.h"
 #include "storage/rapid_engine/imcs/table0persistence.h"
 #include "storage/rapid_engine/include/rapid_column_info.h"
@@ -539,6 +538,17 @@ TEST(RapidRecoveryProtocol, NumericBinlogRolloverAndOutOfOrderCallbacks) {
   EXPECT_EQ(tracker.position().offset, 100u);
   EXPECT_FALSE(tracker.disabled());
 }
+TEST(RapidRecoveryProtocol, BinlogSuffixMustBeAnUnsignedDecimal) {
+  using ShannonBase::Populate::split_binlog_file;
+  std::string_view prefix;
+  uint64_t sequence{0};
+  ASSERT_TRUE(split_binlog_file("mysql.bin.000042", prefix, sequence));
+  EXPECT_EQ(prefix, "mysql.bin");
+  EXPECT_EQ(sequence, 42u);
+  for (auto invalid : {"binlog", "binlog.", "binlog.-1", "binlog.12x", "binlog.18446744073709551616"})
+    EXPECT_FALSE(split_binlog_file(invalid, prefix, sequence));
+}
+
 TEST(RapidRecoveryProtocol, DifferentBinlogSourceDisablesCheckpoint) {
   NotificationTracker tracker;
   tracker.initialize({"binlog.000001", 100, ""});
@@ -584,14 +594,38 @@ TEST(RapidRecoveryProtocol, ExactPinsProtectQueriesAndUnpublishedConsumerWork) {
   Populate::configured_change_propagation_mode.store(mode);
 }
 
+TEST(RapidRecoveryProtocol, ReplacingOneSnapshotPreservesOtherReadersAtTheSameScn) {
+  using namespace ShannonBase;
+  const auto mode = Populate::configured_change_propagation_mode.exchange(Populate::CopyInfoMode::COMMITTED_BINLOG);
+  auto &coordinator = TransactionCoordinator::instance();
+  Transaction first(nullptr), second(nullptr);
+  const auto original = coordinator.register_snapshot(&first);
+  EXPECT_TRUE(coordinator.register_snapshot(&second, original));
+  coordinator.observe_commit_scn(original + 1);
+  EXPECT_EQ(coordinator.register_snapshot(&first), original + 1);
+  EXPECT_EQ(coordinator.get_gc_safe_scn(), original);
+
+  coordinator.unregister_transaction(&second);
+  EXPECT_EQ(coordinator.get_gc_safe_scn(), original + 1);
+  EXPECT_FALSE(coordinator.register_snapshot(&first, original));
+  coordinator.observe_commit_scn(original + 2);
+  EXPECT_EQ(coordinator.get_gc_safe_scn(), original + 1);
+  coordinator.unregister_snapshot(&first);
+  EXPECT_EQ(coordinator.get_gc_safe_scn(), original + 2);
+  Populate::configured_change_propagation_mode.store(mode);
+}
+
 TEST(RapidRecoveryProtocol, RestoredFrontierAdvancesAllocatorWithoutRewinding) {
   auto &coordinator = ShannonBase::TransactionCoordinator::instance();
-  const uint64_t restored = coordinator.allocate_scn() + 10000;
+  const uint64_t restored = coordinator.get_current_scn() + 10000;
   coordinator.observe_commit_scn(restored);
-  const uint64_t first = coordinator.allocate_scn();
+  const auto first = coordinator.allocate_scn();
   EXPECT_GT(first, restored);
   coordinator.observe_commit_scn(restored - 100);
-  EXPECT_GT(coordinator.allocate_scn(), first);
+  const auto second = coordinator.allocate_scn();
+  EXPECT_GT(second, first);
+  coordinator.abandon_commit_scn(first);
+  coordinator.abandon_commit_scn(second);
   EXPECT_GE(coordinator.get_current_scn(), restored);
 }
 

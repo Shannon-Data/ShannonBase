@@ -36,7 +36,6 @@
 #include <memory>
 #include <mutex>
 #include <new>
-#include <queue>
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -57,36 +56,6 @@ namespace Populate {
 struct BinlogPosition;
 struct change_record_buff_t;
 
-// Addresses distinguish participants that share the same partition-local ID.
-// Ownership retains each registered object until its source transaction is finalized.
-template <typename T>
-class TableParticipantSet {
- public:
-  using Set = std::unordered_map<T *, std::shared_ptr<T>>;
-
-  bool add(const std::shared_ptr<T> &item) noexcept {
-    if (!item) return true;
-
-    try {
-      m_items.try_emplace(item.get(), item);
-      return true;
-    } catch (const std::bad_alloc &) {
-      return false;
-    }
-  }
-
-  Set take() noexcept {
-    Set participants;
-    participants.swap(m_items);
-    return participants;
-  }
-
-  bool empty() const noexcept { return m_items.empty(); }
-
- private:
-  Set m_items;
-};
-
 /**
  * Owns COPY_INFO transaction participation and the asynchronous transaction
  * outcome rendezvous used by the propagation workers.
@@ -96,7 +65,7 @@ class TableParticipantSet {
  * may outlive the THD-local Transaction facade until every queued record is
  * applied.
  */
-class SourceTxnTracker final : public TransactionSubscriber {
+class PropagationTransactionTracker final : public TransactionSubscriber {
  public:
   enum class State : uint8_t { ACTIVE = 0, COMMITTED, ABORTED };
 
@@ -105,15 +74,24 @@ class SourceTxnTracker final : public TransactionSubscriber {
     explicit operator bool() const noexcept { return source_trx_id != 0; }
   };
 
-  static SourceTxnTracker &instance() {
-    static SourceTxnTracker manager;
+  static PropagationTransactionTracker &instance() {
+    static PropagationTransactionTracker manager;
     return manager;
   }
 
-  SourceTxnTracker(const SourceTxnTracker &) = delete;
-  SourceTxnTracker &operator=(const SourceTxnTracker &) = delete;
+  PropagationTransactionTracker(const PropagationTransactionTracker &) = delete;
+  PropagationTransactionTracker &operator=(const PropagationTransactionTracker &) = delete;
 
   Registration register_change(THD *thd, table_id_t table_id);
+
+  // Undo the accounting of a registration whose change never entered the
+  // propagation queue (enqueue failure, invalid record, quarantine).
+  void cancel_change(THD *thd, table_id_t table_id) noexcept;
+
+  // Quarantine tables participating in an unresolved transaction whose
+  // terminal outcome cannot be certified (unidentifiable callback, XA prepare).
+  void quarantine_unresolved(THD *thd, const char *reason = nullptr) noexcept;
+  void quarantine_all_participants(const char *reason = nullptr) noexcept;
 
   // ROLLBACK TO SAVEPOINT is a partial transaction undo, not a normal
   // statement-rollback callback. Keep this explicit while COPY_INFO lacks
@@ -134,7 +112,7 @@ class SourceTxnTracker final : public TransactionSubscriber {
   void on_transaction_commit(THD *thd, const BinlogPosition &position);
   void on_transaction_rollback(THD *thd) override;
   void record_source_abort(THD *thd);
-  void quarantine_failed_transaction(THD *thd) noexcept;
+  bool quarantine_failed_transaction(THD *thd) noexcept;
   void on_statement_commit(THD *thd) override;
   void on_statement_rollback(THD *thd) override;
   void on_transaction_detach(THD *thd) override;
@@ -157,7 +135,8 @@ class SourceTxnTracker final : public TransactionSubscriber {
     uint64_t registered{0};
     uint64_t applied{0};
     uint64_t finalizing{0};
-    TableParticipantSet<Imcs::Imcu> imcus;
+    // Addresses distinguish equal partition-local IDs. Retain ownership through finalization.
+    std::unordered_map<Imcs::Imcu *, std::shared_ptr<Imcs::Imcu>> imcus;
   };
 
   struct TxnProgress {
@@ -166,12 +145,12 @@ class SourceTxnTracker final : public TransactionSubscriber {
     std::unordered_map<table_id_t, TableProgress> tables;
   };
 
-  SourceTxnTracker() = default;
+  PropagationTransactionTracker() = default;
 
   void ensure_subscribed();
   void clear();
-  void publish_commit(Transaction::ID txn_id, uint64_t commit_scn);
-  void publish_rollback(Transaction::ID txn_id);
+  bool publish_commit(THD *thd, Transaction::ID txn_id, uint64_t commit_scn);
+  void publish_rollback(THD *thd, Transaction::ID txn_id);
   void quarantine_participant(THD *thd, bool require_statement_change, const char *reason);
   void finalize_table(Transaction::ID txn_id, table_id_t table_id, State outcome, uint64_t commit_scn);
   static bool finalize_imcu(Transaction::ID txn_id, table_id_t table_id, State outcome, uint64_t commit_scn,
@@ -180,14 +159,15 @@ class SourceTxnTracker final : public TransactionSubscriber {
 
   std::mutex m_subscription_mutex;
   std::atomic<bool> m_subscribed{false};
+  std::atomic<bool> m_shutdown{false};
   std::atomic<bool> m_commits_pending{false};
 
   std::mutex m_mutex;
   std::condition_variable m_finalize_cv;
   std::unordered_map<THD *, Participant> m_participants;
   std::unordered_map<Transaction::ID, TxnProgress> m_transactions;
-  std::queue<Transaction::ID> m_committed_queue;
-  bool m_commit_scan_needed{false};  // allocation-failure fallback, guarded by m_mutex
+  Ringbuffer<Transaction::ID> m_committed_queue;
+  bool m_commit_scan_needed{false};  // full ring or allocation failure, guarded by m_mutex
 };
 
 /**
@@ -294,7 +274,7 @@ class CopyInfoParser : public LogParser {
    * Owns everything specific to the row-image source: validating the primary
    * writer identity, resolving the asynchronous primary COMMIT/ROLLBACK race,
    * preparing the Rapid_load_context and driving parse_copy_info(). On success
-   * it also reports the record to SourceTxnTracker so the source transaction
+   * it also reports the record to PropagationTransactionTracker so the source transaction
    * can be finalized. The propagation worker only routes the record here and
    * acts on the returned status.
    *

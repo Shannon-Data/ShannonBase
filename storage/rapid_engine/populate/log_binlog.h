@@ -55,6 +55,7 @@
 #include <atomic>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "storage/rapid_engine/include/rapid_const.h"
 
@@ -66,12 +67,24 @@ namespace ShannonBase {
 namespace Populate {
 struct change_record_buff_t;
 
+bool split_binlog_file(std::string_view name, std::string_view &prefix, uint64_t &sequence) noexcept;
+
 struct BinlogPosition {
   std::string file;
   uint64_t offset{0};
   std::string prefix_digest;
 
   bool valid() const { return !file.empty() && offset >= 4; }
+};
+
+// Cheap local-file identity used to chain binlog verification across batches
+// without re-hashing the whole prefix. Populated on POSIX platforms.
+struct BinlogFileIdentity {
+  uint64_t device{0};
+  uint64_t inode{0};
+  uint64_t size{0};
+
+  bool valid() const noexcept { return device != 0 || inode != 0; }
 };
 
 // One bounded, ordered read of the local binlog. No SQL or replication apply is
@@ -96,7 +109,9 @@ class BinlogParser {
   static bool read_batch(THD *, const std::vector<BinlogTableBinding> &, const BinlogPosition &start,
                          const BinlogPosition &committed_end, std::vector<BinlogTransaction> &,
                          BinlogPosition &assembled_end, const char **failure_reason = nullptr,
-                         const std::atomic<bool> *cancel = nullptr, bool recovery = false) noexcept;
+                         const std::atomic<bool> *cancel = nullptr, bool recovery = false,
+                         BinlogFileIdentity *assembled_identity = nullptr,
+                         const BinlogFileIdentity *expected_identity = nullptr) noexcept;
 
   // True when row changes can be decoded and applied: the table has a primary
   // key, no foreign keys, and no generated or array columns.

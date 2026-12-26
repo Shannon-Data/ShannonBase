@@ -32,6 +32,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <new>
 #include <sstream>
@@ -60,7 +61,6 @@
 #include "storage/rapid_engine/imcs/imcu.h"
 #include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/include/rapid_config.h"  // RpdEngineConfig::Configuration()
-#include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/populate/log_binlog.h"
 #include "storage/rapid_engine/populate/log_copy_info.h"
 #include "storage/rapid_engine/populate/log_propagation.h"
@@ -96,53 +96,71 @@ int EnqueueCopyInfo(THD *thd, change_record_buff_t &&record) {
   if (ShannonBase::Transaction::get_or_create_trx(thd) == nullptr)
     return static_cast<int>(PROPAGATION_FAILED::WRITE_REJECTED);
 
-  auto registration = ShannonBase::Populate::SourceTxnTracker::instance().register_change(thd, record.m_table_id);
+  const table_id_t table_id = record.m_table_id;
+  auto &tracker = PropagationTransactionTracker::instance();
+  auto registration = tracker.register_change(thd, table_id);
   if (!registration) return static_cast<int>(PROPAGATION_FAILED::WRITE_REJECTED);
 
   record.m_source_trx_id = registration.source_trx_id;
   record.m_commit_scn = 0;
 
-  auto table = Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(record.m_table_id);
-  auto *manager = table ? table->recovery_manager() : nullptr;
-  auto *capture = manager ? manager->notifications() : nullptr;
-  std::unique_lock<std::recursive_mutex> gate;
-  if (capture) {
-    gate = std::unique_lock<std::recursive_mutex>(capture->mutex());
+  auto cancel = create_scope_guard([&] { tracker.cancel_change(thd, table_id); });
+
+  try {
+    auto table = Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(table_id);
+    auto *manager = table ? table->recovery_manager() : nullptr;
+    auto *capture = manager ? manager->notifications() : nullptr;
+    std::unique_lock<std::recursive_mutex> gate;
+    if (capture) gate = std::unique_lock<std::recursive_mutex>(capture->mutex());
+
+    const bool tracking = capture != nullptr && !capture->disabled();
     if (!thd->variables.sql_log_bin || sync_binlog_period != 1 || srv_flush_log_at_trx_commit != 1) {
       // Fence old checkpoints before the primary is allowed to commit a write
       // whose durability/history cannot be certified by committed binlog.
-      if (!capture->disabled() && !manager->revoke_fast_recovery()) {
-        QuarantinePropagationTable(record.m_table_id);
+      if (tracking && !manager->revoke_fast_recovery()) {
+        QuarantinePropagationTable(table_id);
         return static_cast<int>(PROPAGATION_FAILED::WRITE_REJECTED);
       }
     }
 
     if (!thd->get_transaction()->xid_state()->has_state(XID_STATE::XA_NOTR)) {
-      // XA PREPARE can invoke after_commit without a final source commit,
-      // and detached XA may be resolved by another THD. Do not certify it
-      // with the ordinary transaction protocol.
-      QuarantinePropagationTable(record.m_table_id);
+      // XA PREPARE can invoke after_commit without a final source commit, and
+      // detached XA may be resolved by another THD. Do not certify it with the
+      // ordinary transaction protocol, whether or not recovery is supported.
+      QuarantinePropagationTable(table_id);
+      return static_cast<int>(PROPAGATION_FAILED::WRITE_REJECTED);
     }
 
-    if (!capture->disabled()) {
-      if (IsPropagationBroken(record.m_table_id)) {
-        // Already quarantined: this change will never be applied, so journaling it
-        // would only leave an unapplied sequence that blocks every checkpoint.
-        // Skipping it makes the journal incomplete, so revoke it instead.
-        QuarantinePropagationTable(record.m_table_id);
-      } else {
-        record.m_notification_sequence = capture->notify(record.m_source_trx_id);
-        if (!record.m_notification_sequence) {
-          QuarantinePropagationTable(record.m_table_id);
-          return static_cast<int>(PROPAGATION_FAILED::WRITE_REJECTED);
-        }
+    if (tracking) {
+      if (IsPropagationBroken(table_id)) {
+        // Already quarantined: this change will never be applied, so journaling
+        // it would only leave an unapplied sequence that blocks checkpoints.
+        if (!table || !table->propagation_broken()) QuarantinePropagationTable(table_id);
+        return static_cast<int>(PROPAGATION_FAILED::WRITE_REJECTED);
+      }
+      record.m_notification_sequence = capture->notify(registration.source_trx_id);
+      if (!record.m_notification_sequence) {
+        QuarantinePropagationTable(table_id);
+        return static_cast<int>(PROPAGATION_FAILED::WRITE_REJECTED);
       }
     }
+
+    // Preserve capture order through enqueue, without waiting for column apply.
+    const auto capture_lsn = log_get_lsn(*log_sys);
+    const auto result = ShannonBase::Populate::Populator::write(nullptr, capture_lsn, &record);
+    if (result == SHANNON_SUCCESS) {
+      cancel.release();
+    } else if (capture && record.m_notification_sequence) {
+      capture->applied(record.m_notification_sequence);
+    }
+    return result;
+  } catch (const std::bad_alloc &) {
+    QuarantinePropagationTable(table_id);
+    return static_cast<int>(PROPAGATION_FAILED::ALLOCATION_FAILED);
+  } catch (...) {
+    QuarantinePropagationTable(table_id);
+    return static_cast<int>(PROPAGATION_FAILED::WRITE_REJECTED);
   }
-  // Preserve capture order through enqueue, without waiting for column apply.
-  const auto capture_lsn = log_get_lsn(*log_sys);
-  const auto result = ShannonBase::Populate::Populator::write(nullptr, capture_lsn, &record);
-  return result;
 }
 
 namespace {
@@ -170,10 +188,11 @@ Binlog_transmit_observer rapid_binlog_observer{
     }};
 }  // namespace
 
-void SourceTxnTracker::ensure_subscribed() {
+void PropagationTransactionTracker::ensure_subscribed() {
   if (m_subscribed.load(std::memory_order_acquire)) return;
 
   std::lock_guard<std::mutex> lock(m_subscription_mutex);
+  if (m_shutdown.load(std::memory_order_acquire)) return;
   if (m_subscribed.load(std::memory_order_relaxed)) return;
 
   // Finish the owning container allocation before registering with the server,
@@ -200,7 +219,8 @@ void SourceTxnTracker::ensure_subscribed() {
   m_subscribed.store(true, std::memory_order_release);
 }
 
-SourceTxnTracker::Registration SourceTxnTracker::register_change(THD *thd, table_id_t table_id) {
+PropagationTransactionTracker::Registration PropagationTransactionTracker::register_change(THD *thd,
+                                                                                           table_id_t table_id) {
   ensure_subscribed();
   if (!m_subscribed.load(std::memory_order_acquire) || thd == nullptr || table_id == 0) return {};
 
@@ -210,38 +230,30 @@ SourceTxnTracker::Registration SourceTxnTracker::register_change(THD *thd, table
   const Transaction::ID current_id = static_cast<Transaction::ID>(source_trx->id);
 
   std::unique_lock<std::mutex> lock(m_mutex);
-  Participant *registered{nullptr};
+  auto existing = m_participants.find(thd);
+  if (existing != m_participants.end()) {
+    const auto &previous = existing->second;
+    if (previous.fail_closed) return {};
+    if (previous.source_trx_id != current_id && !previous.touched_tables.empty()) {
+      // A missed terminal callback must never mix two InnoDB writers on one THD.
+      ib::error() << "Rapid: source trx id changed while COPY_INFO propagation state is still active "
+                  << "(captured=" << previous.source_trx_id << ", current=" << current_id << ")";
+      lock.unlock();
+      quarantine_failed_transaction(thd);
+      lock.lock();
+    }
+  }
+
   try {
     DBUG_EXECUTE_IF("rapid_registration_bad_alloc", { throw std::bad_alloc(); });
-    registered = &m_participants[thd];
-  } catch (const std::bad_alloc &) {
-    lock.unlock();
-    quarantine_failed_transaction(thd);
-    return {};
-  }
-
-  auto &participant = *registered;
-  if (participant.fail_closed) return {};
-
-  if (participant.source_trx_id == 0) {
-    participant.source_trx_id = current_id;
-  } else if (participant.source_trx_id != current_id) {
-    // A new InnoDB writer id while old COPY_INFO participation is still
-    // retained means a terminal lifecycle callback was missed. Never mix two
-    // source transactions in the same THD participant.
-    if (!participant.touched_tables.empty()) {
-      ib::error() << "Rapid: source trx id changed while COPY_INFO propagation state is still active "
-                  << "(captured=" << participant.source_trx_id << ", current=" << current_id << ")";
-      return {};
+    auto &registered = m_participants[thd];
+    if (registered.source_trx_id != current_id) {
+      registered = Participant{};
+      registered.source_trx_id = current_id;
     }
-    participant = Participant{};
-    participant.source_trx_id = current_id;
-  }
-
-  try {
     DBUG_EXECUTE_IF("rapid_participant_table_bad_alloc", { throw std::bad_alloc(); });
-    participant.touched_tables.insert(table_id);
-    participant.statement_has_changes = true;
+    registered.touched_tables.insert(table_id);
+    registered.statement_has_changes = true;
     ++m_transactions[current_id].tables[table_id].registered;
   } catch (const std::bad_alloc &) {
     // Cleanup reacquires m_mutex and must see any partial registration.
@@ -252,7 +264,77 @@ SourceTxnTracker::Registration SourceTxnTracker::register_change(THD *thd, table
   return Registration{current_id};
 }
 
-void SourceTxnTracker::quarantine_participant(THD *thd, bool require_statement_change, const char *reason) {
+void PropagationTransactionTracker::cancel_change(THD *thd, table_id_t table_id) noexcept {
+  if (thd == nullptr || table_id == 0) return;
+
+  try {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto participant = m_participants.find(thd);
+    if (participant == m_participants.end()) return;
+
+    const Transaction::ID txn_id = participant->second.source_trx_id;
+    auto txn = m_transactions.find(txn_id);
+    if (txn == m_transactions.end()) {
+      participant->second.touched_tables.erase(table_id);
+      if (participant->second.touched_tables.empty()) m_participants.erase(participant);
+      return;
+    }
+
+    auto table = txn->second.tables.find(table_id);
+    if (table != txn->second.tables.end() && table->second.registered > table->second.applied) {
+      --table->second.registered;
+      if (table->second.registered == 0 && table->second.applied == 0 && table->second.finalizing == 0 &&
+          table->second.imcus.empty()) {
+        txn->second.tables.erase(table);
+        participant->second.touched_tables.erase(table_id);
+        if (participant->second.touched_tables.empty()) m_participants.erase(participant);
+      }
+    }
+
+    if (txn->second.tables.empty()) {
+      if (txn->second.outcome == State::ACTIVE)
+        m_transactions.erase(txn);
+      else
+        erase_if_complete_locked(txn_id);
+    }
+  } catch (...) {
+    // Cancellation runs on failure paths and must not throw into SQL hooks.
+  }
+}
+
+void PropagationTransactionTracker::quarantine_unresolved(THD *thd, const char *reason) noexcept {
+  if (thd == nullptr) {
+    quarantine_all_participants(reason);
+    return;
+  }
+  quarantine_participant(thd, false, reason != nullptr ? reason : "unresolved source transaction outcome");
+}
+
+void PropagationTransactionTracker::quarantine_all_participants(const char *reason) noexcept {
+  try {
+    std::vector<table_id_t> tables;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      for (const auto &[thd, participant] : m_participants) {
+        (void)thd;
+        if (participant.touched_tables.empty()) continue;
+        tables.insert(tables.end(), participant.touched_tables.begin(), participant.touched_tables.end());
+      }
+    }
+    if (tables.empty()) return;
+
+    std::sort(tables.begin(), tables.end());
+    tables.erase(std::unique(tables.begin(), tables.end()), tables.end());
+    QuarantinePropagationTables(tables);
+    sql_print_error("Rapid quarantined %zu table(s): %s", tables.size(),
+                    reason != nullptr ? reason : "source transaction outcome could not be identified");
+  } catch (...) {
+    sql_print_error("Rapid could not quarantine unresolved source transaction tables");
+  }
+}
+
+void PropagationTransactionTracker::quarantine_participant(THD *thd, bool require_statement_change,
+                                                           const char *reason) {
   if (thd == nullptr) return;
 
   std::vector<table_id_t> tables;
@@ -289,14 +371,15 @@ void SourceTxnTracker::quarantine_participant(THD *thd, bool require_statement_c
       tables.size(), reason != nullptr ? reason : "partial rollback after DML was already propagated");
 }
 
-void SourceTxnTracker::quarantine_partial_rollback(THD *thd, const char *reason) {
+void PropagationTransactionTracker::quarantine_partial_rollback(THD *thd, const char *reason) {
   quarantine_participant(thd, false, reason);
 }
 
-void SourceTxnTracker::quarantine_failed_transaction(THD *thd) noexcept {
+bool PropagationTransactionTracker::quarantine_failed_transaction(THD *thd) noexcept {
   // Walk the already-owned set without allocating a snapshot. Do not hold the
   // participant mutex across notification gates (apply takes the reverse order).
   table_id_t previous{0};
+  bool affected{false};
   for (;;) {
     table_id_t next{0};
     {
@@ -304,6 +387,7 @@ void SourceTxnTracker::quarantine_failed_transaction(THD *thd) noexcept {
       auto it = m_participants.find(thd);
       if (it == m_participants.end()) break;
       it->second.fail_closed = true;
+      if (!it->second.touched_tables.empty()) affected = true;
       for (auto id : it->second.touched_tables)
         if (id > previous && (next == 0 || id < next)) next = id;
     }
@@ -317,14 +401,16 @@ void SourceTxnTracker::quarantine_failed_transaction(THD *thd) noexcept {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_participants.find(thd);
     if (it != m_participants.end()) {
+      affected = affected || !it->second.touched_tables.empty();
       m_transactions.erase(it->second.source_trx_id);
       m_participants.erase(it);
     }
   }
-  sql_print_error("Rapid transaction callback failed; affected loaded tables require reload");
+  if (affected) sql_print_error("Rapid transaction callback failed; affected loaded tables require reload");
+  return affected;
 }
 
-void SourceTxnTracker::on_statement_commit(THD *thd) {
+void PropagationTransactionTracker::on_statement_commit(THD *thd) {
   if (thd == nullptr) return;
 
   std::lock_guard<std::mutex> lock(m_mutex);
@@ -332,11 +418,11 @@ void SourceTxnTracker::on_statement_commit(THD *thd) {
   if (it != m_participants.end()) it->second.statement_has_changes = false;
 }
 
-void SourceTxnTracker::on_statement_rollback(THD *thd) {
+void PropagationTransactionTracker::on_statement_rollback(THD *thd) {
   quarantine_participant(thd, true, "statement rollback after DML was already propagated");
 }
 
-void SourceTxnTracker::on_transaction_commit(THD *thd, const BinlogPosition &position) {
+void PropagationTransactionTracker::on_transaction_commit(THD *thd, const BinlogPosition &position) {
   if (thd == nullptr) return;
 
   Transaction::ID source_trx_id{0};
@@ -380,19 +466,28 @@ void SourceTxnTracker::on_transaction_commit(THD *thd, const BinlogPosition &pos
       manager->notifications()->committed(source_trx_id, logged_durably ? position : BinlogPosition{});
       // Unlogged/weakly durable writes invalidate old durable images. This is
       // an exceptional recovery fence, never an extra source commit flush.
-      if (!logged_durably) (void)manager->revoke_fast_recovery();
+      if (!logged_durably && !manager->revoke_fast_recovery()) {
+        sql_print_error("Rapid could not durably revoke fast recovery for table %llu after weak-durability commit",
+                        static_cast<unsigned long long>(id));
+        QuarantinePropagationTable(id);
+      }
     }
   }
 
   // Rapid SCN is physical publication/retention metadata. SQL creator
   // visibility remains exclusively the InnoDB ReadView.
   const uint64_t commit_scn = TransactionCoordinator::instance().allocate_scn();
-  publish_commit(source_trx_id, commit_scn);
+  if (!commit_scn) {
+    quarantine_failed_transaction(thd);
+    return;
+  }
+  if (!publish_commit(thd, source_trx_id, commit_scn))
+    TransactionCoordinator::instance().abandon_commit_scn(commit_scn);
   std::lock_guard<std::mutex> lock(m_mutex);
   m_participants.erase(thd);
 }
 
-void SourceTxnTracker::on_transaction_rollback(THD *thd) {
+void PropagationTransactionTracker::on_transaction_rollback(THD *thd) {
   if (thd == nullptr) return;
 
   Transaction::ID source_trx_id{0};
@@ -406,12 +501,16 @@ void SourceTxnTracker::on_transaction_rollback(THD *thd) {
     has_changes = !it->second.touched_tables.empty();
   }
 
-  if (source_trx_id != 0 && has_changes) publish_rollback(source_trx_id);
+  // Rollback is an authoritative source outcome: clear any notification
+  // tracker active entries before publishing ABORTED, even when the server
+  // rollback callback itself did not run first.
+  record_source_abort(thd);
+  if (source_trx_id != 0 && has_changes) publish_rollback(thd, source_trx_id);
   std::lock_guard<std::mutex> lock(m_mutex);
   m_participants.erase(thd);
 }
 
-void SourceTxnTracker::record_source_abort(THD *thd) {
+void PropagationTransactionTracker::record_source_abort(THD *thd) {
   Transaction::ID source_trx_id{0};
   std::vector<table_id_t> tables;
   {
@@ -438,15 +537,17 @@ void SourceTxnTracker::record_source_abort(THD *thd) {
   }
 }
 
-void SourceTxnTracker::on_transaction_detach(THD *thd) {
-  // Defensive teardown: unresolved COPY_INFO participation must not survive a
-  // THD facade. Normal COMMIT/ROLLBACK has already erased the participant, so
-  // this is idempotent.
-  on_transaction_rollback(thd);
+void PropagationTransactionTracker::on_transaction_detach(THD *thd) {
+  // Defensive teardown: unresolved COPY_INFO participation means the terminal
+  // outcome was not observed, so we cannot certify either commit or rollback.
+  // Quarantine the touched tables and retire the state; normal COMMIT/ROLLBACK
+  // has already erased the participant, so this is idempotent.
+  if (thd == nullptr) return;
+  quarantine_failed_transaction(thd);
 }
 
-bool SourceTxnTracker::finalize_imcu(Transaction::ID txn_id, table_id_t table_id, State outcome, uint64_t commit_scn,
-                                     const std::shared_ptr<Imcs::Imcu> &imcu) {
+bool PropagationTransactionTracker::finalize_imcu(Transaction::ID txn_id, table_id_t table_id, State outcome,
+                                                  uint64_t commit_scn, const std::shared_ptr<Imcs::Imcu> &imcu) {
   if (!imcu) return true;
 
   DBUG_EXECUTE_IF("rapid_finalize_imcu_failure", {
@@ -473,8 +574,8 @@ bool SourceTxnTracker::finalize_imcu(Transaction::ID txn_id, table_id_t table_id
   return true;
 }
 
-bool SourceTxnTracker::on_imcu_applied(Transaction::ID txn_id, table_id_t table_id,
-                                       const std::shared_ptr<Imcs::Imcu> &imcu) {
+bool PropagationTransactionTracker::on_imcu_applied(Transaction::ID txn_id, table_id_t table_id,
+                                                    const std::shared_ptr<Imcs::Imcu> &imcu) {
   State outcome{State::ACTIVE};
   uint64_t commit_scn{0};
   bool recorded{true};
@@ -489,7 +590,13 @@ bool SourceTxnTracker::on_imcu_applied(Transaction::ID txn_id, table_id_t table_
 
     outcome = txn->second.outcome;
     commit_scn = txn->second.commit_scn;
-    if (outcome == State::ACTIVE) recorded = table->second.imcus.add(imcu);
+    if (outcome == State::ACTIVE && imcu) {
+      try {
+        table->second.imcus.try_emplace(imcu.get(), imcu);
+      } catch (const std::bad_alloc &) {
+        recorded = false;
+      }
+    }
   }
 
   if (!recorded) {
@@ -505,7 +612,8 @@ bool SourceTxnTracker::on_imcu_applied(Transaction::ID txn_id, table_id_t table_
   return false;
 }
 
-void SourceTxnTracker::finalize_table(Transaction::ID txn_id, table_id_t table_id, State outcome, uint64_t commit_scn) {
+void PropagationTransactionTracker::finalize_table(Transaction::ID txn_id, table_id_t table_id, State outcome,
+                                                   uint64_t commit_scn) {
   // Keep the logical table (and its partition owners) alive across unload.
   auto rpd_table = Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(table_id);
   if (!rpd_table) return;
@@ -516,7 +624,7 @@ void SourceTxnTracker::finalize_table(Transaction::ID txn_id, table_id_t table_i
     return;
   });
 
-  TableParticipantSet<Imcs::Imcu>::Set imcus;
+  decltype(TableProgress::imcus) imcus;
   {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto txn = m_transactions.find(txn_id);
@@ -525,7 +633,7 @@ void SourceTxnTracker::finalize_table(Transaction::ID txn_id, table_id_t table_i
     auto table = txn->second.tables.find(table_id);
     if (table == txn->second.tables.end()) return;
 
-    imcus = table->second.imcus.take();
+    imcus.swap(table->second.imcus);
     DBUG_EXECUTE_IF("rapid_finalize_one_imcu", { ut_a(imcus.size() == 1); });
     DBUG_EXECUTE_IF("rapid_finalize_two_imcus", { ut_a(imcus.size() == 2); });
     DBUG_EXECUTE_IF("rapid_finalize_three_imcus", { ut_a(imcus.size() == 3); });
@@ -575,7 +683,7 @@ void SourceTxnTracker::finalize_table(Transaction::ID txn_id, table_id_t table_i
   if (!finalized) QuarantinePropagationTable(table_id);
 }
 
-void SourceTxnTracker::erase_if_complete_locked(Transaction::ID txn_id) {
+void PropagationTransactionTracker::erase_if_complete_locked(Transaction::ID txn_id) {
   auto it = m_transactions.find(txn_id);
   if (it == m_transactions.end() || it->second.outcome == State::ACTIVE) return;
 
@@ -590,7 +698,8 @@ void SourceTxnTracker::erase_if_complete_locked(Transaction::ID txn_id) {
   m_transactions.erase(it);
 }
 
-SourceTxnTracker::State SourceTxnTracker::get_outcome(Transaction::ID txn_id, uint64_t *commit_scn) {
+PropagationTransactionTracker::State PropagationTransactionTracker::get_outcome(Transaction::ID txn_id,
+                                                                                uint64_t *commit_scn) {
   if (commit_scn != nullptr) *commit_scn = 0;
   if (txn_id == 0) return State::ACTIVE;
 
@@ -602,7 +711,7 @@ SourceTxnTracker::State SourceTxnTracker::get_outcome(Transaction::ID txn_id, ui
   return it->second.outcome;
 }
 
-void SourceTxnTracker::on_change_applied(Transaction::ID txn_id, table_id_t table_id) {
+void PropagationTransactionTracker::on_change_applied(Transaction::ID txn_id, table_id_t table_id) {
   if (txn_id == 0 || table_id == 0) return;
 
   uint64_t commit_scn{0};
@@ -629,38 +738,34 @@ void SourceTxnTracker::on_change_applied(Transaction::ID txn_id, table_id_t tabl
   erase_if_complete_locked(txn_id);
 }
 
-void SourceTxnTracker::publish_commit(Transaction::ID txn_id, uint64_t commit_scn) {
-  if (txn_id == 0 || commit_scn == 0) return;
+bool PropagationTransactionTracker::publish_commit(THD *thd, Transaction::ID txn_id, uint64_t commit_scn) {
+  if (txn_id == 0 || commit_scn == 0) return false;
 
   DBUG_EXECUTE_IF("rapid_transaction_publish_bad_alloc", {
-    quarantine_failed_transaction(current_thd);
-    return;
+    quarantine_failed_transaction(thd);
+    return false;
   });
 
   {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_transactions.find(txn_id);
-    if (it == m_transactions.end()) return;
+    if (it == m_transactions.end()) return false;
 
     it->second.outcome = State::COMMITTED;
     it->second.commit_scn = commit_scn;
-    try {
-      DBUG_EXECUTE_IF("rapid_commit_queue_bad_alloc", { throw std::bad_alloc(); });
-
-      m_committed_queue.push(txn_id);
-    } catch (const std::bad_alloc &) {
-      // State publication already succeeded. The queue is only a hint;
-      // retry by scanning authoritative transaction state in the background.
-      m_commit_scan_needed = true;
-    }
+    // The ring is only a hint. A full ring or allocation failure switches
+    // this batch to the authoritative transaction map.
+    if (!m_commit_scan_needed)
+      m_commit_scan_needed = DBUG_EVALUATE_IF("rapid_commit_queue_bad_alloc", true, !m_committed_queue.try_put(txn_id));
     m_commits_pending.store(true, std::memory_order_release);
   }
   // The existing 200ms coordinator timer batches terminal outcomes. Capacity
   // and query-demand triggers still wake it immediately; TP does not signal
   // an event for every commit.
+  return true;
 }
 
-void SourceTxnTracker::finalize_committed() {
+void PropagationTransactionTracker::finalize_committed() {
   DBUG_EXECUTE_IF("rapid_finalize_commits_stall", { return; });
   if (!m_commits_pending.exchange(false, std::memory_order_acq_rel)) return;
 
@@ -685,8 +790,10 @@ void SourceTxnTracker::finalize_committed() {
       }
       return true;
     };
+
     bool collected{true};
     if (m_commit_scan_needed) {
+      m_committed_queue.clear();
       for (const auto &[txn_id, transaction] : m_transactions) {
         if (!append(txn_id, transaction)) {
           collected = false;
@@ -694,24 +801,23 @@ void SourceTxnTracker::finalize_committed() {
         }
       }
     } else {
-      while (!m_committed_queue.empty()) {
-        const auto txn_id = m_committed_queue.front();
+      Transaction::ID txn_id;
+      while (m_committed_queue.try_pop(txn_id)) {
         const auto it = m_transactions.find(txn_id);
         // Apply/unload can retire a transaction before the batch timer fires.
         if (it != m_transactions.end() && !append(txn_id, it->second)) {
           collected = false;
           break;
         }
-        m_committed_queue.pop();
       }
     }
+
     if (!collected) {
       // Include previously popped entries when reconstructing the next batch.
       m_commit_scan_needed = true;
       m_commits_pending.store(true, std::memory_order_release);
       return;
     }
-    while (!m_committed_queue.empty()) m_committed_queue.pop();
     m_commit_scan_needed = false;
   }
 
@@ -722,7 +828,7 @@ void SourceTxnTracker::finalize_committed() {
   }
 }
 
-void SourceTxnTracker::publish_rollback(Transaction::ID txn_id) {
+void PropagationTransactionTracker::publish_rollback(THD *thd, Transaction::ID txn_id) {
   if (txn_id == 0) return;
 
   std::vector<table_id_t> tables;
@@ -739,7 +845,7 @@ void SourceTxnTracker::publish_rollback(Transaction::ID txn_id) {
       tables.reserve(it->second.tables.size());
     } catch (const std::bad_alloc &) {
       lock.unlock();
-      quarantine_failed_transaction(current_thd);
+      quarantine_failed_transaction(thd);
       return;
     }
 
@@ -755,8 +861,11 @@ void SourceTxnTracker::publish_rollback(Transaction::ID txn_id) {
   erase_if_complete_locked(txn_id);
 }
 
-void SourceTxnTracker::forget_table(table_id_t table_id) {
+void PropagationTransactionTracker::forget_table(table_id_t table_id) {
   if (table_id == 0) return;
+
+  // Reproduce a drained commit queue while the test holds the last table's batch.
+  DBUG_EXECUTE_IF("rapid_unload_last_pending_table", { finalize_committed(); });
 
   std::lock_guard<std::mutex> lock(m_mutex);
   for (auto it = m_participants.begin(); it != m_participants.end();) {
@@ -768,30 +877,48 @@ void SourceTxnTracker::forget_table(table_id_t table_id) {
   }
 
   for (auto it = m_transactions.begin(); it != m_transactions.end();) {
-    it->second.tables.erase(table_id);
-    if (it->second.tables.empty())
-      it = m_transactions.erase(it);
-    else
-      ++it;
+    auto txn = it++;
+    if (!txn->second.tables.erase(table_id)) continue;
+    if (txn->second.tables.empty()) {
+      if (txn->second.outcome == State::COMMITTED)
+        TransactionCoordinator::instance().abandon_commit_scn(txn->second.commit_scn);
+      m_transactions.erase(txn);
+    } else {
+      // The removed table may have been the last outstanding participant.
+      erase_if_complete_locked(txn->first);
+      DBUG_EXECUTE_IF("rapid_unload_last_pending_table", { ut_a(m_transactions.empty()); });
+    }
   }
 }
 
-void SourceTxnTracker::clear() {
-  std::lock_guard<std::mutex> lock(m_mutex);
-  m_participants.clear();
-  m_transactions.clear();
+void PropagationTransactionTracker::clear() {
+  std::vector<uint64_t> abandoned_scns;
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto &[txn_id, txn] : m_transactions) {
+      (void)txn_id;
+      if (txn.outcome == State::COMMITTED && txn.commit_scn != 0) abandoned_scns.push_back(txn.commit_scn);
+    }
+    m_participants.clear();
+    m_transactions.clear();
 
-  while (!m_committed_queue.empty()) m_committed_queue.pop();
+    m_committed_queue.clear();
 
-  m_commit_scan_needed = false;
-  m_commits_pending.store(false, std::memory_order_release);
+    m_commit_scan_needed = false;
+    m_commits_pending.store(false, std::memory_order_release);
+  }
+  for (uint64_t scn : abandoned_scns) TransactionCoordinator::instance().abandon_commit_scn(scn);
 }
 
-void SourceTxnTracker::start() { ensure_subscribed(); }
+void PropagationTransactionTracker::start() {
+  m_shutdown.store(false, std::memory_order_release);
+  ensure_subscribed();
+}
 
-void SourceTxnTracker::shutdown() {
+void PropagationTransactionTracker::shutdown() {
   {
     std::lock_guard<std::mutex> lock(m_subscription_mutex);
+    m_shutdown.store(true, std::memory_order_release);
     if (m_subscribed.exchange(false, std::memory_order_acq_rel)) {
       unregister_binlog_transmit_observer(&rapid_binlog_observer, nullptr);
       unregister_trans_observer(&rapid_transaction_observer, nullptr);
@@ -804,6 +931,12 @@ void SourceTxnTracker::shutdown() {
 
 namespace DML {
 namespace {
+std::string DescribeTable(const Rapid_load_context *context) {
+  if (context->m_schema_name.empty() && context->m_table_name.empty())
+    return "table " + std::to_string(context->m_table_id);
+  return context->m_schema_name + "." + context->m_table_name;
+}
+
 /**
  * @brief Resolve the Rapid table a change record has to be applied to.
  *
@@ -881,6 +1014,9 @@ int insert_post_image(Imcs::RpdTable *destination, Rapid_load_context *context, 
   return destination->insert_row(context, const_cast<byte *>(new_start), row_id);
 }
 
+bool PreImageOffPageDataIsComplete(const ShannonBase::Imcs::RpdTable *rpd_table, const Rapid_load_context *context,
+                                   const byte *rowdata);
+
 /**
  * @brief Apply an UPDATE that moves a row from one partition to another.
  *
@@ -896,6 +1032,15 @@ int apply_cross_partition_update(Rapid_load_context *context, const table_id_t &
                                  const byte *old_end_ptr, const byte *new_start, ShannonBase::Imcs::RpdTable *old_table,
                                  bool &permanent_failure) {
   const size_t row_size = old_end_ptr - old_start;
+
+  if (context->m_detached_row_image && old_table != nullptr &&
+      !PreImageOffPageDataIsComplete(old_table, context, old_start)) {
+    my_error(ER_SECONDARY_ENGINE, MYF(0),
+             "Rapid COPY_INFO cross-partition UPDATE has no captured pre-image data for an out-of-line column; "
+             "its keys cannot be encoded without reading freed memory");
+    permanent_failure = true;
+    return 0;
+  }
 
   auto global_row_id = old_table->locate_row(context, (uchar *)old_start);
   if (global_row_id == INVALID_ROW_ID) {
@@ -918,7 +1063,7 @@ int apply_cross_partition_update(Rapid_load_context *context, const table_id_t &
     }
 
     std::ostringstream oss;
-    oss << "Cannot get the table " << context->m_schema_name << "." << context->m_table_name << " from loaded tables";
+    oss << "Cannot get the " << DescribeTable(context) << " from loaded tables";
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), oss.str().c_str());
     return 0;
   }
@@ -926,8 +1071,7 @@ int apply_cross_partition_update(Rapid_load_context *context, const table_id_t &
   row_id_t inserted{INVALID_ROW_ID};
   if (insert_post_image(new_table, context, new_start, &inserted) != ShannonBase::SHANNON_SUCCESS) {
     std::ostringstream oss;
-    oss << "[popragate] cross-partition update (insert side) in rapid " << context->m_schema_name.c_str() << "."
-        << context->m_table_name.c_str() << " failed";
+    oss << "[popragate] cross-partition update (insert side) in rapid " << DescribeTable(context) << " failed";
     my_error(ER_SECONDARY_ENGINE, MYF(0), oss.str().c_str());
     return 0;
   }
@@ -952,8 +1096,7 @@ int apply_cross_partition_update(Rapid_load_context *context, const table_id_t &
     }
 
     std::ostringstream oss;
-    oss << "[popragate] cross-partition update (delete side) in rapid " << context->m_schema_name.c_str() << "."
-        << context->m_table_name.c_str() << " failed";
+    oss << "[popragate] cross-partition update (delete side) in rapid " << DescribeTable(context) << " failed";
     my_error(ER_SECONDARY_ENGINE, MYF(0), oss.str().c_str());
     return 0;
   }
@@ -980,7 +1123,8 @@ uint CopyInfoParser::parse_copy_info(Rapid_load_context *context, table_id_t &ta
       break;
     default:
       sql_print_warning("Unknown operation type in change record");
-      assert(false);
+      permanent_failure = true;
+      ret = HA_ERR_GENERIC;
       break;
   }
   return ret;
@@ -1018,6 +1162,19 @@ bool PreImageOffPageDataIsComplete(const ShannonBase::Imcs::RpdTable *rpd_table,
   }
   return true;
 }
+
+bool OffPagePayloadEqual(const Rapid_load_context *context, size_t idx) {
+  const auto *old_data = context->m_offpage_data0;
+  const auto *new_data = context->m_offpage_data1;
+  if (old_data == nullptr || new_data == nullptr) return false;
+
+  const auto old_it = old_data->find(idx);
+  const auto new_it = new_data->find(idx);
+  if (old_it == old_data->end() || new_it == new_data->end()) return false;
+  if (old_it->second.first != new_it->second.first) return false;
+  return old_it->second.first == 0 ||
+         std::memcmp(old_it->second.second.get(), new_it->second.second.get(), old_it->second.first) == 0;
+}
 }  // namespace
 
 int CopyInfoParser::parse_and_apply_update(Rapid_load_context *context, table_id_t &table_id, const byte *old_start,
@@ -1036,7 +1193,7 @@ int CopyInfoParser::parse_and_apply_update(Rapid_load_context *context, table_id
   if (!rpd_table && context->m_extra_info.m_part_key != context->m_extra_info.m_old_part_key) {
     if (!droppable) {
       std::ostringstream oss;
-      oss << "Cannot get the table " << context->m_schema_name << "." << context->m_table_name << " from loaded tables";
+      oss << "Cannot get the " << DescribeTable(context) << " from loaded tables";
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), oss.str().c_str());
       return 0;
     }
@@ -1050,15 +1207,15 @@ int CopyInfoParser::parse_and_apply_update(Rapid_load_context *context, table_id
       if (destination_droppable) return old_end_ptr - old_start;
 
       std::ostringstream oss;
-      oss << "Cannot get the table " << context->m_schema_name << "." << context->m_table_name << " from loaded tables";
+      oss << "Cannot get the " << DescribeTable(context) << " from loaded tables";
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), oss.str().c_str());
       return 0;
     }
 
     if (insert_post_image(destination, context, new_start, nullptr) != ShannonBase::SHANNON_SUCCESS) {
       std::ostringstream oss;
-      oss << "[popragate] cross-partition update (destination-only insert) in rapid " << context->m_schema_name.c_str()
-          << "." << context->m_table_name.c_str() << " failed";
+      oss << "[popragate] cross-partition update (destination-only insert) in rapid " << DescribeTable(context)
+          << " failed";
       my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), oss.str().c_str());
       return 0;
     }
@@ -1069,7 +1226,7 @@ int CopyInfoParser::parse_and_apply_update(Rapid_load_context *context, table_id
     if (droppable) return old_end_ptr - old_start;
 
     std::ostringstream oss;
-    oss << "Cannot get the table " << context->m_schema_name << "." << context->m_table_name << " from loaded tables";
+    oss << "Cannot get the " << DescribeTable(context) << " from loaded tables";
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), oss.str().c_str());
     return 0;
   }
@@ -1115,23 +1272,28 @@ int CopyInfoParser::parse_and_apply_update(Rapid_load_context *context, table_id
 
     ptrdiff_t offset = rpd_table->meta().col_offsets[idx];
 
-    bool null_changed{false};
+    bool old_null{false};
+    bool new_null{false};
     if (field && field->is_nullable()) {
       ulong byte_off = rpd_table->meta().null_byte_offsets[idx];
       ulong bitmask = rpd_table->meta().null_bitmasks[idx];
-      bool old_null = (old_start[byte_off] & bitmask) != 0;
-      bool new_null = (new_start[byte_off] & bitmask) != 0;
-      null_changed = (old_null != new_null);
+      old_null = (old_start[byte_off] & bitmask) != 0;
+      new_null = (new_start[byte_off] & bitmask) != 0;
     }
 
     bool identical{false};
-    if (!null_changed && field != nullptr) {
-      // An out-of-line type stores only a pointer to blob-heap data in the
-      // row image, so the images cannot be compared byte by byte.
-      if (!ShannonBase::Utils::Util::is_off_page(field)) {
+    if (field != nullptr) {
+      if (old_null && new_null)
+        identical = true;
+      else if (old_null || new_null)
+        identical = false;
+      else if (ShannonBase::Utils::Util::is_off_page(field))
+        // An out-of-line type stores only a pointer to blob-heap data in the
+        // row image, so compare the captured payloads instead of raw bytes.
+        identical = OffPagePayloadEqual(context, idx);
+      else
         identical =
             field->cmp_binary(const_cast<uchar *>(old_start + offset), const_cast<uchar *>(new_start + offset)) == 0;
-      }
     }
 
     if (!identical) {
@@ -1180,8 +1342,7 @@ int CopyInfoParser::parse_and_apply_update(Rapid_load_context *context, table_id
         rpd_table->meta().null_bitmasks.data(), &new_key);
     if (!old_ok || !new_ok) {
       std::ostringstream oss;
-      oss << "[popragate] update (index key encode) in rapid " << context->m_schema_name.c_str() << "."
-          << context->m_table_name.c_str() << " failed";
+      oss << "[popragate] update (index key encode) in rapid " << DescribeTable(context) << " failed";
       my_error(ER_SECONDARY_ENGINE, MYF(0), oss.str().c_str());
       return 0;
     }
@@ -1219,7 +1380,7 @@ int CopyInfoParser::parse_and_apply_insert(Rapid_load_context *context, table_id
     if (droppable) return end_ptr - start;
 
     std::ostringstream oss;
-    oss << "Cannot get the table " << context->m_schema_name << "." << context->m_table_name << " from loaded tables";
+    oss << "Cannot get the " << DescribeTable(context) << " from loaded tables";
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), oss.str().c_str());
     return 0;
   }
@@ -1227,8 +1388,7 @@ int CopyInfoParser::parse_and_apply_insert(Rapid_load_context *context, table_id
   size_t row_size = end_ptr - start;
   if (rpd_table->insert_row(context, (uchar *)start) != ShannonBase::SHANNON_SUCCESS) {
     std::ostringstream oss;
-    oss << "[popragate] inset into rapid " << context->m_schema_name.c_str() << "." << context->m_table_name.c_str()
-        << " to imcs failed";
+    oss << "[popragate] inset into rapid " << DescribeTable(context) << " to imcs failed";
     my_error(ER_SECONDARY_ENGINE, MYF(0), oss.str().c_str());
     return 0;
   }
@@ -1249,8 +1409,15 @@ int CopyInfoParser::parse_and_apply_delete(Rapid_load_context *context, table_id
     if (droppable) return row_size;
 
     std::ostringstream oss;
-    oss << "Cannot get the table " << context->m_schema_name << "." << context->m_table_name << " from loaded tables";
+    oss << "Cannot get the " << DescribeTable(context) << " from loaded tables";
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), oss.str().c_str());
+    return 0;
+  }
+
+  if (context->m_detached_row_image && !PreImageOffPageDataIsComplete(rpd_table, context, start)) {
+    my_error(ER_SECONDARY_ENGINE, MYF(0),
+             "Rapid COPY_INFO DELETE has no captured pre-image data for an out-of-line column; "
+             "its keys cannot be encoded without reading freed memory");
     return 0;
   }
 
@@ -1263,8 +1430,7 @@ int CopyInfoParser::parse_and_apply_delete(Rapid_load_context *context, table_id
 
   if (rpd_table->delete_row(context, global_row_id)) {
     std::ostringstream oss;
-    oss << "[popragate] delete from rapid " << context->m_schema_name.c_str() << "." << context->m_table_name.c_str()
-        << " to imcs failed.";
+    oss << "[popragate] delete from rapid " << DescribeTable(context) << " to imcs failed.";
     my_error(ER_SECONDARY_ENGINE, MYF(0), oss.str().c_str());
     return 0;
   }
@@ -1273,7 +1439,8 @@ int CopyInfoParser::parse_and_apply_delete(Rapid_load_context *context, table_id
 
 bool CopyInfoParser::validate_record(const change_record_buff_t &record, uint64_t start_lsn) const {
   (void)start_lsn;
-  return record.m_source_trx_id != 0 || record.is_committed_binlog();
+  if (!record.is_committed_binlog() && record.m_source_trx_id == 0) return false;
+  return record.m_oper == OperType::INSERT || record.m_oper == OperType::UPDATE || record.m_oper == OperType::DELETE;
 }
 
 LogParser::ChangeApplyResult CopyInfoParser::apply_change(Rapid_load_context &context, change_record_buff_t &record,
@@ -1314,11 +1481,11 @@ LogParser::ChangeApplyResult CopyInfoParser::apply_change(Rapid_load_context &co
 
   const Transaction::ID source_txn_id = static_cast<Transaction::ID>(record.m_source_trx_id);
   uint64_t terminal_scn{0};
-  const auto outcome = SourceTxnTracker::instance().get_outcome(source_txn_id, &terminal_scn);
-  if (outcome == SourceTxnTracker::State::ABORTED) {
+  const auto outcome = PropagationTransactionTracker::instance().get_outcome(source_txn_id, &terminal_scn);
+  if (outcome == PropagationTransactionTracker::State::ABORTED) {
     // The primary rollback won the race before this record reached Rapid. Do not
     // manufacture an ABORTED physical version only to undo it again.
-    if (!replay) SourceTxnTracker::instance().on_change_applied(source_txn_id, record.m_table_id);
+    if (!replay) PropagationTransactionTracker::instance().on_change_applied(source_txn_id, record.m_table_id);
     result = make_result(record, record.m_size, false, stale_reason_t::UNIDENTIFIED_ERROR);
     return result;
   }
@@ -1326,7 +1493,8 @@ LogParser::ChangeApplyResult CopyInfoParser::apply_change(Rapid_load_context &co
   // A commit can also win the race before this record is applied. In that case
   // create the version as COMMITTED directly; otherwise 0 deliberately means
   // ACTIVE until the primary outcome arrives.
-  const uint64_t scn = (outcome == SourceTxnTracker::State::COMMITTED) ? terminal_scn : record.m_commit_scn;
+  const uint64_t scn =
+      (outcome == PropagationTransactionTracker::State::COMMITTED) ? terminal_scn : record.m_commit_scn;
   // Resets transaction state, copies detached row-image/off-page data,
   // debug identity, partition routing and the partition load watermark id.
   prepare_context(context, record, change_id, scn);
@@ -1345,7 +1513,7 @@ LogParser::ChangeApplyResult CopyInfoParser::apply_change(Rapid_load_context &co
     // asynchronous apply. Finalize this source transaction (if terminal) before
     // the worker drops inflight_size; once inflight reaches zero the table is
     // eligible for Rapid offload again.
-    if (!replay) SourceTxnTracker::instance().on_change_applied(source_txn_id, record.m_table_id);
+    if (!replay) PropagationTransactionTracker::instance().on_change_applied(source_txn_id, record.m_table_id);
   }
   result = make_result(record, parsed, permanent_failure, stale_reason_t::UNIDENTIFIED_ERROR);
   return result;
@@ -1366,11 +1534,20 @@ void rapid_after_commit(void *arg) {
   }
 
   THD *thd = current_thd;
-  if (!thd || thd->thread_id() != param->thread_id || thd->lex->sql_command == SQLCOM_XA_PREPARE) return;
+  if (!thd || thd->thread_id() != param->thread_id) {
+    PropagationTransactionTracker::instance().quarantine_all_participants(
+        "after_commit callback could not identify its source transaction");
+    return;
+  }
+  if (thd->lex != nullptr && thd->lex->sql_command == SQLCOM_XA_PREPARE) {
+    PropagationTransactionTracker::instance().quarantine_unresolved(
+        thd, "XA PREPARE has no final commit/rollback outcome for propagation");
+    return;
+  }
 
-  auto *trx = thd ? ShannonBase::Transaction::find_trx(thd) : nullptr;
+  auto *trx = ShannonBase::Transaction::find_trx(thd);
   if (trx != nullptr) {
-    SourceTxnTracker::instance().on_transaction_commit(
+    PropagationTransactionTracker::instance().on_transaction_commit(
         thd, BinlogPosition{param->log_file ? param->log_file : "", static_cast<uint64_t>(param->log_pos), {}});
   }
 }
@@ -1380,13 +1557,16 @@ void rapid_before_rollback(void *arg) {
   if (param == nullptr || (param->flags & TRANS_IS_REAL_TRANS) == 0) return;
 
   THD *thd = current_thd;
-  auto *trx = thd ? ShannonBase::Transaction::find_trx(thd) : nullptr;
-  if (!thd || thd->thread_id() != param->thread_id) return;
-
-  if (trx != nullptr) {
-    SourceTxnTracker::instance().record_source_abort(thd);
-    trx->rollback();
+  if (!thd || thd->thread_id() != param->thread_id) {
+    PropagationTransactionTracker::instance().quarantine_all_participants(
+        "before_rollback callback could not identify its source transaction");
+    return;
   }
+
+  if (auto *trx = ShannonBase::Transaction::find_trx(thd))
+    trx->rollback();  // on_transaction_rollback records the source abort.
+  else
+    PropagationTransactionTracker::instance().record_source_abort(thd);
 }
 }  // namespace DML
 
