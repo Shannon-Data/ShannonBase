@@ -1132,7 +1132,7 @@ static void committed_binlog_propagation_worker() noexcept {
       if (!table) continue;
 
       table->quarantine_propagation();
-      RpdMirror::Registry::mark_stale(static_cast<uint>(id), stale_reason_t::RPD_PARSING_OOM);
+      RpdMirror::Registry::mark_stale(id, stale_reason_t::RPD_PARSING_OOM);
       if (auto *manager = table->recovery_manager()) {
         manager->require_recovery();
         manager->notifications()->invalidate();
@@ -1227,21 +1227,26 @@ bool BinlogReplay::replay(THD *thd, TABLE *table, const BinlogPosition &start,
   return anchor_valid();
 }
 
-const char *CommittedBinlog::check_configuration(THD *thd) {
+const char *CommittedBinlog::check_configuration(THD *thd, bool for_load) {
   if (const char *error = global_configuration()) return error;
 
   if (!thd || thd->variables.binlog_format != BINLOG_FORMAT_ROW ||
       thd->variables.binlog_row_image != BINLOG_ROW_IMAGE_FULL || thd->variables.binlog_row_value_options)
     return "COMMITTED_BINLOG requires ROW format, FULL row images and no partial JSON updates";
 
-  if (!thd->variables.sql_log_bin) return "COMMITTED_BINLOG requires sql_log_bin=ON";
+  // The local self-loader reads the source with binary logging disabled.
+  // Source DML always takes the strict path, including background writers.
+  if (!thd->variables.sql_log_bin && !(for_load && thd->system_thread == SYSTEM_THREAD_BACKGROUND))
+    return "COMMITTED_BINLOG requires sql_log_bin=ON";
 
   return nullptr;
 }
 
 bool CommittedBinlog::attach(THD *thd, TABLE *table, const Position &baseline) {
   std::lock_guard lifecycle(consumer.lifecycle);
-  if (check_configuration(thd) || !BinlogParser::supports(table) || commit_position(baseline).second == 0) return false;
+  if (check_configuration(thd, /*for_load=*/true) || !BinlogParser::supports(table) ||
+      commit_position(baseline).second == 0)
+    return false;
 
   PropagationTransactionTracker::instance().start();
   if (!PropagationTransactionTracker::instance().subscribed()) return false;

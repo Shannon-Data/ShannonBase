@@ -25,27 +25,11 @@
 */
 #include "storage/rapid_engine/executor/iterators/limit_iterator.h"
 
-#include "sql/iterators/timing_iterator.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
 namespace Executor {
 namespace detail {
-VectorizedLimitIterator::VectorizedLimitIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, ha_rows limit,
-                                                 ha_rows offset, ha_rows *skipped,
-                                                 const Prealloced_array<TABLE *, 4> &tables, size_t budget)
-    : RowIterator(thd),
-      m_reservation(ResMgmt::reserve_query_memory(thd, ResMgmt::QueryMemoryOperator::kBatchTransport, budget)),
-      m_memory(m_reservation.bytes()),
-      m_source(std::move(source)),
-      m_native(thd, NewIterator<BorrowedRows>(thd, thd->mem_root, m_source.get(), &m_skip_source_init), limit, offset,
-               false, false, skipped),
-      m_tables(tables, false, 0, ~table_map{0}),
-      m_limit(limit),
-      m_offset(offset),
-      m_skipped(skipped),
-      m_discard(&m_memory) {}
-
 int VectorizedLimitIterator::Error() {
   my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid LIMIT could not preserve its batch input");
   return 1;
@@ -183,13 +167,5 @@ bool VectorizedLimitIterator::CanVectorize(const Prealloced_array<TABLE *, 4> &t
 
   return true;
 }
-
-VectorizedLimitIterator::VectorizedLimitIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, ha_rows limit,
-                                                 ha_rows offset, ha_rows *skipped,
-                                                 const Prealloced_array<TABLE *, 4> &tables, size_t budget)
-    : VectorizedRecordIterator(thd,
-                               NewIterator<detail::VectorizedLimitIterator>(thd, thd->mem_root, std::move(source),
-                                                                            limit, offset, skipped, tables, budget / 2),
-                               tables, budget - budget / 2, -1.0, "limit_offset") {}
 }  // namespace Executor
 }  // namespace ShannonBase

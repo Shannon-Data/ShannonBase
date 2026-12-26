@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "include/mysql_com.h"  // NAME_LEN
+#include "storage/rapid_engine/include/rapid_const.h"
 
 namespace ShannonBase {
 class LoadedTables;
@@ -51,7 +52,7 @@ struct shannon_rpd_column_info_t {
   /**schema name*/
   char schema_name[NAME_LEN] = {0};
   /**table id of loaded table*/
-  uint table_id{0};
+  table_id_t table_id{0};
   /**table_name loaded into rapid*/
   char table_name[NAME_LEN] = {0};
   /**cloumn name with charset info*/
@@ -111,6 +112,7 @@ struct rpd_column_live_stats_t {
 // untouched.  Computing dict_size_bytes walks every IMCU of the table, so
 // callers that do not need it (rpd_preload_stats) pass want_dict_size=false to
 // keep a scan from going quadratic in columns x IMCUs.
-bool rapid_column_live_stats(uint table_id, uint column_id, rpd_column_live_stats_t *out, bool want_dict_size = true);
+bool rapid_column_live_stats(table_id_t table_id, uint column_id, rpd_column_live_stats_t *out,
+                             bool want_dict_size = true);
 }  // namespace ShannonBase
 #endif  //__SHANNONBASE_RPD_STATS_H__

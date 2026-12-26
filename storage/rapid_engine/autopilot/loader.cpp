@@ -44,8 +44,10 @@
 
 #include "include/my_bitmap.h"
 #include "include/my_dbug.h"  // DBUG_EXECUTE_IF
-#include "mysqld_error.h"     // ER_LOG_PRINTF_MSG
+#include "include/scope_guard.h"
+#include "mysqld_error.h"  // ER_LOG_PRINTF_MSG
 #include "sql/dd/cache/dictionary_client.h"
+#include "sql/dd/properties.h"
 #include "sql/dd/types/table.h"
 #include "sql/debug_sync.h"
 #include "sql/log.h"  // LogErr
@@ -86,8 +88,8 @@ namespace RpdMirror {
 std::shared_mutex Registry::m_mutex;
 std::unordered_map<std::string, std::shared_ptr<TableInfo>> Registry::m_tables;
 
-int Registry::upsert(uint tid, const std::string &schema, const std::string &table, const std::string &secondary_engine,
-                     bool is_partition) {
+int Registry::upsert(table_id_t tid, const std::string &schema, const std::string &table,
+                     const std::string &secondary_engine, bool is_partition) {
   std::unique_lock lock(m_mutex);
   const std::string full_name = schema + "." + table;
   auto it = m_tables.find(full_name);
@@ -117,8 +119,8 @@ int Registry::upsert(uint tid, const std::string &schema, const std::string &tab
   return SHANNON_SUCCESS;
 }
 
-void Registry::seed(uint tid, const std::string &schema, const std::string &table, const std::string &secondary_engine,
-                    bool is_partition, uint64_t estimated_size) {
+void Registry::seed(table_id_t tid, const std::string &schema, const std::string &table,
+                    const std::string &secondary_engine, bool is_partition, uint64_t estimated_size) {
   std::unique_lock lock(m_mutex);
   const std::string full_name = schema + "." + table;
   if (m_tables.find(full_name) != m_tables.end()) return;  // already tracked
@@ -156,6 +158,7 @@ int Registry::mark_unloaded(const std::string &schema, const std::string &table)
   // itself as loaded in performance_schema.rpd_tables.
   info->with_meta([](rpd_table_meta_info_t &meta) {
     meta.load_status = load_status_t::NOLOAD_RPDGSTABSTATE;
+    meta.loading_progress = 0.0;
     meta.stale_reason = stale_reason_t::OK;
   });
   return SHANNON_SUCCESS;
@@ -167,12 +170,16 @@ int Registry::set_state(const std::string &schema, const std::string &table,
   auto it = m_tables.find(schema + "." + table);
   if (it == m_tables.end() || !it->second) return SHANNON_SUCCESS;
 
+  if (state == TableInfo::table_access_stats_t::LOADED) {
+    // Partitioned tables use the first partition's engine ID at runtime.
+    if (const auto share = loaded_tables()->get(schema, table)) it->second->tid = share->m_tableid;
+  }
   it->second->stats.state = state;
   it->second->with_meta([load_type](rpd_table_meta_info_t &meta) { meta.load_type = load_type; });
   return SHANNON_SUCCESS;
 }
 
-void Registry::mark_stale(uint tid, stale_reason_t reason) {
+void Registry::mark_stale(table_id_t tid, stale_reason_t reason) {
   std::shared_lock lock(m_mutex);
   for (auto &entry : m_tables) {
     auto &info = entry.second;
@@ -201,11 +208,11 @@ std::vector<Registry::TableInfoSnapshot> Registry::snapshot() {
     row.mysql_access_count = info->stats.mysql_access_count.load(std::memory_order_relaxed);
     row.heatwave_access_count = info->stats.heatwave_access_count.load(std::memory_order_relaxed);
     row.importance = info->stats.importance.load(std::memory_order_relaxed);
-    row.last_queried_time = info->stats.last_queried_time;
-    row.last_queried_time_in_rpd = info->stats.last_queried_time_in_rpd;
     row.state = info->stats.state;
     {
       std::shared_lock stats_lock(info->stats.stats_mutex);
+      row.last_queried_time = info->stats.last_queried_time;
+      row.last_queried_time_in_rpd = info->stats.last_queried_time_in_rpd;
       row.queried_partitions = info->queried_partitions;
     }
     row.meta_info = info->meta_copy();
@@ -238,7 +245,7 @@ void Registry::reset() {
 void refresh_propagation_health(std::vector<std::pair<std::string, std::string>> *self_loaded_stale) {
   struct Probe {
     std::string full_name;
-    uint tid;
+    table_id_t tid;
   };
 
   std::vector<Probe> probes;
@@ -399,53 +406,6 @@ std::mutex SelfLoadManager::m_worker_lifecycle_mutex;
 bool SelfLoadManager::m_worker_started{false};
 std::atomic<bool> SelfLoadManager::m_accept_requests{true};
 
-std::optional<std::string> SelfLoadManager::extract_secondary_engine(const std::string &input) {
-  auto eng_str = input;
-  std::transform(eng_str.begin(), eng_str.end(), eng_str.begin(), [](unsigned char c) { return std::toupper(c); });
-  const std::string key = "SECONDARY_ENGINE=";
-  size_t pos = eng_str.find(key);
-  if (pos == std::string::npos) return eng_str;
-
-  pos += key.length();
-  size_t end_pos = eng_str.find_first_of(";", pos);
-  if (end_pos == std::string::npos) end_pos = eng_str.length();
-  return eng_str.substr(pos, end_pos - pos);
-}
-
-// to scan mysq.schema, to get all schem information. such as schema_id, schema_name, etc.
-int SelfLoadManager::load_mysql_schema_info() {
-  Utils::TableGuard table_guard(current_thd, "mysql", "schemata", TL_READ_WITH_SHARED_LOCKS);
-  auto *cat_tables_ptr = table_guard.get();
-  if (!cat_tables_ptr) {
-    LogErr(WARNING_LEVEL, ER_LOG_PRINTF_MSG, "Self-Load: cannot open mysql.schemata; the RPD Mirror stays empty");
-    return HA_ERR_GENERIC;
-  }
-
-  // must read from secondary engine.
-  /* Read the traning data into train_data vector from rapid engine. here, we use training data
-  as lablels too */
-  if (cat_tables_ptr->file->inited == handler::NONE && cat_tables_ptr->file->ha_rnd_init(true)) return HA_ERR_GENERIC;
-
-  int tmp{HA_ERR_GENERIC};
-  ShannonBase::Utils::ColumnMapGuard guard(cat_tables_ptr);
-
-  while ((tmp = cat_tables_ptr->file->ha_rnd_next(cat_tables_ptr->record[0])) != HA_ERR_END_OF_FILE) {
-    /*** ha_rnd_next can return RECORD_DELETED for MyISAM when one thread is reading and another deleting
-     without locks. Now, do full scan, but multi-thread scan will impl in future. */
-    if (tmp == HA_ERR_KEY_NOT_FOUND) break;
-    auto sch_id_fld = *(cat_tables_ptr->field + FIELD_CAT_ID_OFFSET_SCHEMA);
-    auto sch_id = sch_id_fld->val_int();
-
-    auto sch_name_fld = *(cat_tables_ptr->field + FIELD_CAT_NAME_OFFSET_SCHEMA);
-    String sch_name_str;
-    auto sch_name = std::string(sch_name_fld->val_str(&sch_name_str)->c_ptr());
-    m_schema_tables.emplace(sch_id, sch_name);
-  }
-  cat_tables_ptr->file->ha_rnd_end();
-
-  return SHANNON_SUCCESS;
-}
-
 // to scan mysq.table_stats, to get all statistics information. such as row count, data size, index size, etc.
 int SelfLoadManager::load_mysql_table_stats() {
   Utils::TableGuard table_guard(current_thd, "mysql", "table_stats", TL_READ_WITH_SHARED_LOCKS);
@@ -495,88 +455,34 @@ int SelfLoadManager::load_mysql_table_stats() {
   return SHANNON_SUCCESS;
 }
 
-// to scan information_schema.INNODB_TABLES, to get all table ids.
-int SelfLoadManager::load_mysql_table_ids() {
-  dd::cache::Dictionary_client *dd_client = current_thd->dd_client();
-
+int SelfLoadManager::load_mysql_tables_info() {
+  auto *client = current_thd->dd_client();
+  dd::cache::Dictionary_client::Auto_releaser releaser(client);
   std::vector<const dd::Schema *> schemas;
-  if (dd_client->fetch_global_components(&schemas)) return HA_ERR_GENERIC;
+  if (client->fetch_global_components(&schemas)) return HA_ERR_GENERIC;
 
   for (const dd::Schema *schema : schemas) {
-    if (Utils::is_system_schema(schema->name().c_str())) continue;
+    const std::string db = schema->name().c_str();
+    if (Utils::is_system_schema(db.c_str())) continue;
 
+    dd::cache::Dictionary_client::Auto_releaser schema_releaser(client);
     std::vector<const dd::Table *> tables;
-    if (dd_client->fetch_schema_components(schema, &tables)) continue;
+    if (client->fetch_schema_components(schema, &tables)) return HA_ERR_GENERIC;
+    for (const auto *table : tables) {
+      if (my_strcasecmp(system_charset_info, table->engine().c_str(), "InnoDB")) continue;
+      const auto &options = table->options();
+      dd::String_type engine;
+      if (!options.exists("secondary_engine") || options.get("secondary_engine", &engine) ||
+          my_strcasecmp(system_charset_info, engine.c_str(), handler_name))
+        continue;
 
-    for (const dd::Table *dd_table : tables) {
-      std::string full_name = schema->name().c_str();
-      full_name.append(".").append(dd_table->name().c_str());
-      m_table_ids.emplace(full_name, dd_table->se_private_id());
+      const std::string name = table->name().c_str();
+      const auto stats = m_table_stats.find(db + "." + name);
+      RpdMirror::Registry::seed(table->se_private_id(), db, name, "SECONDARY_ENGINE=RAPID",
+                                table->partition_type() != dd::Table::PT_NONE,
+                                stats == m_table_stats.end() ? 0 : stats->second);
     }
   }
-
-  return SHANNON_SUCCESS;
-}
-
-// to scan mysq.tables, to get all schem information. such as table_name, secondary_engine info, etc.
-int SelfLoadManager::load_mysql_tables_info() {
-  Utils::TableGuard table_guard(current_thd, "mysql", "tables", TL_READ_WITH_SHARED_LOCKS);
-  auto *cat_tables_ptr = table_guard.get();
-  if (!cat_tables_ptr) {
-    LogErr(WARNING_LEVEL, ER_LOG_PRINTF_MSG, "Self-Load: cannot open mysql.tables; the RPD Mirror stays empty");
-    return HA_ERR_GENERIC;
-  }
-
-  // must read from secondary engine.
-  /* Read the traning data into train_data vector from rapid engine. here, we use training data
-  as lablels too */
-  if (cat_tables_ptr->file->inited == handler::NONE && cat_tables_ptr->file->ha_rnd_init(true)) return HA_ERR_GENERIC;
-
-  int tmp{HA_ERR_GENERIC};
-  ShannonBase::Utils::ColumnMapGuard guard(cat_tables_ptr);
-
-  while ((tmp = cat_tables_ptr->file->ha_rnd_next(cat_tables_ptr->record[0])) != HA_ERR_END_OF_FILE) {
-    /*** ha_rnd_next can return RECORD_DELETED for MyISAM when one thread is reading and another deleting
-     without locks. Now, do full scan, but multi-thread scan will impl in future. */
-    if (tmp == HA_ERR_KEY_NOT_FOUND) break;
-
-    auto sch_id_fld = *(cat_tables_ptr->field + FIELD_SCH_ID_OFFSET_TABLES);
-    auto sch_id = sch_id_fld->val_int();
-    auto name_fld = *(cat_tables_ptr->field + FIELD_NAME_OFFSET_TABLES);
-    String name_strstr;
-    auto name_str = std::string(name_fld->val_str(&name_strstr)->c_ptr());
-
-    auto eng_name_fld = *(cat_tables_ptr->field + FIELD_ENGINE_OFFSET_TABLES);
-    String eng_strstr;
-    auto eng_str = std::string(eng_name_fld->val_str(&eng_strstr)->c_ptr());
-    std::transform(eng_str.begin(), eng_str.end(), eng_str.begin(), [](unsigned char c) { return std::toupper(c); });
-    if (eng_str.find("INNODB") == std::string::npos) continue;
-
-    auto option_txt_fld = *(cat_tables_ptr->field + FIELD_OPTIONS_OFFSET_TABLES);
-    String opt_strstr;
-    auto opt_str = std::string(option_txt_fld->val_str(&opt_strstr)->c_ptr());
-    // valid option: `secondary_engine=rapid` or `secondary_engine=` or 'rapid'
-    // invalid option will be skipped. such as `secondary_engine=asdfasd`
-    auto res = extract_secondary_engine(opt_str);
-    if (res) {
-      auto val = res.value();
-      if (val.find("RAPID") == std::string::npos && val.find("NULL") == std::string::npos && !val.empty()) continue;
-    }
-
-    ut_a(m_schema_tables.find(sch_id) != m_schema_tables.end());
-    const std::string &schema_name = m_schema_tables[sch_id];
-    const std::string key_str = schema_name + "." + name_str;
-
-    const uint tid = (m_table_ids.find(key_str) != m_table_ids.end()) ? static_cast<uint>(m_table_ids[key_str]) : 0;
-    const uint64_t estimated_size = (m_table_stats.find(key_str) != m_table_stats.end()) ? m_table_stats[key_str] : 0;
-    const bool is_partitioned = (opt_str.find("PARTITIONED") != std::string::npos);
-
-    // The dictionary scan only knows the facts; the registry owns the row.
-    RpdMirror::Registry::seed(tid, schema_name, name_str, std::string("SECONDARY_ENGINE=RAPID"), is_partitioned,
-                              estimated_size);
-  }
-  cat_tables_ptr->file->ha_rnd_end();
-
   return SHANNON_SUCCESS;
 }
 
@@ -587,13 +493,7 @@ SelfLoadManager::~SelfLoadManager() { deinitialize(); }
 int SelfLoadManager::initialize() {
   if (m_intialized.load(std::memory_order_relaxed)) return SHANNON_SUCCESS;
 
-  // `a() || b() || c()` short-circuits on the FIRST success (0), so any step
-  // that worked stopped the ones after it, and the result was a bool that
-  // could never be compared against a handler error code. Run them in order,
-  // stop at the first real failure, and hand that code back.
-  int ret = load_mysql_table_ids();
-  if (ret == SHANNON_SUCCESS) ret = load_mysql_schema_info();
-  if (ret == SHANNON_SUCCESS) ret = load_mysql_table_stats();
+  int ret = load_mysql_table_stats();
   if (ret == SHANNON_SUCCESS) ret = load_mysql_tables_info();
 
   if (ret != SHANNON_SUCCESS) {
@@ -608,8 +508,6 @@ int SelfLoadManager::deinitialize() {
   if (!m_intialized.exchange(false, std::memory_order_acq_rel)) return SHANNON_SUCCESS;
 
   stop_self_load_worker();
-  m_table_ids.clear();
-  m_schema_tables.clear();
   m_table_stats.clear();
 
   // The mirror rows describe tables of this server lifetime; a re-installed
@@ -740,31 +638,17 @@ static void self_load_coordinator_main() {
     SelfLoadManager::m_worker_state.store(loader_state_t::LOADER_STATE_EXIT);
     return;
   }
-  thd->system_thread = SYSTEM_THREAD_BACKGROUND;
   // Secondary-image maintenance is local to this server, not a source DDL
   // transaction to replicate or assign an internal-thread binlog XID to.
   thd->variables.sql_log_bin = false;
   thd->variables.option_bits &= ~OPTION_BIN_LOG;
-  thd->security_context()->skip_grants();
-  thd->store_globals();
-
-  struct ThdGuard {
-    THD *m_thd;
-
-    explicit ThdGuard(THD *thd) : m_thd(thd) {}
-
-    ~ThdGuard() {
-      if (!m_thd) return;
-
-      trans_rollback_stmt(m_thd);
-      trans_rollback(m_thd);
-
-      close_thread_tables(m_thd);
-      destroy_internal_thd(m_thd);
-      my_thread_end();
-      m_thd = nullptr;
-    }
-  } thd_guard(thd);
+  auto destroy_session = create_scope_guard([thd] {
+    trans_rollback_stmt(thd);
+    trans_rollback(thd);
+    close_thread_tables(thd);
+    destroy_internal_thd(thd);
+    my_thread_end();
+  });
 
   auto self_load_inst = SelfLoadManager::instance();
   auto last_selection = std::chrono::steady_clock::now();
@@ -801,17 +685,13 @@ static void self_load_coordinator_main() {
     if (SelfLoadManager::m_worker_state.load() != loader_state_t::LOADER_STATE_RUN) break;
 
     // Every maintenance cycle must release transaction-duration MDL tickets.
-    struct CycleGuard {
-      THD *thd;
-
-      ~CycleGuard() {
-        trans_rollback_stmt(thd);
-        trans_rollback(thd);
-        close_thread_tables(thd);
-        thd->mdl_context.release_transactional_locks();
-        thd->clear_error();
-      }
-    } cycle_guard{thd};
+    auto finish_cycle = create_scope_guard([thd] {
+      trans_rollback_stmt(thd);
+      trans_rollback(thd);
+      close_thread_tables(thd);
+      thd->mdl_context.release_transactional_locks();
+      thd->clear_error();
+    });
 
     // Restart recovery owns table creation until DD discovery and every job
     // finish. The quiet-check override must not bypass that ownership.
@@ -1036,12 +916,15 @@ void SelfLoadManager::unload_cold_tables() {
     std::shared_lock stats_lock(table_info.stats.stats_mutex);
     if (table_info.load_status() == load_status_t::STALE_RPDGSTABSTATE) return;
 
-    // Check if it's a cold self-loaded table
-    if (table_info.load_type() == ShannonBase::load_type_t::SELF &&
-        table_info.stats.state == TableInfo::table_access_stats_t::LOADED &&
-        table_info.stats.importance.load() == 0.0 && table_info.stats.last_queried_time < cold_threshold) {
-      tables_to_unload.push_back(full_name);
-    }
+    if (table_info.load_type() != load_type_t::SELF ||
+        table_info.stats.state != TableInfo::table_access_stats_t::LOADED)
+      return;
+    bool cold = table_info.stats.importance.load() == 0.0 && table_info.stats.last_queried_time < cold_threshold;
+    DBUG_EXECUTE_IF("rapid_force_self_unload_once", {
+      cold = true;
+      DBUG_SET("-d,rapid_force_self_unload_once");
+    });
+    if (cold) tables_to_unload.push_back(full_name);
   });
 
   // unload the cold table.
@@ -1050,7 +933,9 @@ void SelfLoadManager::unload_cold_tables() {
     if (pos != std::string::npos) {
       std::string schema = full_name.substr(0, pos);
       std::string table = full_name.substr(pos + 1);
-      perform_self_unload(schema, table);
+      if (perform_self_unload(schema, table) == SHANNON_SUCCESS) {
+        DBUG_SIGNAL_WAIT_FOR(current_thd, "rapid_pause_self_unloaded", "rapid_self_unloaded", "rapid_self_reload");
+      }
     }
   }
 }
@@ -1087,7 +972,7 @@ void SelfLoadManager::run_load_unload_algorithm() {
   uint64_t memory_threshold = get_memory_threshold();
   uint64_t current_memory = get_current_memory_usage();
 
-  while (!load_queue.empty() && current_memory < memory_threshold) {
+  while (!load_queue.empty()) {
     // Check for shutdown signal before processing each table
     if (SelfLoadManager::m_worker_state.load() == loader_state_t::LOADER_STATE_EXIT || !self_load_selection_enabled())
       return;
@@ -1096,8 +981,14 @@ void SelfLoadManager::run_load_unload_algorithm() {
     load_queue.pop();
     const uint64_t candidate_bytes = std::max<uint64_t>(load_candidate.estimated_size, SHANNON_MIN_TABLE_MEMORY_SIZE);
 
-    // If more memory is needed, first unload the least important tables
-    while (!unload_queue.empty() && !detail::fits_memory_budget(current_memory, candidate_bytes, memory_threshold)) {
+    const auto dot = load_candidate.full_name.find('.');
+    if (dot == std::string::npos || candidate_bytes > memory_threshold) continue;
+    const auto schema = load_candidate.full_name.substr(0, dot);
+    const auto table = load_candidate.full_name.substr(dot + 1);
+    if (!can_load_table(schema, table)) continue;
+
+    while (!unload_queue.empty() && unload_queue.top().importance < load_candidate.importance &&
+           !detail::fits_memory_budget(current_memory, candidate_bytes, memory_threshold)) {
       auto unload_candidate = unload_queue.top();
       unload_queue.pop();
 
@@ -1110,14 +1001,9 @@ void SelfLoadManager::run_load_unload_algorithm() {
       }
     }
 
-    if (detail::fits_memory_budget(current_memory, candidate_bytes, memory_threshold)) {
-      size_t pos = load_candidate.full_name.find('.');
-      if (pos != std::string::npos) {
-        std::string schema = load_candidate.full_name.substr(0, pos);
-        std::string table = load_candidate.full_name.substr(pos + 1);
-        if (perform_self_load(schema, table) == SHANNON_SUCCESS) current_memory = get_current_memory_usage();
-      }
-    }
+    if (detail::fits_memory_budget(current_memory, candidate_bytes, memory_threshold) &&
+        perform_self_load(schema, table) == SHANNON_SUCCESS)
+      current_memory = get_current_memory_usage();
   }
 }
 
@@ -1147,55 +1033,21 @@ uint64_t SelfLoadManager::get_memory_threshold() {
   return detail::memory_threshold_bytes(max_memory, fill_percentage);
 }
 
-bool SelfLoadManager::can_load_table(uint64_t table_size) {
-  uint64_t current_memory = get_current_memory_usage();
-  uint64_t memory_threshold = get_memory_threshold();
+bool SelfLoadManager::can_load_table(const std::string &schema, const std::string &table) {
+  if (Recovery::RecoveryFramework::instance().restart_in_progress() || loaded_tables()->get(schema, table))
+    return false;
 
-  // table_size is this table's estimate, in bytes, from mysql.table_stats. It
-  // was accepted and then ignored in favour of a per-table constant, so a 4 KB
-  // table and a 400 GB one were judged identically.
-  const uint64_t wanted = std::max<uint64_t>(table_size, SHANNON_MIN_TABLE_MEMORY_SIZE);
-  bool can_load = detail::fits_memory_budget(current_memory, wanted, memory_threshold);
-  const uint64_t projected_memory = wanted > std::numeric_limits<uint64_t>::max() - current_memory
-                                        ? std::numeric_limits<uint64_t>::max()
-                                        : current_memory + wanted;
-
-  if (!can_load) {
-#ifndef NDEBUG
-    sql_print_information(
-        "Cannot load table: current_memory=%llu MB, table_memory=%llu MB, "
-        "projected=%llu MB, threshold=%llu MB",
-        (unsigned long long)(current_memory / (1024 * 1024)), (unsigned long long)(wanted / (1024 * 1024)),
-        (unsigned long long)(projected_memory / (1024 * 1024)), (unsigned long long)(memory_threshold / (1024 * 1024)));
-#endif
-  }
-  return can_load;
-}
-
-int SelfLoadManager::perform_self_load(const std::string &schema, const std::string &table) {
-  if (Recovery::RecoveryFramework::instance().restart_in_progress()) return HA_ERR_GENERIC;
-  if (ShannonBase::loaded_tables()->get(schema, table)) return SHANNON_SUCCESS;
-
-  // Automatic self-load must not bypass a restart recovery failure that
-  // requires an explicit SECONDARY_LOAD. Check before memory eviction or MDL.
   auto *scheduler = Recovery::CheckpointScheduler::global();
   auto *recovery = scheduler ? scheduler->recovery_manager() : nullptr;
   auto manager = recovery ? recovery->table_manager(schema, table) : nullptr;
-  if (manager && (manager->recovery_required() || manager->recovery_tainted())) return HA_ERR_GENERIC;
+  return !manager || (!manager->recovery_required() && !manager->recovery_tainted());
+}
 
+int SelfLoadManager::perform_self_load(const std::string &schema, const std::string &table) {
   auto table_info = RpdMirror::Registry::find(schema + "." + table);
   if (!table_info) return HA_ERR_GENERIC;
 
   int result{SHANNON_SUCCESS};
-  // Check if memory is sufficient
-  if (!can_load_table(table_info->estimated_size)) {
-    RpdMirror::Registry::set_state(schema, table, TableInfo::table_access_stats_t::INSUFFICIENT_MEMORY,
-                                   ShannonBase::load_type_t::SELF);
-    return HA_ERR_GENERIC;
-  }
-
-  // Memory admission can evict tables through perform_self_unload(); take the
-  // mode guard afterwards so that path does not recursively lock it.
   std::shared_lock mode_lock(Populate::propagation_mode_mutex);
 
   Rapid_load_context context{schema, table};
@@ -1216,7 +1068,12 @@ int SelfLoadManager::perform_self_load(const std::string &schema, const std::str
   if (!source_table) return HA_ERR_GENERIC;
 
   Populate::Populator::LoadState propagation;
-  if (Populate::Populator::prepare_load(current_thd, source_table, propagation)) return HA_ERR_GENERIC;
+  if (const auto *error = Populate::Populator::prepare_load(current_thd, source_table, propagation)) {
+    sql_print_warning("Self-Load: cannot prepare %s.%s: %s", schema.c_str(), table.c_str(), error);
+    return HA_ERR_GENERIC;
+  }
+  // Recheck after waiting for source MDL and before creating an IMCS entry.
+  if (!can_load_table(schema, table)) return HA_ERR_GENERIC;
 
   DBUG_SIGNAL_WAIT_FOR(current_thd, "rapid_pause_self_load_fenced", "rapid_self_load_fenced",
                        "rapid_self_load_continue");
@@ -1248,97 +1105,69 @@ int SelfLoadManager::perform_self_load(const std::string &schema, const std::str
     result = (source_table->part_info != nullptr) ? ha_rapidpart::load_table(&context, source_table)
                                                   : ha_rapid::load_table(&context, source_table);
   }
-  if (result == SHANNON_SUCCESS) {
+  if (result != SHANNON_SUCCESS) {
+    RpdMirror::Registry::mark_unloaded(schema, table);
+    return result;
+  }
+
+  // Keep the source write fence until propagation and publication both succeed.
+  auto rollback_load = create_scope_guard([&] {
+    Populate::Populator::unload(context.m_table_id);
+    Imcs::Imcs::instance()->cleanup(context.m_table_id);
+    if (!loaded_tables()->size()) Populate::Populator::shutdown();
+    RpdMirror::Registry::mark_unloaded(schema, table);
+  });
+  try {
     auto share = std::make_shared<RapidShare>(*source_table);
     share->m_tableid = context.m_table_id;
     share->is_partitioned = source_table->part_info != nullptr;
-    loaded_tables()->add(schema.c_str(), table.c_str(), share);
-    if (Populate::Populator::start(propagation)) {
-      result = HA_ERR_GENERIC;
+    if (const auto *error = Populate::Populator::start(propagation)) {
+      sql_print_warning("Self-Load: cannot start propagation for %s.%s: %s", schema.c_str(), table.c_str(), error);
+      return HA_ERR_GENERIC;
     }
+    loaded_tables()->add(schema, table, share);
+  } catch (const std::bad_alloc &) {
+    sql_print_warning("Self-Load: out of memory publishing %s.%s", schema.c_str(), table.c_str());
+    return HA_ERR_OUT_OF_MEM;
   }
-  table_guard.close();
-
-  if (result == SHANNON_SUCCESS) {
-    RpdMirror::Registry::set_state(schema, table, TableInfo::table_access_stats_t::LOADED,
-                                   ShannonBase::load_type_t::SELF);
-
-    table_info->with_meta([](rpd_table_meta_info_t &meta) {
-      meta.load_type = load_type_t::SELF;
-      meta.load_end_stamp = std::chrono::system_clock::now();
-      meta.load_status = load_status_t::AVAIL_RPDGSTABSTATE;
-      meta.pool_type = rpd_table_meta_info_t::pool_type_t::TRANSACTIONAL;
-    });
-  } else {
-    // failed，set the state to INSUFFICIENT_MEMORY.
-    RpdMirror::Registry::set_state(schema, table, TableInfo::table_access_stats_t::INSUFFICIENT_MEMORY,
-                                   ShannonBase::load_type_t::SELF);
-
-    // The load did not happen, so the table is not loaded. Leaving load_status at LOADING_RPDGSTABSTATE would make
-    // rpd_tables report a load that never finishes and never fails.
-    table_info->with_meta([](rpd_table_meta_info_t &meta) {
-      meta.load_status = load_status_t::NOLOAD_RPDGSTABSTATE;
-      meta.loading_progress = 0.0;
-    });
-  }
-  return result;
+  rollback_load.release();
+  RpdMirror::Registry::set_state(schema, table, TableInfo::table_access_stats_t::LOADED, load_type_t::SELF);
+  table_info->with_meta([](rpd_table_meta_info_t &meta) {
+    meta.load_end_stamp = std::chrono::system_clock::now();
+    meta.loading_progress = 1.0;
+    meta.load_status = load_status_t::AVAIL_RPDGSTABSTATE;
+    meta.pool_type = rpd_table_meta_info_t::pool_type_t::TRANSACTIONAL;
+  });
+  return SHANNON_SUCCESS;
 }
 
 int SelfLoadManager::perform_self_unload(const std::string &schema, const std::string &table) {
   std::shared_lock mode_lock(Populate::propagation_mode_mutex);
-  // Checks if it's a user-loaded table
-  auto table_info = RpdMirror::Registry::find(schema + "." + table);
-
-  if (table_info && table_info->load_type() == ShannonBase::load_type_t::USER &&
-      table_info->stats.state == TableInfo::table_access_stats_t::LOADED) {
-    // User-loaded tables are downgraded to self-loaded but not actually unloaded
-    RpdMirror::Registry::set_state(schema, table, TableInfo::table_access_stats_t::LOADED,
-                                   ShannonBase::load_type_t::SELF);
-
-    sql_print_warning(
-        "Self-Load feature is enabled: table `%s`.`%s` "
-        "demoted to self-loaded. To unload it from the system "
-        "completely run secondary unload again.",
-        schema.c_str(), table.c_str());
-
-    sql_print_information("User-loaded table %s.%s demoted to self-loaded", schema.c_str(), table.c_str());
-    return SHANNON_SUCCESS;
-  }
+  // Eviction is optional. Skip a busy table instead of waiting behind a reader or DDL.
+  MDL_request lock;
+  MDL_REQUEST_INIT(&lock, MDL_key::TABLE, schema.c_str(), table.c_str(), MDL_SHARED_NO_READ_WRITE, MDL_EXPLICIT);
+  if (current_thd->mdl_context.try_acquire_lock(&lock) || !lock.ticket) return HA_ERR_GENERIC;
+  auto unlock = create_scope_guard([&] { current_thd->mdl_context.release_lock(lock.ticket); });
+  const auto share = loaded_tables()->get(schema, table);
+  const auto info = RpdMirror::Registry::find(schema + "." + table);
+  // A user load may have taken ownership since candidate selection.
+  if (!share || !info || info->load_type() != load_type_t::SELF) return HA_ERR_GENERIC;
 
   Rapid_load_context context{schema, table};
-  if (!table_info) {
-    sql_print_warning("Self-Load: table_info not found for %s.%s, cannot unload", schema.c_str(), table.c_str());
-    return HA_ERR_GENERIC;
-  }
-  context.m_table_id = table_info->tid;
+  context.m_table_id = share->m_tableid;
 
-  // TEST-ONLY: fail the unload before anything is torn down, so the table is
-  // left exactly as it was: still loaded, still readable, and its access stats
-  // must not be flipped to NOT_LOADED.
-#ifndef NDEBUG
-  bool injected_unload_failure{false};
-
-  DBUG_EXECUTE_IF("secondary_engine_rapid_self_unload_error", { injected_unload_failure = true; });
-
-  if (injected_unload_failure) return HA_ERR_GENERIC;
-#endif
+  DBUG_EXECUTE_IF("secondary_engine_rapid_self_unload_error", { return HA_ERR_GENERIC; });
+  DBUG_EXECUTE_IF("secondary_engine_rapid_unload_error", { return HA_ERR_GENERIC; });
 
   ShannonBase::Populate::Populator::unload(context.m_table_id);
 
-  // The fourth parameter is error_if_not_loaded, not is_partition. Passing the
-  // partition flag there sent every partitioned self-loaded table down the
-  // non-partitioned map, where it was never found, so it never unloaded.
-  int result = Imcs::Imcs::instance()->unload_table(&context, schema.c_str(), table.c_str(),
-                                                    /*error_if_not_loaded=*/false);
-  if (result == SHANNON_SUCCESS &&
-      Populate::configured_change_propagation_mode.load() == Populate::CopyInfoMode::COMMITTED_BINLOG)
-    loaded_tables()->erase(schema.c_str(), table.c_str());
-  if (result == SHANNON_SUCCESS) {
-    // update state to unloaded.
-    RpdMirror::Registry::set_state(schema, table, TableInfo::table_access_stats_t::NOT_LOADED,
-                                   ShannonBase::load_type_t::SELF);
-  }
-  return result;
+  const int result = Imcs::Imcs::instance()->unload_table(&context, context.m_table_id, false);
+  if (result != SHANNON_SUCCESS) return result;
+
+  loaded_tables()->erase(schema, table);
+  RpdMirror::Registry::mark_unloaded(schema, table);
+  if (!loaded_tables()->size()) Populate::Populator::shutdown();
+  return SHANNON_SUCCESS;
 }
 }  // namespace Autopilot
 }  // namespace ShannonBase

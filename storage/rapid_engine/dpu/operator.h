@@ -54,8 +54,8 @@ inline Status ExecuteWithBudget(KernelRequest request, const KernelResult &resul
 }
 
 // COUNT only reads the NULL bitmap, so a byte view of the batch is enough.
-Status DeviceCount(const Executor::ColumnChunk &chunk, size_t rows, size_t &answer,
-                   ResMgmt::BoundedMemoryResource &memory) {
+inline Status DeviceCount(const Executor::ColumnChunk &chunk, size_t rows, size_t &answer,
+                          ResMgmt::BoundedMemoryResource &memory) {
   if (!DispatchEnabled() || !rows || !chunk.valid() || !chunk.get_null_mask() ||
       !DeviceDispatcher::Instance().Allows(rows))
     return Status::UNCLAIMED;

@@ -1395,22 +1395,7 @@ double PredicateAnalyzer::analyze_function(const Item_func *func, bool *can_prun
     } else if (right->type() == Item::FIELD_ITEM && left->const_item()) {
       field_item = static_cast<Item_field *>(right);
       value_item = left;
-      switch (comparison) {
-        case Item_func::LT_FUNC:
-          comparison = Item_func::GT_FUNC;
-          break;
-        case Item_func::LE_FUNC:
-          comparison = Item_func::GE_FUNC;
-          break;
-        case Item_func::GT_FUNC:
-          comparison = Item_func::LT_FUNC;
-          break;
-        case Item_func::GE_FUNC:
-          comparison = Item_func::LE_FUNC;
-          break;
-        default:
-          break;
-      }
+      if (func->have_rev_func()) comparison = down_cast<const Item_bool_func2 *>(func)->rev_functype();
     }
   }
 

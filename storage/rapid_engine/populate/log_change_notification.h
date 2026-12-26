@@ -57,7 +57,7 @@ class NotificationTracker {
 
   uint64_t notify(uint64_t transaction) {
     std::lock_guard lock(m_mutex);
-    if (disabled_locked()) return 0;
+    if (disabled()) return 0;
 
     const auto seq = ++m_last;
     try {
@@ -79,7 +79,7 @@ class NotificationTracker {
   // Caller holds source MDL excluding writers across load and publication.
   void initialize(const BinlogPosition &position) {
     std::lock_guard lock(m_mutex);
-    if (!disabled_locked() && m_active.empty() && m_pending.empty()) m_position = position;
+    if (!disabled() && m_active.empty() && m_pending.empty()) m_position = position;
   }
   void committed(uint64_t transaction, const BinlogPosition &position);
   void advance_quiescent(const BinlogPosition &position);
@@ -100,16 +100,16 @@ class NotificationTracker {
 
   bool disabled() const {
     std::lock_guard lock(m_mutex);
-    return disabled_locked();
+    return m_disabled || m_source_epoch != s_source_epoch.load(std::memory_order_acquire);
   }
   bool quiescent() const {
     std::lock_guard lock(m_mutex);
-    return !disabled_locked() && m_active.empty() && m_pending.empty();
+    return !disabled() && m_active.empty() && m_pending.empty();
   }
 
   bool needs_checkpoint() {
     std::lock_guard lock(m_mutex);
-    return !disabled_locked() && m_position.valid() && m_last != m_checkpointed;
+    return !disabled() && m_position.valid() && m_last != m_checkpointed;
   }
 
   BinlogPosition position() const {
@@ -129,10 +129,6 @@ class NotificationTracker {
   std::string checkpoint_blockers();
 
  private:
-  bool disabled_locked() const noexcept {
-    return m_disabled || m_source_epoch != s_source_epoch.load(std::memory_order_acquire);
-  }
-
   inline static std::atomic<uint64_t> s_source_epoch{0};
   uint64_t m_source_epoch{s_source_epoch.load(std::memory_order_acquire)};
   mutable std::recursive_mutex m_mutex;

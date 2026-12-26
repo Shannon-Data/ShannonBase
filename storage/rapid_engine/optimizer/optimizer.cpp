@@ -176,6 +176,8 @@ constexpr size_t kSpillLengthFieldBytes = 2 * sizeof(uint64_t);
 // Floor on the encoded group key: length prefix plus a one-byte NULL marker.
 constexpr size_t kSpillKeyFloorBytes = sizeof(uint64_t) + 1;
 
+bool QueryOrderMayDependOnGroupingSort(const JOIN *join);
+
 // Compare an ordered full-index scan with hashing the same rows. Verify the
 // grouping key is the leading index field: use_order may be false when MySQL
 // offered the index only as a covering scan. In that case we must explicitly
@@ -246,9 +248,11 @@ bool PreferOrderedAggregate(THD *thd, const JOIN *join, const AccessPath *input)
 
   const double group_bytes =
       row_bytes + field->pack_length() + Executor::VectorizedAggregateIterator::HashGroupFixedBytes(aggregates);
-  const double budget = ShannonBase::Utils::Util::hash_aggregate_memory_budget(
-                            thd, Executor::VectorizedAggregateIterator::kDefaultHashMemoryLimit) /
-                        2.0;
+  // Price the initial hash arena using the same split as the executor.
+  // Adaptive growth is not guaranteed at planning time.
+  const size_t grant = ShannonBase::Utils::Util::hash_aggregate_memory_budget(
+      thd, Executor::VectorizedAggregateIterator::kDefaultHashMemoryLimit);
+  const double budget = Executor::VectorizedAggregateIterator::HashArenaBudget(grant);
   // Input aggregation work is common. Hash additionally allocates group state;
   // an ordered scan instead walks the ART. When hash state exceeds the grant,
   // price one write/read of rows not represented by resident groups. More
@@ -263,14 +267,20 @@ bool PreferOrderedAggregate(THD *thd, const JOIN *join, const AccessPath *input)
   const double spill_byte_cost =
       RapidCostConstants::kSpillWriteReadPasses / RapidCostConstants::kIoBlockBytes * MySQLCostConstants::IO_BLOCK_READ;
   const double art_row_cost = RapidCostConstants::kVectorCpuPerRow * RapidCostConstants::kArtBatchFetchFactor;
-  const bool ordered = work.prefer_ordered(RapidCostConstants::kHashBuildPerRow, art_row_cost, spill_byte_cost);
+  // A hash aggregate must sort its output when the grouping order also
+  // supplies ORDER BY. Price comparisons over groups, not input rows.
+  const double sort_per_group = QueryOrderMayDependOnGroupingSort(join) && groups > 1
+                                    ? std::log2(groups) * RapidCostConstants::kVectorCpuPerRow
+                                    : 0.0;
+  const double group_cost = RapidCostConstants::kHashBuildPerRow + sort_per_group;
+  const bool ordered = work.prefer_ordered(group_cost, art_row_cost, spill_byte_cost);
   Opt_trace_object trace(&thd->opt_trace, "rapid_aggregate_order");
   trace.add("input_rows", rows)
       .add("groups", groups)
       .add("group_bytes", group_bytes)
       .add("hash_budget_bytes", budget)
       .add("spill_bytes", work.spill_bytes)
-      .add("hash_extra_cost", work.groups * RapidCostConstants::kHashBuildPerRow + work.spill_bytes * spill_byte_cost)
+      .add("hash_extra_cost", work.groups * group_cost + work.spill_bytes * spill_byte_cost)
       .add("art_order_extra_cost", work.index_rows * art_row_cost)
       .add("choose_ordered_art_scan", ordered);
   return ordered;
@@ -796,6 +806,28 @@ bool HasUnorderedHashOutput(const PlanNode *node) {
   return false;
 }
 
+// Keep temporary-table bindings and filtered index selection in the respective
+// translators. Both use the same rules once the input plan has been built.
+std::pair<bool, bool> ChooseAggregateStrategy(THD *thd, const JOIN *join, Plan &input, bool can_hash,
+                                              bool grouping_sort, bool ordered_scan, bool sorted_dictionary = false) {
+  const bool sorted_join = input && input->type() == PlanNode::Type::HASH_JOIN && !HasUnorderedHashOutput(input.get());
+  const bool hash = can_hash && !sorted_join && !sorted_dictionary && !ordered_scan;
+  if (hash && input && !QueryOrderMayDependOnGroupingSort(join))
+    input = DropRedundantGroupingSorts(std::move(input), join);
+
+  if (thd->opt_trace.is_started()) {
+    Opt_trace_object trace(&thd->opt_trace);
+    trace.add_alnum("decision", "rapid_agg_plan")
+        .add_alnum("strategy", hash ? "hash" : "streaming")
+        .add("can_hash", can_hash)
+        .add("grouping_sort", grouping_sort)
+        .add("sorted_hash_join", sorted_join)
+        .add("prefer_sorted_dictionary", sorted_dictionary)
+        .add("prefer_ordered_scan", ordered_scan);
+  }
+  return {hash, sorted_join};
+}
+
 // AccessPath::num_output_rows() uses kUnknownRowCount (-1.0) as a sentinel for "not yet
 // estimated". PlanNode::estimated_rows is unsigned (ha_rows); a naive static_cast<ha_rows> of
 // that negative sentinel wraps to a value near UINT64_MAX instead of clamping to 0.
@@ -1249,19 +1281,20 @@ void TraceQueryPlan(Opt_trace_context &trace, const PlanNode *root, const THD *t
   if (!trace.is_started() || root == nullptr) return;
   const unsigned workers = Executor::Parallel::MaxThreads(const_cast<THD *>(thd));
   const ResMgmt::IsolationMode mode = ResMgmt::work_governor().mode();
-  const bool isolation_ok = mode != ResMgmt::IsolationMode::STRICT_CPU && mode != ResMgmt::IsolationMode::AUTO;
+  const bool isolation_ok = Executor::Parallel::WorkersAllowed(mode);
   const bool plan_ok = Parallel::PlanHasParallelCandidate(root);
 
   Opt_trace_object parallel(&trace, "rapid_parallel");
-  const unsigned recommended = std::min<unsigned>(4u, SHANNON_HARDWARE_WORKERS);
+  const size_t limit = ResMgmt::work_governor().parallel_limit();
+  const size_t recommended = isolation_ok && plan_ok ? std::min<size_t>(workers, limit) : 1;
 
   parallel.add("session_workers", static_cast<ulonglong>(workers));
   parallel.add("recommended_workers", static_cast<ulonglong>(recommended));
-  parallel.add("worker_limit", static_cast<ulonglong>(ResMgmt::work_governor().parallel_limit()));
+  parallel.add("worker_limit", static_cast<ulonglong>(limit));
   parallel.add_alnum("isolation", Parallel::IsolationName(mode));
-  parallel.add_alnum("parallel_capable", (workers > 1 && isolation_ok && plan_ok) ? "yes" : "no");
+  parallel.add_alnum("parallel_capable", recommended > 1 ? "yes" : "no");
 
-  if (workers <= 1)
+  if (workers <= 1 || limit <= 1)
     parallel.add_alnum("blocked_by", "parallel_workers_le_1");
   else if (!isolation_ok)
     parallel.add_alnum("blocked_by", "cpu_isolation");
@@ -2141,18 +2174,21 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       AccessPath *aggregate_input = tta.subquery_path;
       ORDER *hash_output_order{nullptr};
       const bool has_grouping_sort = IsGroupingSort(aggregate_input, join);
-      AccessPath *ordered_input = !legacy_optimizer && has_grouping && CanUseHashAggregate(join, thd)
+      const bool can_hash = CanUseHashAggregate(join, thd);
+      AccessPath *ordered_input = !legacy_optimizer && has_grouping && can_hash
                                       ? ChooseOrderedAggregateInput(thd, join, aggregate_input, has_grouping_sort)
                                       : nullptr;
-      if (ordered_input == nullptr && !legacy_optimizer && has_grouping && has_grouping_sort &&
-          CanUseHashAggregate(join, thd) && !PreferSortedAggregateForDictionary(join, aggregate_input)) {
+      if (ordered_input == nullptr && !legacy_optimizer && has_grouping && has_grouping_sort && can_hash &&
+          !PreferSortedAggregateForDictionary(join, aggregate_input)) {
         hash_output_order = aggregate_input->sort().order;
         aggregate_input = aggregate_input->sort().child;
       }
+
       const bool prefer_ordered_scan = ordered_input != nullptr;
       TranslateState child_state;
       child_state.batch_requested = true;
       if (translate_access_path(&child_state, thd, ordered_input ? ordered_input : aggregate_input, join)) return true;
+
       if (prefer_ordered_scan && child_state.plan_node && child_state.plan_node->type() == PlanNode::Type::SCAN)
         static_cast<ScanTable *>(child_state.plan_node.get())->has_required_order = true;
 
@@ -2163,21 +2199,8 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         return false;
       }
 
-      const bool use_sorted_hash_join = child_state.plan_node != nullptr &&
-                                        child_state.plan_node->type() == PlanNode::Type::HASH_JOIN &&
-                                        !HasUnorderedHashOutput(child_state.plan_node.get());
-      const bool use_hash_aggregate = CanUseHashAggregate(join, thd) && !use_sorted_hash_join && !prefer_ordered_scan;
-      if (use_hash_aggregate && child_state.plan_node && !QueryOrderMayDependOnGroupingSort(join))
-        child_state.plan_node = DropRedundantGroupingSorts(std::move(child_state.plan_node), join);
-      if (thd->opt_trace.is_started()) {
-        Opt_trace_object trace(&thd->opt_trace);
-        trace.add_alnum("decision", "rapid_agg_plan")
-            .add_alnum("strategy", use_hash_aggregate ? "hash" : "streaming")
-            .add("can_hash", CanUseHashAggregate(join))
-            .add("grouping_sort", has_grouping_sort)
-            .add("sorted_hash_join", use_sorted_hash_join)
-            .add("prefer_ordered_scan", prefer_ordered_scan);
-      }
+      const auto [use_hash_aggregate, use_sorted_hash_join] =
+          ChooseAggregateStrategy(thd, join, child_state.plan_node, can_hash, has_grouping_sort, prefer_ordered_scan);
       if (has_grouping && !use_hash_aggregate && !use_sorted_hash_join && !prefer_ordered_scan) {
         make_native_plan(state, path);
         return false;
@@ -2286,7 +2309,8 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       ORDER *hash_output_order{nullptr};
       const bool has_grouping_sort = IsGroupingSort(aggregate_child, join);
 
-      AccessPath *ordered_input = has_grouping && CanUseHashAggregate(join, thd)
+      const bool can_hash = CanUseHashAggregate(join, thd);
+      AccessPath *ordered_input = has_grouping && can_hash
                                       ? ChooseOrderedAggregateInput(thd, join, aggregate_child, has_grouping_sort)
                                       : nullptr;
       // A filter retains the order of its input. In particular, do not
@@ -2309,7 +2333,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
           !prefer_ordered_scan && has_grouping_sort && PreferSortedAggregateForDictionary(join, aggregate_child);
       if (prefer_ordered_scan) {
         aggregate_child = ordered_input;
-      } else if (has_grouping && CanUseHashAggregate(join, thd) && has_grouping_sort && !prefer_sorted_dictionary) {
+      } else if (has_grouping && can_hash && has_grouping_sort && !prefer_sorted_dictionary) {
         hash_output_order = aggregate_child->sort().order;
         aggregate_child = aggregate_child->sort().child;
       }
@@ -2336,23 +2360,8 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         return false;
       }
 
-      const bool use_sorted_hash_join = child_state.plan_node != nullptr &&
-                                        child_state.plan_node->type() == PlanNode::Type::HASH_JOIN &&
-                                        !HasUnorderedHashOutput(child_state.plan_node.get());
-      const bool use_hash_aggregate =
-          CanUseHashAggregate(join, thd) && !use_sorted_hash_join && !prefer_sorted_dictionary && !prefer_ordered_scan;
-      if (use_hash_aggregate && child_state.plan_node && !QueryOrderMayDependOnGroupingSort(join))
-        child_state.plan_node = DropRedundantGroupingSorts(std::move(child_state.plan_node), join);
-      if (thd->opt_trace.is_started()) {
-        Opt_trace_object trace(&thd->opt_trace);
-        trace.add_alnum("decision", "rapid_agg_plan")
-            .add_alnum("strategy", use_hash_aggregate ? "hash" : "streaming")
-            .add("can_hash", CanUseHashAggregate(join))
-            .add("grouping_sort", has_grouping_sort)
-            .add("sorted_hash_join", use_sorted_hash_join)
-            .add("prefer_sorted_dictionary", prefer_sorted_dictionary)
-            .add("prefer_ordered_scan", prefer_ordered_scan);
-      }
+      const auto [use_hash_aggregate, use_sorted_hash_join] = ChooseAggregateStrategy(
+          thd, join, child_state.plan_node, can_hash, has_grouping_sort, prefer_ordered_scan, prefer_sorted_dictionary);
       // A grouping sort that already sits below the aggregate can feed a
       // streaming aggregate directly, whether or not a join sits under it.
       // Restricting this to join pipelines forced every single-table GROUP BY
@@ -2445,6 +2454,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
             }
           }
           if (!matching) break;
+
           auto *order = new (thd->mem_root) ORDER();
           order->item_initial = matching;
           const bool descending = scan.reverse != ((key_info.key_part[k].key_part_flag & HA_REVERSE_SORT) != 0);
@@ -2472,7 +2482,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       // row in key order. Sort only survivors, retaining an explicit order
       // even if the aggregate or its input falls back to row transport.
       bool sort_filtered_input{false};
-      if (filtered_order && group_order && thd->lex->using_hypergraph_optimizer() && CanUseHashAggregate(join, thd) &&
+      if (filtered_order && group_order && thd->lex->using_hypergraph_optimizer() && can_hash &&
           join->query_expression()->derived_table && !join->query_block->order_list.elements &&
           !join->query_block->select_limit && !join->query_block->has_windows() &&
           !aggregate_child->filter().condition->is_non_deterministic()) {

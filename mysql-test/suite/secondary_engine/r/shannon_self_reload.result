@@ -1,0 +1,22 @@
+SET use_secondary_engine=OFF;
+CREATE TABLE self_reload(id INT PRIMARY KEY) SECONDARY_ENGINE=rapid;
+INSERT INTO self_reload VALUES (1);
+SELECT * FROM self_reload;
+id
+1
+SET GLOBAL rapid_self_load_enabled=ON;
+SET DEBUG_SYNC='now WAIT_FOR rapid_self_unloaded TIMEOUT 30';
+SELECT COUNT(*) FROM performance_schema.rpd_table_id WHERE SCHEMA_NAME='test' AND TABLE_NAME='self_reload';
+COUNT(*)
+0
+INSERT INTO self_reload VALUES (2);
+SET DEBUG_SYNC='now SIGNAL rapid_self_reload';
+SET GLOBAL rapid_self_load_enabled=OFF;
+SET use_secondary_engine=FORCED;
+SELECT * FROM self_reload ORDER BY id;
+id
+1
+2
+SET use_secondary_engine=OFF;
+DROP TABLE self_reload;
+SET DEBUG_SYNC='RESET';

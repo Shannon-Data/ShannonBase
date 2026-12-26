@@ -133,7 +133,7 @@ int EnqueueRowChange(change_record_buff_t &) noexcept;
 
 class CommittedBinlog {
  public:
-  static const char *check_configuration(THD *);
+  static const char *check_configuration(THD *, bool for_load = false);
   static bool attach(THD *, TABLE *, const BinlogPosition &baseline);
   static void detach(table_id_t);
 

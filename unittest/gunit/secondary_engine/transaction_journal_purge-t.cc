@@ -327,6 +327,21 @@ TEST(TransactionCoordinatorScn, PublishStaysBelowOldestPendingCommit) {
   EXPECT_GE(coordinator.get_current_scn(), second);
 }
 
+TEST(TransactionCoordinatorScn, RecoveryCannotReleaseLiveReservation) {
+  auto &coordinator = TransactionCoordinator::instance();
+  const uint64_t pending = coordinator.allocate_scn();
+  ASSERT_NE(0u, pending);
+  coordinator.observe_recovered_scn(pending);
+  coordinator.observe_recovered_scn(pending + 1);
+  EXPECT_LT(coordinator.get_current_scn(), pending);
+
+  coordinator.abandon_commit_scn(pending);
+  EXPECT_GE(coordinator.get_current_scn(), pending + 1);
+  const uint64_t next = coordinator.allocate_scn();
+  EXPECT_GT(next, pending + 1);
+  coordinator.abandon_commit_scn(next);
+}
+
 TEST(TransactionJournalFastPath, MixedOutcomesBlockUntilLastAbortedEntryIsPurged) {
   TransactionJournal journal(1024);
   ASSERT_TRUE(journal.add_entry(make_entry(1, OPER_TYPE::OPER_INSERT, 10)));

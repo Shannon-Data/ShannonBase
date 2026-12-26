@@ -72,18 +72,6 @@ bool VectorizedMaterializeIterator::CanVectorize(const AccessPath *path) {
   return true;
 }
 
-VectorizedMaterializeIterator::VectorizedMaterializeIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source,
-                                                             TABLE *table, size_t budget, ha_rows limit)
-    : RowIterator(thd),
-      m_reservation(ResMgmt::reserve_query_memory(thd, ResMgmt::QueryMemoryOperator::kBatchTransport, budget)),
-      m_memory(m_reservation.bytes()),
-      m_source(std::move(source)),
-      m_table(table),
-      m_columns(std::make_shared<std::pmr::vector<ColumnChunk>>(&m_memory)),
-      m_tail(&m_memory),
-      m_input(&m_memory),
-      m_limit(limit) {}
-
 bool VectorizedMaterializeIterator::WriteBlock() {
   if (m_rows == 0) return false;
 

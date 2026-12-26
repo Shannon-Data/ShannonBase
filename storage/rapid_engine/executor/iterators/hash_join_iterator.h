@@ -485,7 +485,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // partition in probe order, every run is already ordinal-sorted, so a k-way merge over the runs restores exact probe
   // order -- which is the whole reason this path cannot use an ordinary unordered spill.
   struct SpillFile {
-    SpillFile(THD *query, ResMgmt::MemoryBudget::Reservation memory, size_t buffer_bytes);
+    SpillFile(THD *query, ResMgmt::MemoryBudget::Reservation grant, size_t buffer_bytes)
+        : thd(query), memory(std::move(grant)), file("rpdhj", query, buffer_bytes) {}
     SpillFile(const SpillFile &) = delete;
     SpillFile &operator=(const SpillFile &) = delete;
 
@@ -765,6 +766,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // Buffer for join key construction
   std::pmr::vector<char> m_join_key_storage{&m_aux_memory};
   std::pmr::vector<char> m_dictionary_decode{&m_aux_memory};
+  const Field *m_restore_field{nullptr};
+  std::shared_ptr<Compress::Dictionary> m_restore_dictionary;
   String m_join_key_buffer;
   // Hash table generation for optimization
   uint64_t *m_hash_table_gen{nullptr};

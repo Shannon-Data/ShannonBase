@@ -222,6 +222,25 @@ class FailingStore : public CheckpointStore {
   bool erase(const std::string &, const std::string &) override { return false; }
 };
 }  // namespace
+TEST(RapidRecoveryProtocol, IncompleteDiscoveryFencesMissedImagesAcrossRestart) {
+  RevocationDirectory directory;
+  const auto root = std::filesystem::path(directory.snapshots());
+  std::filesystem::create_directories(root.parent_path());
+  std::ofstream(root) << "blocked";
+  {
+    RecoveryManager manager(directory.snapshots());
+    EXPECT_EQ(0u, manager.scan_pending_recovery());
+    std::filesystem::remove(root);
+    const auto checkpoints = root / "db" / "orders" / "checkpoints";
+    std::filesystem::create_directories(checkpoints);
+    std::ofstream(checkpoints / "checkpoint-1.manifest") << "old";
+    EXPECT_FALSE(manager.has_durable_checkpoint("db", "orders"));
+  }
+  RecoveryManager next(directory.snapshots());
+  EXPECT_EQ(1u, next.scan_pending_recovery());
+  EXPECT_TRUE(next.table_manager("db", "orders")->recovery_tainted());
+}
+
 TEST(RapidRecoveryProtocol, PendingScanKeepsCaseDistinctTables) {
   RevocationDirectory directory;
   const auto schema = std::filesystem::path(directory.snapshots()) / "db";
@@ -819,7 +838,7 @@ TEST(RapidColumnRegistryTest, ReservePushEraseAndSnapshotAreConsistent) {
   ASSERT_EQ(before, rpd_columns_count());
 
   rpd_column_info_t column{};
-  column.table_id = 0x7FFF0001u;
+  column.table_id = 0x17FFF0001ULL;
   column.column_id = 7;
   std::strncpy(column.schema_name, "test_schema", sizeof(column.schema_name) - 1);
   std::strncpy(column.table_name, "registry_table", sizeof(column.table_name) - 1);
@@ -831,10 +850,10 @@ TEST(RapidColumnRegistryTest, ReservePushEraseAndSnapshotAreConsistent) {
 
   auto snapshot = registry.snapshot();
   ASSERT_FALSE(snapshot.empty());
-  EXPECT_EQ(0x7FFF0001u, snapshot.back().table_id);
+  EXPECT_EQ(0x17FFF0001ULL, snapshot.back().table_id);
   EXPECT_EQ(7u, snapshot.back().column_id);
 
-  EXPECT_EQ(1u, registry.erase_if([](const auto &c) { return c.table_id == 0x7FFF0001u; }));
+  EXPECT_EQ(1u, registry.erase_if([](const auto &c) { return c.table_id == 0x17FFF0001ULL; }));
   EXPECT_EQ(before, registry.size());
   EXPECT_EQ(before, rpd_columns_snapshot().size());
 }

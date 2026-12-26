@@ -37,6 +37,7 @@
 #include "sql/join_optimizer/make_join_hypergraph.h"
 #include "sql/join_optimizer/materialize_path_parameters.h"
 #include "storage/rapid_engine/cost/cost.h"
+#include "storage/rapid_engine/executor/iterators/aggregate_iterator.h"
 #include "storage/rapid_engine/optimizer/optimizer.h"
 #include "storage/rapid_engine/optimizer/rules/cost_refinement.h"
 using AggregateOrderEstimator = ShannonBase::Optimizer::RpdCostEstimator::AggregateOrderEstimator;
@@ -185,6 +186,18 @@ TEST(RapidAggregateOrder, ScaleAndBudgetChangeTheChoice) {
   EXPECT_FALSE(small.prefer_ordered(.003, .003, 2.0 / 16384));
   EXPECT_TRUE(large.prefer_ordered(.003, .003, 2.0 / 16384));
   EXPECT_FALSE(granted.prefer_ordered(.003, .003, 2.0 / 16384));
+}
+
+TEST(RapidAggregateOrder, PriceSpillAgainstTheExecutorArena) {
+  constexpr size_t grant = 48 * 1024 * 1024;
+  const size_t arena = ShannonBase::Executor::VectorizedAggregateIterator::HashArenaBudget(grant);
+  EXPECT_EQ(36 * 1024 * 1024U, arena);
+  // Charging half the grant for scratch overstates spill and selects a full
+  // index walk for a narrow projection with many rows per group.
+  const auto work = AggregateOrderEstimator::estimate(9000000, 300000, 37, 288, arena);
+  EXPECT_FALSE(work.prefer_ordered(.003, .003, 2.0 / 16384));
+  const auto tight = AggregateOrderEstimator::estimate(9000000, 300000, 37, 288, grant / 2);
+  EXPECT_TRUE(tight.prefer_ordered(.003, .003, 2.0 / 16384));
 }
 
 TEST(RapidAggregateOrder, FewGroupsStayInMemoryAtLargeInputCardinality) {

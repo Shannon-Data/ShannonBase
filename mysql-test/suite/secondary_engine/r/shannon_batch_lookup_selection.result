@@ -39,6 +39,10 @@ outer_rows	matched	total
 257	86	774258
 claimed_ranges	worker_gather
 1	1
+eq_outer	eq_matches	eq_sum
+18032	9279	27868
+eq_window
+1
 matches	nonnull_s	total
 7453	5654	134288154
 full_gather

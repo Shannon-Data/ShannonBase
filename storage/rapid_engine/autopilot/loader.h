@@ -133,7 +133,7 @@ class Registry final {
   // TableInfo* out of the registry: the registry can concurrently unload a
   // table and free the TableInfo while a scan is still in flight.
   struct TableInfoSnapshot {
-    uint tid{0};
+    table_id_t tid{0};
     std::string schema_name, table_name;
 
     // Copied out of table_access_stats_t (whose atomics/mutex make it non-copyable).
@@ -151,13 +151,13 @@ class Registry final {
   /// DDL CREATE TABLE (or SECONDARY_LOAD of an existing table): insert the entry,
   /// or refresh the fields a re-creation can change.  The table becomes
   /// user-owned, so the self-loader will not evict it.
-  static int upsert(uint tid, const std::string &schema, const std::string &table, const std::string &secondary_engine,
-                    bool is_partition);
+  static int upsert(table_id_t tid, const std::string &schema, const std::string &table,
+                    const std::string &secondary_engine, bool is_partition);
 
   /// Startup seeding from the data dictionary: insert the entry when the table is
   /// not tracked yet, leaving an existing entry alone.
-  static void seed(uint tid, const std::string &schema, const std::string &table, const std::string &secondary_engine,
-                   bool is_partition, uint64_t estimated_size);
+  static void seed(table_id_t tid, const std::string &schema, const std::string &table,
+                   const std::string &secondary_engine, bool is_partition, uint64_t estimated_size);
 
   /// DROP TABLE: forget the table completely.
   static int erase(const std::string &schema, const std::string &table);
@@ -173,7 +173,7 @@ class Registry final {
   /// Quarantine the table carrying in-memory id @a tid: it stays visible in
   /// rpd_tables with a terminal state instead of reading as available.  A no-op
   /// when no entry carries that id.
-  static void mark_stale(uint tid, stale_reason_t reason);
+  static void mark_stale(table_id_t tid, stale_reason_t reason);
 
   /// Consistent value copy of every entry, sorted by (schema, table).  Callers
   /// iterate the result after the lock is released, so a concurrent unload
@@ -317,13 +317,11 @@ class SelfLoadManager : public MemoryObject {
 
   uint64_t get_current_memory_usage();
   uint64_t get_memory_threshold();
-  bool can_load_table(uint64_t table_size);
+  bool can_load_table(const std::string &schema, const std::string &table);
 
   int perform_self_load(const std::string &schema, const std::string &table);
   int perform_self_unload(const std::string &schema, const std::string &table);
 
-  int load_mysql_table_ids();
-  int load_mysql_schema_info();
   int load_mysql_table_stats();
   int load_mysql_tables_info();
 
@@ -332,8 +330,6 @@ class SelfLoadManager : public MemoryObject {
 
   void update_table_importance(TableInfo *table_info, uint64_t total_query_size, double query_execution_time,
                                SelectExecutedIn executed_in);
-
-  std::optional<std::string> extract_secondary_engine(const std::string &input);
 
  private:
   // load/unload strategies.
@@ -360,32 +356,8 @@ class SelfLoadManager : public MemoryObject {
   static std::unique_ptr<SelfLoadManager> m_instance;
   std::atomic<bool> m_intialized{false};
 
-  // format: <schema_id, schema_name>
-  std::unordered_map<int, std::string> m_schema_tables;
-
   // format: <schema_name+"."+table_name, estimated_size>
   std::unordered_map<std::string, uint64_t> m_table_stats;
-
-  // format: <schema_name+"/"+table_name, table_id>
-  std::unordered_map<std::string, uint64_t> m_table_ids;
-
-  // mysql.tables.
-  // schema_id
-  static constexpr uint FIELD_SCH_ID_OFFSET_TABLES{1};
-  // schema_name
-  static constexpr uint FIELD_NAME_OFFSET_TABLES{2};
-  // engine
-  static constexpr uint FIELD_ENGINE_OFFSET_TABLES{4};
-  // comment
-  static constexpr uint FIELD_COMMENT_OFFSET_TABLES{8};
-  // options
-  static constexpr uint FIELD_OPTIONS_OFFSET_TABLES{10};
-
-  // mysql.schemata.
-  // schema id
-  static constexpr uint FIELD_CAT_ID_OFFSET_SCHEMA{0};
-  // schema name
-  static constexpr uint FIELD_CAT_NAME_OFFSET_SCHEMA{2};
 
   // mysql.table_stats
   // schema name
@@ -398,12 +370,6 @@ class SelfLoadManager : public MemoryObject {
   static constexpr uint FIELD_DATA_LEN_OFFSET_STATS{4};
   // index length
   static constexpr uint FIELD_INDEX_LEN_OFFSET_STATS{6};
-
-  // information_schema.INNODB_TABLES
-  // schema id
-  static constexpr uint FIELD_CAT_ID_OFFSET_INNODB_TABLES{0};
-  // schema name
-  static constexpr uint FIELD_CAT_NAME_OFFSET_INNODB_TABLES{1};
 };
 }  // namespace Autopilot
 }  // namespace ShannonBase

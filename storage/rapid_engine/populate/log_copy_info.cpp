@@ -677,7 +677,7 @@ void PropagationTransactionTracker::finalize_table(Transaction::ID txn_id, table
         auto *manager = owner ? owner->recovery_manager() : nullptr;
         if (manager) manager->require_recovery();
       }
-      RpdMirror::Registry::mark_stale(static_cast<uint>(table_id), stale_reason_t::RELOAD_REQUIRED);
+      RpdMirror::Registry::mark_stale(table_id, stale_reason_t::RELOAD_REQUIRED);
     }
   }
 

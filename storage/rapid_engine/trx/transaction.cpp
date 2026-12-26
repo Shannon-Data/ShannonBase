@@ -823,6 +823,7 @@ uint64_t TransactionCoordinator::get_gc_source_trx_limit() const {
 uint64_t TransactionCoordinator::allocate_scn() {
   std::lock_guard lock(m_commit_clock_mutex);
   if (m_next_scn == UINT64_MAX) return 0;
+
   try {
     DBUG_EXECUTE_IF("rapid_commit_scn_bad_alloc", { throw std::bad_alloc(); });
     m_pending_commit_scns.insert(m_next_scn);
@@ -842,12 +843,16 @@ void TransactionCoordinator::recompute_published_commit_scn_locked() {
   m_published_commit_scn.store(published, std::memory_order_release);
 }
 
-void TransactionCoordinator::observe_commit_scn(uint64_t commit_scn) {
+void TransactionCoordinator::observe_commit_scn(uint64_t commit_scn) { advance_commit_clock(commit_scn, true); }
+
+void TransactionCoordinator::observe_recovered_scn(uint64_t scn) { advance_commit_clock(scn, false); }
+
+void TransactionCoordinator::advance_commit_clock(uint64_t commit_scn, bool release_reservation) {
   {
     std::lock_guard<std::mutex> lock(m_commit_clock_mutex);
     // Recovery can observe a frontier beyond this process's allocator.
     if (commit_scn >= m_next_scn) m_next_scn = commit_scn == UINT64_MAX ? UINT64_MAX : commit_scn + 1;
-    m_pending_commit_scns.erase(commit_scn);
+    if (release_reservation) m_pending_commit_scns.erase(commit_scn);
     m_max_observed_commit_scn = std::max(m_max_observed_commit_scn, commit_scn);
     // Publish only below the oldest still-pending commit SCN so a reader can
     // never observe SCN 11 before the still-uncommitted SCN 10 lands.

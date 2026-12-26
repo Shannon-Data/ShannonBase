@@ -294,6 +294,7 @@ class ColumnChunk {
   // Off-page columns store their payload in the chunk arena and a slot descriptor in the data buffer.
   bool has_varlen_payloads() const noexcept { return m_varlen_payloads; }
   bool varlen_capable() const noexcept { return m_varlen_capable; }
+  bool ensure_payload(size_t additional);
   bool add_varlen(const uchar *data, size_t length, bool null);
   bool set_varlen(size_t index, const uchar *data, size_t length, bool null);
   bool varlen_value(size_t row, const uchar **data, size_t *length) const noexcept;
@@ -576,7 +577,6 @@ class ColumnChunk {
 
   using PayloadBuffer = std::unique_ptr<uchar[], PayloadDeleter>;
   PayloadBuffer allocate_payload(size_t capacity);
-  bool ensure_payload(size_t additional);
   bool write_varlen_slot(size_t index, const uchar *data, size_t length, bool null);
   PayloadBuffer m_payload{nullptr, PayloadDeleter{}};
   size_t m_payload_size{0};
@@ -719,7 +719,25 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   using SelectionVector = ::ShannonBase::Executor::SelectionVector;
 
   VectorizedFilterIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, Item *condition,
-                           double estimated_rows = -1.0);
+                           double estimated_rows = -1.0)
+      : RowIterator(thd),
+        m_reservation(
+            ResMgmt::reserve_query_memory(thd, ResMgmt::QueryMemoryOperator::kBatchTransport,
+                                          std::min<size_t>(Utils::Util::hash_join_memory_budget(thd), 256 * 1024))),
+        m_memory(m_reservation.bytes()),
+        m_source(std::move(source)),
+        m_condition(condition),
+        m_condition_fields(&m_memory),
+        m_condition_chunk_map(&m_memory),
+        m_condition_decode(&m_memory),
+        m_selection(&m_memory),
+        m_input_selection(&m_memory),
+        m_null_tables(&m_memory),
+        m_batch_nulls(&m_memory),
+        m_lookahead_nulls(&m_memory),
+        m_simd_selection(&m_memory),
+        m_lookahead_chunks(&m_memory),
+        m_cardinality(estimated_rows) {}
 
   bool Init() override;
   int Read() override;
@@ -800,7 +818,7 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   // Parallel source adapter that re-evaluates this filter's predicates per worker.
   class FilterSource final : public Parallel::ParallelSource {
    public:
-    explicit FilterSource(ResMgmt::BoundedMemoryResource *memory);
+    explicit FilterSource(ResMgmt::BoundedMemoryResource *memory) : programs(memory), fields(memory) {}
 
     // Compiles the condition into one program per AND conjunct.
     bool Compile(Item *condition);

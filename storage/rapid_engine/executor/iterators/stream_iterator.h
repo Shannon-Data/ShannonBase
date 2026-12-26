@@ -31,6 +31,7 @@
 #include <atomic>
 
 #include "sql/iterators/composite_iterators.h"
+#include "sql/iterators/timing_iterator.h"
 #include "storage/rapid_engine/executor/iterators/record_iterator.h"
 
 namespace ShannonBase {
@@ -92,7 +93,7 @@ class VectorizedStreamIterator final : public RowIterator, public BatchReadable 
 
 class ProjectionSource final : public Parallel::ParallelSource {
  public:
-  explicit ProjectionSource(ResMgmt::BoundedMemoryResource *memory);
+  explicit ProjectionSource(ResMgmt::BoundedMemoryResource *memory) : targets(memory), inputs(memory) {}
 
   std::pmr::vector<Field *> targets, inputs;
   std::unique_ptr<Parallel::ParallelSource> child;
@@ -107,7 +108,8 @@ class ProjectionSource final : public Parallel::ParallelSource {
   class LocalState final : public Parallel::LocalSourceState {
    public:
     LocalState(ProjectionSource *source, ResMgmt::BoundedMemoryResource *memory,
-               std::unique_ptr<Parallel::LocalSourceState> child);
+               std::unique_ptr<Parallel::LocalSourceState> child)
+        : m_source(source), m_input(memory), m_child(std::move(child)) {}
 
     Parallel::ParallelResultType GetData(Parallel::ExecutionContext &context, DataChunk &chunk) override;
 
@@ -124,7 +126,12 @@ class VectorizedStreamIterator final : public VectorizedRecordIterator {
   static bool CanVectorize(const Temp_table_param *param, TABLE *table, bool provide_rowid);
   VectorizedStreamIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, Temp_table_param *param, TABLE *table,
                            bool provide_rowid, JOIN *join, int ref_slice,
-                           const Prealloced_array<TABLE *, 4> &input_tables, size_t budget);
+                           const Prealloced_array<TABLE *, 4> &input_tables, size_t budget)
+      : VectorizedRecordIterator(
+            thd,
+            NewIterator<detail::VectorizedStreamIterator>(thd, thd->mem_root, std::move(source), param, table,
+                                                          provide_rowid, join, ref_slice, input_tables, budget / 2),
+            {table}, budget - budget / 2, -1.0, "stream") {}
 };
 }  // namespace Executor
 }  // namespace ShannonBase

@@ -340,7 +340,7 @@ void QuarantinePropagationTable(table_id_t table_id) noexcept {
   auto table = Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(table_id);
   // Refuse reads before attempting persistence or touching any growing container.
   if (table) table->quarantine_propagation();
-  RpdMirror::Registry::mark_stale(static_cast<uint>(table_id), stale_reason_t::RELOAD_REQUIRED);
+  RpdMirror::Registry::mark_stale(table_id, stale_reason_t::RELOAD_REQUIRED);
   auto *manager = table ? table->recovery_manager() : nullptr;
   if (manager) {
     manager->require_recovery();
@@ -656,7 +656,7 @@ static void table_worker_func(table_worker_context *ctx) {
         QuarantinePropagationTable(ctx->table_key);
         // Give the quarantine a visible terminal state.  Without this the table keeps reading as AVAIL_RPDGSTABSTATE
         // in performance_schema.rpd_tables while its changes are no longer being applied.
-        RpdMirror::Registry::mark_stale(static_cast<uint>(ctx->table_key), result.stale_reason);
+        RpdMirror::Registry::mark_stale(ctx->table_key, result.stale_reason);
         if (result.stale_reason == stale_reason_t::ERROR_CLUSTER_OOM)
           Autopilot::SelfLoadManager::notify_propagation_failure();
         push_warning_printf(thd, Sql_condition::SL_WARNING, ER_SECONDARY_ENGINE,
@@ -1016,7 +1016,7 @@ const char *Populator::prepare_load(THD *thd, TABLE *table, LoadState &state, bo
   if (prepared.mode == CopyInfoMode::COMMITTED_BINLOG) {
     if (partial_load) return "COMMITTED_BINLOG requires loading the whole partitioned table";
 
-    if (const char *error = CommittedBinlog::check_configuration(thd)) return error;
+    if (const char *error = CommittedBinlog::check_configuration(thd, /*for_load=*/true)) return error;
 
     if (!BinlogParser::supports(table))
       return "COMMITTED_BINLOG requires a primary key and no foreign keys or generated columns";
@@ -1031,12 +1031,12 @@ const char *Populator::prepare_load(THD *thd, TABLE *table, LoadState &state, bo
 const char *Populator::start(const LoadState &state) {
   if (!state.thd || !state.table) return "change propagation load was not prepared";
 
-  start();
   if (state.mode == CopyInfoMode::COMMITTED_BINLOG &&
       !CommittedBinlog::attach(state.thd, state.table, state.baseline)) {
     QuarantinePropagationTable(state.table->file->get_table_id());
     return "cannot start COMMITTED_BINLOG propagation; unload and retry";
   }
+  start();
   return nullptr;
 }
 
@@ -1071,7 +1071,8 @@ void PopulatorImpl::start_impl() {
   // Re-check under the lock so the later caller still no-ops.
   static std::mutex start_mutex;
   std::lock_guard<std::mutex> guard(start_mutex);
-  if (!active_impl() && loaded_tables()->size()) {
+  // The first self-load starts capture under source MDL before publishing its share.
+  if (!active_impl()) {
     PropagationTransactionTracker::instance().start();
     {
       std::lock_guard<std::mutex> lk(coordinator_event_mutex);
@@ -1271,7 +1272,7 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
       QuarantinePropagationTable(table_key);
     else
       MarkPropagationBufferBroken(tbuf);
-    RpdMirror::Registry::mark_stale(static_cast<uint>(table_key), stale_reason_t::RELOAD_REQUIRED);
+    RpdMirror::Registry::mark_stale(table_key, stale_reason_t::RELOAD_REQUIRED);
   };
 
   bool invalid_record = changed_rec->m_size == 0 || changed_rec->m_buff0 == nullptr;
@@ -1401,7 +1402,7 @@ int PopulatorImpl::write_impl(FILE *file [[maybe_unused]], uint64_t start_lsn, c
   }
 
   quarantine_dropped();
-  RpdMirror::Registry::mark_stale(static_cast<uint>(table_key), stale_reason_t::ERROR_CLUSTER_OOM);
+  RpdMirror::Registry::mark_stale(table_key, stale_reason_t::ERROR_CLUSTER_OOM);
   Autopilot::SelfLoadManager::notify_propagation_failure();
 
   sql_print_warning(

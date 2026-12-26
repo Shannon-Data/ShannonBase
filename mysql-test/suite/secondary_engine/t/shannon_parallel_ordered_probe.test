@@ -26,6 +26,45 @@ SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
        (JSON_VALUE(TRACE,'$**.rapid_ordered_groups.workers') >= 2 AND
         JSON_VALUE(TRACE,'$**.rapid_ordered_groups.rows') = 65536) AS ordered_merge
  FROM information_schema.OPTIMIZER_TRACE;
+# HAVING must compare the complete scaled sum, including groups that cross
+# worker boundaries. A non-integral bound must retain the SQL comparison.
+SELECT COUNT(*) AS qualifying FROM
+ (SELECT g FROM detail FORCE INDEX(PRIMARY) GROUP BY g HAVING SUM(v)>5) AS grouped;
+--let $having = SELECT g FROM detail FORCE INDEX(PRIMARY) GROUP BY g HAVING SUM(v)>5 ORDER BY g
+SET use_secondary_engine=OFF;
+--output $MYSQLTEST_VARDIR/tmp/having_reference.out
+--eval $having
+SET use_secondary_engine=FORCED,optimizer_trace='enabled=on';
+--output $MYSQLTEST_VARDIR/tmp/having_rapid.out
+--eval $having
+SET optimizer_trace='enabled=off';
+--diff_files $MYSQLTEST_VARDIR/tmp/having_reference.out $MYSQLTEST_VARDIR/tmp/having_rapid.out
+--remove_file $MYSQLTEST_VARDIR/tmp/having_reference.out
+--remove_file $MYSQLTEST_VARDIR/tmp/having_rapid.out
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
+       REGEXP_LIKE(TRACE,'"rapid_ordered_groups"[^}]*"scaled_sum_filter":[[:space:]]*true') AS scaled_filter
+ FROM information_schema.OPTIMIZER_TRACE;
+# A serial fallback still owns the pushed predicate and must return the
+# same projected sums. A zero bound also checks strict equality.
+SET rapid_parallel_workers=1;
+--let $assert_query = SELECT g,SUM(v) AS subtotal FROM detail FORCE INDEX(PRIMARY) GROUP BY g HAVING subtotal>0 ORDER BY g LIMIT 20
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Two SUM items leave a residual filter. LIMIT must not replay the last
+# group's aggregate value for every row it prefetched.
+--let $assert_query = SELECT g,SUM(v) FROM detail FORCE INDEX(PRIMARY) GROUP BY g HAVING SUM(v)>0 ORDER BY g LIMIT 20
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET rapid_parallel_workers=4;
+--let $assert_warnings_off = 1
+--let $assert_query = SELECT g FROM detail FORCE INDEX(PRIMARY) GROUP BY g HAVING SUM(v)>1.25 ORDER BY g
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 # Probe duplicate keys. Each positive g matches one dimension row, even
 # when there are two detail rows. The final positive g is a singleton.
 SET optimizer_trace='enabled=on';

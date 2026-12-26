@@ -52,9 +52,6 @@
 namespace ShannonBase {
 namespace Executor {
 namespace detail {
-BorrowedRows::BorrowedRows(THD *thd, RowIterator *source, bool *skip_init)
-    : RowIterator(thd), m_source(source), m_skip_init(skip_init) {}
-
 bool BorrowedRows::Init() {
   if (m_skip_init && std::exchange(*m_skip_init, false)) return false;
 
@@ -160,26 +157,6 @@ int BatchError() {
   return 1;
 }
 }  // namespace
-
-VectorizedRecordIterator::VectorizedRecordIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source,
-                                                   const Prealloced_array<TABLE *, 4> &tables, size_t budget,
-                                                   double estimate, const char *operator_name,
-                                                   ResMgmt::QueryMemoryOperator kind)
-    : RowIterator(thd),
-      m_reservation(ResMgmt::reserve_query_memory(thd, kind, budget)),
-      m_memory(m_reservation.bytes()),
-      m_source(std::move(source)),
-      m_scalar_chunks(&m_memory),
-      m_row_nulls(&m_memory),
-      m_operator_name(operator_name),
-      m_tables(tables, false, 0, ~table_map{0}),
-      m_encodings(&m_memory),
-      m_tail(&m_memory),
-      m_tail_nulls(&m_memory),
-      m_batch_nulls(&m_memory),
-      m_resume_storage(&m_memory),
-      m_decode_storage(&m_memory),
-      m_cardinality(estimate) {}
 
 bool VectorizedRecordIterator::Init() {
   if (!m_reservation) return BatchError();
@@ -626,23 +603,6 @@ bool VectorizedRecordIterator::PushbackBatchTailImpl(const std::pmr::vector<Colu
 }
 
 namespace detail {
-VectorizedLookup::VectorizedLookup(THD *thd, unique_ptr_destroy_only<RowIterator> native, TABLE *table,
-                                   Index_lookup *ref, bool reverse, bool unique, bool or_null, ha_rows *examined)
-    : RowIterator(thd),
-      m_native(std::move(native)),
-      m_table(table),
-      m_ref(ref),
-      m_handler(dynamic_cast<ha_rapid *>(table->file)),
-      m_reverse(reverse),
-      m_unique(unique),
-      m_or_null(or_null),
-      m_examined(examined),
-      m_reservation(
-          ResMgmt::reserve_query_memory(thd, ResMgmt::QueryMemoryOperator::kBatchTransport, unique ? 128 * 1024 : 0)),
-      m_memory(m_reservation.bytes()),
-      m_key(&m_memory),
-      m_cached(&m_memory) {}
-
 bool VectorizedLookup::Init() {
   m_window = nullptr;
   m_first = true;
@@ -707,46 +667,6 @@ Field *VectorizedLookup::ParallelProbeField() const {
 
   return field;
 }
-
-Field *VectorizedLookup::DirectProbeField() const {
-  if (m_unique || m_or_null || m_reverse || m_ref->key_parts != 1 || !m_ref->items || !m_ref->items[0] ||
-      (m_ref->cond_guards && m_ref->cond_guards[0]) || !SupportsBatchRead())
-    return nullptr;
-  Item *item = m_ref->items[0]->real_item();
-  if (item->type() != Item::FIELD_ITEM) return nullptr;
-
-  Field *field = down_cast<Item_field *>(item)->field;
-  const auto &part = m_table->key_info[m_ref->key].key_part[0];
-  if (!field || field->is_nullable() || field->table->is_nullable() || part.null_bit ||
-      (field->type() != MYSQL_TYPE_LONG && field->type() != MYSQL_TYPE_LONGLONG) || !field->eq_def(part.field) ||
-      field->is_unsigned() != part.field->is_unsigned() || field->pack_length() != m_ref->key_length ||
-      part.store_length != m_ref->key_length)
-    return nullptr;
-
-  return field;
-}
-
-// The coordinator owns the outer batch and the read view. Each worker
-// walks a private ART cursor and publishes only candidate IDs, into the
-// slice belonging to the logical key. Visibility stays in index_batch().
-LookupSource::LookupSource(const IndexProbeWindow &window, Imcs::Index::ART *index,
-                           const Imcs::ArtIndexDescriptor &descriptor,
-                           std::pmr::vector<IndexProbeWindow::Range> &ranges)
-    : m_window(window), m_index(index), m_descriptor(descriptor), m_ranges(ranges) {}
-
-size_t LookupSource::MaxThreads() const { return (m_window.count + kKeys - 1) / kKeys; }
-
-uint64_t LookupSource::MaxOrdinal() const { return m_window.count - 1; }
-
-size_t LookupSource::LocalStateBytes() const { return sizeof(Local) + m_descriptor.max_art_key_length; }
-
-std::unique_ptr<Parallel::LocalSourceState> LookupSource::CreateLocalState(Parallel::ExecutionContext &) {
-  return std::make_unique<Local>(*this);
-}
-
-LookupSource::Local::Local(LookupSource &source) : m_source(source), m_cursor(source.m_index) {}
-
-void LookupSource::Local::Assign(size_t slot) { m_begin = slot * LookupSource::kKeys; }
 
 Parallel::ParallelResultType LookupSource::Local::GetData(Parallel::ExecutionContext &ctx, DataChunk &chunk) {
   using Result = Parallel::ParallelResultType;
@@ -1594,7 +1514,7 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
   if (workers < 2) return 0;
 
   const auto mode = ResMgmt::work_governor().mode();
-  if (mode == ResMgmt::IsolationMode::AUTO || mode == ResMgmt::IsolationMode::STRICT_CPU) return 0;
+  if (!Parallel::WorkersAllowed(mode)) return 0;
 
   auto *table = m_handler->m_rpd_table;
   auto *index = table->get_index(m_ref->key);
@@ -1625,14 +1545,8 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
   }
 
   const size_t claims = source.MaxThreads();
-  struct Dependency {
-    std::shared_ptr<Parallel::PipelineEvent> ready;
-    bool waiting{false};
-  };
-  std::vector<Dependency> dependencies;
   ResMgmt::BoundedMemoryResource::Reservation scratch;
   const size_t per_worker = LookupGather::ScratchBytes(imcus.size(), stride);
-  const size_t fixed = claims * (sizeof(Dependency) + sizeof(Parallel::PipelineEvent) + 128);
   const size_t headroom = 2 * window.positions->capacity() * sizeof(uint32_t);
   // The previous window has drained. Count its reusable allocation once,
   // including when a short initial batch is followed by a larger one.
@@ -1640,13 +1554,18 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
 
   DBUG_EXECUTE_IF("rapid_lookup_no_gather_budget", { available = 0; });
 
-  const size_t reserved = fixed + headroom;
-  const size_t room = available - std::min(available, reserved);
+  const size_t room = available - std::min(available, headroom);
   const size_t min_values = IndexProbeWindow::kRangeRows * stride;
   const size_t affordable = (room - std::min(room, min_values)) / per_worker;
-  if (gather && affordable >= 2) {
+  if (gather && affordable >= 2)
     workers = std::min(workers, affordable);
-    const size_t temporary = fixed + workers * per_worker;
+  else
+    gather = false;
+  auto admission = ResMgmt::work_governor().try_acquire_parallel_workers(workers, 2);
+  if (!admission) return 0;
+  workers = admission.size();
+  if (gather) {
+    const size_t temporary = workers * per_worker;
     size_t bytes = std::min(room - workers * per_worker, window.count * min_values);
     DBUG_EXECUTE_IF("rapid_lookup_one_range_budget", { bytes = min_values; });
     // Release before growing: reserve() alone would require both allocations
@@ -1657,52 +1576,31 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
       values.resize(bytes);
     else
       values.clear();
-    gather = !values.empty() && Utils::Allocation([&] {
-      dependencies.resize(claims);
-      for (auto &dep : dependencies) dep.ready = std::make_shared<Parallel::PipelineEvent>();
-    });
-  } else {
-    gather = false;
+    gather = !values.empty();
   }
 
-  std::atomic<size_t> used{0};
+  std::atomic<size_t> used{0}, next{0};
   std::atomic<bool> fallback{false};
-  std::optional<Parallel::PipelineScheduler> scheduler;
-  if (!Utils::Allocation([&] { scheduler.emplace(gather ? claims * 2 : claims); })) return 0;
-
   const auto result = Parallel::WorkerScheduler::ScheduleParallel(
-      thd(), workers, [&](size_t, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
+      thd(), admission, [&](size_t, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
         ResMgmt::BoundedMemoryResource memory(source.LocalStateBytes());
         Parallel::ExecutionContext context{worker, &memory, &cancelled};
         DataChunk chunk(&memory);
         LookupSource::Local local(source);
         std::optional<LookupGather> reader;
-        const auto scan = scheduler->Drain(context, [&](size_t task, Parallel::ExecutionContext &ctx) {
-          using Result = Parallel::ParallelResultType;
-          const size_t slot = gather ? task / 2 : task;
-          if (gather && task % 2 == 0) {
-            auto &dep = dependencies[slot];
-            if (!std::exchange(dep.waiting, true)) return ctx.BlockOn(dep.ready);
-
-            if (fallback.load(std::memory_order_relaxed) || source.retry.load(std::memory_order_relaxed))
-              return Result::kFinished;
-
-            if (!reader) reader.emplace(worker, *cursor->m_scan_context);
-
-            if (!reader->Read(slot, ranges, imcus, span, projection, widths, values, used, stride, ctx))
-              fallback.store(true, std::memory_order_relaxed);
-            return Result::kFinished;
-          }
+        // A claim owns both the ART walk and its disjoint gather range.
+        while (!context.Cancelled() && !source.retry.load(std::memory_order_relaxed)) {
+          const size_t slot = next.fetch_add(1, std::memory_order_relaxed);
+          if (slot >= claims) break;
           local.Assign(slot);
-          const auto state = local.GetData(ctx, chunk);
-          if (state == Result::kBlocked) return state;
-
-          if (gather && ctx.Ok() && !ctx.Cancelled()) dependencies[slot].ready->Signal();
-
-          return Result::kFinished;
-        });
-        if (scan == Parallel::ParallelResult::kSerialRetry) source.retry.store(true, std::memory_order_relaxed);
-        return scan == Parallel::ParallelResult::kError ? "Rapid parallel lookup failed" : nullptr;
+          if (local.GetData(context, chunk) != Parallel::ParallelResultType::kHaveMoreOutput) break;
+          if (!gather || fallback.load(std::memory_order_relaxed)) continue;
+          if (!reader) reader.emplace(worker, *cursor->m_scan_context);
+          if (!reader->Read(slot, ranges, imcus, span, projection, widths, values, used, stride, context))
+            fallback.store(true, std::memory_order_relaxed);
+        }
+        if (context.result == Parallel::ParallelResult::kSerialRetry) source.retry.store(true);
+        return context.result == Parallel::ParallelResult::kError ? "Rapid parallel lookup failed" : nullptr;
       });
 
   if (result == Parallel::ScheduleResult::kError) return 1;

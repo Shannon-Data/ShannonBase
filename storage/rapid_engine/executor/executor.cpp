@@ -303,7 +303,7 @@ WorkerScheduler::WorkerScheduler(THD *coordinator, const ResMgmt::WorkGovernor::
                       ? dynamic_cast<Rapid_execution_context *>(coordinator->lex->secondary_engine_execution_context())
                       : nullptr;
   const auto mode = ResMgmt::work_governor().mode();
-  const bool cache = context && mode != ResMgmt::IsolationMode::AUTO && mode != ResMgmt::IsolationMode::STRICT_CPU;
+  const bool cache = context && WorkersAllowed(mode);
   if (cache && context->m_pipeline_workers && context->m_pipeline_workers.use_count() == 1 &&
       context->m_pipeline_workers->workers >= m_workers && !context->m_pipeline_workers->stopping) {
     m_state = context->m_pipeline_workers;

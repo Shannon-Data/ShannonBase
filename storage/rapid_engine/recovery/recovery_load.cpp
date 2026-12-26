@@ -45,27 +45,28 @@
 #include "sql/log.h"             // sql_print_error
 #include "sql/sql_class.h"       // THD
 
+#include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/utils/utils.h"  // Util::open_table_by_name / close_table
 
 namespace ShannonBase {
 namespace Recovery {
-/**
- * @brief Check whether opts contains exactly "secondary_load=1".
- *
- * The DD stores options as a ';'-separated key=value string. A plain find()
- * for "secondary_load=1" also matches "secondary_load=10" and
- * "foo_secondary_load=1"; require the key to start at the beginning of the
- * string or after a separator, and the value to end at a separator or at the
- * end of the string.
- */
-static bool has_secondary_load_flag(const std::string &opts) {
-  static const std::string TOKEN = "secondary_load=1";
-  for (size_t pos = opts.find(TOKEN); pos != std::string::npos; pos = opts.find(TOKEN, pos + 1)) {
-    const size_t end = pos + TOKEN.size();
-    const bool starts_key = (pos == 0 || opts[pos - 1] == ';');
-    if (starts_key && (end == opts.size() || opts[end] == ';')) return true;
-  }
+static bool rapid_loaded(const dd::Table &table) {
+  const auto &options = table.options();
+  bool loaded = false;
+  dd::String_type engine;
+  return options.exists("secondary_load") && !options.get("secondary_load", &loaded) && loaded &&
+         options.exists("secondary_engine") && !options.get("secondary_engine", &engine) &&
+         !my_strcasecmp(system_charset_info, engine.c_str(), handler_name);
+}
 
+// Called under source MDL. Follow the DD convention of returning true on error.
+bool SecondaryLoadedTable::still_loaded(THD *thd, bool *loaded) const {
+  auto *client = thd->dd_client();
+  dd::cache::Dictionary_client::Auto_releaser releaser(client);
+  const dd::Table *table = nullptr;
+  if (client->acquire(schema_name.c_str(), table_name.c_str(), &table)) return true;
+  *loaded = table && table->id() == dd_id && table->se_private_id() == se_id &&
+            (table->partition_type() != dd::Table::PT_NONE) == is_partitioned && rapid_loaded(*table);
   return false;
 }
 
@@ -140,11 +141,10 @@ int LoadFlagManager::query_loaded_tables(THD *thd, std::vector<SecondaryLoadedTa
     for (const dd::Table *table_ptr : tables) {
       if (!table_ptr) continue;
 
-      std::string opts(table_ptr->options().raw_string().c_str(), table_ptr->options().raw_string().length());
-      std::transform(opts.begin(), opts.end(), opts.begin(),
-                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-      if (has_secondary_load_flag(opts)) {
+      if (rapid_loaded(*table_ptr)) {
         SecondaryLoadedTable entry;
+        entry.dd_id = table_ptr->id();
+        entry.se_id = table_ptr->se_private_id();
         entry.schema_name = schema_name;
         entry.table_name = table_ptr->name().c_str();
         entry.is_partitioned = (table_ptr->partition_type() != dd::Table::PT_NONE);

@@ -400,6 +400,9 @@ bool VectorizedHashJoinIterator::Init() {
     return true;
   });
 
+  m_restore_field = nullptr;
+  m_restore_dictionary.reset();
+
   // Batch lookahead belongs to one execution. A re-execution (correlated
   // subquery/PS reuse) must never replay rows pushed back by the prior run.
   m_lookahead_count = 0;
@@ -798,10 +801,6 @@ bool VectorizedHashJoinIterator::BuildMemoryWouldExceed(size_t additional_bytes)
 }
 
 // Ordered external spill
-VectorizedHashJoinIterator::SpillFile::SpillFile(THD *query, ResMgmt::MemoryBudget::Reservation grant,
-                                                 size_t buffer_bytes)
-    : thd(query), memory(std::move(grant)), file("rpdhj", query, buffer_bytes) {}
-
 // One partition round keeps a build file, a probe file and one output run open
 // per partition; a recursive round holds its own fanout on top of that. Split
 // the workspace over those slots so a small grant opens every file instead of
@@ -1265,14 +1264,21 @@ bool VectorizedHashJoinIterator::RestoreColumn(const ColumnChunk &chunk, size_t 
     return false;
   }
 
-  if (auto dictionary = row_image ? nullptr : Dictionary(field)) {
+  // Only string chunks can hold dictionary codes. Avoid walking the join
+  // tree for every fixed-width value restored by a row consumer.
+  const bool encoded = !row_image && Utils::Util::is_string(field->type());
+  if (encoded && field != m_restore_field) {
+    m_restore_dictionary = Dictionary(field);
+    m_restore_field = field;
+  }
+  if (encoded && m_restore_dictionary) {
     if (chunk.width() != sizeof(uint32_t) || !ShannonBase::Utils::Reserve(m_dictionary_decode, field->pack_length()))
       return AllocationError("Rapid hash join dictionary decode allocation failed");
 
     m_dictionary_decode.resize(field->pack_length());
     uint32_t code;
     std::memcpy(&code, chunk.data_fast(row), sizeof(code));
-    const auto length = dictionary->get(code, m_dictionary_decode.data(), m_dictionary_decode.size());
+    const auto length = m_restore_dictionary->get(code, m_dictionary_decode.data(), m_dictionary_decode.size());
     Utils::ColumnMapGuard write_guard(field->table, Utils::ColumnMapGuard::TYPE::WRITE);
     if (!length || field->store(m_dictionary_decode.data(), *length, field->charset()) != TYPE_OK)
       return AllocationError("Rapid hash join could not decode its input dictionary");
@@ -1895,8 +1901,7 @@ bool VectorizedHashJoinIterator::IndexBuildRow(size_t row_idx, bool *overflowed,
 int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
   const auto isolation = ResMgmt::work_governor().mode();
   if (Parallel::MaxThreads(thd()) <= 1 || !m_build_batch_input || m_build_row_image || m_evict_requested ||
-      m_join_conditions.empty() || isolation == ResMgmt::IsolationMode::AUTO ||
-      isolation == ResMgmt::IsolationMode::STRICT_CPU)
+      m_join_conditions.empty() || !Parallel::WorkersAllowed(isolation))
     return -1;
 
   // -1 lets the serial path rebuild; after publication the same refusal is fatal.
@@ -2081,7 +2086,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
   // 40% quota. Real reservations still enforce the construction peak.
   const size_t local_budget = (available / per_row) * local_row_bytes;
   const size_t minimum_local_bytes = batch_metadata + batch_rows * (row_bytes + stored_key_bytes + sizeof(LocalRow));
-  const size_t workers = Parallel::WorkersForSource(
+  size_t workers = Parallel::WorkersForSource(
       *source,
       std::min({size_t(Parallel::MaxThreads(thd())), ResMgmt::work_governor().parallel_limit(),
                 (m_aux_memory.limit() - m_aux_memory.used()) / scratch_bytes, local_budget / minimum_local_bytes}));
@@ -2093,8 +2098,9 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
   };
   // Keep the same slots through build, coordinator combine and finalize. A
   // competing pipeline must not force us to discard an already completed scan.
-  auto admission = ResMgmt::work_governor().try_acquire_parallel_workers(workers);
+  auto admission = ResMgmt::work_governor().try_acquire_parallel_workers(workers, kMinimumParallelWorkers);
   if (!admission) return fallback();
+  workers = admission.size();
 
   // Charge the parent once. Only the coordinator touches its resources.
   ResMgmt::BoundedMemoryResource::Reservation local_charge(&m_build_memory, local_budget);
@@ -2136,6 +2142,11 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
       retry.store(true, std::memory_order_relaxed);
       return nullptr;
     }
+    bool local_retry{false};
+    const auto request_retry = [&] {
+      local_retry = true;
+      return true;
+    };
     const Parallel::ParallelResult scan = source->Execute(worker, &scratch, cancelled, [&](const DataChunk &batch) {
       const auto &chunks = batch.columns;
       const size_t rows = batch.rows;
@@ -2143,7 +2154,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
       const auto &ordinals = batch.ordinals;
 
       if (cancelled.load(std::memory_order_acquire)) return false;
-      if (retry.load(std::memory_order_relaxed)) return true;
+      if (retry.load(std::memory_order_relaxed)) return request_retry();
 
       const size_t count = selection.empty() ? rows : selection.size();
       local.input_rows += count;
@@ -2155,8 +2166,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
             fresh.rows.reserve(count);
             fresh.bytes.reserve(count * (row_bytes + stored_key_bytes));
           })) {
-        retry.store(true, std::memory_order_relaxed);
-        return true;
+        return request_retry();
       }
 
       auto &local_batch = local.batches.back();
@@ -2174,8 +2184,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
             uint64_t value{0};
             const DirectJoinKeyStatus status = DecodeDirectJoinKeyValue(chunk, row, spec.direct, &value);
             if (status == DirectJoinKeyStatus::ERROR) {
-              retry.store(true, std::memory_order_relaxed);
-              return true;
+              return request_retry();
             }
             if (status == DirectJoinKeyStatus::NULL_KEY) {
               null = true;
@@ -2192,8 +2201,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
           }
 
           if (chunk.width() != sizeof(uint32_t)) {
-            retry.store(true, std::memory_order_relaxed);
-            return true;
+            return request_retry();
           }
           if (chunk.nullable_fast(row)) {
             null = true;
@@ -2204,8 +2212,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
           uint32_t offset{0}, length{0};
           const DictionaryJoinKeyCache *cache = m_build_string_key_caches[spec.buffered_index].get();
           if (cache == nullptr || !cache->Lookup(code, &offset, &length)) {
-            retry.store(true, std::memory_order_relaxed);
-            return true;
+            return request_retry();
           }
           key.append(reinterpret_cast<const char *>(&length), sizeof(length));
           if (length != 0) key.append(reinterpret_cast<const char *>(cache->bytes(offset)), length);
@@ -2213,8 +2220,7 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
 
         if (null) continue;  // Ordinary equality cannot match a NULL key.
         if (key.size() > std::numeric_limits<uint32_t>::max()) {
-          retry.store(true, std::memory_order_relaxed);
-          return true;
+          return request_retry();
         }
 
         const uint64_t hash = XXH64(key.data(), key.size(), 0);
@@ -2254,21 +2260,21 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
               local_batch.rows.push_back({ordinals[row], hash, start, static_cast<size_t>(packed),
                                           direct_key ? 0u : static_cast<uint32_t>(key.size())});
             })) {
-          retry.store(true, std::memory_order_relaxed);
-          return true;
+          return request_retry();
         }
 
         if (malformed) {
-          retry.store(true, std::memory_order_relaxed);
-          return true;
+          return request_retry();
         }
       }
       return false;
     });
 
     if (cancelled.load(std::memory_order_acquire)) return nullptr;
-    if (scan == Parallel::ParallelResult::kSerialRetry) retry.store(true, std::memory_order_relaxed);
-    if (retry.load(std::memory_order_relaxed)) return nullptr;
+    if (local_retry || scan == Parallel::ParallelResult::kSerialRetry) {
+      retry.store(true, std::memory_order_relaxed);
+      return nullptr;
+    }
     return scan == Parallel::ParallelResult::kError ? "Rapid parallel join build scan failed" : nullptr;
   });
 
@@ -2317,48 +2323,93 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
       });
   if (!partitions_ready) return allocation_failure();
 
-  // Count the rows of each partition, then lay out their disjoint slices of refs.
-  for (size_t i = 0; i < workers; ++i) {
-    for (const auto &batch : locals[i]->batches) {
-      for (const auto &row : batch.rows) ++candidate->partitions[row.hash & (partitions - 1)].count;
-    }
-  }
-
-  size_t begin{0};
-  std::pmr::vector<size_t> next(&m_build_memory);
-  if (!ShannonBase::Utils::Reserve(next, partitions) ||
-      !ShannonBase::Utils::Allocation([&] { next.assign(partitions, 0); }))
+  // Counts become disjoint write cursors after the coordinator prefix sum.
+  // The partition count depends on the actual (post-filter) build cardinality.
+  const size_t varlen = std::count_if(m_build_columns.begin(), m_build_columns.end(),
+                                      [](const ColumnChunk &column) { return column.varlen_capable(); });
+  const size_t cells = workers * partitions;
+  std::pmr::vector<size_t> next(&m_build_memory), payload(&m_build_memory), key_offsets(&m_build_memory);
+  std::pmr::vector<RowRef> refs(&m_build_memory);
+  if (!ShannonBase::Utils::Allocation([&] {
+        next.resize(cells);
+        payload.resize(SaturatingMultiply(cells, varlen));
+        key_offsets.resize(workers);
+        refs.resize(rows);
+      }))
     return allocation_failure();
 
-  for (size_t p = 0; p < partitions; ++p) {
-    auto &part = candidate->partitions[p];
-    part.begin = next[p] = begin;
-    begin += part.count;
-    if (!part.count) continue;
+  const auto counted = team.Run([&](size_t worker, THD *, const std::atomic<bool> &cancelled) -> const char * {
+    size_t key_size{0};
+    for (const auto &batch : locals[worker]->batches) {
+      if (cancelled.load(std::memory_order_relaxed)) return nullptr;
+      for (const auto &row : batch.rows) {
+        const size_t cell = worker * partitions + (row.hash & (partitions - 1));
+        ++next[cell];
+        key_size += row.key_length;
+        if (!varlen) continue;
 
-    // Fixed capacity: a worker must never grow a buffer on its own thread.
-    if (!ShannonBase::Utils::Reserve(part.columns, fields.size()) || !ShannonBase::Utils::Allocation([&] {
-          for (Field *field : fields) part.columns.emplace_back(field, part.count, &m_build_memory);
-        }) ||
-        part.columns.back().failed())
-      return allocation_failure();
-  }
-
-  std::pmr::vector<RowRef> refs(&m_build_memory);
-  if (!ShannonBase::Utils::Allocation([&] { refs.resize(rows); })) return allocation_failure();
-
-  size_t total_key_bytes{0};
-  for (size_t i = 0; i < workers; ++i) {
-    for (auto &batch : locals[i]->batches) {
-      for (auto &row : batch.rows) {
-        if (row.key_length > std::numeric_limits<size_t>::max() - total_key_bytes) return allocation_failure();
-        if (!direct_key) row.key_offset = total_key_bytes;
-
-        total_key_bytes += row.key_length;
-        refs[next[row.hash & (partitions - 1)]++] = {&row, &batch};
+        const uchar *data = batch.bytes.data() + row.offset;
+        size_t col = cell * varlen;
+        for (const auto &column : m_build_columns) {
+          const bool null = *data++ != 0;
+          if (!column.varlen_capable()) {
+            data += column.width();
+            continue;
+          }
+          if (!null) {
+            uint32_t length;
+            std::memcpy(&length, data, sizeof(length));
+            payload[col] += length;
+            data += sizeof(length) + length;
+          }
+          ++col;
+        }
       }
     }
+    key_offsets[worker] = key_size;
+    return nullptr;
+  });
+  if (counted == Parallel::ScheduleResult::kError) return 1;
+
+  size_t begin{0};
+  for (size_t p = 0; p < partitions; ++p) {
+    auto &part = candidate->partitions[p];
+    part.begin = begin;
+    for (size_t worker = 0; worker < workers; ++worker) begin += std::exchange(next[worker * partitions + p], begin);
+    part.count = begin - part.begin;
+    if (!part.count) continue;
+
+    if (!ShannonBase::Utils::Reserve(part.columns, fields.size())) return allocation_failure();
+    size_t col{0};
+    for (Field *field : fields) {
+      auto &column = part.columns.emplace_back(field, part.count, &m_build_memory);
+      if (column.failed()) return allocation_failure();
+      if (!column.varlen_capable()) continue;
+      size_t bytes{0};
+      for (size_t worker = 0; worker < workers; ++worker) bytes += payload[(worker * partitions + p) * varlen + col];
+      if (bytes > UINT32_MAX) return fallback();
+      if (!column.ensure_payload(bytes)) return allocation_failure();
+      ++col;
+    }
   }
+
+  // Key bytes and payload bytes are subsets of the already budgeted local batches.
+  size_t total_key_bytes{0};
+  for (auto &offset : key_offsets) total_key_bytes += std::exchange(offset, total_key_bytes);
+  const auto scattered = team.Run([&](size_t worker, THD *, const std::atomic<bool> &cancelled) -> const char * {
+    size_t offset = key_offsets[worker];
+    for (auto &batch : locals[worker]->batches) {
+      if (cancelled.load(std::memory_order_relaxed)) return nullptr;
+      for (auto &row : batch.rows) {
+        if (!direct_key) row.key_offset = offset;
+        offset += row.key_length;
+        const size_t cell = worker * partitions + (row.hash & (partitions - 1));
+        refs[next[cell]++] = {&row, &batch};
+      }
+    }
+    return nullptr;
+  });
+  if (scattered == Parallel::ScheduleResult::kError) return 1;
 
   // Final storage: buckets, slots and keys sized for the whole build.
   size_t bucket_count = std::max(kMinHashBuckets, partitions);
@@ -2475,7 +2526,7 @@ int VectorizedHashJoinIterator::TryBuildParallelSpill() {
   if (Parallel::MaxThreads(thd()) <= 1 || !m_build_batch_input || m_build_row_image || m_evict_requested || m_spilled ||
       m_join_conditions.empty() || (!m_direct_key && !m_buffered_key) ||
       (m_direct_key ? m_direct_key_parts_count : m_buffered_key_parts_count) != m_join_conditions.size() ||
-      isolation == ResMgmt::IsolationMode::AUTO || isolation == ResMgmt::IsolationMode::STRICT_CPU)
+      !Parallel::WorkersAllowed(isolation))
     return -1;
 
   struct SpillKeyPart {
@@ -2581,7 +2632,7 @@ int VectorizedHashJoinIterator::TryBuildParallelSpill() {
   const size_t scratch_bytes = source->LocalStateBytes() + 2 * (serialized_row_bytes + key_bytes) + 1024;
   const size_t available_aux =
       m_aux_memory.limit() > m_aux_memory.used() ? m_aux_memory.limit() - m_aux_memory.used() : 0;
-  const size_t workers =
+  size_t workers =
       std::min({size_t(Parallel::MaxThreads(thd())), source->MaxThreads(), ResMgmt::work_governor().parallel_limit(),
                 scratch_bytes == 0 ? size_t{0} : available_aux / scratch_bytes});
   if (workers < kMinimumParallelWorkers) {
@@ -2589,11 +2640,12 @@ int VectorizedHashJoinIterator::TryBuildParallelSpill() {
     return -1;
   }
 
-  auto admission = ResMgmt::work_governor().try_acquire_parallel_workers(workers);
+  auto admission = ResMgmt::work_governor().try_acquire_parallel_workers(workers, kMinimumParallelWorkers);
   if (!admission) {
     for (size_t j = 0; j < m_initial_spill_fanout; ++j) m_build_partitions[j].reset();
     return -1;
   }
+  workers = admission.size();
   ResMgmt::BoundedMemoryResource::Reservation scratch_charge(&m_aux_memory, workers * scratch_bytes);
   const size_t fanout = m_initial_spill_fanout;
   std::array<std::mutex, kSpillFanout> partition_mutexes;
@@ -2609,22 +2661,25 @@ int VectorizedHashJoinIterator::TryBuildParallelSpill() {
           return "Rapid parallel spill scratch allocation failed";
 
         bool widths_checked{false};
+        bool local_retry{false};
+        const auto request_retry = [&] {
+          local_retry = true;
+          return true;
+        };
         const Parallel::ParallelResult scan = source->Execute(worker, &scratch, cancelled, [&](const DataChunk &batch) {
           const auto &chunks = batch.columns;
           const size_t rows = batch.rows;
           const auto &selection = batch.selection;
 
           if (cancelled.load(std::memory_order_relaxed)) return false;
-          if (retry.load(std::memory_order_relaxed)) return true;
+          if (retry.load(std::memory_order_relaxed)) return request_retry();
           if (!widths_checked) {
             if (chunks.size() != m_build_columns.size()) {
-              retry.store(true, std::memory_order_relaxed);
-              return true;
+              return request_retry();
             }
             for (size_t i = 0; i < chunks.size(); ++i) {
               if (!chunks[i].valid() || chunks[i].width() != m_build_columns[i].width()) {
-                retry.store(true, std::memory_order_relaxed);
-                return true;
+                return request_retry();
               }
             }
             widths_checked = true;
@@ -2645,8 +2700,7 @@ int VectorizedHashJoinIterator::TryBuildParallelSpill() {
                 uint64_t value{0};
                 const DirectJoinKeyStatus status = DecodeDirectJoinKeyValue(chunk, row_index, spec.direct, &value);
                 if (status == DirectJoinKeyStatus::ERROR) {
-                  retry.store(true, std::memory_order_relaxed);
-                  return true;
+                  return request_retry();
                 }
                 if (status == DirectJoinKeyStatus::NULL_KEY) {
                   null = true;
@@ -2663,16 +2717,14 @@ int VectorizedHashJoinIterator::TryBuildParallelSpill() {
                   null = true;
                   break;
                 }
-                retry.store(true, std::memory_order_relaxed);
-                return true;
+                return request_retry();
               }
               uint32_t code{0};
               std::memcpy(&code, chunk.data_fast(row_index), sizeof(code));
               uint32_t offset{0}, length{0};
               const DictionaryJoinKeyCache *cache = m_build_string_key_caches[spec.buffered_index].get();
               if (cache == nullptr || !cache->Lookup(code, &offset, &length)) {
-                retry.store(true, std::memory_order_relaxed);
-                return true;
+                return request_retry();
               }
 
               key.append(reinterpret_cast<const char *>(&length), sizeof(length));
@@ -2684,8 +2736,7 @@ int VectorizedHashJoinIterator::TryBuildParallelSpill() {
             const uint64_t hash = XXH64(key.data(), key.size(), 0);
             const size_t partition = SpillPartitionIndex(hash, 0);
             if (partition >= fanout) {
-              retry.store(true, std::memory_order_relaxed);
-              return true;
+              return request_retry();
             }
 
             bool malformed{false};
@@ -2729,31 +2780,21 @@ int VectorizedHashJoinIterator::TryBuildParallelSpill() {
                   const uint32_t row_bytes32 = static_cast<uint32_t>(row.size() - sizeof(uint32_t));
                   std::memcpy(row.data(), &row_bytes32, sizeof(row_bytes32));
                 })) {
-              retry.store(true, std::memory_order_relaxed);
-              return true;
+              return request_retry();
             }
             if (malformed) {
-              retry.store(true, std::memory_order_relaxed);
-              return true;
+              return request_retry();
             }
 
             SpillFile *target = m_build_partitions[partition].get();
             if (target == nullptr) {
-              retry.store(true, std::memory_order_relaxed);
-              return true;
+              return request_retry();
             }
             const size_t offset = row.size();
             {
               std::lock_guard<std::mutex> lock(partition_mutexes[partition]);
               ResMgmt::SpillIoScope io(worker, target->file.fd());
-              if (!io) {
-                retry.store(true, std::memory_order_relaxed);
-                return true;
-              }
-              if (!target->file.append(reinterpret_cast<const char *>(row.data()), offset)) {
-                retry.store(true, std::memory_order_relaxed);
-                return true;
-              }
+              if (!io || !target->file.append(reinterpret_cast<const char *>(row.data()), offset)) return true;
               target->bytes_written += offset;
               ++target->records;
             }
@@ -2764,8 +2805,10 @@ int VectorizedHashJoinIterator::TryBuildParallelSpill() {
           return false;
         });
 
-        if (scan == Parallel::ParallelResult::kSerialRetry) retry.store(true, std::memory_order_relaxed);
-        if (scan != Parallel::ParallelResult::kSuccess && retry.load(std::memory_order_relaxed)) return nullptr;
+        if (local_retry || scan == Parallel::ParallelResult::kSerialRetry) {
+          retry.store(true, std::memory_order_relaxed);
+          return nullptr;
+        }
         return scan == Parallel::ParallelResult::kError ? "Rapid parallel spill build scan failed" : nullptr;
       });
 
@@ -2814,7 +2857,7 @@ int VectorizedHashJoinIterator::TryBuildAntiSummary() {
   const auto isolation = ResMgmt::work_governor().mode();
   if (!m_build_batch_input || m_join_conditions.size() != 1 || !m_extra_condition ||
       !is_function_of_type(m_extra_condition, Item_func::NE_FUNC) || m_evict_requested ||
-      isolation == ResMgmt::IsolationMode::AUTO || isolation == ResMgmt::IsolationMode::STRICT_CPU)
+      !Parallel::WorkersAllowed(isolation))
     return -1;
 
   std::pmr::vector<Field *> fields(&m_aux_memory);
@@ -2859,11 +2902,14 @@ int VectorizedHashJoinIterator::TryBuildAntiSummary() {
   if (!source) return -1;
 
   const size_t scratch = source->LocalStateBytes() + 128 * 1024;
-  const size_t workers = Parallel::WorkersForSource(
+  size_t workers = Parallel::WorkersForSource(
       *source, std::min({size_t(Parallel::MaxThreads(thd())), ResMgmt::work_governor().parallel_limit(),
                          (m_aux_memory.limit() - m_aux_memory.used()) / scratch}));
-  trace.add("workers", workers).add("tasks", source->MaxThreads());
   if (!workers) return -1;
+  auto admission = workers > 1 ? ResMgmt::work_governor().try_acquire_parallel_workers(workers, 2)
+                               : ResMgmt::WorkGovernor::WorkerLease{};
+  workers = admission ? admission.size() : 1;
+  trace.add("workers", workers).add("tasks", source->MaxThreads());
 
   ResMgmt::BoundedMemoryResource::Reservation charge(&m_aux_memory, workers * scratch);
   // Keep the table below its grant even when cardinality was underestimated.
@@ -2890,12 +2936,18 @@ int VectorizedHashJoinIterator::TryBuildAntiSummary() {
     if (workers > 1) RAPID_COUNT(query_parallel_join_build_workers_total, 1);
 
     ResMgmt::BoundedMemoryResource memory(scratch);
+    bool local_retry{false};
+    const auto request_retry = [&] {
+      local_retry = true;
+      return true;
+    };
     const Parallel::ParallelResult scan = source->Execute(worker, &memory, cancelled, [&](const DataChunk &batch) {
       const auto &columns = batch.columns;
       const size_t count = batch.rows;
       const auto &selection = batch.selection;
 
-      if (retry.load() || worker->killed) return true;
+      if (worker->killed) return true;
+      if (retry.load(std::memory_order_relaxed)) return request_retry();
       if (columns.size() != 2 || columns[0].width() != 4 || columns[1].width() != 4) return true;
       const size_t n = selection.empty() ? count : selection.size();
       rows.fetch_add(n, std::memory_order_relaxed);
@@ -2909,15 +2961,13 @@ int VectorizedHashJoinIterator::TryBuildAntiSummary() {
         std::memcpy(&value, columns[1].data_fast(row), sizeof(value));
         // Zero denotes an empty slot and UINT32_MAX denotes multiple values.
         if (value >= UINT32_MAX - 1) {
-          retry.store(true);
-          return true;
+          return request_retry();
         }
         size_t slot = XXH64(&key, sizeof(key), 0) & (slots - 1);
         const uint64_t tag = uint64_t(key) << 32;
         for (size_t step = 0;; ++step) {
           if (step == kAntiProbeLimit) {
-            retry.store(true);
-            return true;
+            return request_retry();
           }
 
           std::atomic_ref<uint64_t> cell(table[slot]);
@@ -2934,10 +2984,11 @@ int VectorizedHashJoinIterator::TryBuildAntiSummary() {
       return false;
     });
 
-    if (scan == Parallel::ParallelResult::kSerialRetry) retry.store(true);
-    return scan == Parallel::ParallelResult::kError && !retry.load() && !cancelled.load()
-               ? "Rapid anti join build failed"
-               : nullptr;
+    if (local_retry || scan == Parallel::ParallelResult::kSerialRetry) {
+      retry.store(true, std::memory_order_relaxed);
+      return nullptr;
+    }
+    return scan == Parallel::ParallelResult::kError && !cancelled.load() ? "Rapid anti join build failed" : nullptr;
   };
 
   if (workers == 1) {
@@ -2954,7 +3005,7 @@ int VectorizedHashJoinIterator::TryBuildAntiSummary() {
       return 1;
     }
   } else {
-    const auto result = Parallel::WorkerScheduler::ScheduleParallel(thd(), workers, build);
+    const auto result = Parallel::WorkerScheduler::ScheduleParallel(thd(), admission, build);
     if (result == Parallel::ScheduleResult::kError) return 1;
     if (result == Parallel::ScheduleResult::kRetry) return -1;
   }
@@ -4300,15 +4351,15 @@ int VectorizedHashJoinIterator::ProbeDirectBatch() {
     return 0;
 
   const auto isolation = ResMgmt::work_governor().mode();
-  const size_t lanes = std::min<size_t>(Parallel::MaxThreads(thd()), m_curr_probe_size / (window / 2));
-  if (lanes < 2 || isolation == ResMgmt::IsolationMode::AUTO || isolation == ResMgmt::IsolationMode::STRICT_CPU)
-    return 0;
+  size_t lanes = std::min<size_t>(Parallel::MaxThreads(thd()), m_curr_probe_size / (window / 2));
+  if (lanes < 2 || !Parallel::WorkersAllowed(isolation)) return 0;
   if (!Utils::Reserve(m_probe_matches, m_batch_size) || !Utils::Reserve(m_probe_selection, m_batch_size)) return 0;
 
   // Release admission at the batch boundary. In particular, a dependent
   // lookup below this join must be able to claim the next window's lanes.
-  auto lease = ResMgmt::work_governor().try_acquire_parallel_workers(lanes);
+  auto lease = ResMgmt::work_governor().try_acquire_parallel_workers(lanes, 2);
   if (!lease) return 0;
+  lanes = lease.size();
   auto *context = thd()->opt_trace.is_started() && thd()->lex
                       ? dynamic_cast<Rapid_execution_context *>(thd()->lex->secondary_engine_execution_context())
                       : nullptr;
@@ -5654,7 +5705,7 @@ std::unique_ptr<Parallel::LocalSourceState> VectorizedHashJoinIterator::HashJoin
 std::unique_ptr<Parallel::ParallelSource> VectorizedHashJoinIterator::CreateParallelSource(
     ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields) {
   const auto isolation = ResMgmt::work_governor().mode();
-  if (isolation == ResMgmt::IsolationMode::AUTO || isolation == ResMgmt::IsolationMode::STRICT_CPU) return {};
+  if (!Parallel::WorkersAllowed(isolation)) return {};
   if (!m_probe_batch_input || m_build_row_image || m_probe_row_image || m_extra_condition ||
       m_join_conditions.empty() || m_stats.probe_rows != 0 || m_spilled || m_lookahead_count != 0)
     return {};

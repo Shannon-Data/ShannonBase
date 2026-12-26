@@ -57,6 +57,7 @@ struct RapidScanParameters {
 };
 
 struct RapidAggregateParameters {
+  Item *having{nullptr};
   AggregateStrategy strategy{AggregateStrategy::STREAMING};
   ORDER *hash_output_order{nullptr};
   Executor::RuntimeJoinKeySet *key_set{nullptr};

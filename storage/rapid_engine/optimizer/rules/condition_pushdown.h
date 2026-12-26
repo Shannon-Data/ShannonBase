@@ -102,6 +102,9 @@ class PredicatePushDown : public Rule {
 
   std::string name() override { return std::string("PredicatePushDown"); }
 
+  // Apply after lowering the child, when its physical aggregate is known.
+  static bool push_into_ordered_aggregate(const Filter &filter, AccessPath *child);
+
   // True only if NULL-complementing these tables prevents the predicate being TRUE.
   bool is_null_rejecting(Item *predicate, const std::unordered_set<TABLE *> &null_tables) const;
 

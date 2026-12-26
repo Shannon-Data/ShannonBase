@@ -262,6 +262,8 @@ class TransactionCoordinator {
   // coordinator. Publish those commit SCNs into the same physical clock so GC
   // and non-SQL internal readers never lag behind COPY_INFO commits.
   void observe_commit_scn(uint64_t commit_scn);
+  // A restored SCN belongs to a previous process and owns no live reservation.
+  void observe_recovered_scn(uint64_t scn);
   // Release an allocated SCN that will never be published (failed/aborted
   // commit path) so it cannot hold the published watermark back.
   void abandon_commit_scn(uint64_t commit_scn);
@@ -306,6 +308,7 @@ class TransactionCoordinator {
     if (it != m_active_scns.end()) m_active_scns.erase(it);
   }
 
+  void advance_commit_clock(uint64_t commit_scn, bool release_reservation);
   void recompute_published_commit_scn_locked();
 
   // Transaction tracking
