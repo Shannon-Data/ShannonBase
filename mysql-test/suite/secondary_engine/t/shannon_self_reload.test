@@ -1,0 +1,21 @@
+# CAPTURE must drop the share as well as the IMCS entry on eviction.
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/no_ps_protocol.inc
+SET use_secondary_engine=OFF;
+CREATE TABLE self_reload(id INT PRIMARY KEY) SECONDARY_ENGINE=rapid;
+INSERT INTO self_reload VALUES (1);
+SELECT * FROM self_reload;
+SET GLOBAL rapid_self_load_enabled=ON;
+SET DEBUG_SYNC='now WAIT_FOR rapid_self_unloaded TIMEOUT 30';
+SELECT COUNT(*) FROM performance_schema.rpd_table_id WHERE SCHEMA_NAME='test' AND TABLE_NAME='self_reload';
+INSERT INTO self_reload VALUES (2);
+SET DEBUG_SYNC='now SIGNAL rapid_self_reload';
+--let $wait_condition = SELECT COUNT(*)=1 FROM performance_schema.rpd_table_id WHERE SCHEMA_NAME='test' AND TABLE_NAME='self_reload'
+--source include/wait_condition.inc
+SET GLOBAL rapid_self_load_enabled=OFF;
+SET use_secondary_engine=FORCED;
+SELECT * FROM self_reload ORDER BY id;
+SET use_secondary_engine=OFF;
+DROP TABLE self_reload;
+SET DEBUG_SYNC='RESET';

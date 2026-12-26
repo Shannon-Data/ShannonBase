@@ -80,6 +80,15 @@ SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
  JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
  REGEXP_LIKE(TRACE,'"rapid_parallel_lookup"[^}]*"parallel_gather":[[:space:]]*true') AS worker_gather
  FROM information_schema.OPTIMIZER_TRACE;
+# Repeated EQ_REF keys, missing windows and a final run of matches.
+SET rapid_parallel_workers=1,optimizer_switch='hypergraph_optimizer=off,block_nested_loop=off';
+SET optimizer_trace='enabled=on';
+SELECT COUNT(*) AS eq_outer,COUNT(b.id) AS eq_matches,SUM(b.k) AS eq_sum
+ FROM probe_rows a LEFT JOIN many_keys b FORCE INDEX(PRIMARY) ON a.k=b.id;
+SET optimizer_trace='enabled=off';
+SELECT REGEXP_LIKE(TRACE,'"rapid_lookup_window"[^}]*"keys":[[:space:]]*[1-9][0-9]+') AS eq_window
+ FROM information_schema.OPTIMIZER_TRACE;
+SET rapid_parallel_workers=4,optimizer_switch='hypergraph_optimizer=on,block_nested_loop=on';
 # Duplicate probes span several output batches and split a key across reads.
 --let $assert_query = SELECT a.id,b.id,b.s FROM many_keys a LEFT JOIN probe_rows b FORCE INDEX(ix) ON a.mid_key=b.k ORDER BY a.id,b.id
 --let $assert_ordered = 1

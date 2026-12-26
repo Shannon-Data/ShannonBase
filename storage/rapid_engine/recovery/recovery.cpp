@@ -120,6 +120,7 @@ bool RecoveryManager::checkpoint_imcu(const std::string &db, const std::string &
 
 bool RecoveryManager::has_durable_checkpoint(const std::string &db, const std::string &tbl) {
   std::error_code ec;
+  if (m_scan_incomplete.load()) return false;
   const auto dir = table_dir(db, tbl) / "checkpoints";
   if (!std::filesystem::is_directory(dir, ec)) return false;
 
@@ -134,7 +135,7 @@ bool RecoveryManager::load_from_snapshots(const std::string &db, const std::stri
                                           uint64_t *restored_generation) {
   DBUG_EXECUTE_IF("secondary_engine_rapid_snapshot_load_error", { return false; });
 
-  if (!rpd_table) return false;
+  if (!rpd_table || m_scan_incomplete.load()) return false;
 
   std::error_code ec;
   const auto dir = table_dir(db, tbl);
@@ -254,19 +255,46 @@ void RecoveryManager::purge_table(const std::string &db, const std::string &tbl)
 size_t RecoveryManager::scan_pending_recovery() {
   std::unordered_map<std::string, std::pair<std::string, std::string>> found;
   std::error_code ec;
-  for (std::filesystem::directory_iterator db_it(m_base_dir, ec), end; !ec && db_it != end; db_it.increment(ec)) {
-    std::error_code e2;
-    if (!db_it->is_directory(e2) || e2) continue;
-
-    for (std::filesystem::directory_iterator t_it(db_it->path(), e2), end2; !e2 && t_it != end2; t_it.increment(e2)) {
-      std::error_code e3;
-      if (!std::filesystem::exists(t_it->path() / "checkpoints", e3) || e3) continue;
-
-      const std::string db = db_it->path().filename().string();
-      const std::string tbl = t_it->path().filename().string();
-      found.emplace(pending_key(db, tbl), std::make_pair(db, tbl));
+  namespace fs = std::filesystem;
+  fs::path root(m_base_dir);
+  if (!root.has_filename()) root = root.parent_path();
+  const auto fence = fs::path(root).concat(".scan-incomplete");
+  const bool previously_incomplete = fs::exists(fence, ec);
+  bool incomplete = bool(ec);
+  fs::directory_iterator db_it(root, ec), end;
+  if (ec == std::errc::no_such_file_or_directory) ec.clear();
+  for (; !ec && db_it != end; db_it.increment(ec)) {
+    std::error_code schema_error;
+    if (db_it->is_directory(schema_error)) {
+      for (fs::directory_iterator table(db_it->path(), schema_error); !schema_error && table != end;
+           table.increment(schema_error)) {
+        std::error_code table_error;
+        if (!fs::exists(table->path() / "checkpoints", table_error)) {
+          incomplete |= bool(table_error);
+          continue;
+        }
+        const auto db = db_it->path().filename().string();
+        const auto tbl = table->path().filename().string();
+        found.emplace(pending_key(db, tbl), std::make_pair(db, tbl));
+      }
     }
+    incomplete |= bool(schema_error);
   }
+  incomplete |= bool(ec);
+
+  // A missed image may have survived untracked writes, including a session
+  // with restart recovery disabled. Retire it before lifting the durable fence.
+  if (previously_incomplete && !incomplete) {
+    for (const auto &[key, names] : found)
+      if (!get_table_mgr(names.first, names.second)->revoke_fast_recovery()) incomplete = true;
+    if (!incomplete && (!fs::remove(fence, ec) || !DurableFileSystem::sync_directory(fence))) incomplete = true;
+  }
+  if (incomplete) {
+    sql_print_warning("Rapid: incomplete checkpoint discovery under %s, fast recovery disabled", m_base_dir.c_str());
+    if (!DurableFileSystem::persist_file(fence, ""))
+      sql_print_error("Rapid: cannot persist checkpoint discovery failure at %s", fence.string().c_str());
+  }
+  m_scan_incomplete.store(incomplete);
   std::lock_guard lk(m_pending_mutex);
   m_pending = std::move(found);
   m_pending_count.store(m_pending.size(), std::memory_order_release);
@@ -633,6 +661,17 @@ bool RecoveryJob::execute() {
     return true;
   }
 
+  // DD discovery precedes MDL. An unload or replacement invalidates this job.
+  bool loaded = false;
+  if (info.still_loaded(thd, &loaded)) return false;
+  if (!loaded) {
+    const auto message =
+        "RecoveryJob: skipping " + info.schema_name + "." + info.table_name + " because its dictionary entry changed";
+    LogErr(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG, message.c_str());
+    settle_pending();
+    return true;
+  }
+
   // A source writer can revoke the image while we wait for MDL. Recheck at
   // the stable source cut instead of falling through to an automatic reload.
   if (reject_revoked_image()) return false;
@@ -687,7 +726,7 @@ bool RecoveryJob::execute() {
   settle_pending();  // nothing on disk describes the old image any more
 
   const auto t1 = std::chrono::steady_clock::now();
-  bool ok = info.is_partitioned ? reload_partitioned_table(thd) : reload_normal_table(thd);
+  bool ok = reload_table(thd);
   const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
   if (ok) {
     RapidMonitor::rapid_counters().recovery_primary_reloads.fetch_add(1, std::memory_order_relaxed);
@@ -799,7 +838,7 @@ bool RecoveryJob::try_snapshot_recovery(THD *thd) {
   Imcs::RecoveryManifest manifest;
   if (table_manager->load_manifest(generation, &manifest) != 0) return false;
 
-  TransactionCoordinator::instance().observe_commit_scn(manifest.persisted_scn);
+  TransactionCoordinator::instance().observe_recovered_scn(manifest.persisted_scn);
 
   // Reconnect Field* (cannot be serialised; patch from live TABLE).
   TABLE *patched_src{nullptr};
@@ -827,7 +866,7 @@ bool RecoveryJob::try_snapshot_recovery(THD *thd) {
   }
 
   rpd_table->foreach_imcu([](Imcs::Imcu *imcu) {
-    if (imcu) TransactionCoordinator::instance().observe_commit_scn(imcu->get_max_scn());
+    if (imcu) TransactionCoordinator::instance().observe_recovered_scn(imcu->get_max_scn());
   });
 
   ShannonBase::Populate::DML::CopyInfoParser parser;
@@ -990,7 +1029,7 @@ void RecoveryJob::schedule_checkpoint_async() {
   if (auto *sched = CheckpointScheduler::global()) sched->enqueue(m_table_info.schema_name, m_table_info.table_name);
 }
 
-bool RecoveryJob::reload_normal_table(THD *thd) {
+bool RecoveryJob::reload_table(THD *thd) {
   const auto &info = m_table_info;
 
   Utils::TableGuard source_guard(thd, info.schema_name, info.table_name, TL_READ_WITH_SHARED_LOCKS);
@@ -1013,78 +1052,28 @@ bool RecoveryJob::reload_normal_table(THD *thd) {
   // Bulk source loads create committed baseline rows without DML journals.
   context.m_extra_info.m_oper = ShannonBase::Rapid_context::extra_info_t::OperType::LOAD;
 
-  RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::BEGIN);
-  int result = ha_rapid::load_table(&context, source);
-  if (result == SHANNON_SUCCESS) {
-    auto table =
-        Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(context.m_table_id);
-    if (!table || !register_in_loaded_tables(thd, source, table.get())) {
-      result = HA_ERR_GENERIC;
-    } else {
-      RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::END);
-    }
+  if (info.is_partitioned) {
+    context.m_trx = Transaction::get_or_create_trx(thd);
+    if (!context.m_trx || context.m_trx->begin_stmt() != SHANNON_SUCCESS) return false;
+    context.m_extra_info.m_trxid = context.m_trx->get_id();
   }
-  if (result != SHANNON_SUCCESS) return false;
-  coordinator.observe_commit_scn(load_scn);
-  abandon_scn.release();
-  return true;
-}
 
-bool RecoveryJob::reload_partitioned_table(THD *thd) {
-  const auto &info = m_table_info;
-
-  Utils::TableGuard source_guard(thd, info.schema_name, info.table_name, TL_READ_WITH_SHARED_LOCKS);
-  TABLE *source = source_guard.get();
-  if (!source) {
-    std::string log_msg =
-        "RecoveryJob: cannot open partitioned table " + info.schema_name + "." + info.table_name + " for reading";
-    LogErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, log_msg.c_str());
+  RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::BEGIN);
+  const int result =
+      info.is_partitioned ? ha_rapidpart::load_table(&context, source) : ha_rapid::load_table(&context, source);
+  if (result != SHANNON_SUCCESS) {
+    if (info.is_partitioned) context.m_trx->rollback_stmt();
+    return false;
+  }
+  auto *imcs = Imcs::Imcs::instance();
+  if (info.is_partitioned && context.m_trx->commit() != SHANNON_SUCCESS) {
+    imcs->cleanup(context.m_table_id);
     return false;
   }
 
-  Rapid_load_context context{info.schema_name, info.table_name};
-  context.m_thd = thd;
-  context.m_table = source;
-  context.m_table_id = source->file->get_table_id();
-  // Bulk source loads create committed baseline rows without DML journals.
-  context.m_extra_info.m_oper = ShannonBase::Rapid_context::extra_info_t::OperType::LOAD;
-
-  // The load path stamps every row with the loading transaction's id and SCN.
-  context.m_trx = Transaction::get_or_create_trx(thd);
-  if (context.m_trx == nullptr) {
-    sql_print_error("RecoveryJob: cannot start a Rapid transaction for %s", context.m_sch_tb_name.c_str());
-    return false;
-  }
-  auto &coordinator = TransactionCoordinator::instance();
-  const uint64_t load_scn = coordinator.allocate_scn();
-  if (!load_scn) return false;
-  auto abandon_scn = create_scope_guard([&] { coordinator.abandon_commit_scn(load_scn); });
-  context.m_trx->begin_stmt();
-  context.m_extra_info.m_trxid = context.m_trx->get_id();
-  context.m_extra_info.m_scn = load_scn;
-
-  RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::BEGIN);
-  int result = ha_rapidpart::load_table(&context, source);
-
-  bool success = (result == SHANNON_SUCCESS);
-  if (success) {
-    success = context.m_trx->commit() == SHANNON_SUCCESS;
-    if (!success) Imcs::Imcs::instance()->cleanup(context.m_table_id);
-  } else {
-    context.m_trx->rollback_stmt();
-  }
-  DBUG_PRINT("recovery", ("reload_partitioned_table: load_table %s for %s.%s%s", success ? "succeeded" : "failed",
-                          info.schema_name.c_str(), info.table_name.c_str(),
-                          success ? "" : (std::string(" (err=") + std::to_string(result) + ")").c_str()));
-
-  if (success) {
-    auto table =
-        Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(context.m_table_id);
-    success = table && register_in_loaded_tables(thd, source, table.get());
-    if (success) RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::END);
-  }
-
-  if (!success) return false;
+  auto table = imcs->get_rpd_table<std::shared_ptr<Imcs::RpdTable>>(context.m_table_id);
+  if (!table || !register_in_loaded_tables(thd, source, table.get())) return false;
+  RpdMirror::update_rpd_meta_info(&context, source, RpdMirror::LoadMetaStage::END);
   coordinator.observe_commit_scn(load_scn);
   abandon_scn.release();
   return true;

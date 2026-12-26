@@ -184,7 +184,7 @@ ColumnChunk::PayloadBuffer ColumnChunk::allocate_payload(size_t capacity) {
 bool ColumnChunk::ensure_payload(size_t additional) {
   if (additional == 0) return true;
 
-  if (additional > std::numeric_limits<size_t>::max() - m_payload_size) return false;
+  if (additional > UINT32_MAX - m_payload_size) return false;
 
   const size_t needed = m_payload_size + additional;
   if (needed <= m_payload_capacity) return true;
@@ -1205,27 +1205,6 @@ my_decimal ColumnChunk::Max<my_decimal>(size_t row_count) const {
   return genericMax<my_decimal>(row_count);
 }
 
-VectorizedFilterIterator::VectorizedFilterIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source,
-                                                   Item *condition, double estimated_rows)
-    : RowIterator(thd),
-      m_reservation(
-          ResMgmt::reserve_query_memory(thd, ResMgmt::QueryMemoryOperator::kBatchTransport,
-                                        std::min<size_t>(Utils::Util::hash_join_memory_budget(thd), 256 * 1024))),
-      m_memory(m_reservation.bytes()),
-      m_source(std::move(source)),
-      m_condition(condition),
-      m_condition_fields(&m_memory),
-      m_condition_chunk_map(&m_memory),
-      m_condition_decode(&m_memory),
-      m_selection(&m_memory),
-      m_input_selection(&m_memory),
-      m_null_tables(&m_memory),
-      m_batch_nulls(&m_memory),
-      m_lookahead_nulls(&m_memory),
-      m_simd_selection(&m_memory),
-      m_lookahead_chunks(&m_memory),
-      m_cardinality(estimated_rows) {}
-
 bool VectorizedFilterIterator::CollectConditionFields() {
   m_condition_fields.clear();
   if (m_condition == nullptr) return false;
@@ -1599,9 +1578,6 @@ bool VectorizedFilterIterator::EvaluateSimplePredicateBatch(const std::pmr::vect
     m_stats.scalar_fallback_rows += rows;
   return true;
 }
-
-VectorizedFilterIterator::FilterSource::FilterSource(ResMgmt::BoundedMemoryResource *memory)
-    : programs(memory), fields(memory) {}
 
 bool VectorizedFilterIterator::FilterSource::Compile(Item *condition) {
   if (!condition || condition->is_non_deterministic()) return false;

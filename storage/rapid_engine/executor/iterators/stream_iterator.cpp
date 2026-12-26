@@ -59,8 +59,6 @@ bool fields_eq(Field *source, Field *target) {
 }  // namespace
 
 namespace detail {
-ProjectionSource::ProjectionSource(ResMgmt::BoundedMemoryResource *memory) : targets(memory), inputs(memory) {}
-
 size_t ProjectionSource::MaxThreads() const { return child->MaxThreads(); }
 
 uint64_t ProjectionSource::MaxOrdinal() const { return child->MaxOrdinal(); }
@@ -74,10 +72,6 @@ size_t ProjectionSource::LocalStateBytes() const {
     bytes += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(inputs[i]) + 1);
   return bytes;
 }
-
-ProjectionSource::LocalState::LocalState(ProjectionSource *source, ResMgmt::BoundedMemoryResource *memory,
-                                         std::unique_ptr<Parallel::LocalSourceState> child)
-    : m_source(source), m_input(memory), m_child(std::move(child)) {}
 
 Parallel::ParallelResultType ProjectionSource::LocalState::GetData(Parallel::ExecutionContext &context,
                                                                    DataChunk &chunk) {
@@ -388,26 +382,8 @@ bool VectorizedStreamIterator::BatchNullRow(TABLE *table, size_t) const {
 }
 }  // namespace detail
 
-namespace {
-Prealloced_array<TABLE *, 4> StreamOutputTables(TABLE *table) {
-  Prealloced_array<TABLE *, 4> tables(PSI_NOT_INSTRUMENTED);
-  tables.push_back(table);
-  return tables;
-}
-}  // namespace
-
 bool VectorizedStreamIterator::CanVectorize(const Temp_table_param *param, TABLE *table, bool provide_rowid) {
   return detail::VectorizedStreamIterator::CanVectorize(param, table, provide_rowid);
 }
-
-VectorizedStreamIterator::VectorizedStreamIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source,
-                                                   Temp_table_param *param, TABLE *table, bool provide_rowid,
-                                                   JOIN *join, int ref_slice,
-                                                   const Prealloced_array<TABLE *, 4> &input_tables, size_t budget)
-    : VectorizedRecordIterator(
-          thd,
-          NewIterator<detail::VectorizedStreamIterator>(thd, thd->mem_root, std::move(source), param, table,
-                                                        provide_rowid, join, ref_slice, input_tables, budget / 2),
-          StreamOutputTables(table), budget - budget / 2, -1.0, "stream") {}
 }  // namespace Executor
 }  // namespace ShannonBase

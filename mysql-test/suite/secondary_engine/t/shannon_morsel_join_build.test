@@ -151,6 +151,24 @@ SET DEBUG_SYNC='RESET';
 --echo # An empty filtered build must publish no dangling row references.
 --let $assert_query = SELECT SUM(b.v),COUNT(*) FROM p JOIN b ON p.k=b.k AND p.k2=b.k2 WHERE b.s='absent'
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--echo # Parallel finalize owns preallocated BLOB and TEXT payloads.
+--disable_query_log
+SET use_secondary_engine=OFF;
+CREATE TABLE lob_build(id INT PRIMARY KEY,k BIGINT,payload BLOB,note TEXT) SECONDARY_ENGINE=rapid;
+INSERT INTO lob_build SELECT id,id,IF(id%11=0,NULL,REPEAT('a',id%4+1)),
+ IF(id%5=0,NULL,REPEAT('b',id%5+1)) FROM p WHERE id<=20000;
+--disable_result_log
+ANALYZE TABLE lob_build;
+--enable_result_log
+ALTER TABLE lob_build SECONDARY_LOAD;
+SET use_secondary_engine=FORCED,rapid_parallel_workers=4,join_buffer_size=67108864;
+SET debug='+d,rapid_parallel_join_finalize_failure';
+--error ER_SECONDARY_ENGINE_PLUGIN
+SELECT p.id,b.payload,b.note FROM p JOIN lob_build b ON p.v=b.k LIMIT 256;
+SET debug='-d,rapid_parallel_join_finalize_failure';
+--enable_query_log
+--let $assert_query = SELECT p.id,b.payload,b.note FROM p JOIN lob_build b ON p.v=b.k
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 SET use_secondary_engine=OFF;
 --disable_query_log
 SET debug='-d,rapid_parallel_join_test_headroom';

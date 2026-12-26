@@ -36,6 +36,7 @@
 #include "sql/mem_root_array.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/imcs/cu.h"
+#include "storage/rapid_engine/imcs/index/iterator.h"
 #include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/imcs/table0view.h"
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
@@ -97,35 +98,15 @@ class TableScanSource final : public ParallelSource {
   size_t m_storage_scratch_bytes{0};
 };
 
-// Index-driven TableScanSource: the ART walk stays on the coordinator and becomes
-// per-IMCU offset runs that workers materialize independently.
+// Workers take ordered windows from one cursor, then materialize independently.
 class IndexScanSource final : public ParallelSource {
  public:
-  /// Upper bound on index candidates one source holds; create_parallel_source()
-  /// refuses to build a source above it rather than return an empty result.
-  static constexpr size_t kMaxCandidates = size_t{1} << 20;
-  // Clustered runs store a single starting offset. Keep the original
-  // explicit-offset budget even if a primary index is fragmented by DML.
-  static constexpr size_t kMaxPrimaryCandidates = size_t{1} << 23;
-
-  struct Run {
-    size_t imcu;          // Index into the cursor's IMCU list.
-    uint64_t ordinal;     // Index-order position of offsets[begin].
-    size_t begin, count;  // Slice of the shared offset array.
-    bool contiguous{true};
-  };
-
-  // The ART walk runs in the constructor, on the coordinator: it allocates from
-  // the coordinator-provided resource (which is neither thread-safe nor charged
-  // to a worker) and a cancellation check needs the foreground THD.
   IndexScanSource(ResMgmt::BoundedMemoryResource *memory, const Rapid_scan_context *snapshot,
                   const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
                   const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates,
-                  const std::pmr::vector<Field *> &fields, Imcs::Index::ART *index);
+                  const std::pmr::vector<Field *> &fields, Imcs::Index::Index<uchar, row_id_t> *index, size_t rows);
 
-  size_t MaxThreads() const override {
-    return std::min(m_runs.size(), (m_max_ordinal + ParallelScanState::kClaimRows) / ParallelScanState::kClaimRows);
-  }
+  size_t MaxThreads() const override { return 1 + m_max_ordinal / ParallelScanState::kClaimRows; }
 
   void CommitStats() override;
 
@@ -144,22 +125,17 @@ class IndexScanSource final : public ParallelSource {
     size_t index;
   };
 
-  // Walks the index on the coordinator and folds candidates into per-IMCU runs.
-  void Collect(Imcs::Index::ART *index);
-
   ScanInputs m_inputs;
   std::pmr::vector<Field *> m_fields;
   ResMgmt::BoundedMemoryResource::Reservation m_projection_charge;
   std::vector<uint32_t> m_projection;
-  std::pmr::vector<uint32_t> m_offsets;
-  std::pmr::vector<Run> m_runs;
-  /// Set when Collect() gave up: an empty run list looks exactly like an empty index.
-  bool m_overflow{false};
-  /// Collect() refused an allocation from the coordinator budget; the parallel
-  /// phase must fall back to the serial scan instead of run on an empty source.
-  bool m_collect_failed{false};
-  std::atomic<size_t> m_next_run{0};
-  uint64_t m_max_ordinal{0};
+  std::pmr::vector<ImcuRange> m_ranges;
+  Imcs::Index::Index<uchar, row_id_t> *m_index;
+  Imcs::Index::Art_Iterator m_walk;
+  std::mutex m_cursor_mutex;
+  uint64_t m_next_ordinal{0};
+  const uint64_t m_max_ordinal;
+  std::atomic<size_t> m_runs{0};
   size_t m_storage_scratch_bytes{0};
 };
 }  // namespace Parallel

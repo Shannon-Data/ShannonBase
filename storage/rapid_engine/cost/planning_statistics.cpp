@@ -236,10 +236,10 @@ bool PlanningStatistics::Predicate(THD *thd, Item *condition, double *selectivit
 
   Item *left = function->arguments()[0]->real_item();
   Item *right = function->arguments()[1]->real_item();
-  bool reversed{false};
   if (left->const_item() && right->type() == Item::FIELD_ITEM) {
     std::swap(left, right);
-    reversed = true;
+    if (!function->have_rev_func()) return false;
+    comparison = down_cast<Item_bool_func2 *>(function)->rev_functype();
   }
   if (left->type() != Item::FIELD_ITEM || !right->const_item() || right->is_null()) return false;
 
@@ -247,24 +247,6 @@ bool PlanningStatistics::Predicate(THD *thd, Item *condition, double *selectivit
   ColumnEstimate column;
   if (!Column(thd, field, &column)) return false;
 
-  if (reversed) {
-    switch (comparison) {
-      case Item_func::LT_FUNC:
-        comparison = Item_func::GT_FUNC;
-        break;
-      case Item_func::LE_FUNC:
-        comparison = Item_func::GE_FUNC;
-        break;
-      case Item_func::GT_FUNC:
-        comparison = Item_func::LT_FUNC;
-        break;
-      case Item_func::GE_FUNC:
-        comparison = Item_func::LE_FUNC;
-        break;
-      default:
-        break;
-    }
-  }
   const double non_null = 1.0 - column.null_fraction;
   const auto type = right->result_type();
   const bool numeric = (type == INT_RESULT || type == REAL_RESULT || type == DECIMAL_RESULT) &&
@@ -320,10 +302,9 @@ bool PlanningStatistics::Predicate(THD *thd, Item *condition, double *selectivit
       estimate = 0;
     else if (stats->histogram)
       estimate = non_null * stats->histogram->estimate_selectivity(lower, upper);
-    else if (stats->maximum == stats->minimum)
-      estimate = non_null;
     else
-      estimate = non_null * (upper - lower) / (stats->maximum - stats->minimum);
+      estimate = non_null * Imcs::ColumnStatistics::uniform_range_selectivity(lower, upper, stats->minimum,
+                                                                              stats->maximum, stats->ndv);
   }
   if (!std::isfinite(estimate)) return false;
 

@@ -293,6 +293,7 @@ class ColumnStatistics : public MemoryObject {
 
   const Quantiles *get_quantiles() const { return m_quantiles.get(); }
 
+  static double uniform_range_selectivity(double lower, double upper, double minimum, double maximum, uint64_t ndv);
   double estimate_range_selectivity(double lower, double upper) const;
   double estimate_equality_selectivity(double value) const;
   double estimate_null_selectivity() const;

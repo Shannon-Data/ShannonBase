@@ -152,6 +152,7 @@ class RecoveryManager {
   std::mutex m_pending_mutex;
   std::unordered_map<std::string, std::pair<std::string, std::string>> m_pending;
   std::atomic<size_t> m_pending_count{0};
+  std::atomic<bool> m_scan_incomplete{false};
 };
 
 /**
@@ -249,8 +250,7 @@ class RecoveryJob {
   bool discard_stale_recovery_state();
 
   // Authoritative primary-engine reload.
-  bool reload_normal_table(THD *thd);
-  bool reload_partitioned_table(THD *thd);
+  bool reload_table(THD *thd);
 
   SecondaryLoadedTable m_table_info;
   SourceValidationPolicy m_source_validation;

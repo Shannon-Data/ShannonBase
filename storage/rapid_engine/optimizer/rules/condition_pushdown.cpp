@@ -46,6 +46,7 @@
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/optimizer/optimizer.h"
 #include "storage/rapid_engine/optimizer/query_plan.h"
+#include "storage/rapid_engine/optimizer/writable_access_path.inc"
 
 namespace ShannonBase {
 namespace Optimizer {
@@ -94,6 +95,36 @@ ha_rows apply_selectivity(ha_rows rows, double selectivity) {
   return (rows > 0) ? std::max<ha_rows>(1, scaled) : scaled;
 }
 }  // namespace
+
+// Fuse a complete HAVING predicate into the aggregate that owns the SUM.
+// The comparison stays above grouping, including in materialized operands.
+// Native aggregates and partial predicates keep their original filter.
+bool PredicatePushDown::push_into_ordered_aggregate(const Filter &filter, AccessPath *child) {
+  if (!child || !child->vectorized || child->type != AccessPath::AGGREGATE || !child->secondary_engine_data ||
+      child->aggregate().olap == ROLLUP_TYPE || child->aggregate().child->type != AccessPath::INDEX_SCAN ||
+      filter.children.size() != 1 || filter.children[0]->type() != PlanNode::Type::LOCAL_AGGREGATE)
+    return false;
+
+  const auto &agg = *static_cast<const LocalAgg *>(filter.children[0].get());
+  auto *params = static_cast<RapidAggregateParameters *>(child->secondary_engine_data);
+  if (params->having || params->strategy != AggregateStrategy::STREAMING || agg.group_by.size() != 1 ||
+      agg.aggregates.size() != 1)
+    return false;
+
+  auto *gt = dynamic_cast<Item_func_gt *>(filter.condition);
+  auto *sum = dynamic_cast<Item_sum *>(agg.aggregates.front());
+  if (!gt || !sum || sum->sum_func() != Item_sum::SUM_FUNC || sum->result_type() != DECIMAL_RESULT ||
+      gt->arguments()[0]->real_item() != sum)
+    return false;
+
+  Item *rhs = gt->arguments()[1];
+  if (rhs->type() != Item::INT_ITEM || rhs->result_type() != INT_RESULT || rhs->is_nullable() ||
+      !rhs->basic_const_item())
+    return false;
+
+  params->having = gt;
+  return true;
+}
 
 void PredicatePushDown::apply(Plan &root) {
   if (!root) return;

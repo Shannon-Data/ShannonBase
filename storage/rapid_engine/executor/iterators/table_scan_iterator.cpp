@@ -31,6 +31,7 @@
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
 
 #include <algorithm>
+#include <array>
 #include <numeric>
 
 #include "include/my_base.h"
@@ -1020,12 +1021,15 @@ std::unique_ptr<LocalSourceState> TableScanSource::CreateLocalState(ExecutionCon
 IndexScanSource::IndexScanSource(ResMgmt::BoundedMemoryResource *memory, const Rapid_scan_context *snapshot,
                                  const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
                                  const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates,
-                                 const std::pmr::vector<Field *> &fields, Imcs::Index::ART *index)
+                                 const std::pmr::vector<Field *> &fields, Imcs::Index::Index<uchar, row_id_t> *index,
+                                 size_t rows)
     : m_inputs(MakeScanInputs(snapshot, imcus, predicates)),
       m_fields(fields, memory),
       m_projection_charge(memory, fields.size() * sizeof(uint32_t)),
-      m_offsets(memory),
-      m_runs(memory) {
+      m_ranges(memory),
+      m_index(index),
+      m_walk(index->impl()),
+      m_max_ordinal(rows - 1) {
   m_projection.reserve(fields.size());
   for (auto *field : fields) m_projection.push_back(field->field_index());
 
@@ -1061,100 +1065,15 @@ IndexScanSource::IndexScanSource(ResMgmt::BoundedMemoryResource *memory, const R
   // scan_rows_vectorized requires a std::vector for the gather offsets.
   m_storage_scratch_bytes += scan_rows * sizeof(uint32_t);
 
-  // Allocation failures are reported as an empty source: callers abandon the
-  // parallel phase for the serial scan, which owns its own error path.
-  try {
-    Collect(index);
-  } catch (const std::bad_alloc &) {
-    m_offsets.clear();
-    m_runs.clear();
-    m_overflow = false;
-    m_collect_failed = true;
+  m_storage_scratch_bytes += scan_rows * sizeof(row_id_t);
+  m_ranges.reserve(imcus.size());
+  for (size_t i = 0; i < imcus.size(); ++i) {
+    if (!imcus[i]) continue;
+    const auto start = imcus[i]->get_start_row();
+    m_ranges.push_back({start, start + imcus[i]->get_row_count(), i});
   }
-}
-
-void IndexScanSource::Collect(Imcs::Index::ART *index) {
-  // Each run covers at most one claim of consecutive candidates from a
-  // single IMCU in index order.
-  std::pmr::vector<Run> runs(m_runs.get_allocator().resource());
-  std::pmr::vector<uint32_t> offsets(m_offsets.get_allocator().resource());
-  std::pmr::vector<ImcuRange> ranges(m_offsets.get_allocator().resource());
-  if (!ShannonBase::Utils::Reserve(ranges, m_inputs.imcus.size())) {
-    m_collect_failed = true;
-    return;
-  }
-
-  for (size_t idx = 0; idx < m_inputs.imcus.size(); ++idx) {
-    const auto &imcu = m_inputs.imcus[idx];
-    if (!imcu) continue;
-
-    const row_id_t start = imcu->get_start_row();
-    ranges.push_back({start, start + imcu->get_row_count(), idx});
-  }
-
-  std::sort(ranges.begin(), ranges.end(), [](const ImcuRange &a, const ImcuRange &b) { return a.start < b.start; });
-
-  Imcs::Index::Art_Iterator walk(index);
-  walk.init_scan(nullptr, 0, true, nullptr, 0, false);
-  row_id_t ids[128];
-  size_t next{0}, available{0};
-  size_t current_imcu = std::numeric_limits<size_t>::max();
-  uint64_t ordinal{0};
-  const ImcuRange *range{nullptr};
-  for (;;) {
-    if (next == available) {
-      available = walk.read_rowids(ids, std::size(ids), false);
-      if (!available) break;
-      next = 0;
-    }
-    const row_id_t rowid = ids[next++];
-    if (rowid == INVALID_ROW_ID) continue;
-    // A killed coordinator abandons the walk without paying for the rest of the
-    // index; the caller then falls through to the serial path.
-    if (m_inputs.owner_thd && m_inputs.owner_thd->killed) return;
-
-    if (range == nullptr || rowid < range->start || rowid >= range->end) {
-      const auto it = std::upper_bound(ranges.begin(), ranges.end(), rowid,
-                                       [](row_id_t id, const ImcuRange &candidate) { return id < candidate.start; });
-      if (it == ranges.begin()) continue;
-
-      const ImcuRange *previous = &*(it - 1);
-      if (rowid < previous->start || rowid >= previous->end) continue;
-
-      range = previous;
-    }
-    // A clustered walk can stay inside one IMCU for tens of thousands of
-    // rows. Split the run without changing its position in index order.
-    if (runs.empty() || range->index != current_imcu || runs.back().count == ParallelScanState::kClaimRows) {
-      current_imcu = range->index;
-      runs.push_back({current_imcu, ordinal, offsets.size(), 0});
-    }
-
-    Run &run = runs.back();
-    const auto offset = static_cast<uint32_t>(rowid - range->start);
-    if (run.count && run.contiguous && offset != offsets[run.begin] + run.count) {
-      // A gap or duplicate invalidates just this run, including its prefix.
-      run.contiguous = false;
-      for (size_t i = 1; i < run.count; ++i) offsets.push_back(offsets[run.begin] + i);
-    }
-    if (!run.count || !run.contiguous) offsets.push_back(offset);
-    ++run.count;
-    ++ordinal;
-    if (offsets.size() > kMaxCandidates) {
-      m_collect_failed = true;
-      return;
-    }
-    if (ordinal > kMaxPrimaryCandidates) {
-      // An empty run list would look exactly like an empty index: every worker
-      // would report success and the rows would be lost.
-      m_overflow = true;
-      return;
-    }
-  }
-
-  m_offsets = std::move(offsets);
-  m_runs = std::move(runs);
-  m_max_ordinal = ordinal ? ordinal - 1 : 0;
+  std::sort(m_ranges.begin(), m_ranges.end(), [](const ImcuRange &a, const ImcuRange &b) { return a.start < b.start; });
+  m_walk.init_scan(nullptr, 0, true, nullptr, 0, false);
 }
 
 void IndexScanSource::CommitStats() {
@@ -1163,7 +1082,7 @@ void IndexScanSource::CommitStats() {
 
   Opt_trace_object wrapper(&thd->opt_trace);
   Opt_trace_object trace(&thd->opt_trace, "rapid_parallel_index_scan");
-  trace.add("candidates", static_cast<ulonglong>(m_max_ordinal + 1)).add("runs", static_cast<ulonglong>(m_runs.size()));
+  trace.add("candidates", static_cast<ulonglong>(m_next_ordinal)).add("runs", static_cast<ulonglong>(m_runs.load()));
 }
 
 class IndexScanSource::LocalState final : public LocalSourceState {
@@ -1183,21 +1102,6 @@ class IndexScanSource::LocalState final : public LocalSourceState {
   ParallelResultType GetData(ExecutionContext &context, DataChunk &chunk) override {
     if (context.Cancelled()) return ParallelResultType::kFinished;
 
-    if (!m_checked_flags) {
-      m_checked_flags = true;
-      if (m_source->m_collect_failed) {
-        context.RequestSerialRetry();
-        return ParallelResultType::kFinished;
-      }
-
-      if (m_source->m_overflow) {
-        context.Fail();
-        return ParallelResultType::kFinished;
-      }
-
-      if (m_source->m_runs.empty()) return ParallelResultType::kFinished;
-    }
-
     if (!chunk.Prepare(m_source->m_fields, ParallelSource::kBatchRows)) {
       context.Fail();
       return ParallelResultType::kFinished;
@@ -1208,43 +1112,42 @@ class IndexScanSource::LocalState final : public LocalSourceState {
     for (;;) {
       if (context.Cancelled()) return ParallelResultType::kFinished;
 
-      if (!m_has_run) {
-        const size_t run_index = m_source->m_next_run.fetch_add(1, std::memory_order_relaxed);
-        if (run_index >= m_source->m_runs.size()) return ParallelResultType::kFinished;
-
-        const Run &run = m_source->m_runs[run_index];
-        if (run.imcu >= m_source->m_inputs.imcus.size()) {
-          context.Fail();
+      if (m_pos == m_count) {
+        // Preserve index order across workers. A key update can leave two ART
+        // entries for one row, requiring the serial cursor's key recheck.
+        std::lock_guard lock(m_source->m_cursor_mutex);
+        m_count = m_source->m_walk.read_rowids(m_ids.data(), capacity, false);
+        m_pos = 0;
+        m_ordinal = m_source->m_next_ordinal;
+        if (m_source->m_index->has_versioned_keys() || m_count > m_source->m_max_ordinal + 1 - m_ordinal) {
+          context.RequestSerialRetry();
           return ParallelResultType::kFinished;
         }
-
-        if (!m_source->m_inputs.imcus[run.imcu]) continue;
-
-        m_run_index = run_index;
-        m_offset = 0;
-        m_has_run = true;
-        m_context.rows_returned = 0;
+        if (!m_count) return ParallelResultType::kFinished;
+        m_source->m_next_ordinal += m_count;
       }
 
-      const Run &run = m_source->m_runs[m_run_index];
-      if (m_offset >= run.count) {
-        m_has_run = false;
+      const auto &ranges = m_source->m_ranges;
+      const row_id_t id = m_ids[m_pos];
+      auto it = std::upper_bound(ranges.begin(), ranges.end(), id,
+                                 [](row_id_t key, const ImcuRange &r) { return key < r.start; });
+      if (it == ranges.begin() || id >= std::prev(it)->end) {
+        ++m_pos;
         continue;
       }
-
-      const auto &imcu = m_source->m_inputs.imcus[run.imcu];
-      const size_t slice_offset = m_offset;
-      const size_t count = std::min(capacity, run.count - slice_offset);
-      // scan_rows_vectorized() reports rows in the order their offsets were
-      // given, so a single cursor over the run maps every callback back to the
-      // ordinal that candidate had in index order.
-      const uint32_t *base = m_source->m_offsets.data() + run.begin;
-      if (run.contiguous) {
-        m_gather.resize(count);
-        std::iota(m_gather.begin(), m_gather.end(), *base + slice_offset);
-      } else {
-        m_gather.assign(base + slice_offset, base + slice_offset + count);
-      }
+      const auto &range = *std::prev(it);
+      const auto &imcu = m_source->m_inputs.imcus[range.index];
+      const uint64_t ordinal = m_ordinal + m_pos;
+      m_context.rows_returned = 0;
+      m_gather.clear();
+      bool contiguous = true;
+      do {
+        const auto offset = static_cast<uint32_t>(m_ids[m_pos++] - range.start);
+        if (!m_gather.empty() && offset != m_gather.back() + 1) contiguous = false;
+        m_gather.push_back(offset);
+      } while (m_pos < m_count && m_ids[m_pos] >= range.start && m_ids[m_pos] < range.end);
+      const size_t count = m_gather.size();
+      m_source->m_runs.fetch_add(1, std::memory_order_relaxed);
       const uint32_t *offsets = m_gather.data();
       size_t next_candidate{0};
       bool failed{false};
@@ -1295,17 +1198,17 @@ class IndexScanSource::LocalState final : public LocalSourceState {
           }
         }
 
-        chunk.ordinals.push_back(run.ordinal + slice_offset + next_candidate);
+        chunk.ordinals.push_back(ordinal + next_candidate);
         ++next_candidate;
       };
-      if (run.contiguous) {
+      if (contiguous) {
         imcu->scan(&m_context, *offsets, count, m_source->m_inputs.predicates, m_source->m_projection, collect,
                    SIZE_MAX, [&](size_t start, const uint16_t *selected, size_t rows) {
                      if (failed || !Imcs::AppendScanColumns(m_context, start, selected, rows, chunk.columns, nullptr))
                        return false;
                      for (size_t i = 0; i < rows; ++i) {
                        next_candidate = start - *offsets + (selected ? selected[i] : i) + 1;
-                       chunk.ordinals.push_back(run.ordinal + slice_offset + next_candidate - 1);
+                       chunk.ordinals.push_back(ordinal + next_candidate - 1);
                      }
                      return true;
                    });
@@ -1318,7 +1221,6 @@ class IndexScanSource::LocalState final : public LocalSourceState {
         return ParallelResultType::kFinished;
       }
 
-      m_offset += count;
       if (chunk.ordinals.empty()) continue;
 
       chunk.rows = chunk.ordinals.size();
@@ -1331,10 +1233,9 @@ class IndexScanSource::LocalState final : public LocalSourceState {
   ResMgmt::BoundedMemoryResource::Reservation m_scratch;
   Rapid_scan_context m_context;
   std::vector<uint32_t> m_gather;
-  size_t m_run_index{0};
-  size_t m_offset{0};
-  bool m_has_run{false};
-  bool m_checked_flags{false};
+  std::array<row_id_t, ParallelSource::kBatchRows> m_ids;
+  size_t m_pos{0}, m_count{0};
+  uint64_t m_ordinal{0};
 };
 
 std::unique_ptr<LocalSourceState> IndexScanSource::CreateLocalState(ExecutionContext &context) {

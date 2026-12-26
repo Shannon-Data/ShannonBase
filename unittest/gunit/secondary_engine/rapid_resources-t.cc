@@ -941,6 +941,21 @@ TEST(RapidAutoResourcesTest, ReconfigurationCanPauseAdmissionUntilSetupFinishes)
 }  // namespace ShannonBase::ResMgmt
 
 namespace ShannonBase::ResMgmt {
+TEST(RapidResourcesTest, ParallelWorkerAdmissionGrantsAvailableLanes) {
+  WorkGovernor governor;
+  ASSERT_TRUE(governor.configure_parallel_limit(6));
+  auto first = governor.try_acquire_parallel_workers(3);
+  ASSERT_TRUE(first);
+  EXPECT_FALSE(governor.try_acquire_parallel_workers(8));
+  auto second = governor.try_acquire_parallel_workers(8, 2);
+  EXPECT_EQ(3u, second.size());
+  EXPECT_EQ(6u, governor.parallel_snapshot().active);
+  second.reset();
+  auto third = governor.try_acquire_parallel_workers(2);
+  EXPECT_FALSE(governor.try_acquire_parallel_workers(8, 2));
+  EXPECT_EQ(5u, governor.parallel_snapshot().active);
+}
+
 TEST(RapidResourcesTest, ParallelWorkerAdmissionIsGlobalAndNonblockingEvenWhenOff) {
   WorkGovernor governor;
   ASSERT_TRUE(governor.configure(IsolationMode::OFF, {4, 2, 1}));

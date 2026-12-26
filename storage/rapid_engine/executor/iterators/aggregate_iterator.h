@@ -48,6 +48,7 @@
 #include "sql/item_sum.h"
 #include "sql/iterators/basic_row_iterators.h"
 #include "sql/iterators/row_iterator.h"
+#include "sql/iterators/timing_iterator.h"
 #include "sql/mem_root_array.h"
 #include "sql/pack_rows.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
@@ -190,11 +191,14 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
 
   static constexpr size_t kDefaultHashMemoryLimit = 64ULL * SHANNON_MB;
 
+  // The remaining quarter funds auxiliary buffers outside the hash arena.
+  static constexpr size_t HashArenaBudget(size_t grant) { return grant - grant / 4; }
+
   VectorizedAggregateIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, JOIN *join,
                               pack_rows::TableCollection tables, bool rollup, AggregateStrategy strategy,
                               ORDER *hash_output_order = nullptr, double expected_rows = 0.0,
                               size_t hash_memory_limit = kDefaultHashMemoryLimit, RuntimeJoinKeySet *key_set = nullptr,
-                              Field *key_set_field = nullptr);
+                              Field *key_set_field = nullptr, Item *having = nullptr);
 
   ~VectorizedAggregateIterator() override;
 
@@ -846,7 +850,11 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
 
     struct WorkerGroups {
       explicit WorkerGroups(std::shared_ptr<SharedGrowthMemory> shared)
-          : memory(std::move(shared)), group_pool(&memory), groups(std::in_place, &group_pool) {}
+          : memory(std::move(shared)),
+            // Bound growth to one batch per size class. A geometric chunk
+            // request can otherwise force a spill in a nearly full partition.
+            group_pool(std::pmr::pool_options{Parallel::ParallelSource::kBatchRows, 0}, &memory),
+            groups(std::in_place, &group_pool) {}
 
       std::mutex mutex;
       WorkerMemory memory;
@@ -902,7 +910,9 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     std::pmr::list<Stream> streams;
     std::pmr::vector<const Block *> order;
     size_t block{0}, offset{0};
+    std::optional<int128_t> exclusive_lower_bound;
   };
+  Item *const m_having;
   std::unique_ptr<OrderedGroups> m_ordered_groups;
   int TryOrderedGroups();
   int ReadOrderedGroup();
@@ -1105,7 +1115,15 @@ class VectorizedTemptableAggregateIterator final : public TableRowIterator {
                                        Temp_table_param *temp_table_param, TABLE *table,
                                        unique_ptr_destroy_only<RowIterator> table_iterator, JOIN *join, int ref_slice,
                                        pack_rows::TableCollection tables, bool rollup, AggregateStrategy strategy,
-                                       ORDER *hash_output_order, double expected_rows, size_t hash_memory_limit);
+                                       ORDER *hash_output_order, double expected_rows, size_t hash_memory_limit)
+      : TableRowIterator(thd, table),
+        m_agg_iterator(NewIterator<VectorizedAggregateIterator>(thd, thd->mem_root, std::move(subquery_iterator), join,
+                                                                std::move(tables), rollup, strategy, hash_output_order,
+                                                                expected_rows, hash_memory_limit)),
+        m_table_iterator(std::move(table_iterator)),
+        m_temp_table_param(temp_table_param),
+        m_join(join),
+        m_ref_slice(ref_slice) {}
 
   bool Init() override;
   int Read() override;

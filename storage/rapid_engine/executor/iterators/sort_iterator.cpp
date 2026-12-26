@@ -109,26 +109,6 @@ bool VectorizedSortIterator::CanVectorize(const Filesort *filesort, bool unwrap_
   return true;
 }
 
-VectorizedSortIterator::VectorizedSortIterator(THD *thd, Filesort *filesort,
-                                               unique_ptr_destroy_only<RowIterator> source,
-                                               pack_rows::TableCollection tables, size_t memory_budget,
-                                               ha_rows *examined_rows)
-    : RowIterator(thd),
-      m_memory_reservation(ResMgmt::reserve_query_memory(thd, ResMgmt::QueryMemoryOperator::kSort, memory_budget)),
-      m_sort_memory(m_memory_reservation.bytes() / 2),
-      m_aux_memory(m_memory_reservation.bytes() - m_memory_reservation.bytes() / 2),
-      m_filesort(filesort),
-      m_source(std::move(source)),
-      m_tables(std::move(tables)),
-      m_memory_budget(m_memory_reservation.bytes()),
-      m_examined_rows(examined_rows),
-      m_keys(&m_sort_memory),
-      m_payload(&m_sort_memory),
-      m_payload_offsets(&m_sort_memory),
-      m_order(&m_sort_memory) {}
-
-VectorizedSortIterator::~VectorizedSortIterator() = default;
-
 bool VectorizedSortIterator::ResetState() {
   decltype(m_runs)(&m_aux_memory).swap(m_runs);
   m_spool.reset();

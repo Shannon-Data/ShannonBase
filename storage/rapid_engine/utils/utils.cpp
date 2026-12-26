@@ -563,7 +563,7 @@ rpd_columns_container rpd_columns_snapshot() { return RpdColumnRegistry::Instanc
 
 size_t rpd_columns_count() { return RpdColumnRegistry::Instance().size(); }
 
-bool rapid_column_live_stats(uint table_id, uint column_id, rpd_column_live_stats_t *out, bool want_dict_size) {
+bool rapid_column_live_stats(table_id_t table_id, uint column_id, rpd_column_live_stats_t *out, bool want_dict_size) {
   if (!out) return false;
 
   auto rpd_table = Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<ShannonBase::Imcs::RpdTable>>(table_id);

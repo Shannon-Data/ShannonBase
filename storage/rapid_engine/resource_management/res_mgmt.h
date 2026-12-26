@@ -155,13 +155,16 @@ class WorkGovernor {
     size_t m_count{0};
   };
 
-  WorkerLease try_acquire_parallel_workers(size_t count) {
+  // Exact by default. Adaptive pipelines size their state from the returned lease.
+  WorkerLease try_acquire_parallel_workers(size_t count, size_t minimum = 0) {
     std::lock_guard lock(m_mutex);
     if (!count || m_stopping) return {};
     // 0 means "as many as this process can run" (see parallel_limit()); using
     // the raw field would reject every request in that configuration.
     const size_t limit = m_parallel_limit ? m_parallel_limit : SHANNON_HARDWARE_WORKERS;
-    if (count > limit || m_parallel_stats.active > limit - count) {
+    if (!minimum) minimum = count;
+    count = std::min(count, limit - std::min(limit, m_parallel_stats.active));
+    if (count < minimum) {
       ++m_parallel_stats.rejected;
       return {};
     }

@@ -34,6 +34,7 @@
 #include "storage/rapid_engine/executor/iterators/sort_iterator.h"
 #include "storage/rapid_engine/executor/iterators/stream_iterator.h"
 #include "storage/rapid_engine/optimizer/optimizer.h"
+#include "storage/rapid_engine/optimizer/rules/condition_pushdown.h"
 
 #include "sql/filesort.h"                                    // Filesort
 #include "sql/join_optimizer/access_path.h"                  // AccessPath
@@ -231,15 +232,22 @@ std::string ScanTable::ToString(int indent) const {
 }
 
 AccessPath *Filter::ToAccessPath(THD *thd) {
+  if (this->row_mode && !children.empty() && children[0]) children[0]->row_mode = true;
+  AccessPath *child = (!children.empty() && children[0]) ? children[0]->ToAccessPath(thd) : nullptr;
+
+  if (!row_mode && PredicatePushDown::push_into_ordered_aggregate(*this, child)) return child;
+
   auto *path = new (thd->mem_root) AccessPath();
   path->type = AccessPath::FILTER;
-  if (this->row_mode && !children.empty() && children[0]) children[0]->row_mode = true;
-  path->filter().child = (!children.empty() && children[0]) ? children[0]->ToAccessPath(thd) : nullptr;
+  path->filter().child = child;
   path->filter().condition = this->condition;
   path->filter().materialize_subqueries =
       this->original_path ? this->original_path->filter().materialize_subqueries : false;
 
-  path->vectorized = !this->row_mode && AllChildrenVectorized({path->filter().child});
+  // A residual HAVING consumes Item_sum state, which is not part of a
+  // TABLE row image. Prefetching it through ReadBatchViaRows would leave
+  // every row in the batch pointing at the last group's aggregate values.
+  path->vectorized = !row_mode && AllChildrenVectorized({child}) && child->type != AccessPath::AGGREGATE;
   path->secondary_engine_data = nullptr;
   PropagateCostAndRows(this, path);
   // A residual filter forwards its child's transport unless a subquery forces row re-entry.

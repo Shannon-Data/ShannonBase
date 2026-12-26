@@ -1,0 +1,14 @@
+CREATE TABLE recovery_replace(id INT PRIMARY KEY) SECONDARY_ENGINE=rapid;
+INSERT INTO recovery_replace VALUES (1);
+ALTER TABLE recovery_replace SECONDARY_LOAD;
+# restart: --rapid_reload_on_restart=ON --debug=d,rapid_pause_restart_recovery
+SET DEBUG_SYNC='now WAIT_FOR rapid_restart_recovery_paused';
+DROP TABLE recovery_replace;
+CREATE TABLE recovery_replace(id INT PRIMARY KEY) SECONDARY_ENGINE=rapid;
+SET DEBUG_SYNC='now SIGNAL rapid_restart_recovery_continue';
+include/wait_for_pattern_in_file.inc [RecoveryJob: skipping test.recovery_replace because its dictionary entry changed]
+SELECT COUNT(*) FROM performance_schema.rpd_table_id WHERE SCHEMA_NAME='test' AND TABLE_NAME='recovery_replace';
+COUNT(*)
+0
+SET DEBUG_SYNC='RESET';
+DROP TABLE recovery_replace;

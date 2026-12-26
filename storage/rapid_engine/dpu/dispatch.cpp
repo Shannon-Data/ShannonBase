@@ -33,6 +33,7 @@
 #include <mutex>
 #include <vector>
 
+#include "include/scope_guard.h"
 #include "storage/rapid_engine/dpu/host/host_backend.h"
 
 namespace ShannonBase {
@@ -206,11 +207,8 @@ Status DeviceDispatcher::Execute(const KernelRequest &request, const KernelResul
     m_impl->claimed.fetch_add(1, std::memory_order_relaxed);
   }
 
-  struct ActiveCall {
-    std::atomic<size_t> &count;
-
-    ~ActiveCall() { count.fetch_sub(1, std::memory_order_relaxed); }
-  } active_call{claimant->m_active_calls};
+  auto active_call =
+      create_scope_guard([claimant] { claimant->m_active_calls.fetch_sub(1, std::memory_order_relaxed); });
 
   const auto start = std::chrono::steady_clock::now();
   const Status status = claimant->Execute(request, result);

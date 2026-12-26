@@ -382,7 +382,9 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
 
     ++rows;
     ++m_inner_pos;
-    if (m_type == JoinType::SEMI || m_inner_single_row) FinishProbe();
+    // An EQ_REF window holds one result per matching key. Let the position
+    // map advance to the next key, including any intervening missing keys.
+    if (m_type == JoinType::SEMI || (m_inner_single_row && !m_window_active)) FinishProbe();
   }
 
   return 0;
@@ -390,8 +392,8 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
 
 void BatchNestedLoop::StartLookupWindow() {
   const bool previous_window = std::exchange(m_window_active, false);
-  if (!m_inner_active || m_inner_single_row || m_outer_pos || m_outer_rows < 2 ||
-      (m_type != JoinType::INNER && m_type != JoinType::OUTER) || m_inner_tables.tables().size() != 1)
+  if (!m_inner_active || m_outer_pos || m_outer_rows < 2 || (m_type != JoinType::INNER && m_type != JoinType::OUTER) ||
+      m_inner_tables.tables().size() != 1)
     return;
 
   auto *input = m_inner_active;
@@ -641,7 +643,7 @@ bool BatchNestedLoop::BindOuter() {
 
     field->set_notnull();
 
-    auto dictionary = m_outer_batch->Dictionary(field);
+    auto dictionary = Utils::Util::is_string(field->type()) ? m_outer_batch->Dictionary(field) : nullptr;
     if (dictionary) {
       uint32 code;
       std::memcpy(&code, chunk.data_fast(row), sizeof(code));
@@ -976,27 +978,5 @@ std::unique_ptr<Parallel::ParallelSource> BatchNestedLoop::CreateParallelSource(
                                             inner_fields, output_columns, replay->RowCount());
 }
 }  // namespace detail
-
-VectorizedNestedLoopIterator::VectorizedNestedLoopIterator(THD *thd, unique_ptr_destroy_only<RowIterator> outer,
-                                                           unique_ptr_destroy_only<RowIterator> inner, JoinType type,
-                                                           bool pfs_batch_mode,
-                                                           const Prealloced_array<TABLE *, 4> &tables, size_t budget,
-                                                           double estimate)
-    : VectorizedRecordIterator(
-          thd,
-          NewIterator<NestedLoopIterator>(thd, thd->mem_root, std::move(outer), std::move(inner), type, pfs_batch_mode),
-          tables, budget, estimate, "nested_loop_join", ResMgmt::QueryMemoryOperator::kNestedLoop) {}
-
-VectorizedNestedLoopIterator::VectorizedNestedLoopIterator(THD *thd, unique_ptr_destroy_only<RowIterator> outer,
-                                                           unique_ptr_destroy_only<RowIterator> inner, JoinType type,
-                                                           bool pfs, const Prealloced_array<TABLE *, 4> &tables,
-                                                           const Prealloced_array<TABLE *, 4> &outer_tables,
-                                                           const Prealloced_array<TABLE *, 4> &inner_tables,
-                                                           size_t budget, double estimate, bool inner_single_row)
-    : VectorizedRecordIterator(
-          thd,
-          NewIterator<detail::BatchNestedLoop>(thd, thd->mem_root, std::move(outer), std::move(inner), type, pfs,
-                                               tables, outer_tables, inner_tables, budget / 2, inner_single_row),
-          tables, budget / 2, estimate, "nested_loop_join", ResMgmt::QueryMemoryOperator::kNestedLoop) {}
 }  // namespace Executor
 }  // namespace ShannonBase

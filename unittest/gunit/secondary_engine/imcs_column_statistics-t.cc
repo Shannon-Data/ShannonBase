@@ -25,6 +25,7 @@
 */
 
 #include <gtest/gtest.h>
+#include <cmath>
 #include <vector>
 
 #include "storage/rapid_engine/imcs/col0stats.h"
@@ -52,6 +53,19 @@ TEST(ColumnStatisticsTest, CostingSnapshotSurvivesSubsequentFinalization) {
   EXPECT_EQ(201U, frozen.counters.row_count);
   EXPECT_DOUBLE_EQ(0, frozen.histogram->estimate_equality_selectivity(100));
   EXPECT_DOUBLE_EQ(1, frozen.histogram->estimate_equality_selectivity(42));
+}
+
+TEST(ColumnStatisticsTest, InclusiveEndpointsWithoutHistogram) {
+  ColumnStatistics stats(0, "col", MYSQL_TYPE_LONG);
+  stats.update(1.0);
+  stats.update(2.0);
+  stats.finalize();
+  ASSERT_EQ(nullptr, stats.get_histogram());
+  EXPECT_DOUBLE_EQ(0.5, stats.estimate_range_selectivity(0, 1));
+  EXPECT_DOUBLE_EQ(0.5, stats.estimate_range_selectivity(2, 3));
+  EXPECT_DOUBLE_EQ(0, stats.estimate_range_selectivity(0, std::nextafter(1.0, 0.0)));
+  EXPECT_DOUBLE_EQ(0, stats.estimate_range_selectivity(std::nextafter(2.0, 3.0), 3));
+  EXPECT_DOUBLE_EQ(1, stats.estimate_range_selectivity(1, 2));
 }
 
 TEST(ColumnStatisticsTest, ConstantRangeSelectivity) {

@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
+#include "storage/rapid_engine/include/rapid_const.h"
 
 namespace ShannonBase {
 struct RapidShare;
@@ -164,7 +165,7 @@ struct rpd_table_meta_info_t {
 };
 
 struct SHANNON_ALIGNAS TableInfo {
-  uint tid{0};
+  table_id_t tid{0};
 
   std::string schema_name, table_name, secondary_engine;
 

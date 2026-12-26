@@ -623,20 +623,20 @@ double ColumnStatistics::estimate_range_selectivity(double lower, double upper) 
   // unknown selectivity instead of using invalid numeric min/max values.
   if (is_string_type()) return 0.5;
 
-  // Fallback: uniform distribution assumption
-  const double min_v = m_basic_stats.min_value.load(std::memory_order_relaxed);
-  const double max_v = m_basic_stats.max_value.load(std::memory_order_relaxed);
-  if (are_equal(min_v, max_v)) {
-    // Constant column: if the query range contains the single value, selectivity is 1.0.
-    return (lower <= min_v && upper >= max_v) ? 1.0 : 0.0;
-  }
+  return uniform_range_selectivity(lower, upper, m_basic_stats.min_value.load(std::memory_order_relaxed),
+                                   m_basic_stats.max_value.load(std::memory_order_relaxed),
+                                   m_basic_stats.distinct_count.load(std::memory_order_relaxed));
+}
 
-  const double range = max_v - min_v;
-  const double overlap_lower = std::max(lower, min_v);
-  const double overlap_upper = std::min(upper, max_v);
-  if (overlap_upper <= overlap_lower) return 0.0;
-
-  return std::min(1.0, (overlap_upper - overlap_lower) / range);
+double ColumnStatistics::uniform_range_selectivity(double lower, double upper, double minimum, double maximum,
+                                                   uint64_t ndv) {
+  lower = std::max(lower, minimum);
+  upper = std::min(upper, maximum);
+  if (lower > upper) return 0.0;
+  if (minimum == maximum) return 1.0;
+  // An inclusive endpoint has the same estimated frequency as equality.
+  if (lower == upper) return ndv ? 1.0 / ndv : 0.0;
+  return (upper - lower) / (maximum - minimum);
 }
 
 double ColumnStatistics::estimate_equality_selectivity(double value) const {

@@ -13,7 +13,7 @@ SET DEBUG_SYNC='rapid_parallel_workers_started SIGNAL one_started WAIT_FOR one_c
 SELECT SUM(v)=2450035000,COUNT(*)=70000 FROM t;
 SET DEBUG_SYNC='now WAIT_FOR one_started';
 SET use_secondary_engine=FORCED;
-SET rapid_parallel_workers=2;
+SET rapid_parallel_workers=4;
 SET optimizer_switch='hypergraph_optimizer=on';
 SET DEBUG_SYNC='rapid_parallel_workers_started SIGNAL two_started WAIT_FOR two_continue';
 SELECT SUM(v)=2450035000,COUNT(*)=70000 FROM t;
@@ -23,9 +23,12 @@ SET DEBUG_SYNC='now WAIT_FOR two_started';
 SET use_secondary_engine=FORCED;
 SET rapid_parallel_workers=2;
 SET optimizer_switch='hypergraph_optimizer=on';
+SET SESSION debug='+d,rapid_stats';
 SELECT SUM(v)=2450035000,COUNT(*)=70000 FROM t;
 SUM(v)=2450035000	COUNT(*)=70000
 1	1
+SET SESSION debug='-d,rapid_stats';
+include/wait_for_pattern_in_file.inc [RAPID_STATS .* parallel_tasks=0]
 # Concurrent committed insert/update/delete cannot change either reader's snapshot.
 SET use_secondary_engine=OFF;
 UPDATE t SET v=-v WHERE id<=2000;

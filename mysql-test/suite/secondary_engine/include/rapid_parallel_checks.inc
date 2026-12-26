@@ -35,6 +35,10 @@ if ($parallel_check == 'trace') {
   SET @parallel_ok = (SELECT
          JSON_VALUE(TRACE,'$.steps[*].rapid_parallel.parallel_capable')
            = @parallel_capable
+     AND JSON_VALUE(TRACE,'$.steps[*].rapid_parallel.recommended_workers' RETURNING UNSIGNED)
+         = IF(@parallel_capable='yes',
+              LEAST(JSON_VALUE(TRACE,'$.steps[*].rapid_parallel.session_workers' RETURNING UNSIGNED),
+                    @@global.rapid_parallel_max_workers), 1)
      AND IFNULL(JSON_VALUE(TRACE,'$.steps[*].rapid_parallel.blocked_by'),'absent')
            = @parallel_blocked_by
      AND JSON_EXTRACT(TRACE,'$.steps[*].rapid_parallel.candidates[*].operator')

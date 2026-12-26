@@ -81,6 +81,10 @@ struct SecondaryLoadedTable {
   std::string schema_name;
   std::string table_name;
   bool is_partitioned{false};
+  uint64_t dd_id{0};
+  uint64_t se_id{0};
+
+  bool still_loaded(THD *thd, bool *loaded) const;
 };
 
 /**

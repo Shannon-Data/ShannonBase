@@ -280,6 +280,12 @@ inline size_t WorkersForSource(const ParallelSource &source, size_t limit) {
 // Session-configured worker limit (capped by hardware), the analogue of a
 // pipeline's MaxThreads(THD*).
 unsigned MaxThreads(THD *thd);
+
+// Background workers cannot run in a user AP group or on AUTO's TP cores.
+inline bool WorkersAllowed(ResMgmt::IsolationMode mode) {
+  return mode != ResMgmt::IsolationMode::AUTO && mode != ResMgmt::IsolationMode::STRICT_CPU;
+}
+
 void RegisterParallelThreads();
 // Uses the same os_thread_create / IB_thread / internal THD lifecycle as
 // change propagation. The statement joins parked workers at teardown.

@@ -1,0 +1,18 @@
+SET use_secondary_engine=OFF;
+SET GLOBAL rapid_change_propagation_mode=COMMITTED_BINLOG;
+CREATE TABLE self_binlog(id INT PRIMARY KEY, v INT) SECONDARY_ENGINE=rapid;
+INSERT INTO self_binlog VALUES (1,10),(2,20);
+SELECT SUM(v) FROM self_binlog;
+SUM(v)
+30
+SET GLOBAL rapid_self_load_enabled=ON;
+SET GLOBAL rapid_self_load_enabled=OFF;
+UPDATE self_binlog SET v=11 WHERE id=1;
+SET use_secondary_engine=FORCED;
+SELECT * FROM self_binlog ORDER BY id;
+id	v
+1	11
+2	20
+SET use_secondary_engine=OFF;
+DROP TABLE self_binlog;
+SET GLOBAL rapid_change_propagation_mode=CAPTURE;

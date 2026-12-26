@@ -6,9 +6,29 @@
 #include <gtest/gtest.h>
 
 #include "storage/rapid_engine/autopilot/loader.h"
+#include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase::Autopilot::detail {
+
+TEST(RapidAutopilotHelpersTest, QuarantineUsesFullTableId) {
+  using RpdMirror::Registry;
+  LoadedTables tables;
+  auto *previous = loaded_tables();
+  set_loaded_tables(&tables);
+  constexpr table_id_t high = (table_id_t{1} << 32) + 42;
+  Registry::seed(42, "wide_id", "low", "RAPID", false, 0);
+  Registry::seed(high, "wide_id", "high", "RAPID", false, 0);
+  set_loaded_tables(previous);
+  Registry::mark_stale(high, stale_reason_t::RELOAD_REQUIRED);
+  EXPECT_EQ(high, Registry::find("wide_id.high")->tid);
+  EXPECT_EQ(load_status_t::STALE_RPDGSTABSTATE, Registry::find("wide_id.high")->load_status());
+  EXPECT_NE(load_status_t::STALE_RPDGSTABSTATE, Registry::find("wide_id.low")->load_status());
+  Registry::mark_unloaded("wide_id", "high");
+  EXPECT_EQ(load_status_t::NOLOAD_RPDGSTABSTATE, Registry::find("wide_id.high")->load_status());
+  Registry::erase("wide_id", "high");
+  Registry::erase("wide_id", "low");
+}
 
 TEST(RapidAutopilotHelpersTest, MemoryThresholdDoesNotOverflow) {
   constexpr uint64_t max = std::numeric_limits<uint64_t>::max();

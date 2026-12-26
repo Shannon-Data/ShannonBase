@@ -747,12 +747,7 @@ std::unique_ptr<Executor::Parallel::ParallelSource> RapidCursor::create_parallel
     if (!field || field->table != m_data_source || field->is_flag_set(NOT_SECONDARY_FLAG)) return {};
   }
 
-  // Index-driven scan. The ART cursor cannot be shared, so the candidate walk
-  // is folded into per-IMCU runs here, before any worker starts; only the
-  // materialization is parallel. Requirements: nothing read yet (a serial
-  // fallback must still start at the beginning) and an index without versioned
-  // keys, because a per-candidate key re-check needs the ART key bytes and this
-  // path deliberately keeps none.
+  // Only a fresh forward cursor can be replayed if a key changes mid-scan.
   if (m_index_iter != nullptr) {
     if (index_reverse || m_index_scan_started || m_index_exhausted || m_rows_returned != 0 || m_rows_skipped != 0 ||
         m_scan_state.row_in_batch != 0 || m_scan_state.batch_size != 0 || m_active_index == MAX_KEY)
@@ -762,28 +757,16 @@ std::unique_ptr<Executor::Parallel::ParallelSource> RapidCursor::create_parallel
     auto *index = m_rpd_table->get_index(static_cast<uint>(m_active_index));
     if (desc == nullptr || index == nullptr || !index->initialized()) return {};
 
-    const auto *key_index = m_rpd_table->get_index(desc->key_name);
-    if (key_index == nullptr || key_index->has_versioned_keys()) return {};
+    if (index->has_versioned_keys()) return {};
 
-    // Gate on the row bound before paying for the ART walk the source runs in
-    // its constructor; a caller must not pay to enumerate an index it will not
-    // split, and more candidates than the source can hold fall back to serial.
     size_t row_bound{0};
     for (const auto &imcu : m_scan_imcus) {
       if (imcu) row_bound += imcu->get_row_count();
     }
 
     if (row_bound < 2 * Executor::Parallel::ParallelScanState::kClaimRows) return {};
-    const size_t limit = static_cast<uint>(m_active_index) == m_data_source->s->primary_key
-                             ? Executor::Parallel::IndexScanSource::kMaxPrimaryCandidates
-                             : Executor::Parallel::IndexScanSource::kMaxCandidates;
-    if (row_bound > limit) return {};
-    auto source = std::make_unique<Executor::Parallel::IndexScanSource>(memory, m_scan_context.get(), m_scan_imcus,
-                                                                        m_scan_predicates, fields, index->impl());
-    // A concurrent key update publishes the versioned flag before inserting
-    // its new ART entry. Discard a walk that could contain both versions.
-    if (key_index->has_versioned_keys() || source->MaxThreads() < 2) return {};
-    return source;
+    return std::make_unique<Executor::Parallel::IndexScanSource>(memory, m_scan_context.get(), m_scan_imcus,
+                                                                 m_scan_predicates, fields, index, row_bound);
   }
 
   if (m_scan_state.curr_row_idx.load(std::memory_order_acquire) != 0) return {};

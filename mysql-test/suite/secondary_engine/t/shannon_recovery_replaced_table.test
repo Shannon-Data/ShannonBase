@@ -1,0 +1,20 @@
+# Replace the table after DD discovery and before the recovery job takes MDL.
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/no_ps_protocol.inc
+CREATE TABLE recovery_replace(id INT PRIMARY KEY) SECONDARY_ENGINE=rapid;
+INSERT INTO recovery_replace VALUES (1);
+ALTER TABLE recovery_replace SECONDARY_LOAD;
+--let $restart_parameters = restart: --rapid_reload_on_restart=ON --debug=d,rapid_pause_restart_recovery
+--source include/restart_mysqld.inc
+SET DEBUG_SYNC='now WAIT_FOR rapid_restart_recovery_paused';
+DROP TABLE recovery_replace;
+CREATE TABLE recovery_replace(id INT PRIMARY KEY) SECONDARY_ENGINE=rapid;
+SET DEBUG_SYNC='now SIGNAL rapid_restart_recovery_continue';
+--let $grep_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $grep_pattern = RecoveryJob: skipping test.recovery_replace because its dictionary entry changed
+--let $wait_timeout = 30
+--source include/wait_for_pattern_in_file.inc
+SELECT COUNT(*) FROM performance_schema.rpd_table_id WHERE SCHEMA_NAME='test' AND TABLE_NAME='recovery_replace';
+SET DEBUG_SYNC='RESET';
+DROP TABLE recovery_replace;

@@ -27,21 +27,22 @@
 #define __SHANNONBASE_RECORD_ITERATOR_H__
 
 #include <atomic>
+#include <memory>
 #include <optional>
 
 #include "sql/join_type.h"
 #include "sql/pack_rows.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
+#include "storage/rapid_engine/handler/ha_shannon_rapid.h"
 #include "storage/rapid_engine/imcs/index/iterator.h"
 #include "storage/rapid_engine/imcs/index/key_codec.h"
+#include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/include/rapid_context.h"
 
 class AccessPath;
 struct Index_lookup;
 
 namespace ShannonBase {
-class ha_rapid;
-
 namespace Imcs {
 class Imcu;
 }
@@ -90,17 +91,18 @@ namespace detail {
 class LookupSource final : public Parallel::ParallelSource {
  public:
   LookupSource(const IndexProbeWindow &window, Imcs::Index::ART *index, const Imcs::ArtIndexDescriptor &descriptor,
-               std::pmr::vector<IndexProbeWindow::Range> &ranges);
+               std::pmr::vector<IndexProbeWindow::Range> &ranges)
+      : m_window(window), m_index(index), m_descriptor(descriptor), m_ranges(ranges) {}
 
   static constexpr size_t kKeys = 32;
-  size_t MaxThreads() const override;
-  uint64_t MaxOrdinal() const override;
-  size_t LocalStateBytes() const override;
+  size_t MaxThreads() const override { return (m_window.count + kKeys - 1) / kKeys; }
+  uint64_t MaxOrdinal() const override { return m_window.count - 1; }
+  size_t LocalStateBytes() const override { return sizeof(Local) + m_descriptor.max_art_key_length; }
 
   class Local final : public Parallel::LocalSourceState {
    public:
-    explicit Local(LookupSource &source);
-    void Assign(size_t slot);
+    explicit Local(LookupSource &source) : m_source(source), m_cursor(source.m_index) {}
+    void Assign(size_t slot) { m_begin = slot * LookupSource::kKeys; }
     Parallel::ParallelResultType GetData(Parallel::ExecutionContext &ctx, DataChunk &chunk) override;
 
    private:
@@ -110,7 +112,10 @@ class LookupSource final : public Parallel::ParallelSource {
     Imcs::Index::RapidKeyCodec::KeyBuffer m_key;
   };
 
-  std::unique_ptr<Parallel::LocalSourceState> CreateLocalState(Parallel::ExecutionContext &) override;
+  std::unique_ptr<Parallel::LocalSourceState> CreateLocalState(Parallel::ExecutionContext &) override {
+    return std::make_unique<Local>(*this);
+  }
+
   std::atomic<bool> retry{false};
 
  private:
@@ -286,7 +291,8 @@ class LookupJoinSource::LocalState final : public Parallel::LocalSourceState {
 // skip_init prevents a second Init() after runtime capability negotiation.
 class BorrowedRows final : public RowIterator {
  public:
-  BorrowedRows(THD *thd, RowIterator *source, bool *skip_init = nullptr);
+  BorrowedRows(THD *thd, RowIterator *source, bool *skip_init = nullptr)
+      : RowIterator(thd), m_source(source), m_skip_init(skip_init) {}
 
   bool Init() override;
   int Read() override;
@@ -305,7 +311,22 @@ class BorrowedRows final : public RowIterator {
 class VectorizedLookup final : public RowIterator, public BatchReadable {
  public:
   VectorizedLookup(THD *thd, unique_ptr_destroy_only<RowIterator> native, TABLE *table, Index_lookup *ref, bool reverse,
-                   bool unique, bool or_null, ha_rows *examined);
+                   bool unique, bool or_null, ha_rows *examined)
+      : RowIterator(thd),
+        m_native(std::move(native)),
+        m_table(table),
+        m_ref(ref),
+        m_handler(dynamic_cast<ha_rapid *>(table->file)),
+        m_reverse(reverse),
+        m_unique(unique),
+        m_or_null(or_null),
+        m_examined(examined),
+        m_reservation(
+            ResMgmt::reserve_query_memory(thd, ResMgmt::QueryMemoryOperator::kBatchTransport, unique ? 128 * 1024 : 0)),
+        m_memory(m_reservation.bytes()),
+        m_key(&m_memory),
+        m_cached(&m_memory) {}
+
   bool Init() override;
   bool SupportsBatchRead() const override;
   bool PreservesBatchNullRows() const override;
@@ -319,9 +340,9 @@ class VectorizedLookup final : public RowIterator, public BatchReadable {
   int ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) override;
 
   using ProbeWindow = IndexProbeWindow;
-  Field *DirectProbeField() const;
-  // Same probe-shape test without the unique-key restriction: a parallel
-  // lookup join can walk an EQ_REF index just like a REF index.
+  Field *DirectProbeField() const { return ParallelProbeField(); }
+
+  // Both windowed and parallel probes accept simple REF and EQ_REF keys.
   Field *ParallelProbeField() const;
   void StartWindow(ProbeWindow *window) { m_window = window; }
   int PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &ranges, std::pmr::vector<uchar> &values,
@@ -366,7 +387,23 @@ class VectorizedRecordIterator : public RowIterator, public BatchReadable {
   VectorizedRecordIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source,
                            const Prealloced_array<TABLE *, 4> &tables, size_t budget, double estimate,
                            const char *operator_name,
-                           ResMgmt::QueryMemoryOperator kind = ResMgmt::QueryMemoryOperator::kBatchTransport);
+                           ResMgmt::QueryMemoryOperator kind = ResMgmt::QueryMemoryOperator::kBatchTransport)
+      : RowIterator(thd),
+        m_reservation(ResMgmt::reserve_query_memory(thd, kind, budget)),
+        m_memory(m_reservation.bytes()),
+        m_source(std::move(source)),
+        m_scalar_chunks(&m_memory),
+        m_row_nulls(&m_memory),
+        m_operator_name(operator_name),
+        m_tables(tables, false, 0, ~table_map{0}),
+        m_encodings(&m_memory),
+        m_tail(&m_memory),
+        m_tail_nulls(&m_memory),
+        m_batch_nulls(&m_memory),
+        m_resume_storage(&m_memory),
+        m_decode_storage(&m_memory),
+        m_cardinality(estimate) {}
+
   bool Init() override;
   int Read() override;
   int ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) override;

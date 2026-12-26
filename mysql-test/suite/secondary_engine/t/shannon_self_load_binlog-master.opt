@@ -1,0 +1,10 @@
+--loose-rapid_schema_embedding=OFF
+--log-bin
+--binlog-format=ROW
+--binlog-row-image=FULL
+--binlog-row-metadata=FULL
+--sync-binlog=1
+--innodb-flush-log-at-trx-commit=1
+--rapid_self_load_skip_quiet_check=ON
+--rapid_self_load_interval_seconds=60
+--debug=d,rapid_self_load_test_tick

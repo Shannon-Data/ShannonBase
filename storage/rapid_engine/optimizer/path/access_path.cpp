@@ -1141,7 +1141,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
               param.olap == ROLLUP_TYPE, params->strategy, params->hash_output_order, path->num_output_rows(),
               ShannonBase::Utils::Util::hash_aggregate_memory_budget(
                   thd, ShannonBase::Executor::VectorizedAggregateIterator::kDefaultHashMemoryLimit),
-              params->key_set, params->key_set_group_field);
+              params->key_set, params->key_set_group_field, params->having);
 
           // RapidAggregateParameters is a destructor-free MEM_ROOT object owned by the transient
           // Plan IR (see TABLE_SCAN above for the same pattern). Consumed above; leave the

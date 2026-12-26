@@ -213,10 +213,22 @@ class VectorizedNestedLoopIterator final : public VectorizedRecordIterator {
                                const Prealloced_array<TABLE *, 4> &tables,
                                const Prealloced_array<TABLE *, 4> &outer_tables,
                                const Prealloced_array<TABLE *, 4> &inner_tables, size_t budget, double estimate,
-                               bool inner_single_row = false);
+                               bool inner_single_row = false)
+      : VectorizedRecordIterator(thd,
+                                 NewIterator<detail::BatchNestedLoop>(
+                                     thd, thd->mem_root, std::move(outer), std::move(inner), type, pfs_batch_mode,
+                                     tables, outer_tables, inner_tables, budget / 2, inner_single_row),
+                                 tables, budget / 2, estimate, "nested_loop_join",
+                                 ResMgmt::QueryMemoryOperator::kNestedLoop) {}
+
   VectorizedNestedLoopIterator(THD *thd, unique_ptr_destroy_only<RowIterator> outer,
                                unique_ptr_destroy_only<RowIterator> inner, JoinType type, bool pfs_batch_mode,
-                               const Prealloced_array<TABLE *, 4> &tables, size_t budget, double estimate);
+                               const Prealloced_array<TABLE *, 4> &tables, size_t budget, double estimate)
+      : VectorizedRecordIterator(thd,
+                                 NewIterator<NestedLoopIterator>(thd, thd->mem_root, std::move(outer), std::move(inner),
+                                                                 type, pfs_batch_mode),
+                                 tables, budget, estimate, "nested_loop_join",
+                                 ResMgmt::QueryMemoryOperator::kNestedLoop) {}
 };
 }  // namespace Executor
 }  // namespace ShannonBase
