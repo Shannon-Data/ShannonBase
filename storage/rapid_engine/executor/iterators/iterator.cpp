@@ -34,6 +34,7 @@
 #include <cstring>
 #include <limits>
 
+#include "my_time.h"
 #include "mysql/strings/m_ctype.h"  // my_wildcmp
 #include "sql/debug_sync.h"
 #include "sql/field.h"
@@ -1290,10 +1291,18 @@ void VectorizedFilterIterator::CompileDictionaryPredicate(Item *condition, bool 
 }
 
 BatchReadable *VectorizedFilterIterator::LocalLookupInput(TABLE *table) const {
-  if (!m_dictionary_predicate || m_dictionary_residual || m_dictionary_field->table != table ||
-      !table->pos_in_table_list || (m_condition->used_tables() & ~table->pos_in_table_list->map()))
+  if (!m_condition || !table->pos_in_table_list || (m_condition->used_tables() & ~table->pos_in_table_list->map()))
     return nullptr;
-  return m_batch_source;
+
+  if (m_dictionary_predicate && !m_dictionary_residual && m_dictionary_field->table == table) return m_batch_source;
+
+  // A local packed date filter emits physical positions, just like the
+  // dictionary filter. The lookup window can still map them to outer keys.
+  if (m_condition_fields.size() != 1 || m_condition_fields.front()->table != table ||
+      m_condition_fields.front()->real_type() != MYSQL_TYPE_NEWDATE)
+    return nullptr;
+
+  return m_simple_predicate.op == SimplePredicateOp::DATE_BETWEEN || m_expression.compiled() ? m_batch_source : nullptr;
 }
 
 bool VectorizedFilterIterator::EvaluateDictionaryPredicateBatch(const std::pmr::vector<ColumnChunk> &chunks,
@@ -1399,6 +1408,36 @@ void VectorizedFilterIterator::CompileSimplePredicate() {
   if (m_condition == nullptr || m_condition->type() != Item::FUNC_ITEM) return;
 
   auto *func = down_cast<Item_func *>(m_condition);
+  if (func->functype() == Item_func::BETWEEN && func->argument_count() == 3) {
+    auto *between = down_cast<Item_func_between *>(func);
+    Item *arg = func->arguments()[0]->real_item();
+    if (between->negated || arg->type() != Item::FIELD_ITEM) return;
+
+    Field *field = down_cast<Item_field *>(arg)->field;
+    if (!field || field->real_type() != MYSQL_TYPE_NEWDATE || field->pack_length() != 3) return;
+
+    // Only exact DATE constants can use the packed calendar ordering.
+    // Preserve MySQL coercions, warnings and correlated bounds otherwise.
+    uint32_t bounds[2];
+    for (size_t i = 0; i < 2; ++i) {
+      Item *bound = func->arguments()[i + 1];
+      if (!bound->const_item() || bound->data_type() != MYSQL_TYPE_DATE) return;
+
+      MYSQL_TIME date;
+      if (bound->get_date(&date, 0) || bound->null_value || thd()->is_error()) return;
+
+      uchar packed[3] = {0};
+      my_date_to_binary(&date, packed);
+      bounds[i] = uint3korr(packed);
+    }
+    m_simple_predicate.op = SimplePredicateOp::DATE_BETWEEN;
+    m_simple_predicate.field = field;
+    m_simple_predicate.integer_constant = bounds[0];
+    m_simple_predicate.upper_date = bounds[1];
+    m_simple_predicate.valid = true;
+    return;
+  }
+
   if (func->argument_count() != 2) return;
 
   SimplePredicateOp op{SimplePredicateOp::NONE};
@@ -1503,6 +1542,21 @@ bool VectorizedFilterIterator::EvaluateSimplePredicateBatch(const std::pmr::vect
 
   Utils::SIMD::CompareOp op;
   switch (m_simple_predicate.op) {
+    case SimplePredicateOp::DATE_BETWEEN: {
+      if (chunk.width() != 3 || chunk.source_field() != m_simple_predicate.field) return false;
+
+      for (size_t i = 0; i < rows; ++i) {
+        const size_t row = m_input_selection.empty() ? i : m_input_selection[i];
+        if (chunk.nullable_fast(row)) continue;
+
+        const uint32_t date = uint3korr(chunk.data_fast(row));
+        if (date >= m_simple_predicate.integer_constant && date <= m_simple_predicate.upper_date)
+          m_selection.push_back(row);
+      }
+      m_stats.expression_batch_rows += rows;
+      RAPID_COUNT(query_vectorized_expression_rows_total, rows);
+      return true;
+    }
     case SimplePredicateOp::EQ:
       op = Utils::SIMD::CompareOp::EQ;
       break;
@@ -1620,6 +1674,13 @@ class VectorizedFilterIterator::FilterSource::LocalState final : public Parallel
       if (result != Parallel::ParallelResultType::kHaveMoreOutput) return result;
 
       const size_t count = chunk.selection.empty() ? chunk.rows : chunk.selection.size();
+      m_kept.clear();
+      if (m_expressions.size() == 2 &&
+          m_expressions[0].SelectDateRange(m_expressions[1], chunk.columns, count, chunk.selection, m_kept)) {
+        if (m_kept.empty()) continue;
+        chunk.selection.swap(m_kept);
+        return Parallel::ParallelResultType::kHaveMoreOutput;
+      }
       for (auto &expression : m_expressions) {
         if (!expression.Evaluate(chunk.columns, count, &chunk.selection)) {
           context.RequestSerialRetry();
@@ -1749,8 +1810,9 @@ bool VectorizedFilterIterator::Init() {
 }
 
 // Materializes one chunk value into its Field: a dictionary code or a packed image.
-bool VectorizedFilterIterator::StoreChunkValue(Field *field, const ColumnChunk &chunk, size_t row, bool pack_image) {
-  if (auto dictionary = Dictionary(field)) {
+bool VectorizedFilterIterator::StoreChunkValue(Field *field, const ColumnChunk &chunk, size_t row, bool pack_image,
+                                               Compress::Dictionary *dictionary) {
+  if (dictionary) {
     if (!ShannonBase::Utils::Reserve(m_condition_decode, field->pack_length())) return false;
 
     m_condition_decode.resize(field->pack_length());
@@ -1794,7 +1856,7 @@ int VectorizedFilterIterator::Read() {
       }
 
       field->set_notnull();
-      if (!StoreChunkValue(field, chunk, row, false))
+      if (!StoreChunkValue(field, chunk, row, false, Dictionary(field).get()))
         return AllocationError("Rapid filter could not decode its replay row");
     }
 
@@ -1865,13 +1927,14 @@ bool VectorizedFilterIterator::BuildConditionChunkMap(const std::pmr::vector<Col
       for (const auto &chunk : chunks) local |= chunk.valid() && chunk.table() == field->table;
       if (local) return false;
 
-      m_condition_chunk_map.push_back(found);
+      m_condition_chunk_map.push_back({found, nullptr});
       continue;
     }
 
     if (Utils::Util::is_off_page(field)) return false;
 
-    if (Utils::Util::is_string(field->type()) && Dictionary(field)) {
+    auto dictionary = Dictionary(field);
+    if (dictionary) {
       if (!ShannonBase::Utils::Reserve(m_condition_decode, field->pack_length())) {
         AllocationError("Rapid filter dictionary decode allocation failed");
         return false;
@@ -1881,7 +1944,7 @@ bool VectorizedFilterIterator::BuildConditionChunkMap(const std::pmr::vector<Col
     } else if (chunks[found].width() != field->pack_length())
       return false;
 
-    m_condition_chunk_map.push_back(found);
+    m_condition_chunk_map.push_back({found, std::move(dictionary)});
     if (m_simple_predicate.valid && m_simple_predicate.field == field) m_simple_predicate.chunk_idx = found;
   }
 
@@ -1894,14 +1957,15 @@ bool VectorizedFilterIterator::MaterializeConditionRow(const std::pmr::vector<Co
   // fields have no null bit; restore the table-level flag, just as the join's
   // scalar row materializer does. Clear it before materializing each new row.
   for (size_t i = 0; i < m_condition_fields.size(); ++i) {
-    if (m_condition_chunk_map[i] != std::numeric_limits<size_t>::max()) m_condition_fields[i]->table->reset_null_row();
+    if (m_condition_chunk_map[i].index != std::numeric_limits<size_t>::max())
+      m_condition_fields[i]->table->reset_null_row();
   }
 
   for (size_t i = 0; i < m_condition_fields.size(); ++i) {
     Field *field = m_condition_fields[i];
-    if (m_condition_chunk_map[i] == std::numeric_limits<size_t>::max()) continue;
+    if (m_condition_chunk_map[i].index == std::numeric_limits<size_t>::max()) continue;
 
-    const ColumnChunk &chunk = chunks[m_condition_chunk_map[i]];
+    const ColumnChunk &chunk = chunks[m_condition_chunk_map[i].index];
     if (row >= chunk.size()) return true;
 
     if (chunk.nullable_fast(row)) {
@@ -1913,7 +1977,7 @@ bool VectorizedFilterIterator::MaterializeConditionRow(const std::pmr::vector<Co
     }
 
     field->set_notnull();
-    if (!StoreChunkValue(field, chunk, row, true)) return true;
+    if (!StoreChunkValue(field, chunk, row, true, m_condition_chunk_map[i].dictionary.get())) return true;
 
     m_stats.bytes_copied += chunk.width();
   }

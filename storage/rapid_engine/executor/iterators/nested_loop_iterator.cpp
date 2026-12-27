@@ -184,6 +184,15 @@ bool BatchNestedLoop::Init() {
   }
 
   m_capacity = SelectBatchRows(width, m_reservation.bytes(), 4);
+  // An EQ_REF produces at most one row per key. Size its lookup window
+  // for one cache-resident key batch, retaining the four-buffer memory
+  // bound and the two range copies required by StartLookupWindow.
+  if (m_inner_single_row && Parallel::MaxThreads(thd()) > 1) {
+    const size_t bytes = m_reservation.bytes();
+    const size_t window = std::min({Parallel::ParallelSource::kBatchRows, SelectBatchRows(width, bytes),
+                                    bytes / (4 * width + 2 * sizeof(IndexProbeWindow::Range))});
+    m_capacity = std::max(m_capacity, window);
+  }
   if (m_capacity == 0) return AllocationError("Rapid batch nested loop row exceeds its workspace");
 
   if (!Prepare(m_outer_tables, m_outer_chunks) || !Prepare(m_inner_tables, m_inner_chunks) ||

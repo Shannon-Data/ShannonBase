@@ -272,7 +272,27 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
     return -1;
 
   if (thd()->is_error()) return 1;
-  if (!dynamic_cast<Parallel::IndexScanSource *>(source.get())) return -1;
+  auto *index = dynamic_cast<Parallel::IndexScanSource *>(source.get());
+  if (!index) return -1;
+
+  // A clustered load often already has the grouping order. Scan independent
+  // column ranges instead of serializing workers on a shared ART cursor.
+  // Only key and SUM outputs are independent of tie order within a group.
+  TABLE *table = key->table;
+  const uint pk = table->s->primary_key;
+  bool physical_scan = pk < table->s->keys && table->file->get_index() == pk && !key->is_unsigned() &&
+                       table->key_info[pk].key_part[0].field == key &&
+                       !(table->key_info[pk].key_part[0].key_part_flag & HA_REVERSE_SORT);
+  if (physical_scan) {
+    for (Item *item : *m_join->get_current_fields()) {
+      Item *real = item->real_item();
+      if (real != info.item && (real->type() != Item::FIELD_ITEM || down_cast<Item_field *>(real)->field != key)) {
+        physical_scan = false;
+        break;
+      }
+    }
+  }
+  if (physical_scan && !Utils::Allocation([&] { source = std::move(*index).TakeTableScan(&m_aux_memory); })) return -1;
 
   size_t workers = Parallel::WorkersForSource(
       *source, std::min<size_t>(Parallel::MaxThreads(thd()), ResMgmt::work_governor().parallel_limit()));
@@ -289,7 +309,7 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
       m_expected_hash_groups > 0 && m_expected_hash_groups < rows ? static_cast<size_t>(m_expected_hash_groups) : rows;
   const size_t batches = (rows + Parallel::ParallelSource::kBatchRows - 1) / Parallel::ParallelSource::kBatchRows;
   const size_t estimated = groups * sizeof(OrderedGroups::Partial) + batches * sizeof(OrderedGroups::Block);
-  const size_t needed = estimated + workers * scratch;
+  const size_t needed = estimated + workers * (scratch + sizeof(OrderedGroups::BlockPage));
   if (m_hash_memory_limit < needed) {
     Utils::Allocation([&] {
       ResMgmt::grow_query_memory(m_memory_reservation, ResMgmt::QueryMemoryOperator::kHashAggregate,
@@ -337,7 +357,7 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
             std::memcpy(&group, keys.data_fast(row), sizeof(group));
             if (!block || block->groups[block->size - 1].key != group) {
               if (!block || block->size == std::size(block->groups)) {
-                if (!Utils::Allocation([&] { block = &stream.blocks.emplace_back(batch.ordinals[row]); })) {
+                if (!Utils::Allocation([&] { block = stream.AppendBlock(batch.ordinals[row]); })) {
                   retry.store(true);
                   return false;
                 }
@@ -367,17 +387,44 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
   }
 
   size_t blocks{0};
-  for (const auto *stream : streams) blocks += stream->blocks.size();
+  for (const auto *stream : streams) {
+    if (!stream->pages.empty())
+      blocks += (stream->pages.size() - 1) * OrderedGroups::BlockPage::kBlocks + stream->pages.back().used;
+  }
 
   if (!Utils::Reserve(output->order, blocks)) return -1;
 
-  for (const auto *stream : streams) {
+  for (auto *stream : streams) {
     m_stats.rows_in += stream->rows;
-    for (const auto &block : stream->blocks) output->order.push_back(&block);
+    for (auto &page : stream->pages) {
+      for (size_t i = 0; i < page.used; ++i) {
+        auto &block = page.blocks[i];
+        if (physical_scan) {
+          const auto less = [](const auto &a, const auto &b) { return a.key < b.key; };
+          auto *end = block.groups + block.size;
+          if (!std::is_sorted(block.groups, end, less)) std::sort(block.groups, end, less);
+        }
+        output->order.push_back(&block);
+      }
+    }
   }
-  std::sort(output->order.begin(), output->order.end(),
-            [](const auto *a, const auto *b) { return a->ordinal < b->ordinal; });
-
+  // Consume blocks from the back. Parallel loads can publish ranges out of
+  // order. Disjoint ranges need just a block sort. Overlapping ranges (e.g.
+  // late inserts) use the same pointer array as a bounded merge heap.
+  auto &order = output->order;
+  if (physical_scan) {
+    std::sort(order.begin(), order.end(), OrderedGroups::Later);
+    for (size_t i = 1; i < order.size(); ++i) {
+      if (order[i]->groups[order[i]->size - 1].key > order[i - 1]->current().key) {
+        output->merge = true;
+        std::make_heap(order.begin(), order.end(), OrderedGroups::Later);
+        std::pop_heap(order.begin(), order.end(), OrderedGroups::Later);
+        break;
+      }
+    }
+  } else {
+    std::sort(order.begin(), order.end(), [](const auto *a, const auto *b) { return a->ordinal > b->ordinal; });
+  }
   source->CommitStats();
 
   RAPID_COUNT(query_parallel_tasks_total, source->MaxThreads());
@@ -395,9 +442,24 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
     for (unsigned i = 0; i < value->decimals(); ++i) bound *= 10;
     output->exclusive_lower_bound = bound;
   }
-  trace.add("scaled_sum_filter", output->exclusive_lower_bound.has_value());
+  trace.add("scaled_sum_filter", output->exclusive_lower_bound.has_value())
+      .add("physical_scan", physical_scan)
+      .add("merge_ranges", output->merge);
   m_ordered_groups = std::move(output);
   return 0;
+}
+
+void VectorizedAggregateIterator::OrderedGroups::Advance() {
+  // The smallest block is outside the heap at the back. Drain its sorted
+  // prefix without touching the heap until another block has a smaller key.
+  Block *block = order.back();
+  if (++block->offset == block->size) {
+    order.pop_back();
+  } else {
+    if (!merge || !Later(block, order.front())) return;
+    std::push_heap(order.begin(), order.end(), Later);
+  }
+  if (merge && !order.empty()) std::pop_heap(order.begin(), order.end(), Later);
 }
 
 int VectorizedAggregateIterator::ReadOrderedGroup() {
@@ -411,21 +473,17 @@ int VectorizedAggregateIterator::ReadOrderedGroup() {
       thd()->send_kill_message();
       return 1;
     }
-    if (output.block == output.order.size()) return SHANNON_EOF;
+    if (output.order.empty()) return SHANNON_EOF;
 
-    const auto &first = output.order[output.block]->groups[output.offset];
+    const auto &first = output.order.back()->current();
     total = 0;
     // An index group may cross several workers' blocks. Only the complete
     // sum can reject a group, before restoring fields or creating my_decimal.
-    while (output.block < output.order.size()) {
-      const auto *block = output.order[output.block];
-      const auto &partial = block->groups[output.offset];
+    while (!output.order.empty()) {
+      const auto &partial = output.order.back()->current();
       if (partial.key != first.key) break;
       total += partial.total;
-      if (++output.offset == block->size) {
-        ++output.block;
-        output.offset = 0;
-      }
+      output.Advance();
     }
     if (output.exclusive_lower_bound && total <= *output.exclusive_lower_bound) continue;
 
@@ -6151,6 +6209,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
   struct AggregateInput {
     size_t count_column;
     size_t program;
+    size_t prefix;
   };
   std::pmr::vector<AggregateInput> inputs(&m_aux_memory);
   const size_t aux_limit = m_aux_memory.limit();
@@ -6257,7 +6316,15 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
     }
     if (count_col == SIZE_MAX && program == index && !programs.back().Compile(info.item->get_arg(0))) return -1;
 
-    inputs.push_back({count_col, program});
+    size_t prefix = SIZE_MAX, longest = 0;
+    for (size_t prior = 0; prior < index; ++prior) {
+      const size_t length = programs.back().PrefixLength(programs[prior]);
+      if (length > longest) {
+        prefix = prior;
+        longest = length;
+      }
+    }
+    inputs.push_back({count_col, program, prefix});
     scratch_bytes += programs.back().row_bytes() * SHANNON_KB + 4096;
   }
 
@@ -6537,7 +6604,8 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
               view = values[inputs[a].program];
               continue;
             }
-            if (!expressions[a].Evaluate(chunks, selected, &selection) ||
+            const auto *prior = inputs[a].prefix == SIZE_MAX ? nullptr : &expressions[inputs[a].prefix];
+            if (!expressions[a].EvaluateWithPrefix(chunks, selected, &selection, prior) ||
                 !expressions[a].GetResultView(&view.numbers, &view.nulls, &view.scale)) {
               return request_retry();
             }

@@ -1830,11 +1830,12 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
 
       // Once the outer side is the cheaper build, build there instead of keeping the point lookup.
       const bool swap_build = nlj.join_type == JoinType::INNER && OuterIsCheaperBuild(thd, nlj.outer, inner_child);
-      const bool widened_is_ref = lookup_child != nullptr && lookup_child->type == AccessPath::REF;
-      const bool oversized_widened_build = nlj.outer != nullptr && inner_child != nullptr &&
-                                           inner_child->num_output_rows() > nlj.outer->num_output_rows() * 2.0;
+      // EQ_REF also pays for every row of a widened build. Compare with
+      // the same corrected probe count used to price the lookup above.
+      const bool oversized_widened_build =
+          inner_child && raw_outer_rows > 0 && inner_child->num_output_rows() > raw_outer_rows * 2.0;
       const bool sorted_outer = nlj.outer != nullptr && nlj.outer->type == AccessPath::SORT;
-      if (widened_lookup && widened_is_ref && !sorted_outer && !swap_build &&
+      if (widened_lookup && !sorted_outer && !swap_build &&
           (NoSpillBuildWouldNotFit(thd, inner_child, nlj.outer) || oversized_widened_build)) {
         inner_child = nlj.inner;
         keep_point_lookup = true;
@@ -2360,8 +2361,27 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         return false;
       }
 
-      const auto [use_hash_aggregate, use_sorted_hash_join] = ChooseAggregateStrategy(
-          thd, join, child_state.plan_node, can_hash, has_grouping_sort, prefer_ordered_scan, prefer_sorted_dictionary);
+      // MySQL already proved the order for a streaming AGGREGATE over
+      // this nested loop. Its sort may omit functionally dependent keys.
+      // Reuse that proof only if the same outer sort and loop survive
+      // translation and all grouping expressions use the outer input.
+      // Keep removable sorts eligible for hash aggregation, particularly
+      // on semijoins where sorting the unfiltered input can be expensive.
+      const auto *child = child_state.plan_node.get();
+      const auto *outer =
+          agg_ap.child->type == AccessPath::NESTED_LOOP_JOIN ? agg_ap.child->nested_loop_join().outer : nullptr;
+      const table_map group_tables = GroupingTableMap(join);
+      const bool sorted_loop =
+          has_grouping && agg_ap.olap != ROLLUP_TYPE && outer && outer->type == AccessPath::SORT &&
+          agg_ap.child->nested_loop_join().join_type == JoinType::INNER && !outer->sort().remove_duplicates &&
+          outer->sort().limit == HA_POS_ERROR && child && child->type() == PlanNode::Type::NESTED_LOOP_JOIN &&
+          child->original_path == agg_ap.child && !child->children.empty() && child->children.front() &&
+          child->children.front()->type() == PlanNode::Type::SORT && child->children.front()->original_path == outer &&
+          !IsGroupingSortNode(static_cast<const Sort *>(child->children.front().get()), join) && group_tables &&
+          !(group_tables & ~Utils::get_tablescovered(outer));
+      const auto [use_hash_aggregate, use_sorted_hash_join] =
+          ChooseAggregateStrategy(thd, join, child_state.plan_node, can_hash && !sorted_loop, has_grouping_sort,
+                                  prefer_ordered_scan, prefer_sorted_dictionary);
       // A grouping sort that already sits below the aggregate can feed a
       // streaming aggregate directly, whether or not a join sits under it.
       // Restricting this to join pipelines forced every single-table GROUP BY
@@ -2386,9 +2406,9 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       const bool sorted_semi = aggregate_child->type == AccessPath::NESTED_LOOP_JOIN &&
                                aggregate_child->nested_loop_join().join_type == JoinType::SEMI &&
                                IsGroupingSort(aggregate_child->nested_loop_join().outer, join);
-      const bool use_ordered_nested_loop = child_state.plan_node != nullptr &&
-                                           child_state.plan_node->type() == PlanNode::Type::NESTED_LOOP_JOIN &&
-                                           (sorted_semi || !HasUnorderedHashOutput(child_state.plan_node.get()));
+      const bool use_ordered_nested_loop =
+          child_state.plan_node != nullptr && child_state.plan_node->type() == PlanNode::Type::NESTED_LOOP_JOIN &&
+          (sorted_loop || sorted_semi || !HasUnorderedHashOutput(child_state.plan_node.get()));
       if (has_grouping && !use_hash_aggregate && !use_sorted_hash_join && !use_grouping_sort &&
           !use_ordered_nested_loop && !prefer_ordered_scan) {
         make_native_plan(state, path);
@@ -2498,7 +2518,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       node->estimated_rows = node->is_global ? 1 : SafeRowEstimate(path->num_output_rows());
 
       // Unsupported aggregate shapes keep the ordered streaming fallback.
-      if (sort_filtered_input || (has_grouping && !use_hash_aggregate && group_order != nullptr &&
+      if (sort_filtered_input || (has_grouping && !sorted_loop && !use_hash_aggregate && group_order != nullptr &&
                                   HasUnorderedHashOutput(child_state.plan_node.get()) &&
                                   !DeliversGroupOrder(child_state.plan_node.get(), group_order))) {
         auto sort_node = std::make_unique<Sort>();

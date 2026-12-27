@@ -41,6 +41,10 @@ while ($workers <= 8) {
  --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
  --let $assert_query = SELECT s,c,SUM(d*(1-d)*(1+d)),COUNT(*) FROM t GROUP BY s,c
  --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+ # Reuse the first product in the second expression. A different constant
+ # must retain its own result, including on NULL and negative decimal rows.
+ --let $assert_query = SELECT SUM(d),SUM(d*(1-d)),SUM(d*(1-d)*(1+d)),SUM(d*(2-d)*(1+d)) FROM t WHERE id>17
+ --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
  --let $workers = `SELECT $workers*2`
 }
 --echo # Preserve first-appearance group order without sorting the comparison.

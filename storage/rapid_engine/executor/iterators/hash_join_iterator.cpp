@@ -2442,9 +2442,13 @@ int VectorizedHashJoinIterator::TryBuildParallelHashTable() {
       if (p >= partitions) return nullptr;
 
       auto &part = candidate->partitions[p];
-      auto first = refs.begin() + part.begin;
-      std::sort(first, first + part.count,
-                [](const RowRef &a, const RowRef &b) { return a.row->ordinal < b.row->ordinal; });
+      // A pure antijoin observes only existence. No build row is returned
+      // and no residual expression can observe the order of equal keys.
+      if (m_join_type != JoinType::ANTI || m_extra_condition) {
+        auto first = refs.begin() + part.begin;
+        std::sort(first, first + part.count,
+                  [](const RowRef &a, const RowRef &b) { return a.row->ordinal < b.row->ordinal; });
+      }
       for (size_t i = part.begin; i < part.begin + part.count; ++i) {
         if (cancelled.load(std::memory_order_relaxed)) return nullptr;
 

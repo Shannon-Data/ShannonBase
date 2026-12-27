@@ -662,6 +662,65 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
   }
 }
 
+// The caller holds the mutation lock and has excluded versioned and pooled
+// slots. Gather positions (including duplicates) keep their input order.
+static void EvaluateDictionaryRows(const CU *cu, const Simple_Predicate *pred, bit_array_t *nulls, row_id_t start_row,
+                                   const row_id_t *ids, size_t num_rows, bit_array_t &result) {
+  auto *dict = cu->dictionary();
+  const auto mask = pred->dictionary_mask(cu->shared_dictionary());
+  const auto literal = mask ? std::nullopt : pred->literal_like_pattern();
+  size_t masked_rows{0}, scalar_rows{0};
+  for (size_t i = 0; i < num_rows; ++i) {
+    const row_id_t local_row_id = ids ? ids[i] : start_row + i;
+    const bool is_null = nulls && Utils::Util::bit_array_get(nulls, local_row_id);
+    if (is_null) {
+      const uchar *null_value{nullptr};
+      const TruthValue tv = pred->evaluate(null_value);
+      (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
+                                     : Utils::Util::bit_array_reset(&result, i);
+      continue;
+    }
+
+    const uchar *slot = cu->get_data_address(local_row_id);
+    if (!slot) {
+      Utils::Util::bit_array_reset(&result, i);
+      continue;
+    }
+
+    uint32 str_id{0};
+    std::memcpy(&str_id, slot, sizeof(str_id));
+    if (mask && str_id < mask->size()) {
+      ++masked_rows;
+      (*mask)[str_id] ? Utils::Util::bit_array_set(&result, i) : Utils::Util::bit_array_reset(&result, i);
+      continue;
+    }
+
+    ++scalar_rows;
+    std::string_view decoded = dict->get_view(str_id);
+    SHANNON_THREAD_LOCAL std::string decode_buf;
+    if (decoded.data() == nullptr) {  // compressed entry: nothing to borrow
+      decode_buf = dict->get(str_id);
+      decoded = decode_buf;
+    }
+
+    const uchar *value = reinterpret_cast<const uchar *>(decoded.data());
+    if (literal && value) {
+      const bool match = literal->matches(decoded) != (pred->m_oper == PredicateOperator::NOT_LIKE);
+      match ? Utils::Util::bit_array_set(&result, i) : Utils::Util::bit_array_reset(&result, i);
+      continue;
+    }
+    const TruthValue tv = pred->evaluate(value, decoded.size());
+    (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i) : Utils::Util::bit_array_reset(&result, i);
+  }
+
+  if (pred->has_mysql_like()) {
+    RAPID_COUNT(query_like_mask_rows_total, masked_rows);
+    RAPID_COUNT(query_like_scalar_rows_total, scalar_rows);
+  } else {
+    RAPID_COUNT(query_dictionary_predicate_rows_total, masked_rows);
+  }
+}
+
 void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, const Simple_Predicate *pred,
                                                 row_id_t start_row, size_t num_rows, bit_array_t &result) {
   const uint32 col_id = pred->column_id;
@@ -749,58 +808,9 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
     return;
   }
 
-  auto dict = cu->dictionary();
-  if (dict && (cu->real_type() == MYSQL_TYPE_ENUM || cu->real_type() == MYSQL_TYPE_SET)) dict = nullptr;
-  if (dict) {
-    const auto mask = pred->dictionary_mask(cu->shared_dictionary());
-    size_t masked_rows{0}, scalar_rows{0};
-    for (size_t i = 0; i < num_rows; ++i) {
-      const row_id_t local_row_id = start_row + i;
-      const bool is_null = col_id < m_header.null_masks.size() && m_header.null_masks[col_id] &&
-                           Utils::Util::bit_array_get(m_header.null_masks[col_id].get(), local_row_id);
-      if (is_null) {
-        const uchar *null_value{nullptr};
-        const TruthValue tv = pred->evaluate(null_value);
-        (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
-                                       : Utils::Util::bit_array_reset(&result, i);
-        continue;
-      }
-
-      auto data_guard = cu->resolve_data(local_row_id);
-      if (!data_guard.get()) {
-        Utils::Util::bit_array_reset(&result, i);
-        continue;
-      }
-
-      uint32 str_id{0};
-      std::memcpy(&str_id, data_guard.get(), sizeof(str_id));
-      if (mask && str_id < mask->size()) {
-        ++masked_rows;
-        (*mask)[str_id] ? Utils::Util::bit_array_set(&result, i) : Utils::Util::bit_array_reset(&result, i);
-        continue;
-      }
-
-      ++scalar_rows;
-      std::string_view decoded = dict->get_view(str_id);
-      SHANNON_THREAD_LOCAL std::string decode_buf;
-      if (decoded.data() == nullptr) {  // compressed entry: nothing to borrow
-        decode_buf = dict->get(str_id);
-        decoded = decode_buf;
-      }
-
-      const uchar *value = reinterpret_cast<const uchar *>(decoded.data());
-      const TruthValue tv = pred->evaluate(value, decoded.size());
-      (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
-                                     : Utils::Util::bit_array_reset(&result, i);
-    }
-
-    if (pred->has_mysql_like()) {
-      RAPID_COUNT(query_like_mask_rows_total, masked_rows);
-      RAPID_COUNT(query_like_scalar_rows_total, scalar_rows);
-    } else {
-      RAPID_COUNT(query_dictionary_predicate_rows_total, masked_rows);
-    }
-
+  if (cu->dictionary() && cu->real_type() != MYSQL_TYPE_ENUM && cu->real_type() != MYSQL_TYPE_SET) {
+    auto *nulls = col_id < m_header.null_masks.size() ? m_header.null_masks[col_id].get() : nullptr;
+    EvaluateDictionaryRows(cu, pred, nulls, start_row, nullptr, num_rows, result);
     return;
   }
 
@@ -889,6 +899,24 @@ void Imcu::evaluate_predicates_for_rows(Rapid_scan_context *context,
   if (contiguous && !row_ids.empty()) {
     evaluate_predicates_vectorized(context, predicates, row_ids.front(), row_ids.size(), result);
     return;
+  }
+
+  // A lookup gather often spans unrelated dictionary IDs. Bind the
+  // dictionary and mask once and emit one selection bit per input slot.
+  if (predicates.size() == 1 && predicates.front() && !predicates.front()->is_compound()) {
+    const auto *pred = static_cast<const Simple_Predicate *>(predicates.front().get());
+    const uint32 col = pred->column_id;
+    const CU *cu = get_cu(col);
+    if (cu && cu->dictionary() && !cu->has_varlen_pool() && !cu->is_bitpacked() && cu->real_type() != MYSQL_TYPE_ENUM &&
+        cu->real_type() != MYSQL_TYPE_SET &&
+        std::none_of(row_ids.begin(), row_ids.end(), [cu](row_id_t id) { return cu->has_version_in_range(id, 1); })) {
+      pred->field_meta.store(cu->field(), std::memory_order_release);
+      pred->low_order.store(m_owner_table->meta().db_low_byte_first, std::memory_order_release);
+      pred->column_type.store(cu->type(), std::memory_order_release);
+      auto *nulls = col < m_header.null_masks.size() ? m_header.null_masks[col].get() : nullptr;
+      EvaluateDictionaryRows(cu, pred, nulls, 0, row_ids.data(), row_ids.size(), result);
+      return;
+    }
   }
 
   // One 1-row mask serves every row: evaluate_predicates_vectorized() writes

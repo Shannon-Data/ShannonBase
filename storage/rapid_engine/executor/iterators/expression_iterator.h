@@ -53,6 +53,13 @@ class VectorizedExpression {
   bool Compile(Item *expression);
   [[nodiscard]] bool Evaluate(const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
                               const std::pmr::vector<uint32_t> *selection = nullptr);
+  // Only reuse results evaluated for the same batch and selection.
+  size_t PrefixLength(const VectorizedExpression &prior) const;
+  [[nodiscard]] bool EvaluateWithPrefix(const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
+                                        const std::pmr::vector<uint32_t> *selection, const VectorizedExpression *prior);
+  [[nodiscard]] bool SelectDateRange(const VectorizedExpression &other, const std::pmr::vector<ColumnChunk> &chunks,
+                                     size_t rows, const std::pmr::vector<uint32_t> &selection,
+                                     std::pmr::vector<uint32_t> &kept) const;
   [[nodiscard]] bool Store(ColumnChunk *target, size_t rows) const;
   bool Matches(size_t row) const;
   // Copy only immutable instructions on the coordinator. Evaluation buffers

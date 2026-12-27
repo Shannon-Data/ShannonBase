@@ -770,7 +770,7 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   std::unique_ptr<Parallel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
                                                                  const std::pmr::vector<Field *> &fields) override;
 
-  // A local dictionary predicate preserves physical row positions in
+  // Local dictionary and date filters preserve physical row positions in
   // ReadSelectedBatch. Correlated/residual filters must rebind each probe.
   BatchReadable *LocalLookupInput(TABLE *table) const;
 
@@ -786,10 +786,11 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   size_t vectorized_predicate_rows() const { return m_stats.simd_rows + m_stats.scalar_fallback_rows; }
 
  private:
-  enum class SimplePredicateOp : uint8_t { NONE = 0, EQ, NE, LT, LE, GT, GE };
+  enum class SimplePredicateOp : uint8_t { NONE = 0, EQ, NE, LT, LE, GT, GE, DATE_BETWEEN };
 
   struct SimplePredicate {
     SimplePredicateOp op{SimplePredicateOp::NONE};
+    uint32_t upper_date{0};
     Field *field{nullptr};
     longlong integer_constant{0};
     size_t chunk_idx{static_cast<size_t>(-1)};
@@ -804,7 +805,8 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   bool BuildConditionChunkMap(const std::pmr::vector<ColumnChunk> &chunks);
   bool MaterializeConditionRow(const std::pmr::vector<ColumnChunk> &chunks, size_t row);
   // Materializes one chunk value into its Field: dictionary code or packed image.
-  bool StoreChunkValue(Field *field, const ColumnChunk &chunk, size_t row, bool pack_image);
+  bool StoreChunkValue(Field *field, const ColumnChunk &chunk, size_t row, bool pack_image,
+                       Compress::Dictionary *dictionary);
   // True when at least one projected column can be deferred; width only enters the
   // break-even that ReadSelectedBatchImpl() measures.
   bool HasDeferredColumn(const std::pmr::vector<ColumnChunk> &chunks) const;
@@ -847,7 +849,11 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   BatchReadable *m_batch_source{nullptr};
 
   std::pmr::vector<Field *> m_condition_fields;
-  std::pmr::vector<size_t> m_condition_chunk_map;
+  struct ConditionChunk {
+    size_t index;
+    std::shared_ptr<Compress::Dictionary> dictionary;
+  };
+  std::pmr::vector<ConditionChunk> m_condition_chunk_map;
   std::pmr::vector<char> m_condition_decode;
 
   SelectionVector m_selection;

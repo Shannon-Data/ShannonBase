@@ -707,6 +707,27 @@ Parallel::ParallelResultType LookupSource::Local::GetData(Parallel::ExecutionCon
   return Result::kHaveMoreOutput;
 }
 
+// Keep common fixed-width gathers inline. The source can end exactly at
+// the page boundary, so even odd widths must not read a padding byte.
+static inline void CopyLookupCell(uchar *out, const uchar *cell, size_t width) {
+  switch (width) {
+    case 3:
+      std::memcpy(out, cell, 3);
+      break;
+    case 4:
+      std::memcpy(out, cell, 4);
+      break;
+    case 7:
+      std::memcpy(out, cell, 7);
+      break;
+    case 8:
+      std::memcpy(out, cell, 8);
+      break;
+    default:
+      std::memcpy(out, cell, width);
+  }
+}
+
 // Gather tasks may run on a different worker from the ART walk. The
 // cursor's pinned IMCUs and read view outlive the dispatch. Only normalized
 // slot copies leave the IMCU read lock, never pointers to version images.
@@ -795,7 +816,7 @@ bool LookupGather::Read(size_t slot, Ranges &ranges, const Imcus &imcus, size_t 
       out += bytes;
       for (size_t col = 0; col < widths.size(); ++col) {
         if (cells[col])
-          std::memcpy(out, cells[col], widths[col]);
+          CopyLookupCell(out, cells[col], widths[col]);
         else
           mask[(col + 1) / 8] |= 1u << ((col + 1) % 8);
         out += widths[col];
@@ -1170,7 +1191,7 @@ bool LookupJoinSource::LocalState::BuildWindow(Parallel::ExecutionContext &conte
         for (size_t i = 0; i < inner_fields; ++i) {
           const uchar *cell = i < cells.size() ? cells[i] : nullptr;
           if (cell != nullptr) {
-            std::memcpy(stored + m_source->m_inner_value_offsets[i], cell, m_source->m_inner_widths[i]);
+            CopyLookupCell(stored + m_source->m_inner_value_offsets[i], cell, m_source->m_inner_widths[i]);
           } else {
             const size_t bit = i + 1;
             stored[bit / 8] |= static_cast<uchar>(1u << (bit % 8));
@@ -1561,12 +1582,17 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
     workers = std::min(workers, affordable);
   else
     gather = false;
-  auto admission = ResMgmt::work_governor().try_acquire_parallel_workers(workers, 2);
-  if (!admission) return 0;
-  workers = admission.size();
+  // A short unique probe yields at most one live row per key. Keep
+  // batched ART and visibility checks, but avoid a launch barrier for
+  // less than half a pipeline batch of candidates.
+  const bool local_gather = gather && m_unique && window.count < Parallel::ParallelSource::kBatchRows / 2;
+  auto admission = local_gather ? ResMgmt::WorkGovernor::WorkerLease{}
+                                : ResMgmt::work_governor().try_acquire_parallel_workers(workers, 2);
+  if (!local_gather && !admission) return 0;
+  workers = local_gather ? 1 : admission.size();
   if (gather) {
     const size_t temporary = workers * per_worker;
-    size_t bytes = std::min(room - workers * per_worker, window.count * min_values);
+    size_t bytes = std::min(room - workers * per_worker, window.count * (m_unique ? stride : min_values));
     DBUG_EXECUTE_IF("rapid_lookup_one_range_budget", { bytes = min_values; });
     // Release before growing: reserve() alone would require both allocations
     // at peak. Keep the existing buffer when it fits the next dispatch.
@@ -1581,31 +1607,39 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
 
   std::atomic<size_t> used{0}, next{0};
   std::atomic<bool> fallback{false};
-  const auto result = Parallel::WorkerScheduler::ScheduleParallel(
-      thd(), admission, [&](size_t, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
-        ResMgmt::BoundedMemoryResource memory(source.LocalStateBytes());
-        Parallel::ExecutionContext context{worker, &memory, &cancelled};
-        DataChunk chunk(&memory);
-        LookupSource::Local local(source);
-        std::optional<LookupGather> reader;
-        // A claim owns both the ART walk and its disjoint gather range.
-        while (!context.Cancelled() && !source.retry.load(std::memory_order_relaxed)) {
-          const size_t slot = next.fetch_add(1, std::memory_order_relaxed);
-          if (slot >= claims) break;
-          local.Assign(slot);
-          if (local.GetData(context, chunk) != Parallel::ParallelResultType::kHaveMoreOutput) break;
-          if (!gather || fallback.load(std::memory_order_relaxed)) continue;
-          if (!reader) reader.emplace(worker, *cursor->m_scan_context);
-          if (!reader->Read(slot, ranges, imcus, span, projection, widths, values, used, stride, context))
-            fallback.store(true, std::memory_order_relaxed);
-        }
-        if (context.result == Parallel::ParallelResult::kSerialRetry) source.retry.store(true);
-        return context.result == Parallel::ParallelResult::kError ? "Rapid parallel lookup failed" : nullptr;
-      });
-
-  if (result == Parallel::ScheduleResult::kError) return 1;
-
-  if (result == Parallel::ScheduleResult::kRetry || source.retry || index->has_versioned_keys()) return 0;
+  const auto probe = [&](size_t, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
+    ResMgmt::BoundedMemoryResource memory(source.LocalStateBytes());
+    Parallel::ExecutionContext context{worker, &memory, &cancelled};
+    DataChunk chunk(&memory);
+    LookupSource::Local local(source);
+    std::optional<LookupGather> reader;
+    // A claim owns both the ART walk and its disjoint gather range.
+    while (!context.Cancelled() && !source.retry.load(std::memory_order_relaxed)) {
+      const size_t slot = next.fetch_add(1, std::memory_order_relaxed);
+      if (slot >= claims) break;
+      local.Assign(slot);
+      if (local.GetData(context, chunk) != Parallel::ParallelResultType::kHaveMoreOutput) break;
+      if (!gather || fallback.load(std::memory_order_relaxed)) continue;
+      if (!reader) reader.emplace(worker, *cursor->m_scan_context);
+      if (!reader->Read(slot, ranges, imcus, span, projection, widths, values, used, stride, context))
+        fallback.store(true, std::memory_order_relaxed);
+    }
+    if (context.result == Parallel::ParallelResult::kSerialRetry) source.retry.store(true);
+    return context.result == Parallel::ParallelResult::kError ? "Rapid parallel lookup failed" : nullptr;
+  };
+  if (local_gather) {
+    const std::atomic<bool> cancelled{false};
+    if (!Utils::Allocation([&] {
+          if (const char *error = probe(0, thd(), cancelled)) my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), error);
+        }))
+      return 0;
+    if (thd()->is_error()) return 1;
+  } else {
+    const auto result = Parallel::WorkerScheduler::ScheduleParallel(thd(), admission, probe);
+    if (result == Parallel::ScheduleResult::kError) return 1;
+    if (result == Parallel::ScheduleResult::kRetry) return 0;
+  }
+  if (source.retry || index->has_versioned_keys()) return 0;
 
   if (gather && !fallback && used.load(std::memory_order_relaxed)) {
     window.values = values.data();
@@ -1637,7 +1671,8 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
     const size_t gathered = window.values ? used.load(std::memory_order_relaxed) : 0;
     trace.add("workers", static_cast<ulonglong>(workers))
         .add("clustered", window.clustered)
-        .add("parallel_gather", window.values != nullptr)
+        .add("parallel_gather", !local_gather && window.values != nullptr)
+        .add("local_gather", local_gather && window.values != nullptr)
         .add("gather_candidates", static_cast<ulonglong>(candidates))
         .add("gathered_rows", static_cast<ulonglong>(gathered))
         .add("cursor_rows", static_cast<ulonglong>(candidates - gathered))

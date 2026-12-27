@@ -29,6 +29,7 @@
 
 #include "storage/rapid_engine/imcs/predicate.h"
 
+#include "myisampack.h"
 #include "mysql/strings/m_ctype.h"
 #include "scope_guard.h"
 #include "sql-common/my_decimal.h"  // my_decimal_cmp / str2my_decimal
@@ -53,63 +54,63 @@ Simple_Predicate::Simple_Predicate(uint32 col_id, PredicateOperator op_type, con
       column_id(col_id),
       value(val),
       column_type(type),
-      m_like_oper(LikeOper{charset, escape, type == MYSQL_TYPE_STRING && charset != &my_charset_bin}) {}
+      m_like_oper(LikeOper{charset, escape, type == MYSQL_TYPE_STRING && charset != &my_charset_bin}),
+      m_literal_like(prepare_literal_like()) {}
 
-namespace {
-// Views borrow the predicate's pattern for one evaluation or dictionary pass.
-struct LiteralLikePattern {
-  std::string_view pattern;
-  std::string_view chunks[8];
-  size_t count{0};
+bool Simple_Predicate::LiteralLikePattern::prepare(const CHARSET_INFO *charset, int escape, std::string_view pat) {
+  if (!charset || charset->mbmaxlen != 1 || !(charset->state & (MY_CS_CSSORT | MY_CS_BINSORT)) ||
+      (escape > 0 && escape < 256 && pat.find(static_cast<char>(escape)) != std::string_view::npos) ||
+      pat.find('_') != std::string_view::npos || pat.find('*') != std::string_view::npos)
+    return false;
 
-  bool prepare(const CHARSET_INFO *charset, int escape, std::string_view pat) {
-    if (!charset || charset->mbmaxlen != 1 || !(charset->state & (MY_CS_CSSORT | MY_CS_BINSORT)) ||
-        (escape > 0 && escape < 256 && pat.find(static_cast<char>(escape)) != std::string_view::npos) ||
-        pat.find('_') != std::string_view::npos || pat.find('*') != std::string_view::npos)
-      return false;
-
-    pattern = pat;
-    count = 0;
-    while (!pat.empty()) {
-      const auto wildcard = pat.find('%');
-      if (wildcard != 0) {
-        if (count == std::size(chunks)) return false;
-        chunks[count++] = pat.substr(0, wildcard);
-      }
-      if (wildcard == std::string_view::npos) break;
-      pat.remove_prefix(wildcard + 1);
+  pattern = pat;
+  count = 0;
+  while (!pat.empty()) {
+    const auto wildcard = pat.find('%');
+    if (wildcard != 0) {
+      if (count == std::size(chunks)) return false;
+      chunks[count++] = pat.substr(0, wildcard);
     }
-    return true;
+    if (wildcard == std::string_view::npos) break;
+    pat.remove_prefix(wildcard + 1);
   }
+  return true;
+}
 
-  bool matches(std::string_view text) const {
-    if (pattern.empty()) return text.empty();
-    size_t first = 0, last = count;
-    if (pattern.front() != '%') {
-      if (!text.starts_with(chunks[0])) return false;
-      text.remove_prefix(chunks[first++].size());
-      if (first == last && pattern.back() != '%') return text.empty();
-    }
-    if (pattern.back() != '%') {
-      if (!text.ends_with(chunks[--last])) return false;
-      text.remove_suffix(chunks[last].size());
-    }
-    for (size_t i = first; i < last; ++i) {
-      const size_t found = text.find(chunks[i]);
-      if (found == std::string_view::npos) return false;
-      text.remove_prefix(found + chunks[i].size());
-    }
-    return true;
+bool Simple_Predicate::LiteralLikePattern::matches(std::string_view text) const {
+  if (pattern.empty()) return text.empty();
+  size_t first = 0, last = count;
+  if (pattern.front() != '%') {
+    if (!text.starts_with(chunks[0])) return false;
+    text.remove_prefix(chunks[first++].size());
+    if (first == last && pattern.back() != '%') return text.empty();
   }
-};
-}  // namespace
+  if (pattern.back() != '%') {
+    if (!text.ends_with(chunks[--last])) return false;
+    text.remove_suffix(chunks[last].size());
+  }
+  for (size_t i = first; i < last; ++i) {
+    const size_t found = text.find(chunks[i]);
+    if (found == std::string_view::npos) return false;
+    text.remove_prefix(found + chunks[i].size());
+  }
+  return true;
+}
 
-bool Simple_Predicate::LikeOper::matches(std::string_view text, std::string_view pattern) const {
+std::optional<Simple_Predicate::LiteralLikePattern> Simple_Predicate::prepare_literal_like() const {
+  LiteralLikePattern literal;
+  if (!m_like_oper || value.is_null() || m_like_oper->trim_char_padding ||
+      !literal.prepare(m_like_oper->charset, m_like_oper->escape, value.string_value))
+    return std::nullopt;
+  return literal;
+}
+
+bool Simple_Predicate::matches_mysql_like(std::string_view text) const {
+  if (m_literal_like) return m_literal_like->matches(text);
+  const auto &[charset, escape, trim_char_padding] = *m_like_oper;
+  const std::string_view pattern = value.string_value;
   const char *text_begin = text.empty() ? "" : text.data();
   if (trim_char_padding) text = std::string_view(text_begin, charset->cset->lengthsp(charset, text_begin, text.size()));
-
-  LiteralLikePattern literal;
-  if (literal.prepare(charset, escape, pattern)) return literal.matches(text);
 
   const char *pattern_begin = pattern.empty() ? "" : pattern.data();
   return my_wildcmp(charset, text_begin, text_begin + text.size(), pattern_begin, pattern_begin + pattern.size(),
@@ -148,9 +149,7 @@ std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
 
   try {
     auto mask = std::make_shared<std::vector<uint8_t>>(entries, 0);
-    LiteralLikePattern literal;
-    const bool prepared = m_like_oper && !m_like_oper->trim_char_padding &&
-                          literal.prepare(m_like_oper->charset, m_like_oper->escape, value.string_value);
+    const auto literal = literal_like_pattern();
     for (size_t id = 1; id < entries; ++id) {
       std::string decoded;
       std::string_view text = dictionary->get_view(id);
@@ -159,8 +158,8 @@ std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
         text = decoded;
       }
 
-      if (prepared)
-        (*mask)[id] = literal.matches(text) != (m_oper == PredicateOperator::NOT_LIKE);
+      if (literal)
+        (*mask)[id] = literal->matches(text) != (m_oper == PredicateOperator::NOT_LIKE);
       else
         (*mask)[id] = evaluate(reinterpret_cast<const uchar *>(text.data()), text.size()) == TruthValue::TRUE_VALUE;
     }
@@ -580,7 +579,7 @@ bool Simple_Predicate::evaluate_like_fast(const std::string &str, const std::str
 }
 
 bool Simple_Predicate::evaluate_like(const std::string &str, const std::string &pattern) const {
-  if (m_like_oper) return m_like_oper->matches(str, pattern);
+  if (m_like_oper) return matches_mysql_like(str);
   // The byte-wise fast path cannot fold case, and the precompiled LIKE regex
   // always folds it (it is compiled before the column is known).  Use whichever
   // matches the column's collation: a case-sensitive collation gets the fast
@@ -610,6 +609,17 @@ bool Simple_Predicate::evaluate_regexp(const std::string &str, const std::string
 template <class Read, class Pack>
 bool Simple_Predicate::EvaluateOrderedBatch(const std::vector<const uchar *> &cells, size_t rows, bit_array_t &result,
                                             Read read, Pack pack) const {
+  int64_t lower{0}, upper{0};
+  if (m_oper != PredicateOperator::IS_NULL && m_oper != PredicateOperator::IS_NOT_NULL && !pack(value, lower))
+    return false;
+  if ((m_oper == PredicateOperator::BETWEEN || m_oper == PredicateOperator::NOT_BETWEEN) && !pack(value2, upper))
+    return false;
+  return EvaluateOrderedBatch(cells, rows, result, read, lower, upper);
+}
+
+template <class Read>
+bool Simple_Predicate::EvaluateOrderedBatch(const std::vector<const uchar *> &cells, size_t rows, bit_array_t &result,
+                                            Read read, int64_t lower, int64_t upper) const {
   if (rows > cells.size() || rows > result.rows || !result.data || result.size < rows / 8 + (rows % 8 != 0))
     return false;
 
@@ -638,12 +648,6 @@ bool Simple_Predicate::EvaluateOrderedBatch(const std::vector<const uchar *> &ce
     evaluate([](const uchar *cell) { return cell != nullptr; });
     return true;
   }
-
-  int64_t lower{0}, upper{0};
-  if (!pack(value, lower)) return false;
-
-  if ((m_oper == PredicateOperator::BETWEEN || m_oper == PredicateOperator::NOT_BETWEEN) && !pack(value2, upper))
-    return false;
 
   switch (m_oper) {
     case PredicateOperator::EQUAL:
@@ -1176,6 +1180,15 @@ size_t Simple_Predicate::packed_decimal_bounds(const Field *field) const {
 void Simple_Predicate::evaluate_decimal_packed(const std::vector<const uchar *> &col_data, size_t num_rows,
                                                bit_array_t &result) {
   const size_t bin_size = m_packed_bin_size;
+  // Seven-byte packed decimals fit in a positive int64_t. Reading them
+  // big-endian preserves binary ordering, including across zero, without
+  // decoding the decimal or comparing the same cell twice for BETWEEN.
+  if (bin_size == 7) {
+    const auto read = [](const uchar *cell) { return static_cast<int64_t>(mi_uint7korr(cell)); };
+    if (EvaluateOrderedBatch(col_data, num_rows, result, read, read(m_packed_lower_bound), read(m_packed_upper_bound)))
+      return;
+  }
+
   const bool has_bounds = (m_oper == PredicateOperator::BETWEEN || m_oper == PredicateOperator::NOT_BETWEEN);
   for (size_t i = 0; i < num_rows; ++i) {
     const uchar *cell = col_data[i];
@@ -1310,7 +1323,7 @@ TruthValue Simple_Predicate::evaluate_impl(const uchar *input_value, size_t inpu
 
   if (m_like_oper && has_input_length) {
     const std::string_view text(reinterpret_cast<const char *>(input_value), input_length);
-    const bool matched = m_like_oper->matches(text, value.string_value);
+    const bool matched = matches_mysql_like(text);
     return matched != (m_oper == PredicateOperator::NOT_LIKE) ? TruthValue::TRUE_VALUE : TruthValue::FALSE_VALUE;
   }
 

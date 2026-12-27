@@ -392,6 +392,22 @@ TEST(LikePredicateTest, DictionaryMaskRefreshesAndKeepsPriorSnapshotValid) {
   EXPECT_EQ(0, like.dictionary_mask(replacement)->at(id));
 }
 
+TEST(LikePredicateTest, CopiedLiteralPatternUsesItsOwnStorage) {
+  const std::string pattern = "%special%requests%";
+  Simple_Predicate original(0, PredicateOperator::NOT_LIKE, PredicateValue(pattern), MYSQL_TYPE_VARCHAR,
+                            &my_charset_bin, '\\');
+  Simple_Predicate copy(original);
+  const auto literal = copy.literal_like_pattern();
+  ASSERT_TRUE(literal);
+  ASSERT_EQ(2U, literal->count);
+  EXPECT_EQ(copy.value.string_value.data(), literal->pattern.data());
+  EXPECT_EQ(copy.value.string_value.data() + 1, literal->chunks[0].data());
+  EXPECT_TRUE(literal->matches("some special pending requests"));
+  EXPECT_FALSE(literal->matches("requests before special"));
+  const std::string text = "special requests";
+  EXPECT_EQ(TruthValue::FALSE_VALUE, copy.evaluate(reinterpret_cast<const uchar *>(text.data()), text.size()));
+}
+
 TEST(LikePredicateTest, CollationMultibyteAndEmbeddedNull) {
   auto matches = [](const CHARSET_INFO *charset, const std::string &text, const std::string &pattern, int escape) {
     Simple_Predicate pred(0, PredicateOperator::LIKE, PredicateValue(pattern), MYSQL_TYPE_VARCHAR, charset, escape);

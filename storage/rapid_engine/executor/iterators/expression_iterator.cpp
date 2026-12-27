@@ -514,8 +514,57 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
   return true;
 }
 
+// Both comparisons must already have passed CompileNode's date conversion.
+// Filter packed dates in one pass, without materializing two int128 columns.
+bool VectorizedExpression::SelectDateRange(const VectorizedExpression &other,
+                                           const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
+                                           const std::pmr::vector<uint32_t> &selection,
+                                           std::pmr::vector<uint32_t> &kept) const {
+  const auto bound = [](const auto &nodes, Op op) {
+    return nodes.size() == 3 && nodes[0].op == Op::FIELD && nodes[0].field->real_type() == MYSQL_TYPE_NEWDATE &&
+           nodes[1].op == Op::CONSTANT && !nodes[1].constant.is_null && nodes[1].scale == 0 && nodes[2].op == op &&
+           nodes[2].left == 0 && nodes[2].right == 1;
+  };
+  if (!bound(m_nodes, Op::GE) || !bound(other.m_nodes, Op::LT) || m_nodes[0].field != other.m_nodes[0].field)
+    return false;
+  const auto lower = m_nodes[1].constant.number;
+  const auto upper = other.m_nodes[1].constant.number;
+  for (const auto &chunk : chunks) {
+    if (!chunk.valid() || chunk.source_field() != m_nodes[0].field || chunk.width() != 3) continue;
+    for (size_t i = 0; i < rows; ++i) {
+      const size_t row = selection.empty() ? i : selection[i];
+      if (row >= chunk.size()) return false;
+      if (chunk.nullable_fast(row)) continue;
+      const auto date = uint3korr(chunk.data_fast(row));
+      if (date >= lower && date < upper) kept.push_back(row);
+    }
+    return true;
+  }
+  return false;
+}
+
+// Programs are emitted in postorder. A matching complete program at the
+// start of another is a subtree whose root is the only live result.
+size_t VectorizedExpression::PrefixLength(const VectorizedExpression &prior) const {
+  if (prior.m_nodes.empty() || prior.m_nodes.size() >= m_nodes.size() || prior.m_nodes.back().op == Op::CONSTANT)
+    return 0;
+  for (size_t i = 0; i < prior.m_nodes.size(); ++i) {
+    const auto &a = m_nodes[i], &b = prior.m_nodes[i];
+    if (a.op != b.op || a.field != b.field || a.left != b.left || a.right != b.right || a.integer != b.integer ||
+        a.scale != b.scale || a.constant.is_null != b.constant.is_null || a.constant.number != b.constant.number)
+      return 0;
+  }
+  return prior.m_nodes.size();
+}
+
 bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
                                     const std::pmr::vector<uint32_t> *selection) {
+  return EvaluateWithPrefix(chunks, rows, selection, nullptr);
+}
+
+bool VectorizedExpression::EvaluateWithPrefix(const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
+                                              const std::pmr::vector<uint32_t> *selection,
+                                              const VectorizedExpression *prior) {
   m_rows = 0;
 
   if (m_nodes.empty() || rows > SIZE_MAX / m_nodes.size()) return false;
@@ -531,7 +580,13 @@ bool VectorizedExpression::Evaluate(const std::pmr::vector<ColumnChunk> &chunks,
   // no re-initialisation: only grow.
   if (m_numbers.size() < size) m_numbers.resize(size);
   if (m_nulls.size() < size) m_nulls.resize(size);
-  for (size_t instruction = 0; instruction < m_nodes.size(); ++instruction) {
+  const size_t start = prior && prior->m_rows == rows ? PrefixLength(*prior) : 0;
+  if (start) {
+    const size_t base = (start - 1) * rows;
+    std::copy_n(prior->m_numbers.data() + base, rows, m_numbers.data() + base);
+    std::copy_n(prior->m_nulls.data() + base, rows, m_nulls.data() + base);
+  }
+  for (size_t instruction = start; instruction < m_nodes.size(); ++instruction) {
     const Node &node = m_nodes[instruction];
     int128_t *out = m_numbers.data() + instruction * rows;
     uint8_t *out_null = m_nulls.data() + instruction * rows;

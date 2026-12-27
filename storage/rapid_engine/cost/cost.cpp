@@ -2276,6 +2276,13 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
   const size_t projected_cols = table->read_set ? std::max<uint>(1, bitmap_bits_set(table->read_set))
                                                 : (table_meta ? std::max<size_t>(1, table_meta->fields.size()) : 1);
 
+  // Consecutive outer keys need not be ordered, even for the primary
+  // index. A new IMCU requires positioning and gathering projected cells.
+  const bool scattered = path->parameter_tables != 0 && total_imcus > 1;
+  const double gather = scattered ? RapidCostConstants::kArtBatchFetchFactor : 1.0;
+  const double row_fetch =
+      gather * (RapidCostConstants::kVectorCpuPerRow + projected_cols * RapidCostConstants::kVectorDecompCostPerCell);
+
   if (path->type == AccessPath::EQ_REF) {
     // The cardinality is right -- one row -- but the price was the B-tree price
     // the server assumes. A column store has to rebuild that row from every
@@ -2286,8 +2293,7 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
     estimated_rows = 1.0;
     if (index != nullptr) {
       constexpr double kArtProbeCost{0.001};
-      index_cost = kArtProbeCost + projected_cols * RapidCostConstants::kVectorDecompCostPerCell +
-                   RapidCostConstants::kVectorCpuPerRow;
+      index_cost = (scattered ? RapidCostConstants::kArtRangeSetupCost : kArtProbeCost) + row_fetch;
     } else {
       index_cost = static_cast<double>(total_rows) * RapidCostConstants::kVectorCpuPerRow;
     }
@@ -2311,12 +2317,7 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
         std::max(1.0, std::min(estimated_rows, total_rows * RapidCostConstants::kIndexLookupMaxSelectivity));
     double art_range_cost =
         RapidCostConstants::kArtRangeSetupCost + estimated_rows * RapidCostConstants::kArtRangePerRow;
-    // Repeated secondary probes can jump between IMCUs. A constant
-    // equality opens just one range, and a single IMCU has no such jumps.
-    const bool scattered = path->parameter_tables != 0 && total_imcus > 1 && key_idx != table->s->primary_key;
-    const double gather = scattered ? RapidCostConstants::kArtBatchFetchFactor : 1.0;
-    const double row_fetch_cost = estimated_rows * (gather * RapidCostConstants::kVectorCpuPerRow +
-                                                    projected_cols * RapidCostConstants::kVectorDecompCostPerCell);
+    const double row_fetch_cost = estimated_rows * row_fetch;
     index_cost = index != nullptr
                      ? art_range_cost + row_fetch_cost
                      : static_cast<double>(total_rows) * RapidCostConstants::kVectorCpuPerRow + row_fetch_cost;
@@ -2348,8 +2349,16 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
       index_cost = imcu_read_cost + decomp_cost + null_check_cost + art_walk_cost;
     }
   }
-  path->set_cost(index_cost);
   path->set_cost_before_filter(index_cost);
+  // Residual predicates on a lookup run on every candidate in the range,
+  // including rows rejected before the join emits a match.
+  if (path->type == AccessPath::REF || path->type == AccessPath::EQ_REF) {
+    for (int predicate : BitsSetIn(path->filter_predicates)) {
+      if (static_cast<unsigned>(predicate) >= graph.num_where_predicates) break;
+      index_cost += estimated_rows * RapidCostConstants::kJoinPredicatePerRow;
+    }
+  }
+  path->set_cost(index_cost);
   path->set_init_cost(0.0);
   path->set_init_once_cost(0.0);
   return false;
@@ -2718,6 +2727,9 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
   native_inputs.operand_reusable = outer_profile->reusable;
   native_inputs.inner_startup = inner_profile->startup;
   native_inputs.inner_streaming = inner_profile->streaming();
+  // Match the per-probe setup charged by WideningLookupCost.
+  if (inner_lookup_is_ref && inner_lookup->parameter_tables != 0)
+    native_inputs.inner_streaming += RapidCostConstants::kIndexLookupFixedOverhead;
   native_inputs.inner_reusable = inner_profile->reusable;
   double native_startup{0}, native_reusable{0};
   const double native_total =

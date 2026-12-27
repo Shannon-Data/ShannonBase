@@ -65,15 +65,30 @@ struct RapidAggregateParameters {
 };
 
 struct RapidNestedLoopParameters {
+  double sizing_rows{-1.0};
   size_t memory_budget{0};
   bool inner_single_row{false};
 };
 
 struct RapidHashJoinParameters {
+  double sizing_rows{-1.0};
   bool preserves_probe_order{false};
   Executor::RuntimeJoinKeySet *key_set{nullptr};
   Field *key_set_capture_field{nullptr};
 };
+
+// Join parameters live until the iterator is created. Parents read the
+// physical estimate before their children consume those parameters.
+inline double ExecutionRows(const AccessPath *path) {
+  double rows = path->num_output_rows();
+  if (!path->vectorized || !path->secondary_engine_data) return rows;
+
+  if (path->type == AccessPath::HASH_JOIN)
+    return static_cast<const RapidHashJoinParameters *>(path->secondary_engine_data)->sizing_rows;
+  if (path->type == AccessPath::NESTED_LOOP_JOIN)
+    return static_cast<const RapidNestedLoopParameters *>(path->secondary_engine_data)->sizing_rows;
+  return rows;
+}
 }  // namespace Optimizer
 }  // namespace ShannonBase
 #endif  //__SHANNONBASE_WRITABLE_ACCESS_PATH_H__

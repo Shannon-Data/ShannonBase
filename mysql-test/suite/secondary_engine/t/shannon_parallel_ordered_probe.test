@@ -24,6 +24,7 @@ SET optimizer_trace='enabled=off';
 --remove_file $MYSQLTEST_VARDIR/tmp/ordered_rapid.out
 SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
        (JSON_VALUE(TRACE,'$**.rapid_ordered_groups.workers') >= 2 AND
+        JSON_VALUE(TRACE,'$**.rapid_ordered_groups.physical_scan') = 'true' AND
         JSON_VALUE(TRACE,'$**.rapid_ordered_groups.rows') = 65536) AS ordered_merge
  FROM information_schema.OPTIMIZER_TRACE;
 # HAVING must compare the complete scaled sum, including groups that cross
@@ -103,6 +104,37 @@ SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 3 OR
 --let $assert_queries_off = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 SET use_secondary_engine=OFF;
-DROP TABLE dimension,detail;
+# Late rows overlap several original blocks, including the first group.
+# Both the projected sums and the scaled HAVING must see the complete groups.
+INSERT INTO detail VALUES (-1,70001,999.99),(2,70002,-321.12),(5000,70003,200.00);
+SET use_secondary_engine=FORCED;
+--let $wait_condition = SELECT COUNT(*)=3 FROM detail WHERE id>70000
+--source include/wait_condition.inc
+--let $assert_query = SELECT g,SUM(v) FROM detail FORCE INDEX(PRIMARY) GROUP BY g ORDER BY g
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT g FROM detail FORCE INDEX(PRIMARY) GROUP BY g HAVING SUM(v)>5 ORDER BY g
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET use_secondary_engine=OFF;
+# Half-open date bounds include the lower endpoint and skip NULLs. Check
+# the selection again with a reversed interval and an incomplete last batch.
+CREATE TABLE events(id INT PRIMARY KEY, day_key DATE, v INT) SECONDARY_ENGINE=rapid;
+INSERT INTO events SELECT id,IF(id%5=0,NULL,DATE_ADD('2024-02-27',INTERVAL (id%4) DAY)),v FROM dimension WHERE id<65001;
+ALTER TABLE events SECONDARY_LOAD;
+--let $assert_query = SELECT SUM(v),COUNT(*) FROM events WHERE day_key>='2024-02-28' AND day_key<'2024-03-01'
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT SUM(v),COUNT(*) FROM events WHERE day_key>='2024-03-01' AND day_key<'2024-02-28'
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET use_secondary_engine=OFF;
+DROP TABLE events,dimension,detail;
 --enable_warnings
 --enable_query_log
