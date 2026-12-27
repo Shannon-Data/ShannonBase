@@ -144,13 +144,14 @@ class IteratorBindingTransaction {
 };
 
 struct IteratorToBeCreated {
-  AccessPath *path;
-  JOIN *join;
+  AccessPath *path{nullptr};
+  JOIN *join{nullptr};
   bool eligible_for_batch_mode;
   unique_ptr_destroy_only<RowIterator> *destination;
   Bounds_checked_array<unique_ptr_destroy_only<RowIterator>> children;
 
   bool existence_only{false};
+  double outer_rows{-1.0}, inner_rows{-1.0};
 
   void AllocChildren(MEM_ROOT *mem_root, int num_children) {
     children = Bounds_checked_array<unique_ptr_destroy_only<RowIterator>>::Alloc(mem_root, num_children);
@@ -932,6 +933,8 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
         }
 
         if (job.children.is_null()) {
+          job.outer_rows = ExecutionRows(param.outer);
+          job.inner_rows = ExecutionRows(param.inner);
           SetupJobsForChildren(mem_root, param.outer, param.inner, join,
                                /*inner_eligible_for_batch_mode=*/true, &job, &todo);
           // The outer job is at the top of the stack, followed by the build.
@@ -961,9 +964,10 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
           extra_conditions = new (mem_root) Mem_root_array<Item *>(mem_root);
         }
         if (extra_conditions == nullptr) return nullptr;
+
         const bool probe_input_batch_mode = eligible_for_batch_mode && ShouldEnableBatchMode(param.outer);
-        double estimated_build_rows = param.inner->num_output_rows();
-        if (param.inner->num_output_rows() < 0.0) {
+        double estimated_build_rows = job.inner_rows;
+        if (estimated_build_rows < 0.0) {
           // Not all access paths may propagate their costs properly.
           // Choose a fairly safe estimate (it's better to be too large
           // than too small).
@@ -1043,9 +1047,8 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
               thd, mem_root, std::move(job.children[1]), build_tables, estimated_build_rows, std::move(job.children[0]),
               probe_tables, param.store_rowids, param.tables_to_get_rowid_for,
               ShannonBase::Utils::Util::hash_join_memory_budget(thd), std::move(conditions), param.allow_spill_to_disk,
-              join_type, *extra_conditions, first_input, probe_input_batch_mode, hash_table_generation,
-              param.outer->num_output_rows(), path->num_output_rows(), preserve_probe_order,
-              hash_params != nullptr ? hash_params->key_set : nullptr,
+              join_type, *extra_conditions, first_input, probe_input_batch_mode, hash_table_generation, job.outer_rows,
+              path->num_output_rows(), preserve_probe_order, hash_params != nullptr ? hash_params->key_set : nullptr,
               hash_params != nullptr ? hash_params->key_set_capture_field : nullptr);
         } else {
           iterator = NewIterator<HashJoinIterator>(
@@ -1082,11 +1085,11 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
       case AccessPath::SORT: {
         const auto &param = path->sort();
         if (job.children.is_null()) {
+          job.outer_rows = ExecutionRows(param.child);
           SetupJobsForChildren(mem_root, param.child, join, eligible_for_batch_mode, &job, &todo);
           continue;
         }
-        ha_rows num_rows_estimate =
-            param.child->num_output_rows() < 0.0 ? HA_POS_ERROR : lrint(param.child->num_output_rows());
+        const ha_rows num_rows_estimate = job.outer_rows < 0.0 ? HA_POS_ERROR : lrint(job.outer_rows);
         Filesort *filesort = param.filesort;
         /*
          * A SORT AccessPath without Filesort is not executable.

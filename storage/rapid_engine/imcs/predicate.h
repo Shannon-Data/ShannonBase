@@ -541,7 +541,8 @@ class Simple_Predicate : public Predicate {
         field_meta(other.field_meta.load(std::memory_order_acquire)),
         low_order(other.low_order.load(std::memory_order_acquire)),
         column_type(other.column_type.load(std::memory_order_acquire)),
-        m_like_oper(other.m_like_oper) {
+        m_like_oper(other.m_like_oper),
+        m_literal_like(prepare_literal_like()) {
     // Regex will be lazily initialized if needed
   }
 
@@ -588,6 +589,17 @@ class Simple_Predicate : public Predicate {
   /** Bind MySQL field metadata and set column_name, e.g. "t1.grp_low". */
   void set_column_name_from_field(const Field *field);
 
+  // Views borrow value.string_value. Copies must bind them to their own storage.
+  struct LiteralLikePattern {
+    std::string_view pattern;
+    std::string_view chunks[8];
+    size_t count{0};
+
+    bool prepare(const CHARSET_INFO *charset, int escape, std::string_view pat);
+    bool matches(std::string_view text) const;
+  };
+  std::optional<LiteralLikePattern> literal_like_pattern() const { return m_literal_like; }
+
   bool has_mysql_like() const { return m_like_oper.has_value(); }
 
   std::shared_ptr<const std::vector<uint8_t>> dictionary_mask(const std::shared_ptr<Compress::Dictionary> &dictionary,
@@ -628,6 +640,9 @@ class Simple_Predicate : public Predicate {
   template <class Read, class Pack>
   bool EvaluateOrderedBatch(const std::vector<const uchar *> &cells, size_t rows, bit_array_t &result, Read read,
                             Pack pack) const;
+  template <class Read>
+  bool EvaluateOrderedBatch(const std::vector<const uchar *> &cells, size_t rows, bit_array_t &result, Read read,
+                            int64_t lower, int64_t upper) const;
 
   /**
    * Evaluates a batch of values for a specific storage type.
@@ -713,10 +728,12 @@ class Simple_Predicate : public Predicate {
     const CHARSET_INFO *charset;
     int escape;
     bool trim_char_padding;
-    bool matches(std::string_view text, std::string_view pattern) const;
   };
 
+  std::optional<LiteralLikePattern> prepare_literal_like() const;
+  bool matches_mysql_like(std::string_view text) const;
   std::optional<LikeOper> m_like_oper;
+  std::optional<LiteralLikePattern> m_literal_like;
   mutable uint64_t m_dictionary_generation{0};
   mutable std::mutex m_dictionary_mutex;
   mutable std::shared_ptr<Compress::Dictionary> m_dictionary;

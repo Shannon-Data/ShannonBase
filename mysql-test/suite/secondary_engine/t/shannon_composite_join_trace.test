@@ -36,6 +36,23 @@ SELECT STRAIGHT_JOIN SUM(d.a) AS lookup_sum FROM fact_key f
 SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_widen_lookup"[^}]*"outer_rows":[[:space:]]*30[[:space:],}]') AS corrected_probes,
        MISSING_BYTES_BEYOND_MAX_MEM_SIZE AS missing
 FROM information_schema.OPTIMIZER_TRACE;
+# A direct unique lookup preserves the corrected probe estimate when
+# the selected plan is lowered, without changing the logical row count.
+SELECT STRAIGHT_JOIN SUM(d.a) AS direct_sum FROM fact_key f
+ JOIN small_pairs p IGNORE INDEX(PRIMARY) ON p.a=f.a AND p.b=f.b
+ JOIN fact_key d ON d.id=f.id WHERE f.id<=100;
+SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_join_sizing"[^}]*"operator":[[:space:]]*"eq_ref"[^}]*"sizing_rows":[[:space:]]*30[[:space:],}]') AS propagated,
+       MISSING_BYTES_BEYOND_MAX_MEM_SIZE AS missing
+FROM information_schema.OPTIMIZER_TRACE;
+# A sort expression uses filesort, which must receive the physical estimate.
+--disable_result_log
+SELECT STRAIGHT_JOIN f.id FROM fact_key f
+ JOIN small_pairs p IGNORE INDEX(PRIMARY) ON p.a=f.a AND p.b=f.b
+ WHERE f.id<=100 ORDER BY f.id+0 DESC;
+--enable_result_log
+SELECT JSON_VALUE(TRACE,'$**.filesort_summary.num_rows_estimate') AS sort_estimate,
+       JSON_VALUE(TRACE,'$**.filesort_summary.num_rows_found') AS sort_rows
+FROM information_schema.OPTIMIZER_TRACE;
 SET optimizer_trace='enabled=off',use_secondary_engine=OFF;
 DROP TABLE fact_key,pairs,small_pairs;
 --enable_warnings

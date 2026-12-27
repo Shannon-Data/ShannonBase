@@ -24,10 +24,12 @@
    The fundmental code for imcs optimizer.
 */
 #include "storage/rapid_engine/optimizer/query_plan.h"
+#include "storage/rapid_engine/optimizer/utils.h"
 
 #include <limits>
 #include "sql/dd/cache/dictionary_client.h"    // Dictionary_client
 #include "storage/innobase/include/dict0dd.h"  //dd_table_is_partitioned
+#include "storage/rapid_engine/cost/cost.h"
 #include "storage/rapid_engine/cost/planning_statistics.h"
 #include "storage/rapid_engine/executor/iterators/materialize_iterator.h"
 #include "storage/rapid_engine/executor/iterators/nested_loop_iterator.h"
@@ -42,6 +44,7 @@
 #include "sql/join_optimizer/relational_expression.h"        // RelationalExpression
 #include "sql/join_optimizer/walk_access_paths.h"
 #include "sql/mem_root_array.h"  // Mem_root_array
+#include "sql/opt_trace.h"
 #include "sql/sql_executor.h"
 #include "sql/sql_lex.h"  // query_expression
 #include "sql/sql_optimizer.h"
@@ -110,6 +113,47 @@ void PropagateCostAndRows(const PlanNode *node, AccessPath *path) {
   double node_cost = node->cost > 0.0 ? node->cost : node->original_path ? node->original_path->cost() : kUnknownCost;
   path->set_num_output_rows(rows);
   path->set_cost(node_cost);
+}
+
+// After plan selection, a unique inner match can carry a composite-key
+// correction through the probe chain. Keep each edge's own selectivity and
+// stop at a filter, a possible fanout, or a non-inner join.
+double JoinSizingRows(THD *thd, const AccessPath *path, bool unique_inner) {
+  const double rows = path->num_output_rows();
+  if (!(rows > 0.0) || !std::isfinite(rows)) return rows;
+
+  const AccessPath *probe;
+  double refined = rows;
+  if (path->type == AccessPath::HASH_JOIN) {
+    const auto &join = path->hash_join();
+    const auto *expr = join.join_predicate ? join.join_predicate->expr : nullptr;
+    if (!expr ||
+        (expr->type != RelationalExpression::INNER_JOIN && expr->type != RelationalExpression::STRAIGHT_INNER_JOIN &&
+         expr->type != RelationalExpression::MULTI_INNER_JOIN))
+      return rows;
+    probe = join.outer;
+    if (expr->equijoin_conditions.size() > 1) refined = RefineHashJoinRows(thd, path);
+  } else {
+    const auto &join = path->nested_loop_join();
+    if (!unique_inner || join.join_type != JoinType::INNER) return rows;
+    probe = join.outer;
+    refined = RefineUniqueLookupRows(thd, join.inner, probe->num_output_rows(), rows);
+  }
+
+  if (unique_inner && probe->num_output_rows() > 0.0) {
+    const double input = ExecutionRows(probe);
+    if (input > probe->num_output_rows()) refined = std::min(input, refined * (input / probe->num_output_rows()));
+  }
+  if (!std::isfinite(refined) || refined <= rows) return rows;
+
+  if (thd->opt_trace.is_started()) {
+    Opt_trace_object trace(&thd->opt_trace);
+    trace.add_alnum("decision", "rapid_join_sizing")
+        .add_alnum("operator", path->type == AccessPath::HASH_JOIN ? "hash_join" : "eq_ref")
+        .add("logical_rows", rows)
+        .add("sizing_rows", refined);
+  }
+  return refined;
 }
 
 /*
@@ -297,6 +341,7 @@ AccessPath *NestLoopJoin::ToAccessPath(THD *thd) {
     params->memory_budget = std::min<size_t>(ShannonBase::Utils::Util::hash_join_memory_budget(thd), 2 * 1024 * 1024);
     params->inner_single_row =
         path->nested_loop_join().inner != nullptr && path->nested_loop_join().inner->type == AccessPath::EQ_REF;
+    params->sizing_rows = JoinSizingRows(thd, path, params->inner_single_row);
     DBUG_EXECUTE_IF("rapid_nlj_tiny_budget", { params->memory_budget = 64; });
     path->secondary_engine_data = params;
   }
@@ -405,15 +450,21 @@ AccessPath *HashJoin::ToAccessPath(THD *thd) {
                      path->hash_join().join_predicate != nullptr && path->hash_join().join_predicate->expr != nullptr;
   path->secondary_engine_data = nullptr;
 
+  PropagateCostAndRows(this, path);
   if (path->vectorized) {
     auto *params = new (thd->mem_root) RapidHashJoinParameters;
+    // Widened lookups acquire their hash keys during translation, after
+    // the original plan's hash-join multiplicities were recorded.
+    const auto multiplicity = original_path && original_path->type == AccessPath::NESTED_LOOP_JOIN
+                                  ? Utils::prove_at_most_one(children[1].get(), join_conditions)
+                                  : child_multiplicity[1];
+    params->sizing_rows = JoinSizingRows(thd, path, multiplicity == JoinMultiplicity::kAtMostOne);
     params->preserves_probe_order = this->preserves_probe_order;
     params->key_set = this->key_set;
     params->key_set_capture_field = this->key_set_capture_field;
     path->secondary_engine_data = params;
   }
 
-  PropagateCostAndRows(this, path);
   // The join materializes chunks even over row-at-a-time inputs; Init() re-checks.
   this->produces_batches = path->vectorized;
   return path;

@@ -797,11 +797,11 @@ bool VectorizedTableScanIterator::PushbackBatchTail(const std::pmr::vector<Colum
 namespace ShannonBase {
 namespace Executor {
 namespace Parallel {
-namespace {
 // Snapshot what a parallel scan needs so the source owns it instead of holding
 // references into the cursor's mutable scan state.
-ScanInputs MakeScanInputs(const Rapid_scan_context *snapshot, const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
-                          const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates) {
+ScanInputs ScanInputs::Capture(const Rapid_scan_context *snapshot,
+                               const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
+                               const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates) {
   ScanInputs inputs;
   if (snapshot != nullptr) {
     inputs.trx = snapshot->m_trx;
@@ -820,13 +820,10 @@ ScanInputs MakeScanInputs(const Rapid_scan_context *snapshot, const std::vector<
 
   return inputs;
 }
-}  // namespace
 
-TableScanSource::TableScanSource(ResMgmt::BoundedMemoryResource *memory, const Rapid_scan_context *snapshot,
-                                 const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
-                                 const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates,
+TableScanSource::TableScanSource(ResMgmt::BoundedMemoryResource *memory, ScanInputs inputs,
                                  const std::pmr::vector<Field *> &fields, bool storage_index)
-    : m_inputs(MakeScanInputs(snapshot, imcus, predicates)),
+    : m_inputs(std::move(inputs)),
       m_fields(fields, memory),
       m_ordinal_bases(memory),
       m_projection_charge(memory, fields.size() * sizeof(uint32_t)),
@@ -1023,7 +1020,7 @@ IndexScanSource::IndexScanSource(ResMgmt::BoundedMemoryResource *memory, const R
                                  const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates,
                                  const std::pmr::vector<Field *> &fields, Imcs::Index::Index<uchar, row_id_t> *index,
                                  size_t rows)
-    : m_inputs(MakeScanInputs(snapshot, imcus, predicates)),
+    : m_inputs(ScanInputs::Capture(snapshot, imcus, predicates)),
       m_fields(fields, memory),
       m_projection_charge(memory, fields.size() * sizeof(uint32_t)),
       m_ranges(memory),

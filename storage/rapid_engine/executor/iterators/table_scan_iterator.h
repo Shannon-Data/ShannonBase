@@ -60,6 +60,9 @@ namespace Parallel {
 // is copied. Only the foreground THD pointer remains borrowed for its
 // statement-scoped lifetime (used to observe KILL during index collection).
 struct ScanInputs {
+  static ScanInputs Capture(const Rapid_scan_context *snapshot, const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
+                            const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates);
+
   Transaction *trx{nullptr};
   Transaction::ID trxid{0};
   Transaction::ID scn{0};
@@ -74,7 +77,11 @@ class TableScanSource final : public ParallelSource {
   TableScanSource(ResMgmt::BoundedMemoryResource *memory, const Rapid_scan_context *snapshot,
                   const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
                   const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates,
-                  const std::pmr::vector<Field *> &fields, bool storage_index);
+                  const std::pmr::vector<Field *> &fields, bool storage_index)
+      : TableScanSource(memory, ScanInputs::Capture(snapshot, imcus, predicates), fields, storage_index) {}
+
+  TableScanSource(ResMgmt::BoundedMemoryResource *memory, ScanInputs inputs, const std::pmr::vector<Field *> &fields,
+                  bool storage_index);
 
   size_t MaxThreads() const override { return m_queue.size(); }
 
@@ -105,6 +112,12 @@ class IndexScanSource final : public ParallelSource {
                   const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
                   const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates,
                   const std::pmr::vector<Field *> &fields, Imcs::Index::Index<uchar, row_id_t> *index, size_t rows);
+
+  // Transfer the pinned snapshot only to a consumer that restores key
+  // order before publishing any output.
+  std::unique_ptr<TableScanSource> TakeTableScan(ResMgmt::BoundedMemoryResource *memory) && {
+    return std::make_unique<TableScanSource>(memory, std::move(m_inputs), m_fields, false);
+  }
 
   size_t MaxThreads() const override { return 1 + m_max_ordinal / ParallelScanState::kClaimRows; }
 

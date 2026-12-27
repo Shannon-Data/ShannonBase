@@ -879,8 +879,8 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   std::unique_ptr<ParallelOutput> m_resident_partitions;
   int ReadPartitionGroup();
   bool m_parallel_output{false};
-  // Each index worker owns a monotonically increasing subsequence of the
-  // index ordinals. Keep a partial per contiguous group in each input batch.
+  // Keep a partial per contiguous group in each input batch. Index scans
+  // merge by ordinal, while independent physical ranges merge by key.
   // The first value is the representative row for the SQL output slice.
   struct OrderedGroups {
     struct Partial {
@@ -888,28 +888,44 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
       int32_t key;
       uchar first[8];
     };
-    // One allocation per block instead of one per group. Start a fresh block at
-    // every batch boundary, since another worker can own the gap.
+    // Keep separate blocks at batch boundaries, since another worker can
+    // own the gap. Allocate several together to amortize the budget lock.
     struct Block {
-      explicit Block(uint64_t first) : ordinal(first) {}
-
-      uint64_t ordinal;
-      size_t size{0};
+      uint64_t ordinal{0};
+      size_t size{0}, offset{0};
       Partial groups[128];
+
+      const Partial &current() const { return groups[offset]; }
+    };
+    struct BlockPage {
+      static constexpr size_t kBlocks = 8;
+      Block blocks[kBlocks];
+      size_t used{0};
     };
     struct Stream {
       explicit Stream(std::shared_ptr<ParallelOutput::SharedGrowthMemory> budget)
-          : memory(std::move(budget)), blocks(&memory) {}
+          : memory(std::move(budget)), pages(&memory) {}
+
+      Block *AppendBlock(uint64_t ordinal) {
+        if (pages.empty() || pages.back().used == BlockPage::kBlocks) pages.emplace_back();
+        auto &page = pages.back();
+        auto *block = &page.blocks[page.used++];
+        block->ordinal = ordinal;
+        return block;
+      }
 
       ParallelOutput::WorkerMemory memory;
-      std::pmr::list<Block> blocks;
+      std::pmr::list<BlockPage> pages;
       size_t rows{0};
     };
     explicit OrderedGroups(std::pmr::memory_resource *memory) : streams(memory), order(memory) {}
 
     std::pmr::list<Stream> streams;
-    std::pmr::vector<const Block *> order;
-    size_t block{0}, offset{0};
+    std::pmr::vector<Block *> order;
+    bool merge{false};
+
+    static bool Later(const Block *a, const Block *b) { return a->current().key > b->current().key; }
+    void Advance();
     std::optional<int128_t> exclusive_lower_bound;
   };
   Item *const m_having;
