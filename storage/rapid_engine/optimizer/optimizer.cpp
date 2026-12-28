@@ -292,7 +292,7 @@ bool IsHashAggregateValueField(const Field *field) {
                           MYSQL_TYPE_NEWDECIMAL);
 }
 
-bool CanUseHashAggregate(const JOIN *join, THD *trace_thd = nullptr) {
+bool CanUseHashAggregate(const JOIN *join, THD *trace_thd, ORDER *grouping_order = nullptr) {
   auto fail = [&](const char *reason) {
     if (trace_thd != nullptr && trace_thd->opt_trace.is_started()) {
       Opt_trace_object trace(&trace_thd->opt_trace);
@@ -305,14 +305,17 @@ bool CanUseHashAggregate(const JOIN *join, THD *trace_thd = nullptr) {
       join->rollup_state != JOIN::RollupState::NONE)
     return fail("not_grouped_or_rollup");
 
-  const auto valid_group_item = [](Item *item) {
-    if (item == nullptr) return false;
-
+  // A mixed tuple uses the same comparison format for every component.
+  // Check the fields too, since a truncated collation key can merge groups.
+  bool expression_keys = false;
+  for (ORDER *part = grouping_order; part; part = part->next) {
+    if ((*part->item)->real_item()->type() != Item::FIELD_ITEM) expression_keys = true;
+  }
+  const auto valid_group_item = [expression_keys, trace_thd](Item *item) {
+    if (!item) return false;
     item = item->real_item();
-    if (item->type() != Item::FIELD_ITEM || !IsHashAggregateGroupField(down_cast<Item_field *>(item)->field))
-      return false;
-
-    return true;
+    if (expression_keys) return Executor::CanEncodeScalarKey(trace_thd, item, /*fixed_width=*/false);
+    return item->type() == Item::FIELD_ITEM && IsHashAggregateGroupField(down_cast<Item_field *>(item)->field);
   };
 
   ORDER *group = join->group_list.order;
@@ -2310,7 +2313,11 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       ORDER *hash_output_order{nullptr};
       const bool has_grouping_sort = IsGroupingSort(aggregate_child, join);
 
-      const bool can_hash = CanUseHashAggregate(join, thd);
+      // A complete pre-grouping sort supplies the exact order to restore
+      // after hashing. Keep legacy temporary-table and index orders intact.
+      ORDER *grouping_order =
+          has_grouping_sort && thd->lex->using_hypergraph_optimizer() ? aggregate_child->sort().order : nullptr;
+      const bool can_hash = CanUseHashAggregate(join, thd, grouping_order);
       AccessPath *ordered_input = has_grouping && can_hash
                                       ? ChooseOrderedAggregateInput(thd, join, aggregate_child, has_grouping_sort)
                                       : nullptr;
@@ -3358,7 +3365,10 @@ std::unique_ptr<Imcs::Predicate> Optimizer::convert_cond_item_to_predicate(const
   Item *item;
   while ((item = li++)) {
     std::unique_ptr<Imcs::Predicate> child_pred = Optimizer::convert_item_to_predicate(thd, item);
-    if (child_pred) compound->add_child(std::move(child_pred));
+    // A scan may replace the original filter. Dropping even one branch
+    // changes the truth set of the whole expression.
+    if (!child_pred) return nullptr;
+    compound->add_child(std::move(child_pred));
   }
 
   // If no children were converted, return nullptr

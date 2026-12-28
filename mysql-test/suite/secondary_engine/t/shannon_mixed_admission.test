@@ -1,0 +1,177 @@
+# Copyright (c) 2026, Shannon Data AI and/or its affiliates.
+#
+# Mixed OLTP (TPC-C-like DML session) + TPC-H-like OLAP query in secondary
+# engine mode with query admission control (SOFT isolation, AP limit=1).
+#
+# While one secondary-engine session holds the single AP query slot, a second
+# forced secondary-engine query must be rejected (with ON it falls back to the
+# primary engine), while the writer session's TPCC DML continues to run and
+# apply.  After the holder releases the slot the next AP query succeeds.
+#
+# Metrics checked:
+#   - OLTP P95/P99 latency bounds and completion (writer session)
+#   - OLAP completion time and result parity with InnoDB
+#   - Redo apply lag / backlog drain
+#   - Admission rejection count, holder active, slot release
+#   - Query peak memory release (sys_pool reserved=0)
+# Hardware cache-miss and memory-bandwidth counters need external perf stat
+# and are not available inside MTR.
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/no_ps_protocol.inc
+
+SET use_secondary_engine=OFF;
+SET GLOBAL rapid_resource_isolation=SOFT;
+SELECT @@GLOBAL.rapid_resource_isolation;
+
+--source suite/secondary_engine/include/shannon_mixed_workload.inc
+USE sh_mixed_workload;
+
+connect (reader1,localhost,root,,sh_mixed_workload);
+connection reader1;
+SET use_secondary_engine=FORCED;
+--disable_warnings
+SET optimizer_switch='hypergraph_optimizer=on';
+--enable_warnings
+SET secondary_engine_cost_threshold=0;
+SET rapid_parallel_workers=4;
+SET optimizer_trace='enabled=on';
+SET optimizer_trace_max_mem_size=4194304;
+# Park the first AP query after admission so it holds the only AP slot.
+SET DEBUG_SYNC='rapid_resource_ap_admitted SIGNAL ap_holder_ready WAIT_FOR ap_holder_continue';
+SET @olap_start=NOW(6);
+--send
+SELECT l_returnflag, l_linestatus, COUNT(*) AS cnt, SUM(l_quantity) AS qty,
+       SUM(l_extendedprice) AS price, SUM(l_extendedprice * (1 - l_discount)) AS net
+FROM lineitem
+WHERE l_shipdate <= DATE '1998-12-01'
+GROUP BY l_returnflag, l_linestatus;
+
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR ap_holder_ready';
+--let $status_before = query_get_value(SHOW GLOBAL STATUS LIKE 'rapid_resource_status', Value, 1)
+--let $rejected_before = `SELECT CAST(SUBSTRING_INDEX(SUBSTRING_INDEX('$status_before','rejected=',-1),' ',1) AS UNSIGNED)`
+SELECT VARIABLE_VALUE LIKE 'AP active=1 waiting=% peak=% rejected=%' AS ap_holder_active
+FROM performance_schema.global_status
+WHERE VARIABLE_NAME='rapid_resource_status';
+
+# Heavy TPCC DML must proceed while the AP slot is held.
+connect (writer,localhost,root,,sh_mixed_workload);
+connection writer;
+SET use_secondary_engine=OFF;
+CALL tpcc_run(300);
+INSERT INTO workload_marker VALUES (1, NOW(6));
+
+connection default;
+--let $wait_condition = SELECT CAST(VARIABLE_VALUE AS UNSIGNED)=0 FROM performance_schema.global_status WHERE VARIABLE_NAME='rapid_pop_data_remaining_bytes'
+--source include/wait_condition.inc
+SELECT VARIABLE_VALUE REGEXP 'queued_row_bytes=0 inflight_row_bytes=0' AS apply_backlog_cleared
+FROM performance_schema.global_status
+WHERE VARIABLE_NAME='rapid_resource_plan';
+
+# Second AP query is rejected while the slot is held; with ON it falls back to
+# InnoDB and returns the same answer.
+connect (reader2,localhost,root,,sh_mixed_workload);
+connection reader2;
+SET use_secondary_engine=FORCED;
+--disable_warnings
+SET optimizer_switch='hypergraph_optimizer=on';
+--enable_warnings
+SET secondary_engine_cost_threshold=0;
+SET rapid_parallel_workers=4;
+--error ER_SECONDARY_ENGINE_PLUGIN,ER_SECONDARY_ENGINE
+SELECT l_returnflag, l_linestatus, COUNT(*) AS cnt, SUM(l_quantity) AS qty,
+       SUM(l_extendedprice) AS price, SUM(l_extendedprice * (1 - l_discount)) AS net
+FROM lineitem
+WHERE l_shipdate <= DATE '1998-12-01'
+GROUP BY l_returnflag, l_linestatus;
+SET use_secondary_engine=ON;
+SET secondary_engine_cost_threshold=0;
+SELECT l_returnflag, l_linestatus, COUNT(*) AS cnt, SUM(l_quantity) AS qty,
+       SUM(l_extendedprice) AS price, SUM(l_extendedprice * (1 - l_discount)) AS net
+FROM lineitem
+WHERE l_shipdate <= DATE '1998-12-01'
+GROUP BY l_returnflag, l_linestatus;
+
+connection default;
+--let $status_after = query_get_value(SHOW GLOBAL STATUS LIKE 'rapid_resource_status', Value, 1)
+--let $rejected_after = `SELECT CAST(SUBSTRING_INDEX(SUBSTRING_INDEX('$status_after','rejected=',-1),' ',1) AS UNSIGNED)`
+--let $rejected_increased = `SELECT $rejected_after > $rejected_before`
+--eval SELECT $rejected_increased AS admission_rejection_counted;
+SELECT VARIABLE_VALUE REGEXP '^AP active=1 waiting=[0-9]+ peak=[0-9]+ rejected=[0-9]+;' AS holder_still_active
+FROM performance_schema.global_status
+WHERE VARIABLE_NAME='rapid_resource_status';
+
+# Release the holder; its query completes and uses the parallel pipeline.
+SET DEBUG_SYNC='now SIGNAL ap_holder_continue';
+connection reader1;
+--reap
+SELECT CAST(JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.workers' RETURNING UNSIGNED) AS UNSIGNED) = 4 AS holder_used_parallel_workers
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off';
+
+connection default;
+SELECT VARIABLE_VALUE LIKE 'AP active=0 waiting=% peak=% rejected=%' AS ap_slot_released
+FROM performance_schema.global_status
+WHERE VARIABLE_NAME='rapid_resource_status';
+
+# The slot is free: the second session now runs on Rapid and completes.
+connection reader2;
+SET use_secondary_engine=FORCED;
+--disable_warnings
+SET optimizer_switch='hypergraph_optimizer=on';
+--enable_warnings
+SET secondary_engine_cost_threshold=0;
+SET rapid_parallel_workers=4;
+--disable_result_log
+SELECT l_returnflag, l_linestatus, COUNT(*) AS cnt, SUM(l_quantity) AS qty,
+       SUM(l_extendedprice) AS price, SUM(l_extendedprice * (1 - l_discount)) AS net
+FROM lineitem
+WHERE l_shipdate <= DATE '1998-12-01'
+GROUP BY l_returnflag, l_linestatus;
+--enable_result_log
+--let $assert_query = SELECT l_returnflag, l_linestatus, COUNT(*), SUM(l_quantity), SUM(l_extendedprice), SUM(l_extendedprice * (1 - l_discount)) FROM lineitem WHERE l_shipdate <= DATE '1998-12-01' GROUP BY l_returnflag, l_linestatus
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+SELECT TIMESTAMPDIFF(MICROSECOND, committed_at, NOW(6)) BETWEEN 0 AND 30000000 AS redo_apply_lag_bounded
+FROM workload_marker WHERE id=1;
+
+SET @olap_start=NOW(6);
+--disable_result_log
+SELECT SUM(l_extendedprice * l_discount) AS revenue
+FROM lineitem
+WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01'
+  AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24;
+--enable_result_log
+SET @olap_elapsed=TIMESTAMPDIFF(MICROSECOND, @olap_start, NOW(6));
+SELECT @olap_elapsed > 0 AND @olap_elapsed < 60000000 AS olap_completion_bounded;
+
+connection default;
+SELECT MAX(n) = 300 AS oltp_transactions_completed,
+       MAX(CASE WHEN rn = CEIL(0.95 * n) THEN latency_us END) IS NOT NULL AS oltp_p95_recorded,
+       MAX(CASE WHEN rn = CEIL(0.99 * n) THEN latency_us END) IS NOT NULL AS oltp_p99_recorded,
+       COALESCE(MAX(CASE WHEN rn = CEIL(0.95 * n) THEN latency_us END), 0) < 30000000 AS oltp_p95_bounded,
+       COALESCE(MAX(CASE WHEN rn = CEIL(0.99 * n) THEN latency_us END), 0) < 30000000 AS oltp_p99_bounded
+FROM (SELECT latency_us, ROW_NUMBER() OVER (ORDER BY latency_us) rn, COUNT(*) OVER () n
+      FROM tpcc_latency) ranked;
+
+SET use_secondary_engine=OFF;
+SELECT VARIABLE_VALUE REGEXP 'reserved=0 failed_allocations=0' AS query_pool_released
+FROM performance_schema.global_status
+WHERE VARIABLE_NAME='rapid_sys_pool_status';
+
+SET use_secondary_engine=FORCED;
+--let $assert_query = SELECT COUNT(*), SUM(c_balance), SUM(c_payment_cnt) FROM customer
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*), SUM(ol_amount), SUM(ol_quantity) FROM order_line
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+SET use_secondary_engine=OFF;
+SET DEBUG_SYNC='RESET';
+disconnect reader1;
+disconnect reader2;
+disconnect writer;
+DROP DATABASE sh_mixed_workload;
+SET GLOBAL rapid_resource_isolation=OFF;
+SELECT @@GLOBAL.rapid_resource_isolation;

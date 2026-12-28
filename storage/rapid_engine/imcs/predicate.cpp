@@ -26,6 +26,9 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #include "storage/rapid_engine/imcs/predicate.h"
 
@@ -77,6 +80,33 @@ bool Simple_Predicate::LiteralLikePattern::prepare(const CHARSET_INFO *charset, 
   return true;
 }
 
+namespace {
+// string_view::find() is memchr(first byte) + memcmp per candidate. On short
+// English text with a common first byte that is a chain of library calls per
+// row. Filter 16 positions at once on the first AND last byte instead.
+inline size_t FindLiteral(std::string_view text, std::string_view needle) {
+#if defined(__SSE2__)
+  const size_t n = needle.size();
+  if (n >= 2 && text.size() >= n + 15) {
+    const __m128i first = _mm_set1_epi8(needle.front());
+    const __m128i last = _mm_set1_epi8(needle.back());
+    const size_t last_block = text.size() - n - 15;  // both loads stay inside text
+    for (size_t pos = 0;; pos = std::min(pos + 16, last_block)) {
+      const __m128i head = _mm_loadu_si128(reinterpret_cast<const __m128i *>(text.data() + pos));
+      const __m128i tail = _mm_loadu_si128(reinterpret_cast<const __m128i *>(text.data() + pos + n - 1));
+      unsigned mask = _mm_movemask_epi8(_mm_and_si128(_mm_cmpeq_epi8(head, first), _mm_cmpeq_epi8(tail, last)));
+      for (; mask != 0; mask &= mask - 1) {
+        const size_t at = pos + __builtin_ctz(mask);
+        if (std::memcmp(text.data() + at + 1, needle.data() + 1, n - 2) == 0) return at;
+      }
+      if (pos == last_block) return std::string_view::npos;
+    }
+  }
+#endif
+  return text.find(needle);
+}
+}  // namespace
+
 bool Simple_Predicate::LiteralLikePattern::matches(std::string_view text) const {
   if (pattern.empty()) return text.empty();
   size_t first = 0, last = count;
@@ -90,7 +120,7 @@ bool Simple_Predicate::LiteralLikePattern::matches(std::string_view text) const 
     text.remove_suffix(chunks[last].size());
   }
   for (size_t i = first; i < last; ++i) {
-    const size_t found = text.find(chunks[i]);
+    const size_t found = FindLiteral(text, chunks[i]);
     if (found == std::string_view::npos) return false;
     text.remove_prefix(found + chunks[i].size());
   }

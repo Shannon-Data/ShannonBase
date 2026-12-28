@@ -79,15 +79,19 @@ struct RapidHashJoinParameters {
 
 // Join parameters live until the iterator is created. Parents read the
 // physical estimate before their children consume those parameters.
-inline double ExecutionRows(const AccessPath *path) {
-  double rows = path->num_output_rows();
+// This is the executor's buffer-sizing row estimate, not optimizer cardinality:
+// sizing_rows is deliberately never smaller than num_output_rows(). Fall back
+// when a vectorized join has not recorded one (default -1.0).
+inline double ExecutionSizingRows(const AccessPath *path) {
+  const double rows = path->num_output_rows();
   if (!path->vectorized || !path->secondary_engine_data) return rows;
 
+  double sizing_rows{-1.0};
   if (path->type == AccessPath::HASH_JOIN)
-    return static_cast<const RapidHashJoinParameters *>(path->secondary_engine_data)->sizing_rows;
-  if (path->type == AccessPath::NESTED_LOOP_JOIN)
-    return static_cast<const RapidNestedLoopParameters *>(path->secondary_engine_data)->sizing_rows;
-  return rows;
+    sizing_rows = static_cast<const RapidHashJoinParameters *>(path->secondary_engine_data)->sizing_rows;
+  else if (path->type == AccessPath::NESTED_LOOP_JOIN)
+    sizing_rows = static_cast<const RapidNestedLoopParameters *>(path->secondary_engine_data)->sizing_rows;
+  return sizing_rows > 0.0 ? sizing_rows : rows;
 }
 }  // namespace Optimizer
 }  // namespace ShannonBase

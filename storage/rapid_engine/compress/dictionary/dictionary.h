@@ -95,6 +95,13 @@ class Dictionary {
   */
   std::string_view get_view(uint64 strid) const;
 
+  /// Borrow plain values or decode into scratch. Like get(), unknown IDs yield an empty string.
+  std::string_view get_decoded_view(uint64 strid, std::string &scratch) const;
+
+  /// Borrow scattered entries in input order, with the same lifetime and
+  /// null-view convention as get_view(). The output has count slots.
+  void get_views(const uint32 *ids, size_t count, std::string_view *views) const;
+
   /**
     Decoded length of entry @a strid, without materializing it.
 
@@ -161,6 +168,13 @@ class Dictionary {
 
   static_assert(sizeof(Entry) == 16, "one Entry per distinct value; keep it two words");
 
+  std::string decode(const Entry *entry) const;
+
+  static std::string_view borrow(const Entry *entry) {
+    if (!entry || entry->compressed()) return {};
+    return {entry->data, entry->length};
+  }
+
   /// A chunk of packed value bytes. Chunks are never moved or freed while the
   /// dictionary lives, so an Entry::data pointer stays valid even as the arena
   /// grows -- which is what lets the reverse index hold no copy of its own.
@@ -218,6 +232,15 @@ class Dictionary {
     EntrySlot *slots = m_segments[segment].load(std::memory_order_acquire);
     if (slots == nullptr) return nullptr;
     return slots[index].load(std::memory_order_acquire);
+  }
+
+  /// Hint that lookup(@a strid) is coming.
+  void prefetch_slot(uint64 strid) const {
+    uint32 segment{0}, index{0};
+    locate(strid, segment, index);
+    if (segment >= kNumSegments) return;
+    const EntrySlot *slots = m_segments[segment].load(std::memory_order_acquire);
+    if (slots != nullptr) __builtin_prefetch(slots + index, 0, 3);
   }
 
   /// Publish @a entry as @a strid, allocating its segment if needed. Caller

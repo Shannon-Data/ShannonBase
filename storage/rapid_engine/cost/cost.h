@@ -265,102 +265,6 @@ struct RapidCostConstants {
   static constexpr double kIndexScanImcuSkipDamping{0.7};
 };
 
-class RpdCostEstimator;
-
-class SelectivityEstimator : public MemoryObject {
- public:
-  /**
-   * Estimate selectivity of a predicate condition on a table, using column statistics if available.
-   * This is used to adjust cost estimates based on expected output size.
-   * @param table: TABLE being accessed
-   * @param condition: Predicate condition (WHERE clause) to estimate selectivity for
-   * @return: Estimated selectivity (0.0 - 1.0)
-   */
-  static double estimate_selectivity(const TABLE *table, const Item *condition);
-
-  /**
-   * Estimate selectivity of an access path, including filter, join, and aggregate selectivity, etc.
-   * This is used to adjust cost estimates based on expected output size.
-   * @param graph: Join hypergraph containing table and join information
-   * @param path: AccessPath for which to estimate selectivity
-   * @return: Estimated selectivity (0.0 - 1.0)
-   */
-  static double estimate_selectivity(const JoinHypergraph &graph, AccessPath *path);
-
-  /**
-   * Estimate selectivity of an equijoin condition between two columns, using column statistics if available.
-   * This is used to adjust join cost estimates based on expected output size.
-   * @param left_field: Left column in the equijoin condition
-   * @param right_field: Right column in the equijoin condition
-   * @return: Estimated selectivity (0.0 - 1.0)
-   */
-  static double estimate_join_selectivity(const Item_field *left_field, const Item_field *right_field);
-  static double estimate_join_selectivity(const std::vector<Item *> &join_conditions);
-  static constexpr double kDefaultJoinSelectivity{0.1};
-
- private:
-  static double estimate_predicate_selectivity_internal(const TABLE *table, const Item *condition,
-                                                        bool *can_use_storage_index);
-  static double estimate_selectivity_fallback(const Item *condition);
-
-  static double estimate_filter_selectivity(const JoinHypergraph &graph, AccessPath *path);
-
-  static double estimate_aggregate_selectivity(const JoinHypergraph &graph, AccessPath *path);
-
-  static double estimate_join_selectivity(const JoinHypergraph &graph, AccessPath *path);
-
-  static double estimate_join_item_selectivity(const Item *condition);
-
-  static std::vector<TABLE *> get_tables_from_tablemap(table_map tmap, const JoinHypergraph &graph);
-
-  // static double estimate_item_selectivity(Item *item, TABLE *table, const JoinHypergraph &graph);
-
-  static uint64_t estimate_singlecolumnNDV(TABLE *table, Item *group_item, double input_rows);
-  static uint64_t estimate_multicolumnNDV(const std::vector<uint64_t> &column_ndvs, double input_rows);
-
-  static Imcs::ColumnStatistics *get_column_statistics(TABLE *table, uint32_t col_idx);
-
-  static constexpr double kMinJoinSelectivity{0.001};
-  static constexpr double kMaxJoinSelectivity{1.0};
-  friend class RpdCostEstimator;
-};
-
-// Refine cardinality before costing a candidate in Rapid's secondary engine hook.
-void RefinePathRows(THD *thd, const JoinHypergraph &graph, AccessPath *path);
-
-/**
- * Per-AccessPath-type cost model, one function per AccessPath::Type. Each replaces MySQL's
- * InnoDB-statistics-based cost for that node type with Rapid's IMCS-based cost.
- * @return false = accept path (path->cost()/num_output_rows() may have been modified),
- *         true = reject path (permanently removed from the candidate set)
- */
-bool ModifyTableScanCost(const THD *thd, const JoinHypergraph &graph, const AccessPath *path,
-                         const Rapid_execution_context *rapid_exec_ctx);
-bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
-                         Rapid_execution_context *rapid_exec_ctx);
-bool ModifyFilterCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
-bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
-bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
-                              Rapid_execution_context *rapid_ctx);
-bool ModifyAggregateCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
-bool ModifySortCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
-bool ModifyRemoveDuplicatesCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
-                                Rapid_execution_context *rapid_ctx);
-bool ModifyLimitCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
-bool ModifyMaterializeCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
-
-// Correct the probe count after the hypergraph has chosen its plan.
-double RefineUniqueLookupRows(THD *thd, const AccessPath *lookup, double input_rows, double current_rows);
-double RefineHashJoinRows(THD *thd, const AccessPath *path);
-
-/**
- * Whether a nested loop's REF/EQ_REF inner is cheaper widened into a full scan
- * hash-joined against the outer than probed once per outer row, priced from the
- * current row estimates. The translator's call; the plan is charged the lookup loop.
- */
-bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer = false,
-                        AccessPath *outer = nullptr);
-
 /** Inputs for the unified metadata/operator cost estimator. */
 struct CostInputs {
   // JOIN, HASH_JOIN, SCAN, TABLE_SCAN, INDEX_SCAN.
@@ -778,6 +682,64 @@ class PredicateAnalyzer {
   Imcs::RpdTable *m_rpd_table;
 };
 
+class SelectivityEstimator : public MemoryObject {
+ public:
+  /**
+   * Estimate selectivity of a predicate condition on a table, using column statistics if available.
+   * This is used to adjust cost estimates based on expected output size.
+   * @param table: TABLE being accessed
+   * @param condition: Predicate condition (WHERE clause) to estimate selectivity for
+   * @return: Estimated selectivity (0.0 - 1.0)
+   */
+  static double estimate_selectivity(const TABLE *table, const Item *condition);
+
+  /**
+   * Estimate selectivity of an access path, including filter, join, and aggregate selectivity, etc.
+   * This is used to adjust cost estimates based on expected output size.
+   * @param graph: Join hypergraph containing table and join information
+   * @param path: AccessPath for which to estimate selectivity
+   * @return: Estimated selectivity (0.0 - 1.0)
+   */
+  static double estimate_selectivity(const JoinHypergraph &graph, AccessPath *path);
+
+  /**
+   * Estimate selectivity of an equijoin condition between two columns, using column statistics if available.
+   * This is used to adjust join cost estimates based on expected output size.
+   * @param left_field: Left column in the equijoin condition
+   * @param right_field: Right column in the equijoin condition
+   * @return: Estimated selectivity (0.0 - 1.0)
+   */
+  static double estimate_join_selectivity(const Item_field *left_field, const Item_field *right_field);
+  static double estimate_join_selectivity(const std::vector<Item *> &join_conditions);
+  static constexpr double kDefaultJoinSelectivity{0.1};
+
+ private:
+  static double estimate_predicate_selectivity_internal(const TABLE *table, const Item *condition,
+                                                        bool *can_use_storage_index);
+  static double estimate_selectivity_fallback(const Item *condition);
+
+  static double estimate_filter_selectivity(const JoinHypergraph &graph, AccessPath *path);
+
+  static double estimate_aggregate_selectivity(const JoinHypergraph &graph, AccessPath *path);
+
+  static double estimate_join_selectivity(const JoinHypergraph &graph, AccessPath *path);
+
+  static double estimate_join_item_selectivity(const Item *condition);
+
+  static std::vector<TABLE *> get_tables_from_tablemap(table_map tmap, const JoinHypergraph &graph);
+
+  // static double estimate_item_selectivity(Item *item, TABLE *table, const JoinHypergraph &graph);
+
+  static uint64_t estimate_singlecolumnNDV(TABLE *table, Item *group_item, double input_rows);
+  static uint64_t estimate_multicolumnNDV(const std::vector<uint64_t> &column_ndvs, double input_rows);
+
+  static Imcs::ColumnStatistics *get_column_statistics(TABLE *table, uint32_t col_idx);
+
+  static constexpr double kMinJoinSelectivity{0.001};
+  static constexpr double kMaxJoinSelectivity{1.0};
+  friend class RpdCostEstimator;
+};
+
 /**
  * Cost Model Server Singleton
  */
@@ -807,6 +769,42 @@ class CostModelServer : public Cost_model_server {
   static std::unordered_map<CostEstimator::EngineType, CostEstimator *> instances_;
   static std::mutex instance_mutex_;
 };
+
+// Refine cardinality before costing a candidate in Rapid's secondary engine hook.
+void RefinePathRows(THD *thd, const JoinHypergraph &graph, AccessPath *path);
+
+/**
+ * Per-AccessPath-type cost model, one function per AccessPath::Type. Each replaces MySQL's
+ * InnoDB-statistics-based cost for that node type with Rapid's IMCS-based cost.
+ * @return false = accept path (path->cost()/num_output_rows() may have been modified),
+ *         true = reject path (permanently removed from the candidate set)
+ */
+bool ModifyTableScanCost(const THD *thd, const JoinHypergraph &graph, const AccessPath *path,
+                         const Rapid_execution_context *rapid_exec_ctx);
+bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
+                         Rapid_execution_context *rapid_exec_ctx);
+bool ModifyFilterCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
+bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
+bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
+                              Rapid_execution_context *rapid_ctx);
+bool ModifyAggregateCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
+bool ModifySortCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
+bool ModifyRemoveDuplicatesCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
+                                Rapid_execution_context *rapid_ctx);
+bool ModifyLimitCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
+bool ModifyMaterializeCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
+
+// Correct the probe count after the hypergraph has chosen its plan.
+double RefineUniqueLookupRows(THD *thd, const AccessPath *lookup, double input_rows, double current_rows);
+double RefineHashJoinRows(THD *thd, const AccessPath *path);
+
+/**
+ * Whether a nested loop's REF/EQ_REF inner is cheaper widened into a full scan
+ * hash-joined against the outer than probed once per outer row, priced from the
+ * current row estimates. The translator's call; the plan is charged the lookup loop.
+ */
+bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer = false,
+                        AccessPath *outer = nullptr);
 }  // namespace Optimizer
 
 // Process-wide Rapid cost-estimator singleton, configured by the handler.

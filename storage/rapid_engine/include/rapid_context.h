@@ -346,6 +346,9 @@ class Rapid_scan_context : public Rapid_context {
 
   */
   std::vector<const uchar *> row_buffer;
+  // Pointer list built by evaluate_simple_predicate_vectorized() for fixed-width
+  // batches. Reused here so every predicate evaluation does not allocate.
+  std::vector<const uchar *> predicate_values;
   std::vector<VisibleCell> visible_cells;
   VisibleCell probe_cell;
 

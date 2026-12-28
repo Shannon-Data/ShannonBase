@@ -942,7 +942,7 @@ int Table::rebuild_indexes(const Rapid_load_context *context, TABLE *source) {
   scan_ctx.m_extra_info.m_trxid = 0;
   scan_ctx.m_extra_info.m_scn = TransactionCoordinator::instance().get_current_scn();
 
-  std::vector<uchar> blob_scratch;
+  VarlenDataPool::VarlenReadGuard varlen_guard;
   std::vector<std::unique_ptr<Predicate>> no_predicates;
   size_t indexed_rows{0};
   int rc{ShannonBase::SHANNON_SUCCESS};
@@ -967,7 +967,7 @@ int Table::rebuild_indexes(const Rapid_load_context *context, TABLE *source) {
                                    const size_t width = m_metadata.fields[col_idx].normalized_length;
                                    const uchar *cell = row_data[col_idx];
                                    auto resolve = [&]() -> std::pair<const uchar *, size_t> {
-                                     return resolve_varlen_cell(imcu.get(), col_idx, cell, width, blob_scratch);
+                                     return resolve_varlen_cell(imcu.get(), col_idx, cell, width, varlen_guard);
                                    };
                                    const int store_rc =
                                        store_cell_to_field(m_metadata, fld, col_idx, cell, width, resolve);
@@ -1015,14 +1015,17 @@ int Table::rebuild_indexes(const Rapid_load_context *context, TABLE *source) {
 }
 
 std::pair<const uchar *, size_t> Table::resolve_varlen_cell(Imcu *imcu, uint32 col_idx, const uchar *cell, size_t width,
-                                                            std::vector<uchar> &scratch) {
+                                                            VarlenDataPool::VarlenReadGuard &guard) {
+  guard = VarlenDataPool::VarlenReadGuard{};
   if (cell == nullptr || imcu == nullptr) return {nullptr, 0};
 
   VarlenDataPool::VarlenReference ref{};
   std::memcpy(&ref, cell, std::min(sizeof(ref), width));
+  if (ref.length == 0) return {nullptr, 0};
 
   if (ref.is_inline()) {
     if (width < sizeof(ref)) return {nullptr, 0};
+
     const size_t available = width - sizeof(ref);
     if (ref.length > available) return {nullptr, 0};
     return {cell + sizeof(ref), ref.length};
@@ -1030,13 +1033,13 @@ std::pair<const uchar *, size_t> Table::resolve_varlen_cell(Imcu *imcu, uint32 c
 
   auto *cu = imcu->get_cu(col_idx);
   if (!cu) return {nullptr, 0};
-  auto *pool = cu->get_varlen_pool();
-  if (!pool) return {nullptr, 0};
+  if (cu->get_varlen_pool() == nullptr) return {nullptr, 0};
 
-  scratch.resize(ref.length);
-  size_t copied{0};
-  if (!pool->copy_data(ref, scratch.data(), scratch.size(), copied) || copied != ref.length) return {nullptr, 0};
-  return {scratch.data(), copied};
+  guard = cu->resolve_data(ref);
+  const uchar *data = guard.get();
+  if (data == nullptr) return {nullptr, 0};
+
+  return {data, static_cast<size_t>(ref.length)};
 }
 
 int Table::register_transaction(Transaction *trx) {
@@ -1411,7 +1414,12 @@ row_id_t Table::locate_row(const Rapid_load_context *context, uchar *rowdata) {
       if (dict && cu->real_type() != MYSQL_TYPE_ENUM && cu->real_type() != MYSQL_TYPE_SET) {
         uint32 id{0};
         std::memcpy(&id, slot, sizeof(id));
-        const auto decoded = dict->get(id);
+        std::string_view decoded = dict->get_view(id);
+        SHANNON_THREAD_LOCAL std::string decode_buf;
+        if (decoded.data() == nullptr) {
+          decode_buf = dict->get(id);
+          decoded = decode_buf;
+        }
         matches = decoded.size() == value->length &&
                   (value->length == 0 || std::memcmp(decoded.data(), value->data, value->length) == 0);
       } else {

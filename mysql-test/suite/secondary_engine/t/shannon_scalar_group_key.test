@@ -1,0 +1,81 @@
+# Hash deterministic scalar keys in the order of the removed grouping sort.
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF;
+CREATE TABLE scalar_keys(id INT PRIMARY KEY, n INT, d DATE,
+ s VARCHAR(12) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci) SECONDARY_ENGINE=rapid;
+INSERT INTO scalar_keys VALUES (1,-2,'2000-02-01','A'),(2,-2,'2001-02-28','a'),
+ (3,0,'1999-01-01','a '),(4,3,NULL,NULL),(5,NULL,'2000-01-02',''),
+ (6,4,'2000-01-01','a\0b'),(7,-1,'2000-05-03','aa'),(8,3,NULL,NULL);
+ALTER TABLE scalar_keys SECONDARY_LOAD;
+SET use_secondary_engine=FORCED,optimizer_switch='hypergraph_optimizer=on';
+SET optimizer_trace='enabled=on',optimizer_trace_max_mem_size=1048576;
+SELECT HEX(LOWER(s)) AS k,MONTH(d) AS m,SUM(id) AS total FROM scalar_keys
+ GROUP BY k,m ORDER BY k,m DESC;
+SET optimizer_trace='enabled=off';
+SELECT EXISTS(SELECT 1 FROM JSON_TABLE(TRACE,'$.steps[*]'
+ COLUMNS (decision VARCHAR(50) PATH '$.decision',strategy VARCHAR(20) PATH '$.strategy')) AS t
+ WHERE decision='rapid_agg_plan' AND strategy='hash') AND
+ JSON_EXTRACT(TRACE,'$**.filesort_summary') IS NULL AS scalar_hash
+ FROM information_schema.optimizer_trace;
+# Same expression shape with integer, temporal and collated text inputs.
+--let $assert_query = SELECT COUNT(*),SUM(id) FROM scalar_keys GROUP BY COALESCE(n,n) ORDER BY COALESCE(n,n)
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*),SUM(id) FROM scalar_keys GROUP BY COALESCE(d,d) ORDER BY COALESCE(d,d)
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*),SUM(id) FROM scalar_keys GROUP BY COALESCE(s,s) ORDER BY COALESCE(s,s)
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT n * 3 - 1 AS k,COUNT(*),SUM(id) FROM scalar_keys GROUP BY k ORDER BY k DESC
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT CAST(n AS UNSIGNED) AS k,COUNT(*),SUM(id) FROM scalar_keys GROUP BY k ORDER BY k DESC
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT ROUND(n / 3,2) AS k,COUNT(*),SUM(id) FROM scalar_keys GROUP BY k ORDER BY k DESC
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT n * 0.5e0 AS k,COUNT(*),SUM(id) FROM scalar_keys GROUP BY k ORDER BY k DESC
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT DATE_ADD(d,INTERVAL 1 DAY) AS k,COUNT(*),SUM(id) FROM scalar_keys GROUP BY k ORDER BY k DESC
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT CAST(LOWER(s) AS BINARY) AS k,COUNT(*),SUM(id) FROM scalar_keys GROUP BY k ORDER BY k DESC
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT CONCAT(s,'') COLLATE utf8mb4_unicode_ci AS k,COUNT(*),SUM(id) FROM scalar_keys GROUP BY k ORDER BY k DESC
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT CASE WHEN n<0 THEN -n ELSE n END AS k,COUNT(*),SUM(id) FROM scalar_keys GROUP BY k ORDER BY k DESC
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET use_secondary_engine=OFF;
+DROP TABLE scalar_keys;
+--enable_warnings
+--enable_query_log

@@ -57,6 +57,38 @@
 
 namespace ShannonBase {
 namespace Imcs {
+namespace {
+inline bool UsesDictionary(const CU *cu) {
+  return cu != nullptr && cu->dictionary() != nullptr && cu->real_type() != MYSQL_TYPE_ENUM &&
+         cu->real_type() != MYSQL_TYPE_SET;
+}
+
+inline bool StorageIndexTracksNumeric(enum_field_types type, bool enum_or_set) {
+  return is_numeric_type(type) || is_temporal_type(type) || enum_or_set;
+}
+
+inline TransactionJournal::Entry MakeJournalEntry(row_id_t row_id, Transaction::ID txn_id, uint64_t scn,
+                                                  OPER_TYPE operation) {
+  TransactionJournal::Entry entry;
+  entry.row_id = row_id;
+  entry.txn_id = txn_id;
+  entry.operation = static_cast<uint8_t>(operation);
+  entry.status = (scn > 0) ? TransactionJournal::COMMITTED : TransactionJournal::ACTIVE;
+  entry.scn = scn;
+  entry.timestamp = std::chrono::system_clock::now();
+  return entry;
+}
+
+inline void SetTruthBit(bit_array_t *result, size_t row, bool matched) {
+  matched ? Utils::Util::bit_array_set(result, row) : Utils::Util::bit_array_reset(result, row);
+}
+
+std::string_view DecodeDictionaryEntry(const Compress::Dictionary &dict, uint32 id) {
+  SHANNON_THREAD_LOCAL std::string scratch;
+  return dict.get_decoded_view(id, scratch);
+}
+}  // namespace
+
 Imcu::Imcu(RpdTable *owner, TableMetadata &table_meta, row_id_t start_row, size_t capacity,
            std::shared_ptr<Utils::MemoryPool> mem_pool)
     : m_memory_pool(mem_pool), m_owner_table(owner) {
@@ -133,13 +165,11 @@ row_id_t Imcu::insert_row(const Rapid_load_context *context, const RowBuffer &ro
       ut_a(row_col_data->data == nullptr);
 
       std::unique_lock lock(m_header_mutex);
-      bit_array_t *null_mask = ensure_null_mask_locked(static_cast<uint32>(col_idx));
       // The CU exists (checked above), so this column tracks NULLs.
-      ut_a(null_mask != nullptr);
-      if (null_mask == nullptr) return INVALID_ROW_ID;
-
-      Utils::Util::bit_array_set(null_mask, local_row_id);
-      m_header.storage_index->update_null(col_idx);
+      const bool tracked = set_cell_null_locked(static_cast<uint32>(col_idx), local_row_id, true);
+      ut_a(tracked);
+      if (!tracked) return INVALID_ROW_ID;
+      if (m_header.storage_index) m_header.storage_index->update_null(col_idx);
     }
 
     // write data（dont create version due to its insertion）
@@ -148,9 +178,9 @@ row_id_t Imcu::insert_row(const Rapid_load_context *context, const RowBuffer &ro
 
     // update Storage Index
     auto src_fld = m_owner_table->meta().fields[col_idx].source_fld;
-    bool is_numeric_or_enum =
-        is_numeric_type(row_col_data->type) || is_temporal_type(row_col_data->type) ||
-        (src_fld && (src_fld->real_type() == MYSQL_TYPE_ENUM || src_fld->real_type() == MYSQL_TYPE_SET));
+    const bool is_numeric_or_enum = StorageIndexTracksNumeric(
+        row_col_data->type,
+        src_fld && (src_fld->real_type() == MYSQL_TYPE_ENUM || src_fld->real_type() == MYSQL_TYPE_SET));
     if (row_col_data->data && is_numeric_or_enum) {
       double numeric_val = Utils::Util::get_field_numeric<double>(src_fld, row_col_data->data, nullptr,
                                                                   m_owner_table->meta().db_low_byte_first);
@@ -162,14 +192,7 @@ row_id_t Imcu::insert_row(const Rapid_load_context *context, const RowBuffer &ro
   // committed (so a failed INSERT leaves no journal/counter residue).
   if (!is_load) {
     std::unique_lock lock(m_header_mutex);
-    TransactionJournal::Entry entry;
-    entry.row_id = local_row_id;
-    entry.txn_id = txn_id;
-    entry.operation = static_cast<uint8_t>(OPER_TYPE::OPER_INSERT);
-    entry.status = (scn > 0) ? TransactionJournal::COMMITTED : TransactionJournal::ACTIVE;
-    entry.scn = scn;
-    entry.timestamp = std::chrono::system_clock::now();
-
+    TransactionJournal::Entry entry = MakeJournalEntry(local_row_id, txn_id, scn, OPER_TYPE::OPER_INSERT);
     if (!m_header.txn_journal->add_entry(std::move(entry))) return INVALID_ROW_ID;
 
     m_header.insert_count.fetch_add(1);
@@ -246,7 +269,7 @@ void Imcu::assert_tombstone_counter_consistent() const {
 
 void Imcu::rollback_inserted_row_locked(row_id_t local_row_id) {
   // Caller must already hold m_mutation_mutex exclusively for the whole mutation.
-  if (local_row_id >= m_header.current_rows.load(std::memory_order_acquire)) return;
+  if (!has_allocated_row(local_row_id)) return;
 
   {
     std::unique_lock lock(m_header_mutex);
@@ -254,7 +277,7 @@ void Imcu::rollback_inserted_row_locked(row_id_t local_row_id) {
     // the only record that the row is gone.
     set_tombstone_locked(local_row_id);
   }
-  if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
+  invalidate_pruning();
 }
 
 void Imcu::rollback_inserted_row(row_id_t local_row_id) {
@@ -262,11 +285,19 @@ void Imcu::rollback_inserted_row(row_id_t local_row_id) {
   rollback_inserted_row_locked(local_row_id);
 }
 
+int Imcu::publish_delete_locked(row_id_t local_row_id, Transaction::ID txn_id, uint64_t scn) {
+  TransactionJournal::Entry entry = MakeJournalEntry(local_row_id, txn_id, scn, OPER_TYPE::OPER_DELETE);
+  if (!m_header.txn_journal->add_entry(std::move(entry))) return HA_ERR_OUT_OF_MEM;
+
+  set_tombstone_locked(local_row_id);
+  return ShannonBase::SHANNON_SUCCESS;
+}
+
 int Imcu::delete_row(const Rapid_load_context *context, row_id_t local_row_id, bool *already_tombstoned) {
   if (already_tombstoned) *already_tombstoned = false;
   std::unique_lock<std::shared_mutex> dml_lock(m_mutation_mutex);
 
-  if (local_row_id >= m_header.current_rows.load()) return HA_ERR_KEY_NOT_FOUND;
+  if (!has_allocated_row(local_row_id)) return HA_ERR_KEY_NOT_FOUND;
 
   Transaction::ID txn_id = context->m_extra_info.m_trxid;
   uint64 scn = context->m_extra_info.m_scn;
@@ -279,7 +310,7 @@ int Imcu::delete_row(const Rapid_load_context *context, row_id_t local_row_id, b
     // after a partial batch) turned into repeated retries of an operation
     // that had already happened.
     std::shared_lock lock(m_header_mutex);
-    if (m_header.del_mask && Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id)) {
+    if (is_tombstone_locked(local_row_id)) {
       if (already_tombstoned) *already_tombstoned = true;
       return ShannonBase::SHANNON_SUCCESS;
     }
@@ -289,21 +320,12 @@ int Imcu::delete_row(const Rapid_load_context *context, row_id_t local_row_id, b
   // an existing row.  Publish only after the delete operation is durable.
   {
     std::unique_lock lock(m_header_mutex);
-
-    TransactionJournal::Entry entry;
-    entry.row_id = local_row_id;
-    entry.txn_id = txn_id;
-    entry.operation = static_cast<uint8_t>(OPER_TYPE::OPER_DELETE);
-    entry.status = (scn > 0) ? TransactionJournal::COMMITTED : TransactionJournal::ACTIVE;
-    entry.scn = scn;
-    entry.timestamp = std::chrono::system_clock::now();
-    if (!m_header.txn_journal->add_entry(std::move(entry))) return HA_ERR_OUT_OF_MEM;
-
-    set_tombstone_locked(local_row_id);
+    const int rc = publish_delete_locked(local_row_id, txn_id, scn);
+    if (rc != ShannonBase::SHANNON_SUCCESS) return rc;
   }
 
   increment_version();
-  if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
+  invalidate_pruning();
 
   return ShannonBase::SHANNON_SUCCESS;
 }
@@ -321,9 +343,9 @@ size_t Imcu::delete_rows(const Rapid_load_context *context, const std::vector<ro
     std::shared_lock lock(m_header_mutex);
     candidates.reserve(local_row_ids.size());
     for (row_id_t local_row_id : local_row_ids) {
-      if (local_row_id >= m_header.current_rows.load()) continue;
+      if (!has_allocated_row(local_row_id)) continue;
 
-      if (m_header.del_mask && Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id)) continue;
+      if (is_tombstone_locked(local_row_id)) continue;
 
       candidates.push_back(local_row_id);
     }
@@ -337,23 +359,14 @@ size_t Imcu::delete_rows(const Rapid_load_context *context, const std::vector<ro
     std::unique_lock lock(m_header_mutex);
     for (row_id_t local_row_id : committed_rows) {
       // DML is serialized by m_mutation_mutex, so the candidate cannot have changed between validation and publication.
-      TransactionJournal::Entry entry;
-      entry.row_id = local_row_id;
-      entry.txn_id = txn_id;
-      entry.operation = static_cast<uint8_t>(OPER_TYPE::OPER_DELETE);
-      entry.status = (scn > 0) ? TransactionJournal::EntryStatus::COMMITTED : TransactionJournal::EntryStatus::ACTIVE;
-      entry.scn = scn;
-      entry.timestamp = std::chrono::system_clock::now();
-      if (!m_header.txn_journal->add_entry(std::move(entry))) break;
-
-      set_tombstone_locked(local_row_id);
+      if (publish_delete_locked(local_row_id, txn_id, scn) != ShannonBase::SHANNON_SUCCESS) break;
       ++deleted;
     }
   }
 
   if (deleted > 0) {
     increment_version();
-    if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
+    invalidate_pruning();
   }
 
   return deleted;
@@ -366,18 +379,17 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
   // writer's version head.
   std::unique_lock<std::shared_mutex> dml_lock(m_mutation_mutex);
 
-  if (local_row_id >= m_header.current_rows.load()) return HA_ERR_KEY_NOT_FOUND;
+  if (!has_allocated_row(local_row_id)) return HA_ERR_KEY_NOT_FOUND;
 
   {
     std::shared_lock lock(m_header_mutex);
-    if (m_header.del_mask && Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id))
-      return HA_ERR_RECORD_DELETED;
+    if (is_tombstone_locked(local_row_id)) return HA_ERR_RECORD_DELETED;
   }
 
   Transaction::ID txn_id = context->m_extra_info.m_trxid;
   uint64 scn = context->m_extra_info.m_scn;
 
-  if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
+  invalidate_pruning();
 
   struct AppliedColumn {
     uint32 col_idx;
@@ -400,14 +412,10 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
       }
 
       std::unique_lock header_lock(m_header_mutex);
-      if (restored_is_null) {
-        if (auto *null_mask = ensure_null_mask_locked(it->col_idx)) Utils::Util::bit_array_set(null_mask, local_row_id);
-      } else if (it->col_idx < m_header.null_masks.size() && m_header.null_masks[it->col_idx]) {
-        Utils::Util::bit_array_reset(m_header.null_masks[it->col_idx].get(), local_row_id);
-      }
+      set_cell_null_locked(it->col_idx, local_row_id, restored_is_null);
     }
 
-    if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
+    invalidate_pruning();
     if (!rollback_ok) {
       if (auto *manager = m_owner_table->recovery_manager()) manager->require_recovery();
     }
@@ -436,25 +444,14 @@ int Imcu::update_row(const Rapid_load_context *context, row_id_t local_row_id,
     applied.push_back({col_idx, was_null});
 
     std::unique_lock header_lock(m_header_mutex);
-    if (new_value.flags.is_null) {
-      if (auto *null_mask = ensure_null_mask_locked(col_idx)) Utils::Util::bit_array_set(null_mask, local_row_id);
-    } else if (col_idx < m_header.null_masks.size() && m_header.null_masks[col_idx]) {
-      Utils::Util::bit_array_reset(m_header.null_masks[col_idx].get(), local_row_id);
-    }
+    set_cell_null_locked(col_idx, local_row_id, new_value.flags.is_null);
   }
 
   bool journal_added{false};
   {
     std::unique_lock lock(m_header_mutex);
 
-    TransactionJournal::Entry entry;
-    entry.row_id = local_row_id;
-    entry.txn_id = txn_id;
-    entry.operation = static_cast<uint8_t>(OPER_TYPE::OPER_UPDATE);
-    entry.status = (scn > 0) ? TransactionJournal::COMMITTED : TransactionJournal::ACTIVE;
-    entry.scn = scn;
-    entry.timestamp = std::chrono::system_clock::now();
-
+    TransactionJournal::Entry entry = MakeJournalEntry(local_row_id, txn_id, scn, OPER_TYPE::OPER_UPDATE);
     for (const auto &[col_idx, value] : updates) entry.modified_columns.set(col_idx);
 
     journal_added = m_header.txn_journal->add_entry(std::move(entry));
@@ -527,14 +524,9 @@ void Imcu::evaluate_compound_predicate_vectorized(Rapid_scan_context *context, c
         break;
       }
       // SQL three-valued logic: NOT UNKNOWN == UNKNOWN, so a bit inversion of
-      // the child's TRUE-only mask is wrong.  Evaluate per row instead.
-      for (size_t i = 0; i < num_rows; ++i) {
-        const TruthValue tv = evaluate_predicate_truth_at_row(context, only_child.get(), start_row + i);
-        // WHERE keeps only TRUE rows.  For NOT(child), that means the child
-        // itself must be FALSE; TRUE becomes FALSE and UNKNOWN stays UNKNOWN.
-        (tv == TruthValue::FALSE_VALUE) ? Utils::Util::bit_array_set(&result, i)
-                                        : Utils::Util::bit_array_reset(&result, i);
-      }
+      // the child's TRUE-only mask is wrong. Evaluate per row instead; keep_false
+      // makes only child FALSE match (TRUE becomes FALSE, UNKNOWN stays UNKNOWN).
+      evaluate_predicate_rows(context, only_child.get(), start_row, num_rows, result, /*keep_false=*/true);
     } break;
     default:
       result.reset();
@@ -557,8 +549,7 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
     simple->low_order.store(m_owner_table->meta().db_low_byte_first, std::memory_order_release);
     simple->column_type.store(cu->type(), std::memory_order_release);
 
-    const bool current_is_null = col_id < m_header.null_masks.size() && m_header.null_masks[col_id] &&
-                                 Utils::Util::bit_array_get(m_header.null_masks[col_id].get(), local_row_id);
+    const bool current_is_null = is_null_in_mask(col_id, local_row_id);
 
     // get_visible_cell() resets the cell, and nothing below outlives this
     // frame, so the context's single cell serves every row.
@@ -577,20 +568,12 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
 
     if (cell.slot == nullptr) return TruthValue::UNKNOWN;
 
-    auto dict = cu->dictionary();
-    if (dict && (cu->real_type() == MYSQL_TYPE_ENUM || cu->real_type() == MYSQL_TYPE_SET)) dict = nullptr;
-
+    auto dict = UsesDictionary(cu) ? cu->dictionary() : nullptr;
     if (dict) {
       if (simple->has_mysql_like()) RAPID_COUNT(query_like_scalar_rows_total, 1);
       uint32 str_id{0};
       std::memcpy(&str_id, cell.slot, sizeof(str_id));
-      std::string_view str_val = dict->get_view(str_id);
-      SHANNON_THREAD_LOCAL std::string str_storage;
-      if (str_val.data() == nullptr) {  // compressed entry: nothing to borrow
-        str_storage = dict->get(str_id);
-        str_val = str_storage;
-      }
-
+      const std::string_view str_val = DecodeDictionaryEntry(*dict, str_id);
       return simple->evaluate(reinterpret_cast<const uchar *>(str_val.data()), str_val.size());
     }
 
@@ -662,6 +645,14 @@ TruthValue Imcu::evaluate_predicate_truth_at_row(Rapid_scan_context *context, co
   }
 }
 
+void Imcu::evaluate_predicate_rows(Rapid_scan_context *context, const Predicate *pred, row_id_t start_row,
+                                   size_t num_rows, bit_array_t &result, bool keep_false) const {
+  for (size_t i = 0; i < num_rows; ++i) {
+    const TruthValue tv = evaluate_predicate_truth_at_row(context, pred, start_row + i);
+    SetTruthBit(&result, i, keep_false ? (tv == TruthValue::FALSE_VALUE) : (tv == TruthValue::TRUE_VALUE));
+  }
+}
+
 // The caller holds the mutation lock and has excluded versioned and pooled
 // slots. Gather positions (including duplicates) keep their input order.
 static void EvaluateDictionaryRows(const CU *cu, const Simple_Predicate *pred, bit_array_t *nulls, row_id_t start_row,
@@ -669,15 +660,39 @@ static void EvaluateDictionaryRows(const CU *cu, const Simple_Predicate *pred, b
   auto *dict = cu->dictionary();
   const auto mask = pred->dictionary_mask(cu->shared_dictionary());
   const auto literal = mask ? std::nullopt : pred->literal_like_pattern();
+  // Independent dictionary IDs can have three cache misses apiece
+  // (slot, entry and payload). Gather only mask misses, preserving the
+  // original bit positions for NULLs, repeated IDs and partial batches.
+  uint32 codes[32];
+  size_t positions[std::size(codes)];
+  size_t pending{0};
+  auto evaluate = [&](size_t i, std::string_view decoded) {
+    const uchar *value = reinterpret_cast<const uchar *>(decoded.data());
+    if (literal && value) {
+      SetTruthBit(&result, i, literal->matches(decoded) != (pred->m_oper == PredicateOperator::NOT_LIKE));
+      return;
+    }
+    SetTruthBit(&result, i, pred->evaluate(value, decoded.size()) == TruthValue::TRUE_VALUE);
+  };
+  auto flush = [&] {
+    std::string_view views[std::size(codes)];
+    dict->get_views(codes, pending, views);
+    for (size_t k = 0; k < pending; ++k) {
+      if (views[k].data())
+        evaluate(positions[k], views[k]);
+      else
+        evaluate(positions[k], dict->get(codes[k]));
+    }
+    pending = 0;
+  };
+
   size_t masked_rows{0}, scalar_rows{0};
   for (size_t i = 0; i < num_rows; ++i) {
     const row_id_t local_row_id = ids ? ids[i] : start_row + i;
     const bool is_null = nulls && Utils::Util::bit_array_get(nulls, local_row_id);
     if (is_null) {
       const uchar *null_value{nullptr};
-      const TruthValue tv = pred->evaluate(null_value);
-      (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
-                                     : Utils::Util::bit_array_reset(&result, i);
+      SetTruthBit(&result, i, pred->evaluate(null_value) == TruthValue::TRUE_VALUE);
       continue;
     }
 
@@ -691,27 +706,21 @@ static void EvaluateDictionaryRows(const CU *cu, const Simple_Predicate *pred, b
     std::memcpy(&str_id, slot, sizeof(str_id));
     if (mask && str_id < mask->size()) {
       ++masked_rows;
-      (*mask)[str_id] ? Utils::Util::bit_array_set(&result, i) : Utils::Util::bit_array_reset(&result, i);
+      SetTruthBit(&result, i, (*mask)[str_id] != 0);
       continue;
     }
 
     ++scalar_rows;
-    std::string_view decoded = dict->get_view(str_id);
-    SHANNON_THREAD_LOCAL std::string decode_buf;
-    if (decoded.data() == nullptr) {  // compressed entry: nothing to borrow
-      decode_buf = dict->get(str_id);
-      decoded = decode_buf;
-    }
-
-    const uchar *value = reinterpret_cast<const uchar *>(decoded.data());
-    if (literal && value) {
-      const bool match = literal->matches(decoded) != (pred->m_oper == PredicateOperator::NOT_LIKE);
-      match ? Utils::Util::bit_array_set(&result, i) : Utils::Util::bit_array_reset(&result, i);
+    if (!ids || !literal) {
+      evaluate(i, DecodeDictionaryEntry(*dict, str_id));
       continue;
     }
-    const TruthValue tv = pred->evaluate(value, decoded.size());
-    (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i) : Utils::Util::bit_array_reset(&result, i);
+
+    positions[pending] = i;
+    codes[pending++] = str_id;
+    if (pending == std::size(codes)) flush();
   }
+  if (pending) flush();
 
   if (pred->has_mysql_like()) {
     RAPID_COUNT(query_like_mask_rows_total, masked_rows);
@@ -738,12 +747,7 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
   // referenced rows has a column before-image.  Otherwise evaluate through the
   // snapshot-aware resolver so UPDATE visibility matches InnoDB ReadView.
   if (cu->has_version_in_range(start_row, num_rows)) {
-    for (size_t i = 0; i < num_rows; ++i) {
-      const TruthValue tv = evaluate_predicate_truth_at_row(context, pred, start_row + i);
-      (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
-                                     : Utils::Util::bit_array_reset(&result, i);
-    }
-
+    evaluate_predicate_rows(context, pred, start_row, num_rows, result);
     return;
   }
 
@@ -776,33 +780,24 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
       }
     }
 
-    for (size_t i = 0; i < num_rows; ++i) {
-      const TruthValue tv = evaluate_predicate_truth_at_row(context, pred, start_row + i);
-      (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
-                                     : Utils::Util::bit_array_reset(&result, i);
-    }
-
+    evaluate_predicate_rows(context, pred, start_row, num_rows, result);
     return;
   }
 
   if (cu->has_varlen_pool()) {
     for (size_t i = 0; i < num_rows; ++i) {
       const row_id_t local_row_id = start_row + i;
-      const bool is_null = col_id < m_header.null_masks.size() && m_header.null_masks[col_id] &&
-                           Utils::Util::bit_array_get(m_header.null_masks[col_id].get(), local_row_id);
+      const bool is_null = is_null_in_mask(col_id, local_row_id);
       if (is_null) {
         const uchar *null_value{nullptr};
-        (pred->evaluate(null_value) == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
-                                                               : Utils::Util::bit_array_reset(&result, i);
+        SetTruthBit(&result, i, pred->evaluate(null_value) == TruthValue::TRUE_VALUE);
         continue;
       }
 
       size_t value_len{0};
       auto data_guard = cu->resolve_data(local_row_id, value_len);
       const uchar *value = data_guard.get();
-      const TruthValue tv = pred->evaluate(value, value_len);
-      (tv == TruthValue::TRUE_VALUE) ? Utils::Util::bit_array_set(&result, i)
-                                     : Utils::Util::bit_array_reset(&result, i);
+      SetTruthBit(&result, i, pred->evaluate(value, value_len) == TruthValue::TRUE_VALUE);
     }
 
     return;
@@ -823,7 +818,9 @@ void Imcu::evaluate_simple_predicate_vectorized(Rapid_scan_context *context, con
   const size_t width = cu->get_normalized_length();
   const uchar *const base = (start_row + num_rows <= m_header.capacity) ? cu->get_data_address(start_row) : nullptr;
 
-  std::vector<const uchar *> values(num_rows);
+  std::vector<const uchar *> fallback_values;
+  std::vector<const uchar *> &values = context ? context->predicate_values : fallback_values;
+  values.resize(num_rows);
   if (base && !null_mask) {
     for (size_t i = 0; i < num_rows; ++i) values[i] = base + i * width;
   } else if (base) {
@@ -907,8 +904,7 @@ void Imcu::evaluate_predicates_for_rows(Rapid_scan_context *context,
     const auto *pred = static_cast<const Simple_Predicate *>(predicates.front().get());
     const uint32 col = pred->column_id;
     const CU *cu = get_cu(col);
-    if (cu && cu->dictionary() && !cu->has_varlen_pool() && !cu->is_bitpacked() && cu->real_type() != MYSQL_TYPE_ENUM &&
-        cu->real_type() != MYSQL_TYPE_SET &&
+    if (UsesDictionary(cu) && !cu->has_varlen_pool() && !cu->is_bitpacked() &&
         std::none_of(row_ids.begin(), row_ids.end(), [cu](row_id_t id) { return cu->has_version_in_range(id, 1); })) {
       pred->field_meta.store(cu->field(), std::memory_order_release);
       pred->low_order.store(m_owner_table->meta().db_low_byte_first, std::memory_order_release);
@@ -924,103 +920,87 @@ void Imcu::evaluate_predicates_for_rows(Rapid_scan_context *context,
   bit_array_t row_result(1);
   for (size_t i = 0; i < row_ids.size(); ++i) {
     evaluate_predicates_vectorized(context, predicates, row_ids[i], 1, row_result);
-    if (Utils::Util::bit_array_get(&row_result, 0))
-      Utils::Util::bit_array_set(&result, i);
-    else
-      Utils::Util::bit_array_reset(&result, i);
+    SetTruthBit(&result, i, Utils::Util::bit_array_get(&row_result, 0) != 0);
   }
 }
 
 bool Imcu::read_row(Rapid_scan_context *context, row_id_t local_row_id, const std::vector<uint32> &col_indices,
                     RowBuffer &output) {
-  std::shared_lock mutation_lock(m_mutation_mutex);
-  const size_t num_rows = get_row_count();
-  if (local_row_id >= num_rows) return false;
+  if (context == nullptr) return false;
 
-  {
-    bit_array_t visibility_mask(1);
-    check_visibility_batch(context, local_row_id, 1, visibility_mask);
-    if (!Utils::Util::bit_array_get(&visibility_mask, 0)) return false;
-  }
+  // One-row case of scan(): the same visibility check, cell resolution
+  // (bitpacked/versioned) and lock scope, followed by the RowBuffer conversion.
+  const std::vector<std::unique_ptr<Predicate>> no_predicates;
+  const auto rows_returned = context->rows_returned;
+  bool found{false};
+  scan(
+      context, local_row_id, 1, no_predicates, col_indices,
+      [&](row_id_t global_row_id, const std::vector<const uchar *> &row_data) {
+        found = true;
+        output.set_row_id(global_row_id);
+        for (size_t j = 0; j < col_indices.size(); ++j) {
+          const uint32 col_idx = col_indices[j];
+          CU *cu = get_cu(col_idx);
+          const uchar *cell = row_data[j];
+          if (cu == nullptr || cell == nullptr) {
+            output.set_column_null(col_idx);
+            continue;
+          }
 
-  output.set_row_id(m_header.start_row + local_row_id);
-  for (uint32 col_idx : col_indices) {
-    auto *cu = get_cu(col_idx);
-    if (!cu) {
-      output.set_column_null(col_idx);
-      continue;
-    }
+          if (UsesDictionary(cu)) {
+            auto *dict = cu->dictionary();
+            uint32 dict_id{0};
+            std::memcpy(&dict_id, cell, sizeof(dict_id));
+            const std::string_view decoded = DecodeDictionaryEntry(*dict, dict_id);
+            output.set_column_copy(col_idx, reinterpret_cast<const uchar *>(decoded.data()), decoded.size(),
+                                   cu->type());
+            continue;
+          }
 
-    const bool current_is_null = col_idx < m_header.null_masks.size() && m_header.null_masks[col_idx] &&
-                                 Utils::Util::bit_array_get(m_header.null_masks[col_idx].get(), local_row_id);
+          if (cu->has_varlen_pool()) {
+            VarlenDataPool::VarlenReference ref{};
+            std::memcpy(&ref, cell, std::min(sizeof(ref), cu->get_normalized_length()));
+            if (ref.length == 0) {
+              static const uchar kEmpty{0};
+              output.set_column_copy(col_idx, &kEmpty, 0, cu->type());
+              continue;
+            }
 
-    // Every branch below either copies out of the cell or points at CU-owned
-    // memory, so one cell can serve the whole column loop.
-    VisibleCell &cell = context->probe_cell;
-    if (!cu->get_visible_cell(local_row_id, current_is_null, context->m_extra_info.m_trxid, context->m_extra_info.m_scn,
-                              context->m_trx, context->m_table_name.c_str(), cell) ||
-        cell.is_null || cell.slot == nullptr) {
-      output.set_column_null(col_idx);
-      continue;
-    }
+            if (ref.is_inline()) {
+              if (cu->get_normalized_length() <= sizeof(ref)) {
+                output.set_column_null(col_idx);
+                continue;
+              }
 
-    auto *dict = cu->dictionary();
-    if (dict && cu->real_type() != MYSQL_TYPE_ENUM && cu->real_type() != MYSQL_TYPE_SET) {
-      uint32 dict_id{0};
-      std::memcpy(&dict_id, cell.slot, sizeof(dict_id));
-      std::string_view decoded = dict->get_view(dict_id);
-      SHANNON_THREAD_LOCAL std::string decode_buf;
-      if (decoded.data() == nullptr) {  // compressed entry: nothing to borrow
-        decode_buf = dict->get(dict_id);
-        decoded = decode_buf;
-      }
+              output.set_column_copy(col_idx, cell + sizeof(ref), ref.length, cu->type());
+              continue;
+            }
 
-      output.set_column_copy(col_idx, reinterpret_cast<const uchar *>(decoded.data()), decoded.size(), cu->type());
-      continue;
-    }
+            auto data_guard = cu->resolve_data(ref);
+            const uchar *data_ptr = data_guard.get();
+            if (data_ptr == nullptr) {
+              output.set_column_null(col_idx);
+              continue;
+            }
 
-    if (cu->has_varlen_pool()) {
-      VarlenDataPool::VarlenReference ref{};
-      std::memcpy(&ref, cell.slot, std::min(sizeof(ref), cu->get_normalized_length()));
+            output.set_column_copy(col_idx, data_ptr, ref.length, cu->type());
+            continue;
+          }
 
-      if (ref.length == 0) {
-        static const uchar kEmpty{0};
-        output.set_column_copy(col_idx, &kEmpty, 0, cu->type());
-        continue;
-      }
-
-      if (ref.is_inline()) {
-        if (cu->get_normalized_length() <= sizeof(ref)) {
-          output.set_column_null(col_idx);
-          continue;
+          // Historical fixed-width slots and decoded packed cells live in
+          // scan-owned scratch; current slots remain CU-owned.
+          const VisibleCell &visible = context->visible_cells[j];
+          const bool from_scratch =
+              cu->is_bitpacked() || (!visible.owned_slot.empty() && visible.owned_slot.data() == cell);
+          if (from_scratch)
+            output.set_column_copy(col_idx, cell, cu->get_normalized_length(), cu->type());
+          else
+            output.set_column_zero_copy(col_idx, cell, cu->get_normalized_length(), cu->type());
         }
-
-        const uchar *inline_data = cell.slot + sizeof(ref);
-        output.set_column_copy(col_idx, inline_data, cell.logical_length, cu->type());
-        continue;
-      }
-
-      auto data_guard = cu->resolve_data(ref);
-      const uchar *data_ptr = data_guard.get();
-      if (!data_ptr) {
-        output.set_column_null(col_idx);
-        continue;
-      }
-
-      output.set_column_copy(col_idx, data_ptr, cell.logical_length, cu->type());
-      continue;
-    }
-
-    // Historical fixed-width slots are owned by `cell` and cannot be exposed
-    // zero-copy beyond this iteration. Current slots remain CU-owned.
-    if (!cell.owned_slot.empty()) {
-      output.set_column_copy(col_idx, cell.slot, cell.logical_length, cu->type());
-    } else {
-      output.set_column_zero_copy(col_idx, cell.slot, cell.logical_length, cu->type());
-    }
-  }
-
-  return true;
+      },
+      /*max_emitted=*/1);
+  context->rows_returned = rows_returned;
+  return found;
 }
 
 void Imcu::update_storage_index() {
@@ -1051,7 +1031,7 @@ void Imcu::update_storage_index() {
   // lowest] and skip an IMCU that still holds rows. Readers under the mutation
   // lock cannot get there, but the ones that only consult the index (cost
   // estimation) can.
-  m_header.storage_index->invalidate_pruning();
+  invalidate_pruning();
   m_header.storage_index->reset_stats();
   if (num_rows == 0) {
     m_header.storage_index->clear_dirty();
@@ -1066,8 +1046,8 @@ void Imcu::update_storage_index() {
     if (!source_field) continue;
 
     enum_field_types field_type = cu->type();
-    bool is_numeric = is_numeric_type(field_type) || is_temporal_type(field_type) ||
-                      (cu->real_type() == MYSQL_TYPE_ENUM || cu->real_type() == MYSQL_TYPE_SET);
+    const bool is_numeric =
+        StorageIndexTracksNumeric(field_type, cu->real_type() == MYSQL_TYPE_ENUM || cu->real_type() == MYSQL_TYPE_SET);
 
     for (size_t row_idx = 0; row_idx < num_rows; row_idx++) {
       // Deleted rows are folded in, not skipped.  A tombstone is only invisible
@@ -1081,7 +1061,7 @@ void Imcu::update_storage_index() {
       //
       // Including them can only widen [min,max] and only set has_null, which is
       // the safe direction: pruning is allowed to skip less, never more.
-      if (m_header.null_masks[col_idx] && Utils::Util::bit_array_get(m_header.null_masks[col_idx].get(), row_idx)) {
+      if (is_null_in_mask(col_idx, row_idx)) {
         m_header.storage_index->update_null(col_idx);
         continue;
       }
@@ -1119,15 +1099,14 @@ void Imcu::update_storage_index() {
         case MYSQL_TYPE_VARCHAR:
         case MYSQL_TYPE_VAR_STRING:
         case MYSQL_TYPE_STRING: {
-          auto *dict = cu->dictionary();
-          if (dict && cu->real_type() != MYSQL_TYPE_ENUM && cu->real_type() != MYSQL_TYPE_SET) {
+          if (UsesDictionary(cu.get())) {
             uint32 dict_id{0};
             std::memcpy(&dict_id, data, sizeof(dict_id));
-            m_header.storage_index->update_string_stats(col_idx, dict->get(dict_id));
+            m_header.storage_index->update_string_stats(col_idx, DecodeDictionaryEntry(*cu->dictionary(), dict_id));
           } else {
             const size_t str_len = data_len;
-            m_header.storage_index->update_string_stats(col_idx,
-                                                        std::string(reinterpret_cast<const char *>(data), str_len));
+            m_header.storage_index->update_string_stats(
+                col_idx, std::string_view(reinterpret_cast<const char *>(data), str_len));
           }
         } break;
         case MYSQL_TYPE_BLOB:
@@ -1138,7 +1117,7 @@ void Imcu::update_storage_index() {
           // reinterpret payload bytes as a packed Field_blob header/pointer.
           const size_t blob_len = data_len;
           m_header.storage_index->update_string_stats(
-              col_idx, std::string(reinterpret_cast<const char *>(data), std::min(blob_len, size_t(256))));
+              col_idx, std::string_view(reinterpret_cast<const char *>(data), std::min(blob_len, size_t(256))));
         } break;
         default:
           break;
@@ -1197,13 +1176,7 @@ bool Imcu::rollback_transaction(Transaction::ID txn_id) {
     if (!restored.empty()) {
       restored_any = true;
       std::unique_lock header_lock(m_header_mutex);
-      for (const auto &cell : restored) {
-        if (cell.is_null) {
-          if (auto *null_mask = ensure_null_mask_locked(col_idx)) Utils::Util::bit_array_set(null_mask, cell.row_id);
-        } else if (col_idx < m_header.null_masks.size() && m_header.null_masks[col_idx]) {
-          Utils::Util::bit_array_reset(m_header.null_masks[col_idx].get(), cell.row_id);
-        }
-      }
+      for (const auto &cell : restored) set_cell_null_locked(col_idx, cell.row_id, cell.is_null);
     }
   }
 
@@ -1238,7 +1211,7 @@ bool Imcu::rollback_transaction(Transaction::ID txn_id) {
   // New tombstones hide rows, so this IMCU is no longer in the state its
   // storage index was published for -- same reason delete_row() invalidates.
   if (restored_any || tombstones_created > 0) {
-    if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
+    invalidate_pruning();
     increment_version();
   }
 
@@ -1351,8 +1324,9 @@ bool Imcu::copy_base_cell(CU *src, CU *dst, row_id_t local_row_id) {
   if (src->uses_dictionary_encoding()) {
     uint32 code{0};
     std::memcpy(&code, src->get_data_address(local_row_id), sizeof(code));
-    const std::string value = src->dictionary()->get(code);
-    return dst->write(nullptr, local_row_id, pointer_cast<const uchar *>(value.data()), value.length()) ==
+    auto *dict = src->dictionary();
+    const std::string_view value = DecodeDictionaryEntry(*dict, code);
+    return dst->write(nullptr, local_row_id, pointer_cast<const uchar *>(value.data()), value.size()) ==
            ShannonBase::SHANNON_SUCCESS;
   }
 
@@ -1386,7 +1360,7 @@ bool Imcu::repopulate() try {
     rebuilt->set_bulk_copy(true);
 
     for (row_id_t row = 0; row < rows; ++row) {
-      if (may_skip_deleted && m_header.del_mask && Utils::Util::bit_array_get(m_header.del_mask.get(), row)) continue;
+      if (may_skip_deleted && is_tombstone_locked(row)) continue;
 
       if (is_null(column_id, row)) continue;
 
@@ -1411,7 +1385,7 @@ bool Imcu::repopulate() try {
   }
 
   increment_version();
-  if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
+  invalidate_pruning();
   m_header.last_compact_time = std::chrono::system_clock::now();
   return true;
 } catch (const std::bad_alloc &) {
@@ -1657,59 +1631,60 @@ bool Imcu::deserialize(std::istream &in) {
   return true;
 }
 
-double ImcuPruningAnalyzer::estimate_skip_ratio(Item *condition) {
-  if (!condition || !m_rpd_table) return 0.0;
+void ImcuPruningAnalyzer::SetInclusiveBounds(RangeCondition &range, double lower, double upper) {
+  range.lower_bound = lower;
+  range.upper_bound = upper;
+  range.lower_inclusive = true;
+  range.upper_inclusive = true;
+}
 
-  std::vector<RangeCondition> ranges;
+bool ImcuPruningAnalyzer::extract_ranges(Item *condition, std::vector<RangeCondition> &ranges) {
+  if (!condition || !m_rpd_table) return false;
   extract_range_conditions(condition, ranges);
+  return !ranges.empty();
+}
 
-  if (ranges.empty()) return 0.0;
+bool ImcuPruningAnalyzer::lookup_column_stats(const RangeCondition &rc, const ColumnStatistics **stats) const {
+  const auto &fields = m_rpd_table->meta().fields;
+  if (rc.col_idx >= fields.size()) return false;
+  if (stats != nullptr) *stats = fields[rc.col_idx].statistics.get();
+  return true;
+}
+
+double ImcuPruningAnalyzer::estimate_skip_ratio(Item *condition) {
+  std::vector<RangeCondition> ranges;
+  if (!extract_ranges(condition, ranges)) return 0.0;
 
   // Get total number of IMCUs for the table
   const auto &table_meta = m_rpd_table->meta();
   size_t total_imcus = table_meta.total_imcus.load(std::memory_order_relaxed);
-
   if (total_imcus == 0) return 0.0;
 
   // For each range condition, estimate the number of skippable IMCUs
   // Take the maximum across multiple conditions (optimistic estimate)
   size_t max_skippable{0};
-
   for (const auto &rc : ranges) {
-    // Get column statistics
-    if (rc.col_idx >= table_meta.fields.size()) continue;
+    const ColumnStatistics *col_stats{nullptr};
+    if (!lookup_column_stats(rc, &col_stats)) continue;
 
-    const auto &field_meta = table_meta.fields[rc.col_idx];
-    const auto *col_stats = field_meta.statistics.get();
-
-    size_t skippable = estimate_skippable_imcus(col_stats, rc, total_imcus);
-    max_skippable = std::max(max_skippable, skippable);
+    max_skippable = std::max(max_skippable, estimate_skippable_imcus(col_stats, rc, total_imcus));
   }
 
   return static_cast<double>(max_skippable) / total_imcus;
 }
 
 double ImcuPruningAnalyzer::estimate_row_selectivity(Item *condition) {
-  if (!condition || !m_rpd_table) return 1.0;
-
   std::vector<RangeCondition> ranges;
-  extract_range_conditions(condition, ranges);
-
-  if (ranges.empty()) return 1.0;
-
-  const auto &table_meta = m_rpd_table->meta();
+  if (!extract_ranges(condition, ranges)) return 1.0;
 
   // Multiply selectivities of multiple conditions (assuming independence)
   double selectivity{1.0};
 
   for (const auto &rc : ranges) {
-    if (rc.col_idx >= table_meta.fields.size()) continue;
+    const ColumnStatistics *col_stats{nullptr};
+    if (!lookup_column_stats(rc, &col_stats)) continue;
 
-    const auto &field_meta = table_meta.fields[rc.col_idx];
-    const auto *col_stats = field_meta.statistics.get();
-
-    double sel = estimate_row_selectivity_from_range(col_stats, rc);
-    selectivity *= sel;
+    selectivity *= estimate_row_selectivity_from_range(col_stats, rc);
   }
 
   return std::max(0.0, std::min(1.0, selectivity));
@@ -1838,10 +1813,7 @@ bool ImcuPruningAnalyzer::extract_simple_range(Item_func *func, RangeCondition &
       // col = value
       range.is_equality = true;
       range.equality_value = value;
-      range.lower_bound = value;
-      range.upper_bound = value;
-      range.lower_inclusive = true;
-      range.upper_inclusive = true;
+      SetInclusiveBounds(range, value, value);
       break;
 
     case Item_func::NE_FUNC:
@@ -1908,10 +1880,7 @@ bool ImcuPruningAnalyzer::extract_between_range(Item_func_between *between, Rang
   }
 
   // col BETWEEN min AND max
-  range.lower_bound = min_val;
-  range.upper_bound = max_val;
-  range.lower_inclusive = true;
-  range.upper_inclusive = true;
+  SetInclusiveBounds(range, min_val, max_val);
 
   return true;
 }
@@ -1951,10 +1920,7 @@ bool ImcuPruningAnalyzer::extract_in_range(Item_func_in *in_func, RangeCondition
   if (!found_any) return false;
 
   // col IN (v1, v2, v3) → col BETWEEN min(v1,v2,v3) AND max(v1,v2,v3)
-  range.lower_bound = min_val;
-  range.upper_bound = max_val;
-  range.lower_inclusive = true;
-  range.upper_inclusive = true;
+  SetInclusiveBounds(range, min_val, max_val);
 
   return true;
 }

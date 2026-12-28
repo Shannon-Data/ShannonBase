@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 #include "sql/item_cmpfunc.h"
 #include "sql/item_sum.h"
 #include "sql/sql_class.h"
@@ -123,15 +124,15 @@ bool PlanningStatistics::Groups(THD *thd, const std::vector<Item *> &keys, doubl
 bool PlanningStatistics::ExtractLikePrefix(Item *condition, const Field **field, std::string *prefix) {
   if (!condition || !field || !prefix || condition->type() != Item::FUNC_ITEM) return false;
 
-  const Utils::LikePatternInfo info = Utils::AnalyzeLikePattern(down_cast<Item_func *>(condition));
+  Utils::LikePatternInfo info = Utils::AnalyzeLikePattern(down_cast<Item_func *>(condition));
   if (!info.prefix_eligible || info.field == nullptr) return false;
 
   *field = info.field;
-  *prefix = info.prefix;
+  *prefix = std::move(info.prefix);
   return true;
 }
 
-bool PlanningStatistics::LikeSelectivity(THD *thd, const Field *field, const std::string &prefix, double *selectivity) {
+bool PlanningStatistics::LikeSelectivity(THD *thd, const Field *field, std::string_view prefix, double *selectivity) {
   if (!thd || !field || !field->table || !selectivity) return false;
 
   auto *table = Utils::rpd_lookup_func()(field->table);

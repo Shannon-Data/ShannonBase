@@ -373,6 +373,33 @@ bool CU::ColumnVersionManager::get_before_image_for_snapshot(row_id_t local_row_
   return out.found;
 }
 
+bool CU::ColumnVersionManager::get_before_slot_for_snapshot(row_id_t local_row_id, Transaction::ID reader_txn_id,
+                                                            uint64_t reader_scn, Transaction *reader_trx,
+                                                            const char *table_name, bool *is_null,
+                                                            size_t *logical_length,
+                                                            std::vector<uchar> &slot_out) const {
+  if (!has_any_version()) return false;
+
+  std::shared_lock lock(m_mutex);
+  auto it = m_versions.find(local_row_id);
+  if (it == m_versions.end() || !it->second) return false;
+
+  bool found{false};
+  for (const Column_Version *version = it->second.get(); version != nullptr; version = version->prev.get()) {
+    if (Transaction::is_version_visible(reader_trx, reader_txn_id, reader_scn, version->txn_id, version->scn,
+                                        version->scn != 0, table_name))
+      break;
+
+    found = true;
+    const bool value_is_null = version->value_length == UNIV_SQL_NULL;
+    if (is_null) *is_null = value_is_null;
+    if (logical_length) *logical_length = value_is_null ? 0 : version->value_length;
+
+    slot_out.assign(version->old_slot.begin(), version->old_slot.end());
+  }
+  return found;
+}
+
 bool CU::ColumnVersionManager::has_version_in_range(row_id_t start_row, size_t count) const {
   if (count == 0 || !has_any_version()) return false;
 
@@ -532,16 +559,9 @@ bool CU::copy_varlen_cell(const uchar *slot, std::string &scratch, const uchar *
       dict && real_type() != MYSQL_TYPE_ENUM && real_type() != MYSQL_TYPE_SET && !is_blob_like()) {
     uint32 dict_id{0};
     std::memcpy(&dict_id, slot, sizeof(dict_id));
-    const std::string_view view = dict->get_view(dict_id);
-    if (view.data() != nullptr) {
-      *data = reinterpret_cast<const uchar *>(view.data());
-      *length = view.size();
-      return true;
-    }
-
-    scratch = dict->get(dict_id);
-    *data = reinterpret_cast<const uchar *>(scratch.data());
-    *length = scratch.size();
+    const auto view = dict->get_decoded_view(dict_id, scratch);
+    *data = reinterpret_cast<const uchar *>(view.data());
+    *length = view.size();
     return true;
   }
 
@@ -799,12 +819,12 @@ bool CU::get_visible_cell(row_id_t local_row_id, bool current_is_null, Transacti
   if (local_row_id >= cap) return false;
 
   if (m_version_manager->has_any_version()) {
-    ColumnVersionManager::BeforeImage before;
-    if (m_version_manager->get_before_image_for_snapshot(local_row_id, reader_txn_id, reader_scn, reader_trx,
-                                                         table_name, before)) {
-      out.is_null = before.is_null;
-      out.logical_length = before.logical_length;
-      out.owned_slot = std::move(before.slot);
+    bool before_is_null{false};
+    size_t before_length{0};
+    if (m_version_manager->get_before_slot_for_snapshot(local_row_id, reader_txn_id, reader_scn, reader_trx, table_name,
+                                                        &before_is_null, &before_length, out.owned_slot)) {
+      out.is_null = before_is_null;
+      out.logical_length = before_length;
       out.slot = out.is_null || out.owned_slot.empty() ? nullptr : out.owned_slot.data();
       return true;
     }
@@ -1036,10 +1056,12 @@ int CU::update(const Rapid_context *context, row_id_t local_row_id, const uchar 
       } else if (uses_dictionary_encoding()) {
         uint32 dict_id{0};
         std::memcpy(&dict_id, old_slot.data(), sizeof(dict_id));
-        auto decode_str = m_header.field_desc.dictionary->get(dict_id);
-        old_len = decode_str.length();
-        old_value.assign(reinterpret_cast<const uchar *>(decode_str.data()),
-                         reinterpret_cast<const uchar *>(decode_str.data()) + old_len);
+        auto *dict = m_header.field_desc.dictionary.get();
+        SHANNON_THREAD_LOCAL std::string decode_buf;
+        const auto decoded = dict->get_decoded_view(dict_id, decode_buf);
+        old_len = decoded.size();
+        old_value.resize(old_len);
+        if (old_len > 0) std::memcpy(old_value.data(), decoded.data(), old_len);
       } else {
         old_len = slot_len;
         old_value.assign(old_slot.begin(), old_slot.end());
@@ -1588,13 +1610,10 @@ int CU::serialize_payload(std::ostream &out, size_t snapshot_row_count, bool che
     uint32_t entry_count = static_cast<uint32_t>(m_header.field_desc.dictionary->content_size());
     cs.write_pod(entry_count);
 
-    // Entry 0 is reserved; start from 1.
+    // Snapshots store decoded values. Entry zero is reserved.
+    std::string scratch;
     for (uint32_t id = 1; id < entry_count; ++id) {
-      // Retrieve the raw stored string (flag byte + payload).
-      // We call get() which decompresses; to persist the compressed form we
-      // need the internal storage.  For now store the decoded value and re-
-      // encode on load — this is the safest cross-version approach.
-      std::string value = m_header.field_desc.dictionary->get(id);
+      const auto value = m_header.field_desc.dictionary->get_decoded_view(id, scratch);
       uint64_t vlen = static_cast<uint64_t>(value.size());
       cs.write_pod(vlen);
       if (vlen > 0) cs.write(value.data(), vlen);

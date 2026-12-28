@@ -933,8 +933,8 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
         }
 
         if (job.children.is_null()) {
-          job.outer_rows = ExecutionRows(param.outer);
-          job.inner_rows = ExecutionRows(param.inner);
+          job.outer_rows = ExecutionSizingRows(param.outer);
+          job.inner_rows = ExecutionSizingRows(param.inner);
           SetupJobsForChildren(mem_root, param.outer, param.inner, join,
                                /*inner_eligible_for_batch_mode=*/true, &job, &todo);
           // The outer job is at the top of the stack, followed by the build.
@@ -1085,7 +1085,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
       case AccessPath::SORT: {
         const auto &param = path->sort();
         if (job.children.is_null()) {
-          job.outer_rows = ExecutionRows(param.child);
+          job.outer_rows = ExecutionSizingRows(param.child);
           SetupJobsForChildren(mem_root, param.child, join, eligible_for_batch_mode, &job, &todo);
           continue;
         }

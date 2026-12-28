@@ -368,11 +368,12 @@ bool VectorizedRecordIterator::RestoreRow(const std::pmr::vector<ColumnChunk> &c
     if (encoding->dictionary) {
       uint32 id{0};
       std::memcpy(&id, chunk.data_fast(row), sizeof(id));
-      // Init() reserved the widest decode target, so this never allocates.
-      m_decode_storage.resize(field->pack_length());
-      const auto length = encoding->dictionary->get(id, m_decode_storage.data(), m_decode_storage.size());
+      auto *dict = encoding->dictionary.get();
+      const auto decoded = DecodeDictionaryValue(*dict, id, m_decode_storage, field->pack_length());
+      if (!decoded.data()) return true;
+
       Utils::ColumnMapGuard write_guard(field->table, Utils::ColumnMapGuard::TYPE::WRITE);
-      if (!length || field->store(m_decode_storage.data(), *length, field->charset()) != TYPE_OK) return true;
+      if (field->store(decoded.data(), decoded.size(), field->charset()) != TYPE_OK) return true;
     } else
       std::memcpy(field->field_ptr(), chunk.data_fast(row), field->pack_length());
   }
@@ -728,21 +729,83 @@ static inline void CopyLookupCell(uchar *out, const uchar *cell, size_t width) {
   }
 }
 
-// Gather tasks may run on a different worker from the ART walk. The
-// cursor's pinned IMCUs and read view outlive the dispatch. Only normalized
-// slot copies leave the IMCU read lock, never pointers to version images.
+// Visit the same IDs twice in logical order. The prefix sums start as
+// write cursors and become exclusive ends after the stable scatter.
+template <class Visit, class Accept>
+bool LookupBatch::Read(Parallel::ExecutionContext &context, const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus,
+                       size_t span, const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates,
+                       const std::vector<uint32_t> &projection, const std::vector<size_t> &widths, uchar *values,
+                       size_t stride, size_t count, Visit visit, Accept accept) {
+  if (!span || count > UINT32_MAX) return false;
+  m_ends.assign(imcus.size() + 1, 0);
+  bool valid = true;
+  visit([&](row_id_t id) {
+    const size_t imcu = id / span;
+    if (imcu >= imcus.size() || !imcus[imcu])
+      valid = false;
+    else
+      ++m_ends[imcu + 1];
+  });
+  if (!valid) return false;
+  for (size_t i = 1; i < m_ends.size(); ++i) m_ends[i] += m_ends[i - 1];
+  if (m_ends.back() != count) return false;
+
+  m_candidates.resize(count);
+  uint32_t slot = 0;
+  visit([&](row_id_t id) {
+    // Invisible and rejected rows only need a cleared presence bit.
+    values[slot * stride] = 0;
+    m_candidates[m_ends[id / span]++] = {static_cast<uint32_t>(id % span), slot++};
+  });
+
+  const size_t mask_bytes = IndexProbeWindow::MaskBytes(widths.size());
+  size_t begin = 0;
+  for (size_t i = 0; i < imcus.size(); ++i) {
+    const size_t end = m_ends[i];
+    if (begin == end) continue;
+    if (context.Cancelled()) return false;
+
+    m_offsets.clear();
+    for (size_t j = begin; j < end; ++j) m_offsets.push_back(m_candidates[j].offset);
+    size_t next = begin;
+    auto collect = [&](row_id_t id, const std::vector<const uchar *> &cells) {
+      const auto offset = id % span;
+      while (next < end && m_candidates[next].offset != offset) ++next;
+      if (next == end) {
+        valid = false;
+        return;
+      }
+      const size_t target = m_candidates[next++].slot;
+      if (!accept(target, cells)) return;
+
+      // Copy under the IMCU read lock. No version-image pointer escapes.
+      uchar *mask = values + target * stride;
+      std::memset(mask, 0, mask_bytes);
+      mask[0] = 1;
+      uchar *out = mask + mask_bytes;
+      for (size_t col = 0; col < widths.size(); ++col) {
+        if (col < cells.size() && cells[col])
+          CopyLookupCell(out, cells[col], widths[col]);
+        else
+          mask[(col + 1) / 8] |= 1u << ((col + 1) % 8);
+        out += widths[col];
+      }
+    };
+    imcus[i]->scan_rows_vectorized(&scan, m_offsets, predicates, projection, collect);
+    if (!valid) return false;
+    begin = end;
+  }
+  return true;
+}
+
 LookupGather::LookupGather(THD *worker, const Rapid_scan_context &snapshot) {
-  m_context.m_thd = worker;
-  m_context.m_trx = snapshot.m_trx;
-  m_context.m_extra_info.m_trxid = snapshot.m_extra_info.m_trxid;
-  m_context.m_extra_info.m_scn = snapshot.m_extra_info.m_scn;
-  m_context.m_schema_name = snapshot.m_schema_name;
-  m_context.m_table_name = snapshot.m_table_name;
-  m_context.limit = m_context.rows_returned = 0;
-  // ScratchBytes charges one full claim. Avoid transient double
-  // allocations as this worker picks up progressively larger claims.
-  m_candidates.reserve(kMaxCandidates);
-  m_offsets.reserve(kMaxCandidates);
+  m_batch.scan.m_thd = worker;
+  m_batch.scan.m_trx = snapshot.m_trx;
+  m_batch.scan.m_extra_info.m_trxid = snapshot.m_extra_info.m_trxid;
+  m_batch.scan.m_extra_info.m_scn = snapshot.m_extra_info.m_scn;
+  m_batch.scan.m_schema_name = snapshot.m_schema_name;
+  m_batch.scan.m_table_name = snapshot.m_table_name;
+  m_batch.scan.limit = m_batch.scan.rows_returned = 0;
 }
 
 bool LookupGather::Read(size_t slot, Ranges &ranges, const Imcus &imcus, size_t span,
@@ -766,73 +829,23 @@ bool LookupGather::Read(size_t slot, Ranges &ranges, const Imcus &imcus, size_t 
     if (used.compare_exchange_weak(base, base + count, std::memory_order_relaxed)) break;
   }
 
-  // Counting-sort by IMCU. Output addresses preserve logical key order,
-  // including repeated keys and multiple candidates for the same row.
-  m_ends.assign(imcus.size() + 1, 0);
+  size_t offset = base * stride;
   for (size_t i = first; i < end; ++i) {
-    const auto &range = ranges[i];
-    for (size_t j = 0; j < range.count; ++j) {
-      const size_t imcu = range.ids[j] / span;
-      if (imcu >= imcus.size() || !imcus[imcu]) return false;
-      ++m_ends[imcu + 1];
+    ranges[i].value_offset = offset;
+    offset += ranges[i].count * stride;
+  }
+  auto visit = [&](auto emit) {
+    for (size_t i = first; i < end; ++i) {
+      const auto &range = ranges[i];
+      for (size_t j = 0; j < range.count; ++j) emit(range.ids[j]);
     }
-  }
-
-  for (size_t i = 1; i < m_ends.size(); ++i) m_ends[i] += m_ends[i - 1];
-
-  m_candidates.resize(count);
-  for (size_t i = first; i < end; ++i) {
-    auto &range = ranges[i];
-    range.value_offset = base * stride;
-    for (size_t j = 0; j < range.count; ++j) {
-      const auto id = range.ids[j];
-      auto *dest = values.data() + base++ * stride;
-      *dest = 0;
-      m_candidates[m_ends[id / span]++] = {static_cast<uint32_t>(id % span), dest};
-    }
-  }
-
-  size_t begin = 0;
-  for (size_t i = 0; i < imcus.size(); ++i) {
-    if (begin == m_ends[i]) continue;
-    if (ctx.Cancelled()) return false;
-
-    m_offsets.clear();
-    for (size_t j = begin; j < m_ends[i]; ++j) m_offsets.push_back(m_candidates[j].offset);
-
-    size_t next = begin;
-    bool valid = true;
-    auto collect = [&](row_id_t id, const std::vector<const uchar *> &cells) {
-      while (next < m_ends[i] && m_candidates[next].offset != id % span) ++next;
-      if (next == m_ends[i]) {
-        valid = false;
-        return;
-      }
-      auto *out = m_candidates[next++].dest;
-      auto *mask = out;
-      const size_t bytes = IndexProbeWindow::MaskBytes(widths.size());
-      std::memset(mask, 0, bytes);
-      mask[0] = 1;
-      out += bytes;
-      for (size_t col = 0; col < widths.size(); ++col) {
-        if (cells[col])
-          CopyLookupCell(out, cells[col], widths[col]);
-        else
-          mask[(col + 1) / 8] |= 1u << ((col + 1) % 8);
-        out += widths[col];
-      }
-    };
-
-    imcus[i]->scan_rows_vectorized(&m_context, m_offsets, m_empty, projection, collect);
-    if (!valid) return false;
-
-    begin = m_ends[i];
-  }
-  return true;
+  };
+  return m_batch.Read(ctx, imcus, span, m_empty, projection, widths, values.data() + base * stride, stride, count,
+                      visit, [](size_t, const auto &) { return true; });
 }
 
 size_t LookupGather::ScratchBytes(size_t imcus, size_t stride) {
-  return kMaxCandidates * (sizeof(Candidate) + sizeof(uint32_t)) + (imcus + 1) * sizeof(size_t) +
+  return kMaxCandidates * (sizeof(LookupBatch::Candidate) + sizeof(uint32_t)) + (imcus + 1) * sizeof(size_t) +
          SHANNON_BATCH_NUM * (stride + sizeof(row_id_t)) + sizeof(LookupGather);
 }
 
@@ -860,7 +873,7 @@ LookupJoinSource::LookupJoinSource(
   m_projection.reserve(m_inner_fields.size());
   m_inner_widths.reserve(m_inner_fields.size());
   m_inner_value_offsets.reserve(m_inner_fields.size());
-  size_t value_offset = m_inner_fields.size() / 8 + 1;
+  size_t value_offset = IndexProbeWindow::MaskBytes(m_inner_fields.size());
   for (Field *field : m_inner_fields) {
     m_projection.push_back(field->field_index());
     const size_t width = Utils::Util::normalized_length(field);
@@ -886,22 +899,20 @@ LookupJoinSource::LocalState::LocalState(LookupJoinSource *source, Parallel::Exe
       m_residuals(context.memory),
       m_values(context.memory),
       m_cursor(source->m_art) {
-  m_context.m_thd = context.worker;
-  m_context.m_trx = source->m_snapshot.trx;
-  m_context.m_extra_info.m_trxid = source->m_snapshot.trxid;
-  m_context.m_extra_info.m_scn = source->m_snapshot.scn;
-  m_context.m_extra_info.m_keynr = source->m_snapshot.keynr;
-  m_context.m_schema_name = source->m_snapshot.schema_name;
-  m_context.m_table_name = source->m_snapshot.table_name;
-  m_context.limit = 0;
-  m_context.rows_returned = 0;
+  m_batch.scan.m_thd = context.worker;
+  m_batch.scan.m_trx = source->m_snapshot.trx;
+  m_batch.scan.m_extra_info.m_trxid = source->m_snapshot.trxid;
+  m_batch.scan.m_extra_info.m_scn = source->m_snapshot.scn;
+  m_batch.scan.m_extra_info.m_keynr = source->m_snapshot.keynr;
+  m_batch.scan.m_schema_name = source->m_snapshot.schema_name;
+  m_batch.scan.m_table_name = source->m_snapshot.table_name;
+  m_batch.scan.limit = 0;
+  m_batch.scan.rows_returned = 0;
   m_ids.resize(LookupJoinSource::kOrdinalStride);
   m_key.reserve(source->m_descriptor != nullptr ? source->m_descriptor->max_art_key_length : 0);
   m_slot_rowids.reserve(LookupJoinSource::kMaxCandidates);
   m_slot_ordinals.reserve(LookupJoinSource::kMaxCandidates);
   m_slot_outer_phys.reserve(LookupJoinSource::kMaxCandidates);
-  m_group.reserve(LookupJoinSource::kMaxCandidates);
-  m_offsets.reserve(LookupJoinSource::kMaxCandidates);
 }
 
 bool LookupJoinSource::LocalState::Init(Parallel::ExecutionContext &context) {
@@ -1142,68 +1153,18 @@ bool LookupJoinSource::LocalState::BuildWindow(Parallel::ExecutionContext &conte
       return false;
     }
     m_values.resize(slots * stride);
-    if (!m_values.empty()) std::memset(m_values.data(), 0, slots * stride);
-
-    const size_t imcu_count = m_source->m_snapshot.imcus.size();
-    m_group_ends.assign(imcu_count + 1, 0);
-    for (size_t slot = 0; slot < slots; ++slot) {
-      const size_t imcu = m_slot_rowids[slot] / span;
-      if (imcu >= imcu_count || !m_source->m_snapshot.imcus[imcu]) {
-        context.RequestSerialRetry();
-        return false;
-      }
-      ++m_group_ends[imcu + 1];
-    }
-    for (size_t i = 1; i <= imcu_count; ++i) m_group_ends[i] += m_group_ends[i - 1];
-    m_group.resize(slots);
-    std::vector<size_t> cursor(m_group_ends.begin(), m_group_ends.end() - 1);
-    for (size_t slot = 0; slot < slots; ++slot) {
-      const row_id_t id = m_slot_rowids[slot];
-      const size_t imcu = id / span;
-      m_group[cursor[imcu]++] = {static_cast<uint32_t>(id % span), static_cast<uint32_t>(slot)};
-    }
-
-    const size_t inner_fields = m_source->m_inner_fields.size();
-    for (size_t imcu = 0; imcu < imcu_count; ++imcu) {
-      const size_t begin = m_group_ends[imcu];
-      const size_t end = m_group_ends[imcu + 1];
-      if (begin == end) continue;
-      if (context.Cancelled()) return false;
-      m_offsets.clear();
-      for (size_t i = begin; i < end; ++i) m_offsets.push_back(m_group[i].offset);
-
-      size_t next = begin;
-      bool valid{true};
-      m_residual_retry = false;
-      const auto collect = [&](row_id_t rid, const std::vector<const uchar *> &cells) {
-        if (m_residual_retry) return;
-        const uint32_t offset = static_cast<uint32_t>(rid % span);
-        while (next < end && m_group[next].offset != offset) ++next;
-        if (next == end) {
-          valid = false;
-          return;
-        }
-        const size_t slot = m_group[next++].slot;
-        if (!ResidualPass(cells, m_slot_outer_phys[slot])) return;
-
-        uchar *stored = m_values.data() + slot * stride;
-        stored[0] = 1;
-        for (size_t i = 0; i < inner_fields; ++i) {
-          const uchar *cell = i < cells.size() ? cells[i] : nullptr;
-          if (cell != nullptr) {
-            CopyLookupCell(stored + m_source->m_inner_value_offsets[i], cell, m_source->m_inner_widths[i]);
-          } else {
-            const size_t bit = i + 1;
-            stored[bit / 8] |= static_cast<uchar>(1u << (bit % 8));
-          }
-        }
-      };
-      m_source->m_snapshot.imcus[imcu]->scan_rows_vectorized(&m_context, m_offsets, m_predicates,
-                                                             m_source->m_projection, collect);
-      if (m_residual_retry || !valid) {
-        context.RequestSerialRetry();
-        return false;
-      }
+    m_residual_retry = false;
+    auto visit = [&](auto emit) {
+      for (row_id_t id : m_slot_rowids) emit(id);
+    };
+    auto accept = [&](size_t slot, const std::vector<const uchar *> &cells) {
+      return !m_residual_retry && ResidualPass(cells, m_slot_outer_phys[slot]);
+    };
+    if (!m_batch.Read(context, m_source->m_snapshot.imcus, span, m_predicates, m_source->m_projection,
+                      m_source->m_inner_widths, m_values.data(), stride, slots, visit, accept) ||
+        m_residual_retry) {
+      if (!context.Cancelled()) context.RequestSerialRetry();
+      return false;
     }
   }
 
@@ -1584,8 +1545,9 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
     gather = false;
   // A short unique probe yields at most one live row per key. Keep
   // batched ART and visibility checks, but avoid a launch barrier for
-  // less than half a pipeline batch of candidates.
-  const bool local_gather = gather && m_unique && window.count < Parallel::ParallelSource::kBatchRows / 2;
+  // a single pipeline batch of candidates. Nonunique probes can still
+  // expand to many batches, even with very few keys.
+  const bool local_gather = gather && m_unique && window.count <= Parallel::ParallelSource::kBatchRows;
   auto admission = local_gather ? ResMgmt::WorkGovernor::WorkerLease{}
                                 : ResMgmt::work_governor().try_acquire_parallel_workers(workers, 2);
   if (!local_gather && !admission) return 0;

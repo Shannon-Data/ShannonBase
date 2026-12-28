@@ -36,6 +36,7 @@
 #include "storage/innobase/include/univ.i"
 
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
+#include "storage/rapid_engine/include/rapid_arch_inf.h"
 
 /**
  * Dictionary used for a local dictionary algorithm, in massive data volumn, maybe, there
@@ -98,12 +99,14 @@ const char *Dictionary::arena_append(const char *data, size_t len) {
   Chunk &chunk = m_chunks.back();
   char *dest = chunk.data.get() + chunk.used;
   if (len > 0) std::memcpy(dest, data, len);
+
   chunk.used += len;
   return dest;
 }
 
 bool Dictionary::entry_matches(const Entry *entry, std::string_view probe) const {
   if (entry == nullptr) return false;
+
   if (!entry->compressed()) {
     return entry->length == probe.size() && std::memcmp(entry->data, probe.data(), probe.size()) == 0;
   }
@@ -189,6 +192,7 @@ void Dictionary::restore_entry(uint64 strid, const uchar *data, size_t len) {
     } else {
       old_value = std::string_view(previous->data, previous->length);
     }
+
     const auto old_range = m_reverse_index.equal_range(value_hash(old_value));
     for (auto it = old_range.first; it != old_range.second; ++it) {
       if (it->second == strid) {
@@ -220,17 +224,19 @@ void Dictionary::restore_entry(uint64 strid, const uchar *data, size_t len) {
   if (next <= strid) m_next_id.store(strid + 1, std::memory_order_relaxed);
 }
 
-// The four accessors below take no lock: lookup() reaches a published Entry
+// The accessors below take no lock: lookup() reaches a published Entry
 // through an atomic slot, and an Entry never changes once published. Scans call
 // them once per cell per projected column, so the rwlock they used to take was
 // the single hottest frame in a TPC-H profile.
 
-std::string Dictionary::get(uint64 strid) const {
-  const Entry *entry = lookup(strid);
+std::string Dictionary::get(uint64 strid) const { return decode(lookup(strid)); }
+
+std::string Dictionary::decode(const Entry *entry) const {
   if (entry == nullptr || entry->length == 0) return {};
 
   const std::string_view payload(entry->data, entry->length);
   if (entry->compressed()) return get_compressor(m_encoding_type)->decompress(payload);
+
   return std::string(payload);
 }
 
@@ -242,6 +248,7 @@ std::optional<size_t> Dictionary::get(uint64 strid, char *buf, size_t buf_len) c
   const std::string_view payload(entry->data, entry->length);
   if (!entry->compressed()) {
     if (payload.size() > buf_len) return std::nullopt;
+
     std::memcpy(buf, payload.data(), payload.size());
     return payload.size();
   }
@@ -251,14 +258,42 @@ std::optional<size_t> Dictionary::get(uint64 strid, char *buf, size_t buf_len) c
   return decoded;
 }
 
-std::string_view Dictionary::get_view(uint64 strid) const {
+std::string_view Dictionary::get_view(uint64 strid) const { return borrow(lookup(strid)); }
+
+std::string_view Dictionary::get_decoded_view(uint64 strid, std::string &scratch) const {
   const Entry *entry = lookup(strid);
-  // A compressed entry's stored bytes are not the value, so there is nothing to
-  // borrow. An empty value has nothing to copy either, but it does exist, and
-  // arena_append() gave it a distinct non-null address -- returning it keeps
-  // data() == nullptr meaning "no view", not "empty".
-  if (entry == nullptr || entry->compressed()) return {};
-  return std::string_view(entry->data, entry->length);
+  const auto view = borrow(entry);
+  if (view.data()) return view;
+  scratch = decode(entry);
+  return scratch;
+}
+
+void Dictionary::get_views(const uint32 *ids, size_t count, std::string_view *views) const {
+  // Separate the dependent loads. Each acquired entry is immutable, even
+  // if a writer publishes a replacement before the second pass.
+  const Entry *entries[32];
+  for (size_t base = 0; base < count;) {
+    const size_t n = std::min(count - base, std::size(entries));
+    // The slot is the first miss of the chain (slot -> Entry -> payload), so
+    // request all of them before loading any.
+    for (size_t i = 0; i < n; ++i) prefetch_slot(ids[base + i]);
+
+    for (size_t i = 0; i < n; ++i) {
+      entries[i] = lookup(ids[base + i]);
+      if (entries[i]) SHANNON_PREFETCH_R(entries[i]);
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+      const auto view = borrow(entries[i]);
+      views[base + i] = view;
+      if (!view.empty()) {
+        // A value often straddles two cache lines.
+        SHANNON_PREFETCH_R(view.data());
+        SHANNON_PREFETCH_R(view.data() + view.size() - 1);
+      }
+    }
+    base += n;
+  }
 }
 
 size_t Dictionary::length_of(uint64 strid) const {
@@ -275,14 +310,17 @@ std::shared_ptr<const Dictionary::OrderRanks> Dictionary::order_ranks(const CHAR
   if (m_order_ranks && m_order_ranks->generation == version && m_order_charset == charset &&
       m_order_trim == trim_char_padding)
     return m_order_ranks;
+
   std::shared_lock entries_lock(m_dict_mutex);
   const size_t count = m_next_id.load(std::memory_order_relaxed);
   if (count > kMaxRankedEntries) return {};
+
   size_t decoded_bytes{0};
   constexpr size_t kMaxOrderBytes = 8u << 20;
   for (size_t id = 1; id < count; ++id) {
     const size_t length = length_of(id);
     if (length > kMaxOrderBytes - decoded_bytes) return {};
+
     decoded_bytes += length;
   }
   try {
@@ -295,13 +333,16 @@ std::shared_ptr<const Dictionary::OrderRanks> Dictionary::order_ranks(const CHAR
       if (!lookup(id)) continue;
       values[id] = get(id);
       if (trim_char_padding) values[id].resize(charset->cset->lengthsp(charset, values[id].data(), values[id].size()));
+
       ids.push_back(id);
     }
     const auto compare = [&](uint32_t a, uint32_t b) {
       return charset->coll->strnncollsp(charset, reinterpret_cast<const uchar *>(values[a].data()), values[a].size(),
                                         reinterpret_cast<const uchar *>(values[b].data()), values[b].size());
     };
+
     std::sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) { return compare(a, b) < 0; });
+
     uint32_t rank{0};
     for (size_t i = 0; i < ids.size(); ++i) {
       if (i && compare(ids[i - 1], ids[i]) != 0) ++rank;
@@ -322,6 +363,7 @@ int32 Dictionary::id(uint64 strid, String &ret_val) {
     ret_val.length(0);
     return -1;
   }
+
   if (!ret_val.alloc(s.length() + 1)) return -1;
 
   memcpy(ret_val.ptr(), s.data(), s.length());
@@ -340,6 +382,7 @@ int64 Dictionary::find_id(std::string_view str) const {
   for (auto it = range.first; it != range.second; ++it) {
     if (entry_matches(lookup(it->second), str)) return static_cast<int64>(it->second);
   }
+
   return INVALID_STRID;
 }
 }  // namespace Compress

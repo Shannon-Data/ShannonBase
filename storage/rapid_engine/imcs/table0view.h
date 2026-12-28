@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -108,6 +109,10 @@ struct ColumnChunkRecv : RecieverBase {
   row_id_t cached_begin{0};
   row_id_t cached_end{0};
   bool cache_valid{false};
+  // IMCU owning the current row, cached across the varlen columns of a row.
+  Imcu *cached_row_imcu{nullptr};
+  row_id_t cached_row_begin{0};
+  row_id_t cached_row_end{0};
 
   /// Number of rows actually materialised into chunks (≤ rows examined).
   size_t rows_received() const { return read_cnt; }
@@ -138,6 +143,7 @@ struct ColumnChunkRecv : RecieverBase {
     append_failed = false;
     row_ids.clear();
     cache_valid = false;
+    cached_row_imcu = nullptr;
   }
 
   bool on_batch(row_id_t base, size_t start, const uint16_t *offsets, size_t count);
@@ -400,6 +406,9 @@ class RapidCursor : public MemoryObject {
 
   /// Scratch buffer used to copy BLOB/TEXT payloads out of the Varlen pool.
   std::vector<uchar> m_blob_scratch;
+
+  /// Reused decode scratch for compressed dictionary values in ColumnChunkRecv.
+  std::string m_recv_varlen_scratch;
 
   /// Single-element row list reused by the one-row gather paths.
   std::vector<uint32_t> m_single_row_offset{0};

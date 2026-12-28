@@ -39,6 +39,7 @@
 
 #include "include/my_base.h"
 #include "scope_guard.h"
+#include "sql/cmp_varlen_keys.h"
 #include "sql/dd/cache/dictionary_client.h"
 #include "sql/debug_sync.h"
 #include "sql/item_cmpfunc.h"
@@ -799,6 +800,26 @@ bool VectorizedAggregateIterator::InitHashStrategy() {
   m_vectorizer.analysis_complete = true;
   if (thd()->is_error()) return true;
 
+  // Non-Field keys (expressions, functions, collated values) are compared
+  // through MySQL's own Filesort descriptor rather than a second key encoder
+  // here: make_sortkey() packs the key with the exact weight strings and DESC
+  // rules the removed sort would have used, and the descriptor's comparators
+  // read it back. Reuse the removed sort's expression order, including its
+  // directions. With no row references or addon fields, MySQL emits just the key.
+  for (ORDER *order = m_hash_output_order; !m_scalar_keys && order; order = order->next) {
+    if ((*order->item)->real_item()->type() == Item::FIELD_ITEM) continue;
+
+    m_scalar_keys.reset(new (thd()->mem_root)
+                            Filesort(thd(), Mem_root_array<TABLE *>(thd()->mem_root), false, m_hash_output_order,
+                                     HA_POS_ERROR, false, /*force_sort_rowids=*/true, false));
+    if (!m_scalar_keys) return AllocationError("Rapid aggregate key descriptor allocation failed");
+    auto &keys = *m_scalar_keys;
+    const uint count = keys.sort_order_length();
+    const uint length = sortlength(thd(), keys.sortorder, count);
+    keys.m_sort_param.init_for_filesort(&keys, make_array(keys.sortorder, count), length, keys.tables, HA_POS_ERROR,
+                                        false);
+  }
+
   if (!ValidateHashAggregatePlan()) {
     my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
              "Rapid hash aggregate received unsupported GROUP BY or aggregate expressions");
@@ -1032,8 +1053,11 @@ bool VectorizedAggregateIterator::ValidateHashAggregatePlan() const {
 
   for (const Cached_item &cached : m_join->group_fields) {
     Item *item = cached.get_item();
-    if (item == nullptr || item->type() != Item::FIELD_ITEM) return false;
+    if (item == nullptr) return false;
 
+    if (m_scalar_keys) continue;  // The planner validated every part of the ordered tuple.
+
+    if (item->type() != Item::FIELD_ITEM) return false;
     Field *field = down_cast<Item_field *>(item)->field;
     if (field == nullptr || !IsHashGroupKeyFieldType(field->type())) return false;
   }
@@ -1519,7 +1543,11 @@ bool VectorizedAggregateIterator::ReadHashSpillRecord(HashSpillFile *file, HashS
   }
 
   uint32_t expected_order_count{0};
-  for (ORDER *order = m_hash_output_order; order != nullptr; order = order->next) ++expected_order_count;
+  // With m_scalar_keys the output order is embedded in the sort key itself, so
+  // no HashGroupOrderValue sidecar is written or expected on read.
+  if (!m_scalar_keys) {
+    for (ORDER *order = m_hash_output_order; order != nullptr; order = order->next) ++expected_order_count;
+  }
 
   uint32_t order_count{0};
   if (ReadHashSpillRaw(file, &order_count, sizeof(order_count)) || order_count != expected_order_count) return true;
@@ -1757,11 +1785,16 @@ bool VectorizedAggregateIterator::SpillGroupLess(const SpillGroupState &left, co
     return order->direction == ORDER_DESC ? cmp > 0 : cmp < 0;
   }
 
-  const size_t common = std::min(left.key.size(), right.key.size());
-  const int key_cmp = common == 0 ? 0 : std::memcmp(left.key.data(), right.key.data(), common);
-  if (key_cmp != 0) return key_cmp < 0;
+  return GroupKeyLess(left.key, right.key);
+}
 
-  return left.key.size() < right.key.size();
+bool VectorizedAggregateIterator::GroupKeyLess(std::string_view left, std::string_view right) const {
+  // Only the Filesort descriptor can walk packed variable-length weight strings.
+  if (m_scalar_keys && m_scalar_keys->m_sort_param.using_varlen_keys())
+    return cmp_varlen_keys(m_scalar_keys->m_sort_param.local_sortorder, false, pointer_cast<const uchar *>(left.data()),
+                           pointer_cast<const uchar *>(right.data()));
+
+  return left < right;
 }
 
 int VectorizedAggregateIterator::MergeSortedSpillRuns(std::unique_ptr<HashSpillFile> left,
@@ -3151,21 +3184,14 @@ bool VectorizedAggregateIterator::RestoreFieldFromChunk(Field *field, const Colu
 
     uint32_t code{0};
     std::memcpy(&code, chunk.data_fast(row_idx), sizeof(code));
-    std::pmr::string &decoded = m_dictionary_decode_scratch;
-    if (!ShannonBase::Utils::Reserve(decoded, field->field_length + 1))
-      return AllocationError("Rapid aggregate dictionary decode allocation failed");
-
-    decoded.resize(field->field_length + 1);
-    const auto length = it->second->get(code, decoded.data(), decoded.size());
-    if (!length.has_value()) {
-      my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid could not decode an aggregate column value");
-      return true;
-    }
+    auto *dict = it->second.get();
+    const auto decoded = DecodeDictionaryValue(*dict, code, m_dictionary_decode_scratch, field->field_length + 1);
+    if (!decoded.data()) return AllocationError("Rapid could not decode an aggregate column value");
     // Field_varstring::store() asserts that its TABLE write bitmap contains
     // this field. Aggregation normally reads the field, so grant the same
     // temporary write access used by the table-scan row adapter.
     Utils::ColumnMapGuard write_guard(field->table, Utils::ColumnMapGuard::TYPE::WRITE);
-    field->store(decoded.data(), *length, field->charset());
+    field->store(decoded.data(), decoded.size(), field->charset());
     m_stats.bytes_copied += sizeof(code);
     return false;
   }
@@ -3196,6 +3222,10 @@ bool VectorizedAggregateIterator::CanMaterializeBatchRows() const {
 }
 
 bool VectorizedAggregateIterator::CanBuildHashGroupKeyFromBatch() const {
+  // Scalar keys restore only the fields their expressions reference, then run
+  // make_sortkey(); ResolveGroupKeyFields() bound exactly that set.
+  if (m_scalar_keys) return m_group_key_fields_resolved;
+
   for (const Cached_item &cached : m_join->group_fields) {
     Item *item = cached.get_item();
     if (item == nullptr || item->type() != Item::FIELD_ITEM) return false;
@@ -3230,6 +3260,10 @@ bool VectorizedAggregateIterator::CanUseBatchGrouping() const {
 }
 
 bool VectorizedAggregateIterator::ReserveHashGroupKey(std::pmr::string *key) const {
+  // Scalar keys size their buffer from the Filesort descriptor in
+  // BuildHashGroupKey(); the caller must not pre-reserve a raw concatenation.
+  if (m_scalar_keys) return false;
+
   size_t bytes{0};
   for (const Cached_item &cached : m_join->group_fields) {
     Field *field = down_cast<Item_field *>(cached.get_item())->field;
@@ -3251,8 +3285,12 @@ bool VectorizedAggregateIterator::ReserveHashGroupKey(std::pmr::string *key) con
 
 bool VectorizedAggregateIterator::BuildHashGroupKeyFromBatch(size_t row_idx, std::pmr::string *key) {
   ut_a(key == &m_hash_key_scratch);
-  key->clear();
 
+  // make_sortkey() evaluates the expression against TABLE buffers, so restore
+  // the referenced fields from this batch row first, then use the scalar path.
+  if (m_scalar_keys) return RestoreGroupKeyField(row_idx) || BuildHashGroupKey(key);
+
+  key->clear();
   // A grouping field that could not be bound to a chunk used to fail the
   // per-row lookup on every row; ResolveGroupKeyFields() detects it once.
   if (!m_group_key_fields_resolved) return true;
@@ -3306,6 +3344,29 @@ bool VectorizedAggregateIterator::BuildHashGroupKeyFromBatch(size_t row_idx, std
 }
 
 bool VectorizedAggregateIterator::BuildHashGroupKey(std::pmr::string *key) const {
+  if (m_scalar_keys) {
+    auto &param = m_scalar_keys->m_sort_param;
+    // Leave room to distinguish a full variable-length weight string from
+    // truncation. Grow on demand for expressions with unbounded metadata.
+    const size_t bound = static_cast<size_t>(param.max_compare_length()) + 2;
+    size_t capacity = std::min(bound, std::max<size_t>(key->capacity(), 256));
+    for (;;) {
+      if (!Utils::Reserve(*key, capacity)) return AllocationError("Rapid aggregate expression key allocation failed");
+
+      key->resize(capacity);
+      const uint length = param.make_sortkey(pointer_cast<uchar *>(key->data()), capacity, m_scalar_keys->tables);
+      if (thd()->is_error()) return true;
+
+      if (length != UINT_MAX) {
+        key->resize(length);
+        return false;
+      }
+
+      if (capacity == bound) return AllocationError("Rapid aggregate expression key exceeds its declared length");
+      capacity = std::min(bound, capacity * 2);
+    }
+  }
+
   if (ReserveHashGroupKey(key)) return true;
 
   key->clear();
@@ -3341,7 +3402,7 @@ void VectorizedAggregateIterator::ResolveHashOutputOrderFields() {
 bool VectorizedAggregateIterator::CaptureHashGroupOrderValues(GroupState *group) {
   group->order_offset = SIZE_MAX;
   group->order_count = 0;
-  if (m_hash_output_order == nullptr) return false;
+  if (m_scalar_keys || m_hash_output_order == nullptr) return false;
 
   if (group == nullptr || m_hash_arena == nullptr) return true;
 
@@ -3416,7 +3477,7 @@ void VectorizedAggregateIterator::SortHashGroupsForOutput() {
     return;
   }
 
-  if (m_hash_output_order != nullptr && m_hash_output_fields.empty()) ResolveHashOutputOrderFields();
+  if (!m_scalar_keys && m_hash_output_order && m_hash_output_fields.empty()) ResolveHashOutputOrderFields();
 
   auto &groups = m_hash_arena->groups;
   const uchar *order_data = m_hash_arena->order_data.data();
@@ -3448,11 +3509,7 @@ void VectorizedAggregateIterator::SortHashGroupsForOutput() {
       }
     }
 
-    const size_t common = std::min(left.key.size(), right.key.size());
-    const int key_cmp = common == 0 ? 0 : std::memcmp(left.key.data(), right.key.data(), common);
-    if (key_cmp != 0) return key_cmp < 0;
-
-    return left.key.size() < right.key.size();
+    return GroupKeyLess({left.key.data(), left.key.size()}, {right.key.data(), right.key.size()});
   });
 }
 
@@ -5220,6 +5277,27 @@ void VectorizedAggregateIterator::ResolveGroupKeyFields() {
   m_group_key_fields_resolved = false;
   m_cache_dictionary_group_codes = false;
 
+  // Bind only the input columns referenced by the expression tree. A batch
+  // may have sparse positions and repeated references to the same field.
+  if (m_scalar_keys) {
+    for (ORDER *order = m_hash_output_order; order; order = order->next) {
+      if (WalkItem((*order->item)->real_item(), enum_walk::PREFIX, [&](Item *item) {
+            if (item->type() != Item::FIELD_ITEM) return false;
+            Field *field = down_cast<Item_field *>(item)->field;
+            auto it = m_field_to_batch_chunk_idx.find(field);
+            if (it == m_field_to_batch_chunk_idx.end() || it->second >= m_batch_col_chunks.size()) return true;
+            for (const GroupKeyField &key : m_group_key_fields)
+              if (key.field == field) return false;
+            if (!Utils::Grow(m_group_key_fields, m_group_key_fields.size() + 1)) return true;
+            m_group_key_fields.push_back({field, it->second});
+            return false;
+          }))
+        return;
+    }
+    m_group_key_fields_resolved = true;
+    return;
+  }
+
   for (const Cached_item &cached : m_join->group_fields) {
     Item *item = cached.get_item();
     if (item == nullptr || item->type() != Item::FIELD_ITEM) return;
@@ -6172,6 +6250,8 @@ bool TransferDecimal(my_decimal *value, bool write, Transfer &&transfer) {
 }  // namespace
 
 int VectorizedAggregateIterator::TryBuildParallelGroups() {
+  // Item evaluation and its TABLE buffers belong to the coordinator.
+  if (m_scalar_keys) return -1;
   const auto isolation = ResMgmt::work_governor().mode();
   // SYSTEM workers cannot join a USER AP group, and AUTO binds background
   // workers to TP CPUs, so both keep the serial path.

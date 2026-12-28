@@ -1,0 +1,21 @@
+id	yr
+7	2000
+3	1999
+2	NULL
+5	2001
+1	2000
+4	2000
+6	NULL
+batch_input
+true
+grouped_batch_input
+true
+yr	g	total
+2001	2	5
+2000	1	7
+2000	2	5
+1999	1	3
+NULL	1	2
+NULL	2	6
+hash_without_input_sort
+1

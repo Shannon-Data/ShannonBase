@@ -170,12 +170,8 @@ class PredicatePushDown : public Rule {
    */
   Plan create_filter_node(Plan child, Item *condition);
 
-  /**
-   * @brief Check if an item is a simple column reference (can benefit from Storage Index)
-   * @param item Item to check
-   * @return true if it's a simple predicate suitable for pushdown
-   */
-  bool is_simple_predicate(Item *item);
+  /// Only AND/OR trees of ordinary comparisons are eligible as compound filters.
+  bool is_scan_predicate(Item *item, bool nested = false);
 
   /**
    * @brief Estimate selectivity of a predicate (for cost-based decisions)

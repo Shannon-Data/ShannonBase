@@ -1,0 +1,52 @@
+# DATE year parts must sort the same way as MySQL, including ties and NULLs.
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF;
+CREATE TABLE year_rows(id INT PRIMARY KEY, d DATE, g INT) SECONDARY_ENGINE=rapid;
+INSERT INTO year_rows VALUES (1,'2000-01-01',2),(2,NULL,1),(3,'1999-12-31',1),
+ (4,'2000-02-29',2),(5,'2001-01-01',2),(6,NULL,2),(7,'2000-12-31',1);
+ALTER TABLE year_rows SECONDARY_LOAD;
+SET use_secondary_engine=FORCED,optimizer_switch='hypergraph_optimizer=on';
+SET optimizer_trace='enabled=on',optimizer_trace_max_mem_size=1048576;
+SELECT id, EXTRACT(YEAR FROM d) AS yr FROM year_rows ORDER BY g,yr DESC,id;
+SET optimizer_trace='enabled=off';
+SELECT JSON_VALUE(TRACE,'$**.rapid_vectorized_sort.batch_input') AS batch_input
+ FROM information_schema.optimizer_trace;
+# DISTINCT needs a streaming aggregate over ordered input.
+SET optimizer_trace='enabled=on';
+--disable_result_log
+SELECT g,EXTRACT(YEAR FROM d) AS yr,COUNT(DISTINCT id) FROM year_rows GROUP BY g,yr ORDER BY g,yr DESC;
+--enable_result_log
+SET optimizer_trace='enabled=off';
+SELECT JSON_VALUE(TRACE,'$**.rapid_vectorized_sort.batch_input') AS grouped_batch_input
+ FROM information_schema.optimizer_trace;
+# A supported aggregate hashes year keys before ordering the smaller group set.
+SET optimizer_trace='enabled=on';
+SELECT YEAR(d) AS yr,g,SUM(id) AS total FROM year_rows GROUP BY yr,g ORDER BY yr DESC,g;
+SET optimizer_trace='enabled=off';
+SELECT EXISTS(SELECT 1 FROM JSON_TABLE(TRACE,'$.steps[*]'
+ COLUMNS (decision VARCHAR(50) PATH '$.decision',strategy VARCHAR(20) PATH '$.strategy')) AS t
+ WHERE decision='rapid_agg_plan' AND strategy='hash') AND
+ JSON_EXTRACT(TRACE,'$**.rapid_vectorized_sort') IS NULL AND
+ JSON_EXTRACT(TRACE,'$**.filesort_summary') IS NULL AS hash_without_input_sort
+ FROM information_schema.optimizer_trace;
+--let $assert_query = SELECT id,YEAR(d) AS yr FROM year_rows ORDER BY yr,id DESC LIMIT 5
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT g,EXTRACT(YEAR FROM d) AS yr,SUM(id) FROM year_rows GROUP BY g,yr ORDER BY g,yr DESC
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT id FROM year_rows ORDER BY EXTRACT(MONTH FROM d),id
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET use_secondary_engine=OFF;
+DROP TABLE year_rows;
+--enable_warnings
+--enable_query_log

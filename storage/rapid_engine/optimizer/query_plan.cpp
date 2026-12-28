@@ -133,6 +133,20 @@ double JoinSizingRows(THD *thd, const AccessPath *path, bool unique_inner) {
       return rows;
     probe = join.outer;
     if (expr->equijoin_conditions.size() > 1) refined = RefineHashJoinRows(thd, path);
+
+    // The scan may have gained a more selective storage predicate after
+    // enumeration. For a direct REF expansion, use the selected scan rows
+    // times the per-key fanout to size the following unique composite join.
+    if (refined > rows && probe->type == AccessPath::NESTED_LOOP_JOIN) {
+      const auto &lookup = probe->nested_loop_join();
+      const AccessPath *scan = lookup.outer;
+      if (lookup.join_type == JoinType::INNER && lookup.inner->type == AccessPath::REF &&
+          scan->type == AccessPath::TABLE_SCAN && scan->vectorized && scan->secondary_engine_data &&
+          static_cast<const RapidScanParameters *>(scan->secondary_engine_data)->prune_predicate &&
+          scan->num_output_rows() > 0 && lookup.inner->num_output_rows() > 0) {
+        refined = std::min(refined, scan->num_output_rows() * lookup.inner->num_output_rows());
+      }
+    }
   } else {
     const auto &join = path->nested_loop_join();
     if (!unique_inner || join.join_type != JoinType::INNER) return rows;
@@ -141,7 +155,7 @@ double JoinSizingRows(THD *thd, const AccessPath *path, bool unique_inner) {
   }
 
   if (unique_inner && probe->num_output_rows() > 0.0) {
-    const double input = ExecutionRows(probe);
+    const double input = ExecutionSizingRows(probe);
     if (input > probe->num_output_rows()) refined = std::min(input, refined * (input / probe->num_output_rows()));
   }
   if (!std::isfinite(refined) || refined <= rows) return rows;

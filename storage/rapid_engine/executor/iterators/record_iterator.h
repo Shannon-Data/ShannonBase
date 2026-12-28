@@ -126,6 +126,33 @@ class LookupSource final : public Parallel::ParallelSource {
   std::atomic<size_t> m_next{0};
 };
 
+// Worker-local scratch shared by range probes and lookup joins. A slot
+// identifies the original occurrence, even for repeated row IDs.
+class LookupBatch {
+ public:
+  struct Candidate {
+    uint32_t offset;
+    uint32_t slot;
+  };
+
+  explicit LookupBatch(size_t capacity) {
+    m_candidates.reserve(capacity);
+    m_offsets.reserve(capacity);
+  }
+
+  template <class Visit, class Accept>
+  bool Read(Parallel::ExecutionContext &context, const std::vector<std::shared_ptr<Imcs::Imcu>> &imcus, size_t span,
+            const std::vector<std::unique_ptr<Imcs::Predicate>> &predicates, const std::vector<uint32_t> &projection,
+            const std::vector<size_t> &widths, uchar *values, size_t stride, size_t count, Visit visit, Accept accept);
+
+  Rapid_scan_context scan;
+
+ private:
+  std::vector<Candidate> m_candidates;
+  std::vector<size_t> m_ends;
+  std::vector<uint32_t> m_offsets;
+};
+
 // Gather tasks may run on a different worker from the ART walk. The
 // cursor's pinned IMCUs and read view outlive the dispatch. Only normalized
 // slot copies leave the IMCU read lock, never pointers to version images.
@@ -144,15 +171,7 @@ class LookupGather {
 
  private:
   static constexpr size_t kMaxCandidates = LookupSource::kKeys * IndexProbeWindow::kRangeRows;
-  struct Candidate {
-    uint32_t offset;
-    uchar *dest;
-  };
-
-  Rapid_scan_context m_context;
-  std::vector<Candidate> m_candidates;
-  std::vector<size_t> m_ends;
-  std::vector<uint32_t> m_offsets;
+  LookupBatch m_batch{kMaxCandidates};
   const std::vector<std::unique_ptr<Imcs::Predicate>> m_empty{};
 };
 
@@ -249,11 +268,6 @@ class LookupJoinSource::LocalState final : public Parallel::LocalSourceState {
     size_t slot_count{0};
   };
 
-  struct GatherCandidate {
-    uint32_t offset{0};
-    uint32_t slot{0};
-  };
-
   bool Present(size_t slot) const;
   bool LoadIds(Parallel::ExecutionContext &context);
   bool BuildWindow(Parallel::ExecutionContext &context);
@@ -268,7 +282,7 @@ class LookupJoinSource::LocalState final : public Parallel::LocalSourceState {
   std::pmr::vector<VectorizedExpression> m_residuals;
   std::pmr::vector<uchar> m_values;
   std::vector<std::unique_ptr<Imcs::Predicate>> m_predicates;
-  Rapid_scan_context m_context;
+  LookupBatch m_batch{LookupJoinSource::kMaxCandidates};
   Imcs::Index::Art_Iterator m_cursor;
   Imcs::Index::RapidKeyCodec::KeyBuffer m_key;
   std::vector<row_id_t> m_ids;
@@ -276,9 +290,6 @@ class LookupJoinSource::LocalState final : public Parallel::LocalSourceState {
   std::vector<row_id_t> m_slot_rowids;
   std::vector<uint64_t> m_slot_ordinals;
   std::vector<size_t> m_slot_outer_phys;
-  std::vector<GatherCandidate> m_group;
-  std::vector<size_t> m_group_ends;
-  std::vector<uint32_t> m_offsets;
   size_t m_ids_count{0};
   size_t m_outer_count{0}, m_outer_pos{0}, m_outer_phys{0};
   size_t m_emit_row{0}, m_emit_slot{0};

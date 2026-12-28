@@ -16,3 +16,22 @@ propagated	missing
 1	0
 sort_estimate	sort_rows
 30	10
+sorted_id
+10
+9
+8
+7
+6
+5
+4
+3
+2
+1
+vectorized_sort	no_mysql_filesort
+1	1
+sorted_id
+10
+9
+8
+top_n	no_mysql_filesort
+true	1

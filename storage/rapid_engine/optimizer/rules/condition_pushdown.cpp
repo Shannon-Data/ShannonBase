@@ -56,6 +56,19 @@ const Imcs::Simple_Predicate *as_simple(const Imcs::Predicate *pred) {
   return (pred && !pred->is_compound()) ? static_cast<const Imcs::Simple_Predicate *>(pred) : nullptr;
 }
 
+// The converter requires every branch to succeed. Check each bound field
+// against this particular scan before replacing the original SQL filter.
+bool safe_scan_comparisons(const Imcs::Predicate &predicate, const TABLE *table) {
+  if (const auto *leaf = as_simple(&predicate)) {
+    const auto *field = leaf->field_meta.load(std::memory_order_acquire);
+    return field && field->table == table && Utils::is_storage_index_predicate_safe(leaf);
+  }
+  const auto &children = static_cast<const Imcs::Compound_Predicate &>(predicate).children;
+  return !children.empty() && std::all_of(children.begin(), children.end(), [table](const auto &child) {
+    return child && safe_scan_comparisons(*child, table);
+  });
+}
+
 /**
  * `col BETWEEN lo AND hi` and the `col >= lo AND col <= hi` pair that an
  * INDEX_RANGE_SCAN translation leaves in prune_predicate select the same rows,
@@ -532,8 +545,7 @@ Plan PredicatePushDown::push_into_scan(Plan &scan, std::vector<Item *> &pending_
     auto referenced = get_referenced_tables(filter);
     bool belongs_here = referenced.empty() || (referenced.size() == 1 && referenced.count(scan_table) > 0);
     if (belongs_here) {
-      if (scan_can_enforce_predicates && is_simple_predicate(filter)) {
-        // simple predicate,（such a=1, b>10）：push to storage engine
+      if (scan_can_enforce_predicates && is_scan_predicate(filter)) {
         to_storage_engine.push_back(filter);
       } else {
         // complex predicate（such ABS(id)=5）：can not pushdown，to be Filter in-place.
@@ -558,7 +570,10 @@ Plan PredicatePushDown::push_into_scan(Plan &scan, std::vector<Item *> &pending_
 
     for (const auto &f : to_storage_engine) {
       auto child_pre = Optimizer::convert_item_to_predicate(current_thd, f);
-      if (!child_pre || !Utils::is_storage_index_predicate_safe(child_pre.get())) {
+      const bool safe =
+          child_pre && (f->type() == Item::COND_ITEM ? safe_scan_comparisons(*child_pre, scan_table)
+                                                     : Utils::is_storage_index_predicate_safe(child_pre.get()));
+      if (!safe) {
         // Conversion success is not enough: pushed predicates participate in
         // final row qualification. Preserve any unproven semantics as a MySQL
         // Filter node instead of risking a wrong result.
@@ -567,7 +582,7 @@ Plan PredicatePushDown::push_into_scan(Plan &scan, std::vector<Item *> &pending_
         continue;
       }
       DBUG_EXECUTE_IF("rapid_keep_like_filter", {
-        if (static_cast<Imcs::Simple_Predicate *>(child_pre.get())->has_mysql_like()) {
+        if (const auto *leaf = as_simple(child_pre.get()); leaf && leaf->has_mysql_like()) {
           to_filter_node.push_back(f);
           continue;
         }
@@ -738,10 +753,19 @@ Plan PredicatePushDown::create_filter_node(Plan child, Item *condition) {
   return filter;
 }
 
-bool PredicatePushDown::is_simple_predicate(Item *item) {
+bool PredicatePushDown::is_scan_predicate(Item *item, bool nested) {
   if (!item) return false;
+  if (item->type() == Item::COND_ITEM) {
+    if (item->has_subquery() || (item->used_tables() & (RAND_TABLE_BIT | OUTER_REF_TABLE_BIT))) return false;
+    auto *cond = down_cast<Item_cond *>(item);
+    if (cond->functype() != Item_func::COND_AND_FUNC && cond->functype() != Item_func::COND_OR_FUNC) return false;
+    List_iterator<Item> args(*cond->argument_list());
+    while (Item *arg = args++) {
+      if (!is_scan_predicate(arg, true)) return false;
+    }
+    return !cond->argument_list()->is_empty();
+  }
 
-  // Simple predicates are comparison operations on columns
   if (item->type() == Item::FUNC_ITEM) {
     auto *func = static_cast<Item_func *>(item);
     switch (func->functype()) {
@@ -751,11 +775,12 @@ bool PredicatePushDown::is_simple_predicate(Item *item) {
       case Item_func::LE_FUNC:
       case Item_func::GT_FUNC:
       case Item_func::GE_FUNC:
+        return true;
       case Item_func::BETWEEN:
       case Item_func::LIKE_FUNC:
-        return true;
+        return !nested;
       case Item_func::NOT_FUNC: {
-        if (func->argument_count() != 1) return false;
+        if (nested || func->argument_count() != 1) return false;
         Item *inner = func->arguments()[0]->real_item();
         return inner->type() == Item::FUNC_ITEM && down_cast<Item_func *>(inner)->functype() == Item_func::LIKE_FUNC;
       }
