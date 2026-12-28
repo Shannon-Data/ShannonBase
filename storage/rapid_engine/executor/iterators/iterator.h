@@ -40,6 +40,7 @@
 #include <memory_resource>
 #include <new>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "include/my_inttypes.h"
@@ -55,6 +56,7 @@
 #define UNIV_DEBUG
 #endif
 #include "storage/innobase/include/ut0dbg.h"  // ut_a
+#include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/executor/executor.h"
 #include "storage/rapid_engine/executor/iterators/expression_iterator.h"
 #include "storage/rapid_engine/imcs/predicate.h"
@@ -69,10 +71,6 @@ class Field;
 class Item;
 
 namespace ShannonBase {
-namespace Compress {
-class Dictionary;
-}
-
 namespace Executor {
 // Physical row indexes shared by vector batches (empty means dense).
 using SelectionVector = std::pmr::vector<uint32_t>;
@@ -195,6 +193,20 @@ class CardinalityObservation {
 };
 
 using filter_func_t = std::function<bool(const uchar *)>;
+
+// Consume the view before reusing scratch. A null data pointer means failure,
+// while a stored empty value has a non-null address.
+template <class Buffer>
+inline std::string_view DecodeDictionaryValue(const Compress::Dictionary &dictionary, uint32 code, Buffer &scratch,
+                                              size_t width) {
+  const auto view = dictionary.get_view(code);
+  if (view.data()) return view;
+  if (!Utils::Reserve(scratch, width)) return {};
+  scratch.resize(width);
+  const auto length = dictionary.get(code, scratch.data(), scratch.size());
+  if (!length) return {};
+  return {scratch.data(), *length};
+}
 
 inline bool PrepareBudgetedString(String *value, std::pmr::vector<char> *buffer, size_t bytes) {
   if (bytes > UINT32_MAX - 16) return false;

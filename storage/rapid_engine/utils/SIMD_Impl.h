@@ -2100,7 +2100,8 @@ inline uint32_t compress_even_bits(uint32_t value) {
 inline uint32_t bucket_tag_mask_sse2(const uint16_t *tags, uint16_t tag) {
   const __m128i values = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tags));
   const __m128i equal = _mm_cmpeq_epi16(values, _mm_set1_epi16(static_cast<short>(tag)));
-  return compress_even_bits(static_cast<uint32_t>(_mm_movemask_epi8(equal)));
+  // Equality lanes are 0 or -1. Packing keeps each lane's sign bit.
+  return static_cast<uint32_t>(_mm_movemask_epi8(_mm_packs_epi16(equal, _mm_setzero_si128())));
 }
 #endif
 

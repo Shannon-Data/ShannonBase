@@ -39,6 +39,7 @@
 #include "sql/field.h"
 #include "sql/filesort.h"
 #include "sql/item.h"
+#include "sql/item_func.h"
 #include "sql/opt_trace.h"
 #include "sql/sort_param.h"
 #include "sql/sql_class.h"
@@ -74,25 +75,72 @@ size_t KeyPartWidth(const Field *field) {
 }
 }  // namespace
 
+bool CanEncodeScalarKey(THD *thd, Item *item, bool fixed_width) {
+  // Only expressions with stable scalar values can be re-evaluated on
+  // representative rows and during spill replay. JSON needs deep comparison.
+  if (item->result_type() == ROW_RESULT || item->data_type() == MYSQL_TYPE_JSON || item->has_subquery() ||
+      item->has_aggregation() || item->has_wf() || item->is_outer_reference())
+    return false;
+
+  const bool unsafe = WalkItem(item, enum_walk::PREFIX, [](Item *part) {
+    if (part->is_non_deterministic()) return true;
+    if (part->type() != Item::FUNC_ITEM) return false;
+    switch (down_cast<Item_func *>(part)->functype()) {
+      case Item_func::SUSERVAR_FUNC:
+      case Item_func::GUSERVAR_FUNC:
+      case Item_func::FUNC_SP:
+      case Item_func::UDF_FUNC:
+        return true;
+      default:
+        return false;
+    }
+  });
+  if (unsafe) return false;
+
+  st_sort_field part{};
+  part.item = item;
+  const size_t width = sortlength(thd, &part, 1);
+  if (fixed_width && (part.is_varlen || width == 0 || width > VectorizedSortIterator::kMaxKeyPartBytes)) return false;
+
+  // A prefix truncated by max_sort_length cannot be an equality key.
+  if (part.is_varlen || part.result_type != STRING_RESULT) return true;
+  const auto *cs = item->collation.collation;
+  return part.length >= cs->coll->strnxfrmlen(cs, item->max_length);
+}
+
 bool VectorizedSortIterator::CanVectorize(const Filesort *filesort, bool unwrap_rollup,
                                           table_map tables_to_get_rowid_for) {
   // Lets a test run the same query on MySQL's filesort for comparison.
   DBUG_EXECUTE_IF("rapid_disable_vectorized_sort", { return false; });
 
-  if (filesort == nullptr || unwrap_rollup || tables_to_get_rowid_for != 0) return false;
+  if (filesort == nullptr || tables_to_get_rowid_for != 0) return false;
 
   if (filesort->m_force_sort_rowids) return false;
 
   if (filesort->sort_order_length() == 0 || filesort->tables.empty()) return false;
 
+  bool has_expression = false;
   for (uint i = 0; i < filesort->sort_order_length(); ++i) {
-    const Item *item = filesort->sortorder[i].item;
-    if (item == nullptr) return false;
+    const st_sort_field &part = filesort->sortorder[i];
+    if (!part.item) return false;
+    Item *item = part.item->real_item();
+    if (item->type() != Item::FIELD_ITEM) {
+      if (filesort->m_remove_duplicates || !CanEncodeScalarKey(filesort->m_thd, item, /*fixed_width=*/true))
+        return false;
+      if (WalkItem(item, enum_walk::PREFIX, [&](Item *arg) {
+            if (arg->type() != Item::FIELD_ITEM) return false;
+            Field *field = down_cast<Item_field *>(arg)->field;
+            return !field || !field->table ||
+                   std::find(filesort->tables.begin(), filesort->tables.end(), field->table) ==
+                       filesort->tables.end() ||
+                   !bitmap_is_set(field->table->read_set, field->field_index());
+          }))
+        return false;
+      has_expression = true;
+      continue;
+    }
 
-    item = const_cast<Item *>(item)->real_item();
-    if (item->type() != Item::FIELD_ITEM) return false;
-
-    const Field *field = down_cast<const Item_field *>(item)->field;
+    const Field *field = down_cast<Item_field *>(item)->field;
     if (field == nullptr || field->table == nullptr ||
         std::find(filesort->tables.begin(), filesort->tables.end(), field->table) == filesort->tables.end())
       return false;
@@ -106,7 +154,10 @@ bool VectorizedSortIterator::CanVectorize(const Filesort *filesort, bool unwrap_
     if (width == 0 || width > kMaxKeyPartBytes) return false;
   }
 
-  return true;
+  // Hypergraph marks ordinary pre-grouping sorts for rollup unwrapping.
+  // Filesort already resolved the keys. Admit fixed-width expressions
+  // without changing the existing strategy for field-only grouping sorts.
+  return !unwrap_rollup || has_expression;
 }
 
 bool VectorizedSortIterator::ResetState() {
@@ -148,8 +199,17 @@ bool VectorizedSortIterator::ResetState() {
 
 // NULL sorts first ascending and last descending: the marker byte is 0 for
 // NULL and is inverted with the rest of the part.
-void VectorizedSortIterator::EncodeKey(uchar *to) const {
+bool VectorizedSortIterator::EncodeKey(uchar *to) const {
   for (const KeyPart &kp : m_key_parts) {
+    if (kp.expression) {
+      // Sort_param owns the NULL marker and direction of this fixed-width part.
+      Sort_param param;
+      param.local_sortorder = make_array(kp.expression, 1);
+      const Mem_root_array<TABLE *> no_refs(thd()->mem_root);
+      if (param.make_sortkey(to, kp.width, no_refs) != kp.width || thd()->is_error()) return true;
+      to += kp.width;
+      continue;
+    }
     uchar *const start = to;
     const bool is_null = kp.field->is_null();
     if (kp.maybe_null) *to++ = is_null ? 0 : 1;
@@ -166,6 +226,7 @@ void VectorizedSortIterator::EncodeKey(uchar *to) const {
       for (uchar *p = start; p < to; ++p) *p = static_cast<uchar>(~*p);
     }
   }
+  return false;
 }
 
 bool VectorizedSortIterator::CanUseTopN() const {
@@ -308,7 +369,7 @@ bool VectorizedSortIterator::SetupBatch() {
   }
 
   for (const KeyPart &key : m_key_parts) {
-    if (ChunkIndex(key.field) == SIZE_MAX) return false;
+    if (key.field && ChunkIndex(key.field) == SIZE_MAX) return false;
   }
 
   if (m_key_width > SIZE_MAX - m_row_width || m_key_width + m_row_width == 0) return false;
@@ -356,24 +417,8 @@ bool VectorizedSortIterator::RestoreDictionaryField(Field *field, uint32_t code)
   const auto dictionary = Dictionary(field);
   if (dictionary == nullptr) return true;
 
-  std::string_view value = dictionary->get_view(code);
-  if (value.data() == nullptr) {
-    // Compressed entries need a decode buffer; an existing empty entry has a
-    // non-null data pointer, so it stays on the zero-copy path.
-    if (!ShannonBase::Utils::Reserve(m_dictionary_decode_scratch, field->field_length + 1)) {
-      AllocationError("Rapid sort dictionary_decode_scratch allocation failed");
-      return true;
-    }
-
-    m_dictionary_decode_scratch.resize(field->field_length + 1);
-    const auto length = dictionary->get(code, m_dictionary_decode_scratch.data(), m_dictionary_decode_scratch.size());
-    if (!length.has_value()) {
-      my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not decode a dictionary value");
-      return true;
-    }
-
-    value = std::string_view(m_dictionary_decode_scratch.data(), *length);
-  }
+  const auto value = DecodeDictionaryValue(*dictionary, code, m_dictionary_decode_scratch, field->field_length + 1);
+  if (!value.data()) return AllocationError("Rapid sort could not decode a dictionary value");
 
   field->set_notnull();
   if (field->real_type() == MYSQL_TYPE_VARCHAR && value.size() <= field->field_length) {
@@ -401,23 +446,8 @@ bool VectorizedSortIterator::EncodeDictionaryVarstringKey(const KeyPart &key_par
   const auto dictionary = Dictionary(field);
   if (dictionary == nullptr) return true;
 
-  std::string_view decoded = dictionary->get_view(code);
-  if (decoded.data() == nullptr) {
-    if (!ShannonBase::Utils::Reserve(m_dictionary_decode_scratch, field->field_length + 1)) {
-      AllocationError("Rapid sort dictionary_decode_scratch allocation failed");
-      return true;
-    }
-
-    m_dictionary_decode_scratch.resize(field->field_length + 1);
-    const auto decoded_length =
-        dictionary->get(code, m_dictionary_decode_scratch.data(), m_dictionary_decode_scratch.size());
-    if (!decoded_length.has_value()) {
-      my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid sort could not decode a dictionary key");
-      return true;
-    }
-
-    decoded = std::string_view(m_dictionary_decode_scratch.data(), *decoded_length);
-  }
+  const auto decoded = DecodeDictionaryValue(*dictionary, code, m_dictionary_decode_scratch, field->field_length + 1);
+  if (!decoded.data()) return AllocationError("Rapid sort could not decode a dictionary key");
 
   const CHARSET_INFO *charset = field->charset();
   const auto *value = pointer_cast<const uchar *>(decoded.data());
@@ -441,6 +471,12 @@ bool VectorizedSortIterator::EncodeBatchKeys(size_t rows) {
   }
 
   m_block_keys.resize(rows * width);
+  if (std::any_of(m_key_parts.begin(), m_key_parts.end(), [](const KeyPart &part) { return part.expression; })) {
+    for (size_t row = 0; row < rows; ++row) {
+      if (LoadRow(nullptr, row) || EncodeKey(m_block_keys.data() + row * width)) return true;
+    }
+    return false;
+  }
 
   size_t offset{0};
   for (const KeyPart &kp : m_key_parts) {
@@ -527,7 +563,7 @@ long VectorizedSortIterator::FetchBlock() {
     }
 
     m_block_keys.resize(m_key_width);
-    EncodeKey(m_block_keys.data());
+    if (EncodeKey(m_block_keys.data())) return -1;
     if (m_examined_rows != nullptr) ++*m_examined_rows;
     return 1;
   }
@@ -569,42 +605,65 @@ const uchar *VectorizedSortIterator::BlockPayload(size_t row, size_t *length) {
   }
 
   m_row_image.resize(m_row_width);
-  const size_t physical = m_input_selection.empty() ? row : m_input_selection[row];
-  for (const PayloadField &pf : m_payload_fields) {
-    const ColumnChunk &chunk = m_chunks[pf.chunk_index];
-    uchar *to = m_row_image.data() + pf.offset;
-    to[0] = chunk.nullable_fast(physical) ? 1 : 0;
-    if (to[0] == 0) memcpy(to + 1, chunk.data_fast(physical), pf.width);
-  }
+  WriteBatchPayload(row, m_row_image.data());
 
   *length = m_row_width;
   return m_row_image.data();
 }
 
-bool VectorizedSortIterator::LoadRow(const uchar *row) {
-  if (m_batch_source == nullptr) {
+void VectorizedSortIterator::WriteBatchPayload(size_t row, uchar *dst) const {
+  const size_t physical = m_input_selection.empty() ? row : m_input_selection[row];
+  for (const PayloadField &pf : m_payload_fields) {
+    const ColumnChunk &chunk = m_chunks[pf.chunk_index];
+    uchar *to = dst + pf.offset;
+    to[0] = chunk.nullable_fast(physical) ? 1 : 0;
+    if (to[0] == 0) memcpy(to + 1, chunk.data_fast(physical), pf.width);
+  }
+}
+
+bool VectorizedSortIterator::LoadRow(const uchar *row, size_t batch_row) {
+  if (row != nullptr && m_batch_source == nullptr) {
     pack_rows::LoadIntoTableBuffers(m_tables, row);
     return false;
   }
 
-  for (const PayloadField &pf : m_payload_fields) {
-    const uchar *from = row + pf.offset;
-    if (from[0] != 0) {
-      pf.field->set_null();
-      continue;
-    }
+  const bool from_image = row != nullptr;
+  const size_t physical = from_image ? 0 : (m_input_selection.empty() ? batch_row : m_input_selection[batch_row]);
+  auto load_fields = [&](auto &&cell_at) -> bool {
+    for (const PayloadField &pf : m_payload_fields) {
+      const uchar *from{nullptr};
+      if (!cell_at(pf, &from)) {
+        pf.field->set_null();
+        continue;
+      }
 
-    if (Utils::Util::is_string(pf.field->type())) {
-      uint32_t code;
-      memcpy(&code, from + 1, sizeof(code));
-      if (RestoreDictionaryField(pf.field, code)) return true;
-    } else {
-      pf.field->set_notnull();
-      memcpy(pf.field->field_ptr(), from + 1, pf.width);
+      if (Utils::Util::is_string(pf.field->type())) {
+        uint32_t code;
+        memcpy(&code, from, sizeof(code));
+        if (RestoreDictionaryField(pf.field, code)) return true;
+      } else {
+        pf.field->set_notnull();
+        memcpy(pf.field->field_ptr(), from, pf.width);
+      }
     }
+    return false;
+  };
+
+  if (from_image) {
+    return load_fields([&](const PayloadField &pf, const uchar **out) {
+      const uchar *from = row + pf.offset;
+      if (from[0] != 0) return false;
+      *out = from + 1;
+      return true;
+    });
   }
 
-  return false;
+  return load_fields([&](const PayloadField &pf, const uchar **out) {
+    const ColumnChunk &chunk = m_chunks[pf.chunk_index];
+    if (chunk.nullable_fast(physical)) return false;
+    *out = chunk.data_fast(physical);
+    return true;
+  });
 }
 
 bool VectorizedSortIterator::Sink() {
@@ -619,9 +678,12 @@ bool VectorizedSortIterator::Sink() {
     for (long row = 0; row < rows; ++row) {
       if (m_payload_offsets.size() > UINT32_MAX && SpillRun()) return true;
 
-      size_t length{0};
-      const uchar *payload = BlockPayload(row, &length);
-      if (!payload) return true;
+      size_t length{m_row_width};
+      const uchar *payload{nullptr};
+      if (m_batch_source == nullptr) {
+        payload = BlockPayload(row, &length);
+        if (!payload) return true;
+      }
 
       const uchar *key = m_block_keys.data() + row * m_key_width;
       // Reserve every replacement buffer before changing any logical row.
@@ -643,7 +705,22 @@ bool VectorizedSortIterator::Sink() {
         return grow(m_keys, m_keys.size() + m_key_width) && grow(m_payload, m_payload.size() + length) &&
                grow(m_payload_offsets, m_payload_offsets.size() + 1) && grow(m_order, m_payload_offsets.size());
       };
-      if (!reserve_row()) {
+      bool reserved = reserve_row();
+      if (!reserved && m_sort_memory.last_failure() != ResMgmt::AllocationFailure::kPoolExhausted) {
+        // Grow only on actual demand. Keep the input and merge workspace
+        // intact and spill the complete run if the pool cannot grow it.
+        const size_t current = m_memory_reservation.bytes();
+        if (current <= SIZE_MAX / 2) {
+          Utils::Allocation([&] {
+            ResMgmt::grow_query_memory(m_memory_reservation, ResMgmt::QueryMemoryOperator::kSort, current * 2);
+          });
+          if (m_memory_reservation.bytes() > current) {
+            m_sort_memory.set_limit(m_memory_reservation.bytes() - m_aux_memory.limit());
+            reserved = reserve_row();
+          }
+        }
+      }
+      if (!reserved) {
         if (m_sort_memory.last_failure() == ResMgmt::AllocationFailure::kPoolExhausted)
           return AllocationError("Rapid sort memory pool exhausted");
 
@@ -661,7 +738,13 @@ bool VectorizedSortIterator::Sink() {
       }
 
       m_keys.insert(m_keys.end(), key, key + m_key_width);
-      m_payload.insert(m_payload.end(), payload, payload + length);
+      if (payload != nullptr) {
+        m_payload.insert(m_payload.end(), payload, payload + length);
+      } else {
+        const size_t payload_start = m_payload.size();
+        m_payload.resize(payload_start + length);
+        WriteBatchPayload(row, m_payload.data() + payload_start);
+      }
       m_payload_offsets.push_back(m_payload.size());
     }
   }
@@ -715,15 +798,24 @@ bool VectorizedSortIterator::SinkTopN() {
         heap.pop_back();
       }
 
-      size_t length{0};
-      const uchar *payload = BlockPayload(r, &length);
-      if (payload == nullptr) return true;
+      size_t length{m_row_width};
+      const uchar *payload{nullptr};
+      if (m_batch_source == nullptr) {
+        payload = BlockPayload(r, &length);
+        if (payload == nullptr) return true;
+      }
 
       memcpy(m_keys.data() + size_t{slot} * width, key, width);
       if (!ShannonBase::Utils::Reserve(m_topn_payload[slot], length))
         return AllocationError("Rapid sort top-N payload allocation failed");
 
-      m_topn_payload[slot].assign(pointer_cast<const char *>(payload), length);
+      auto &slot_payload = m_topn_payload[slot];
+      if (payload != nullptr) {
+        slot_payload.assign(pointer_cast<const char *>(payload), length);
+      } else {
+        slot_payload.resize(length);
+        WriteBatchPayload(r, reinterpret_cast<uchar *>(slot_payload.data()));
+      }
       heap.push_back(slot);
       std::push_heap(heap.begin(), heap.end(), worse);
     }
@@ -1102,12 +1194,18 @@ bool VectorizedSortIterator::InitImpl() {
   // Sizing: one key descriptor per sort field, then the input-row image.
   if (m_key_parts.empty()) {
     for (uint i = 0; i < m_filesort->sort_order_length(); ++i) {
-      const st_sort_field &sf = m_filesort->sortorder[i];
+      st_sort_field &sf = m_filesort->sortorder[i];
       KeyPart kp;
-      kp.field = down_cast<Item_field *>(sf.item->real_item())->field;
-      kp.width = KeyPartWidth(kp.field);
-      kp.reverse = sf.reverse;
-      kp.maybe_null = kp.field->is_nullable() || kp.field->table->is_nullable();
+      Item *item = sf.item->real_item();
+      if (item->type() == Item::FIELD_ITEM) {
+        kp.field = down_cast<Item_field *>(item)->field;
+        kp.width = KeyPartWidth(kp.field);
+        kp.reverse = sf.reverse;
+        kp.maybe_null = kp.field->is_nullable() || kp.field->table->is_nullable();
+      } else {
+        kp.expression = &sf;
+        kp.width = sortlength(thd(), &sf, 1);
+      }
       m_key_width += kp.width + (kp.maybe_null ? 1 : 0);
 
       if (!ShannonBase::Utils::Grow(m_key_parts, m_key_parts.size() + 1))
@@ -1157,6 +1255,7 @@ bool VectorizedSortIterator::InitImpl() {
     trace.add("remove_duplicates", m_filesort->m_remove_duplicates)
         .add("memory_grant_bytes", static_cast<ulonglong>(m_memory_reservation.bytes()))
         .add("key_bytes", static_cast<ulonglong>(m_key_width))
+        .add("batch_input", m_batch_source != nullptr)
         .add("top_n", top_n)
         .add("radix_runs", static_cast<ulonglong>(m_radix_runs))
         .add("comparison_runs", static_cast<ulonglong>(m_comparison_runs))

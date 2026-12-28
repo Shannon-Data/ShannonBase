@@ -1,0 +1,240 @@
+# Copyright (c) 2026, Shannon Data AI and/or its affiliates.
+#
+# Mixed OLTP (TPC-C-like DML session) + TPC-H-like OLAP query in secondary
+# engine mode with STRICT_CPU CPU isolation.
+#
+# The server's source threads are bound to the TP CPU partition (ri_tp, CPU 0).
+# A Rapid analytical statement is admitted into the AP USER group (ri_ap,
+# CPU 1) while a writer session executes the TPCC workload on the TP partition.
+# Parallel workers are deliberately disabled by STRICT_CPU (the optimizer
+# trace must report blocked_by=cpu_isolation), so this also checks the
+# serial-under-isolation contract.
+#
+# Metrics checked:
+#   - OLTP P95/P99 latency bounds and completion (writer session)
+#   - OLAP completion time and result parity with InnoDB
+#   - Redo apply lag / backlog drain
+#   - CPU isolation: AP/TP groups and CPU affinity disjoint, restored afterwards
+#   - Query peak memory release (sys_pool reserved=0)
+# Hardware cache-miss and memory-bandwidth counters need external perf stat
+# and are not available inside MTR.
+
+--source include/linux.inc
+--source include/have_debug_sync.inc
+--source include/no_ps_protocol.inc
+--source include/resource_group_init.inc
+
+# These logical CPUs must represent distinct physical cores (same guard as
+# shannon_resource_strict_cpu).
+--perl
+  use strict;
+  my %cores;
+  my $usable= 1;
+  open(my $status, '<', '/proc/self/status') or die;
+  my ($allowed)= map { /^Cpus_allowed_list:\s*(\S+)/ ? $1 : () } <$status>;
+  my %cpus;
+  for my $range (split /,/, $allowed) {
+    my ($first,$last)= split /-/, $range;
+    $last= $first unless defined $last;
+    $cpus{$_}= 1 for $first..$last;
+  }
+  $usable= 0 unless $cpus{0} && $cpus{1} && $cpus{2} && $cpus{3};
+  for my $cpu (0..3) {
+    my $p;
+    if (!open($p, '<', "/sys/devices/system/cpu/cpu$cpu/topology/physical_package_id")) { $usable= 0; last; }
+    open(my $c, '<', "/sys/devices/system/cpu/cpu$cpu/topology/core_id") or do { $usable= 0; last; };
+    my $key= <$p> . ':' . <$c>;
+    $usable= 0 if $cores{$key}++;
+  }
+  open(my $check, '>', "$ENV{'MYSQL_TMP_DIR'}/mixed_ri_topology.inc") or die;
+  print $check "--skip STRICT_CPU mixed test requires CPUs 0 through 3 on distinct physical cores\n" unless $usable;
+EOF
+--source $MYSQL_TMP_DIR/mixed_ri_topology.inc
+--remove_file $MYSQL_TMP_DIR/mixed_ri_topology.inc
+
+SET use_secondary_engine=OFF;
+CREATE RESOURCE GROUP ri_tp TYPE=USER VCPU=0;
+CREATE RESOURCE GROUP ri_ap TYPE=USER VCPU=1;
+CREATE RESOURCE GROUP ri_sync TYPE=SYSTEM VCPU=2;
+CREATE RESOURCE GROUP ri_maint TYPE=SYSTEM VCPU=3;
+CREATE RESOURCE GROUP ri_maint_user TYPE=USER VCPU=3;
+# Source threads initially use all CPUs; strict activation must reject this.
+--error ER_SECONDARY_ENGINE_PLUGIN
+SET GLOBAL rapid_resource_isolation=STRICT_CPU;
+
+# Bind all source threads to the TP partition and remember their masks.
+--perl
+  use strict;
+  my $var= $ENV{'MYSQLTEST_VARDIR'};
+  open(my $pidfile, '<', "$var/run/mysqld.1.pid") or die "pid file missing";
+  my $pid= <$pidfile>; chomp $pid;
+  open(my $saved, '>', "$ENV{'MYSQL_TMP_DIR'}/mixed_ri_affinity.txt") or die "cannot save affinity";
+  open(my $out, '>', "$ENV{'MYSQL_TMP_DIR'}/mixed_ri_taskset.log") or die "cannot log taskset";
+  for my $status (glob("/proc/$pid/task/*/status")) {
+    my ($tid)= $status =~ m{/task/(\d+)/status};
+    open(my $fh, '<', $status) or next;
+    my ($mask)= map { /^Cpus_allowed_list:\s*(\S+)/ ? $1 : () } <$fh>;
+    print $saved "$tid $mask\n";
+    my $output= qx(taskset -pc 0 $tid 2>&1);
+    die "cannot bind source thread: $output" if $?;
+    print $out $output;
+  }
+EOF
+
+SET GLOBAL rapid_resource_isolation=STRICT_CPU;
+SELECT @@GLOBAL.rapid_resource_isolation;
+
+--source suite/secondary_engine/include/shannon_mixed_workload.inc
+USE sh_mixed_workload;
+
+connect (reader,localhost,root,,sh_mixed_workload);
+connection reader;
+SET use_secondary_engine=FORCED;
+--disable_warnings
+SET optimizer_switch='hypergraph_optimizer=on';
+--enable_warnings
+SET secondary_engine_cost_threshold=0;
+SET rapid_parallel_workers=4;
+SET optimizer_trace='enabled=on';
+SET optimizer_trace_max_mem_size=4194304;
+--let $reader_conn = `SELECT CONNECTION_ID()`
+# Park the analytical statement after admission moved its thread to ri_ap.
+SET DEBUG_SYNC='rapid_resource_ap_admitted SIGNAL isolation_admitted WAIT_FOR isolation_continue';
+SET @olap_start=NOW(6);
+--send
+SELECT l_returnflag, l_linestatus, COUNT(*) AS cnt, SUM(l_quantity) AS qty,
+       SUM(l_extendedprice) AS price, SUM(l_extendedprice * (1 - l_discount)) AS net
+FROM lineitem
+WHERE l_shipdate <= DATE '1998-12-01'
+GROUP BY l_returnflag, l_linestatus;
+
+connect (writer,localhost,root,,sh_mixed_workload);
+connection writer;
+SET use_secondary_engine=OFF;
+--let $writer_conn = `SELECT CONNECTION_ID()`
+
+connection default;
+--disable_query_log
+--eval SET @reader_conn=$reader_conn, @writer_conn=$writer_conn;
+--enable_query_log
+SET DEBUG_SYNC='now WAIT_FOR isolation_admitted';
+SELECT RESOURCE_GROUP = 'ri_ap' AS ap_group_isolated
+FROM performance_schema.threads WHERE PROCESSLIST_ID=@reader_conn;
+SELECT RESOURCE_GROUP = 'USR_default' AS tp_group_kept
+FROM performance_schema.threads WHERE PROCESSLIST_ID=@writer_conn;
+
+# Prove the two threads' allowed-CPU masks are disjoint while the AP query runs.
+--let $reader_tid = `SELECT THREAD_OS_ID FROM performance_schema.threads WHERE PROCESSLIST_ID=@reader_conn`
+--let $writer_tid = `SELECT THREAD_OS_ID FROM performance_schema.threads WHERE PROCESSLIST_ID=@writer_conn`
+--let MIXED_READER_TID = $reader_tid
+--let MIXED_WRITER_TID = $writer_tid
+--perl
+  use strict;
+  open(my $pidfile, '<', "$ENV{'MYSQLTEST_VARDIR'}/run/mysqld.1.pid") or die;
+  my $pid= <$pidfile>; chomp $pid;
+  my $mask = sub {
+    my ($tid)= @_;
+    open(my $fh, '<', "/proc/$pid/task/$tid/status") or die "cannot read task $tid";
+    my ($m)= map { /^Cpus_allowed_list:\s*(\S+)/ ? $1 : () } <$fh>;
+    $m // die "no affinity for task $tid";
+  };
+  my $reader= $mask->($ENV{'MIXED_READER_TID'} || die "reader tid missing");
+  my $writer= $mask->($ENV{'MIXED_WRITER_TID'} || die "writer tid missing");
+  die "AP reader is not isolated to its AP CPU: $reader" if $reader eq $writer || $reader ne '1';
+  die "TP writer is not confined to the TP CPU: $writer" if $writer ne '0';
+EOF
+
+# Heavy TPC-C-like DML on the TP partition while the AP query is parked.
+connection writer;
+CALL tpcc_run(300);
+INSERT INTO workload_marker VALUES (1, NOW(6));
+
+connection default;
+--let $wait_condition = SELECT CAST(VARIABLE_VALUE AS UNSIGNED)=0 FROM performance_schema.global_status WHERE VARIABLE_NAME='rapid_pop_data_remaining_bytes'
+--source include/wait_condition.inc
+SELECT VARIABLE_VALUE REGEXP 'queued_row_bytes=0 inflight_row_bytes=0' AS apply_backlog_cleared
+FROM performance_schema.global_status
+WHERE VARIABLE_NAME='rapid_resource_plan';
+
+SET DEBUG_SYNC='now SIGNAL isolation_continue';
+
+connection reader;
+--reap
+# STRICT_CPU keeps the pipeline serial; the plan trace must say why.
+SELECT IFNULL(JSON_VALUE(TRACE,'$**.rapid_parallel.blocked_by'),'absent') = 'cpu_isolation' AS parallel_blocked_by_isolation,
+       CAST(JSON_VALUE(TRACE,'$**.rapid_parallel.recommended_workers' RETURNING UNSIGNED) AS UNSIGNED) = 1 AS serial_recommended
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off';
+
+SET use_secondary_engine=FORCED;
+SELECT TIMESTAMPDIFF(MICROSECOND, committed_at, NOW(6)) BETWEEN 0 AND 30000000 AS redo_apply_lag_bounded
+FROM workload_marker WHERE id=1;
+
+SET @olap_start=NOW(6);
+--disable_result_log
+SELECT SUM(l_extendedprice * l_discount) AS revenue
+FROM lineitem
+WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01'
+  AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24;
+--enable_result_log
+SET @olap_elapsed=TIMESTAMPDIFF(MICROSECOND, @olap_start, NOW(6));
+SELECT @olap_elapsed > 0 AND @olap_elapsed < 60000000 AS olap_completion_bounded;
+
+connection default;
+# The admitted session's thread is restored to its original group after exit.
+SELECT RESOURCE_GROUP = 'USR_default' AS ap_group_restored
+FROM performance_schema.threads WHERE PROCESSLIST_ID=@reader_conn;
+
+SELECT MAX(n) = 300 AS oltp_transactions_completed,
+       MAX(CASE WHEN rn = CEIL(0.95 * n) THEN latency_us END) IS NOT NULL AS oltp_p95_recorded,
+       MAX(CASE WHEN rn = CEIL(0.99 * n) THEN latency_us END) IS NOT NULL AS oltp_p99_recorded,
+       COALESCE(MAX(CASE WHEN rn = CEIL(0.95 * n) THEN latency_us END), 0) < 30000000 AS oltp_p95_bounded,
+       COALESCE(MAX(CASE WHEN rn = CEIL(0.99 * n) THEN latency_us END), 0) < 30000000 AS oltp_p99_bounded
+FROM (SELECT latency_us, ROW_NUMBER() OVER (ORDER BY latency_us) rn, COUNT(*) OVER () n
+      FROM tpcc_latency) ranked;
+
+SET use_secondary_engine=OFF;
+SELECT VARIABLE_VALUE REGEXP 'AP active=0 .*cpu_restore_failures=0' AS ap_slot_released_and_cpu_restored
+FROM performance_schema.global_status
+WHERE VARIABLE_NAME='rapid_resource_status';
+SELECT VARIABLE_VALUE REGEXP 'reserved=0 failed_allocations=0' AS query_pool_released
+FROM performance_schema.global_status
+WHERE VARIABLE_NAME='rapid_sys_pool_status';
+
+SET use_secondary_engine=FORCED;
+--let $assert_query = SELECT COUNT(*), SUM(c_balance), SUM(c_payment_cnt) FROM customer
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*), SUM(ol_amount), SUM(ol_quantity) FROM order_line
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT l_returnflag, l_linestatus, COUNT(*), SUM(l_quantity), SUM(l_extendedprice), SUM(l_extendedprice * (1 - l_discount)) FROM lineitem WHERE l_shipdate <= DATE '1998-12-01' GROUP BY l_returnflag, l_linestatus
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+SET use_secondary_engine=OFF;
+SET DEBUG_SYNC='RESET';
+disconnect reader;
+disconnect writer;
+DROP DATABASE sh_mixed_workload;
+SET GLOBAL rapid_resource_isolation=OFF;
+
+# Restore original thread affinity masks before restarting.
+--perl
+  use strict;
+  open(my $saved, '<', "$ENV{'MYSQL_TMP_DIR'}/mixed_ri_affinity.txt") or die "saved affinity missing";
+  open(my $out, '>>', "$ENV{'MYSQL_TMP_DIR'}/mixed_ri_taskset.log") or die "cannot log taskset";
+  while (<$saved>) {
+    my ($tid,$mask)= split;
+    next unless -d "/proc/$tid";
+    die "invalid saved affinity" unless $tid =~ /^\d+$/ && $mask =~ /^[0-9,-]+$/;
+    my $output= qx(taskset -pc $mask $tid 2>&1);
+    die "cannot restore source affinity: $output" if $?;
+    print $out $output;
+  }
+EOF
+--remove_file $MYSQL_TMP_DIR/mixed_ri_affinity.txt
+--remove_file $MYSQL_TMP_DIR/mixed_ri_taskset.log
+DROP RESOURCE GROUP ri_tp;
+DROP RESOURCE GROUP ri_ap;
+DROP RESOURCE GROUP ri_sync;
+DROP RESOURCE GROUP ri_maint;
+DROP RESOURCE GROUP ri_maint_user;
+--source include/restart_mysqld.inc

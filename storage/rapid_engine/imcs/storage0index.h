@@ -32,6 +32,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "storage/rapid_engine/imcs/predicate.h"
@@ -319,7 +320,7 @@ class StorageIndex {
   /**
    * Update string statistics (requires mutex protection)
    */
-  void update_string_stats(uint32 col_idx, const std::string &value);
+  void update_string_stats(uint32 col_idx, std::string_view value);
 
   inline void mark_dirty() { m_dirty.store(true, std::memory_order_relaxed); }
 

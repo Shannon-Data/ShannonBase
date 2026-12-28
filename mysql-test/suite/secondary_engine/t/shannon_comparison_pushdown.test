@@ -1,0 +1,58 @@
+# An OR can replace the SQL filter only when every comparison is exact.
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF;
+CREATE TABLE comparison_scan(id INT PRIMARY KEY, a INT, b INT, d DECIMAL(10,2),
+ s VARCHAR(8) COLLATE utf8mb4_0900_ai_ci) SECONDARY_ENGINE=rapid;
+INSERT INTO comparison_scan VALUES (1,3,NULL,7.60,'a'), (2,NULL,2,3.50,'b'),
+ (3,4,2,9.10,'A'), (4,NULL,NULL,NULL,NULL), (5,-1,6,0,'cc'), (6,0,2,8.00,'01');
+ALTER TABLE comparison_scan SECONDARY_LOAD;
+SET use_secondary_engine=FORCED,optimizer_switch='hypergraph_optimizer=on';
+SET optimizer_trace='enabled=on',optimizer_trace_max_mem_size=1048576;
+SELECT SUM(id) AS matched FROM comparison_scan WHERE a>2 OR (b<=2 AND d<8);
+SET optimizer_trace='enabled=off';
+SET use_secondary_engine=OFF;
+SELECT EXISTS(SELECT 1 FROM JSON_TABLE(TRACE,'$**.decisions[*]'
+ COLUMNS (decision VARCHAR(50) PATH '$.decision', n INT PATH '$.pushed_predicates')) AS t
+ WHERE decision='rapid_predicate_pushdown' AND n=1) AS pushed
+ FROM information_schema.optimizer_trace;
+
+# ABS cannot be represented by a column comparison. Keep the entire OR.
+SET use_secondary_engine=FORCED,optimizer_trace='enabled=on';
+SELECT SUM(id) AS matched FROM comparison_scan WHERE a>2 OR ABS(b)=2;
+SET optimizer_trace='enabled=off';
+SET use_secondary_engine=OFF;
+SELECT EXISTS(SELECT 1 FROM JSON_TABLE(TRACE,'$**.decisions[*]'
+ COLUMNS (decision VARCHAR(50) PATH '$.decision', n INT PATH '$.residual_predicates')) AS t
+ WHERE decision='rapid_predicate_pushdown' AND n=1) AS residual
+ FROM information_schema.optimizer_trace;
+--let $assert_query = SELECT id FROM comparison_scan WHERE a>2 OR (b<=2 AND d<8) ORDER BY id
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT id FROM comparison_scan WHERE 2>a OR b<>6 ORDER BY id
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT id FROM comparison_scan WHERE s='a' OR d>=8.00 ORDER BY id
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT id FROM comparison_scan WHERE a>2 OR ABS(b)=2 ORDER BY id
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT id FROM comparison_scan WHERE a>2 OR s=1 ORDER BY id
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET use_secondary_engine=OFF;
+DROP TABLE comparison_scan;
+--enable_warnings
+--enable_query_log

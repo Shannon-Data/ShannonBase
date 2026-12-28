@@ -1,0 +1,77 @@
+USE sh_mixed_workload;
+SET use_secondary_engine=FORCED;
+SET optimizer_switch='hypergraph_optimizer=on';
+SET secondary_engine_cost_threshold=0;
+SET rapid_parallel_workers=4;
+SET optimizer_trace='enabled=on';
+SET optimizer_trace_max_mem_size=4194304;
+SET DEBUG_SYNC='rapid_parallel_workers_started SIGNAL fixed_dop_started WAIT_FOR fixed_dop_continue';
+SET @olap_start=NOW(6);
+SELECT l_returnflag, l_linestatus, COUNT(*) AS cnt, SUM(l_quantity) AS qty,
+SUM(l_extendedprice) AS price, SUM(l_extendedprice * (1 - l_discount)) AS net
+FROM lineitem
+WHERE l_shipdate <= DATE '1998-12-01'
+GROUP BY l_returnflag, l_linestatus;
+SET DEBUG_SYNC='now WAIT_FOR fixed_dop_started';
+SELECT COUNT(*) AS fixed_parallel_threads
+FROM performance_schema.threads
+WHERE NAME='thread/rapid/parallel_worker';
+fixed_parallel_threads
+4
+SET use_secondary_engine=OFF;
+CALL tpcc_run(300);
+INSERT INTO workload_marker VALUES (1, NOW(6));
+SELECT VARIABLE_VALUE REGEXP 'queued_row_bytes=0 inflight_row_bytes=0' AS apply_backlog_cleared
+FROM performance_schema.global_status
+WHERE VARIABLE_NAME='rapid_resource_plan';
+apply_backlog_cleared
+1
+SET DEBUG_SYNC='now SIGNAL fixed_dop_continue';
+l_returnflag	l_linestatus	cnt	qty	price	net
+A	F	11532	288236	17205703.00	16517476.3400
+A	O	11532	299970	17204719.00	16344475.9900
+N	F	11531	288387	17204282.75	16516024.4050
+N	O	11532	299934	17204585.75	16344302.6375
+R	F	11532	288402	17204155.25	16516014.9600
+R	O	11531	299736	17204170.00	16343871.0950
+SELECT CAST(JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.workers' RETURNING UNSIGNED) AS UNSIGNED) = 4 AS fixed_dop_workers,
+CAST(JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.input_rows' RETURNING UNSIGNED) AS UNSIGNED) > 0 AS fixed_dop_rows,
+CAST(JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.hash_memory_limit' RETURNING UNSIGNED) AS UNSIGNED) > 0 AS query_memory_accounted
+FROM information_schema.OPTIMIZER_TRACE;
+fixed_dop_workers	fixed_dop_rows	query_memory_accounted
+1	1	1
+SET optimizer_trace='enabled=off';
+SET use_secondary_engine=FORCED;
+SELECT TIMESTAMPDIFF(MICROSECOND, committed_at, NOW(6)) BETWEEN 0 AND 30000000 AS redo_apply_lag_bounded
+FROM workload_marker WHERE id=1;
+redo_apply_lag_bounded
+1
+SET @olap_start=NOW(6);
+SELECT SUM(l_extendedprice * l_discount) AS revenue
+FROM lineitem
+WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01'
+  AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24;
+SET @olap_elapsed=TIMESTAMPDIFF(MICROSECOND, @olap_start, NOW(6));
+SELECT @olap_elapsed > 0 AND @olap_elapsed < 60000000 AS olap_completion_bounded;
+olap_completion_bounded
+1
+SELECT MAX(n) = 300 AS oltp_transactions_completed,
+MAX(CASE WHEN rn = CEIL(0.95 * n) THEN latency_us END) IS NOT NULL AS oltp_p95_recorded,
+MAX(CASE WHEN rn = CEIL(0.99 * n) THEN latency_us END) IS NOT NULL AS oltp_p99_recorded,
+COALESCE(MAX(CASE WHEN rn = CEIL(0.95 * n) THEN latency_us END), 0) < 30000000 AS oltp_p95_bounded,
+COALESCE(MAX(CASE WHEN rn = CEIL(0.99 * n) THEN latency_us END), 0) < 30000000 AS oltp_p99_bounded
+FROM (SELECT latency_us, ROW_NUMBER() OVER (ORDER BY latency_us) rn, COUNT(*) OVER () n
+FROM tpcc_latency) ranked;
+oltp_transactions_completed	oltp_p95_recorded	oltp_p99_recorded	oltp_p95_bounded	oltp_p99_bounded
+1	1	1	1	1
+SELECT VARIABLE_VALUE REGEXP 'peak=[1-9][0-9]*' AS query_pool_peak_recorded,
+VARIABLE_VALUE REGEXP 'reserved=0 failed_allocations=0' AS query_pool_released
+FROM performance_schema.global_status
+WHERE VARIABLE_NAME='rapid_sys_pool_status';
+query_pool_peak_recorded	query_pool_released
+1	1
+SET use_secondary_engine=FORCED;
+SET use_secondary_engine=OFF;
+SET DEBUG_SYNC='RESET';
+DROP DATABASE sh_mixed_workload;
+SET SESSION cte_max_recursion_depth=@mixed_saved_cte_depth;

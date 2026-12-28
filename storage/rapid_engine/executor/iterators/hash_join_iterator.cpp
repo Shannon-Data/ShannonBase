@@ -26,7 +26,9 @@
 
 #include "storage/rapid_engine/executor/iterators/hash_join_iterator.h"
 
+#define XXH_INLINE_ALL
 #include <xxhash.h>
+#undef XXH_INLINE_ALL
 #include <array>
 #include <bit>
 #include <climits>
@@ -1272,18 +1274,18 @@ bool VectorizedHashJoinIterator::RestoreColumn(const ColumnChunk &chunk, size_t 
     m_restore_field = field;
   }
   if (encoded && m_restore_dictionary) {
-    if (chunk.width() != sizeof(uint32_t) || !ShannonBase::Utils::Reserve(m_dictionary_decode, field->pack_length()))
+    if (chunk.width() != sizeof(uint32_t))
       return AllocationError("Rapid hash join dictionary decode allocation failed");
 
-    m_dictionary_decode.resize(field->pack_length());
     uint32_t code;
     std::memcpy(&code, chunk.data_fast(row), sizeof(code));
-    const auto length = m_restore_dictionary->get(code, m_dictionary_decode.data(), m_dictionary_decode.size());
+    const auto decoded = DecodeDictionaryValue(*m_restore_dictionary, code, m_dictionary_decode, field->pack_length());
+    if (!decoded.data()) return AllocationError("Rapid hash join could not decode its input dictionary");
     Utils::ColumnMapGuard write_guard(field->table, Utils::ColumnMapGuard::TYPE::WRITE);
-    if (!length || field->store(m_dictionary_decode.data(), *length, field->charset()) != TYPE_OK)
+    if (field->store(decoded.data(), decoded.size(), field->charset()) != TYPE_OK)
       return AllocationError("Rapid hash join could not decode its input dictionary");
 
-    m_stats.bytes_copied += *length;
+    m_stats.bytes_copied += decoded.size();
   } else if (row_image) {
     std::memcpy(field->field_ptr(), chunk.data_fast(row), chunk.width());
     m_stats.bytes_copied += chunk.width();
@@ -1568,6 +1570,14 @@ bool VectorizedHashJoinIterator::ResolveDirectKey() {
   return m_direct_key;
 }
 
+// Keep the same bytes and seed as buffered keys, Bloom filters and spill
+// partitions. The fixed length lets xxHash inline a single round.
+static uint64_t HashSingleDirectKey(const DirectJoinKeyPart &part, uint64_t value) {
+  uint8_t canonical[kDirectJoinKeyCanonicalBytes];
+  EncodeDirectJoinKeyCanonical(part, value, canonical);
+  return XXH64(canonical, sizeof(canonical), 0);
+}
+
 VectorizedHashJoinIterator::DirectKeyResult VectorizedHashJoinIterator::ReadDirectKey(bool build, size_t row,
                                                                                       uint64_t *key,
                                                                                       uint64_t *hash) const {
@@ -1581,6 +1591,12 @@ VectorizedHashJoinIterator::DirectKeyResult VectorizedHashJoinIterator::ReadDire
         DecodeDirectJoinKeyValue(build ? *part.build_chunk : *part.probe_chunk, row, part, &value);
     if (status == DirectJoinKeyStatus::ERROR) return DirectKeyResult::ERROR;
     if (status == DirectJoinKeyStatus::NULL_KEY) return DirectKeyResult::NULL_KEY;
+
+    if (m_direct_key_parts_count == 1) {
+      *key = DirectJoinKeyBits(part, value);
+      *hash = HashSingleDirectKey(part, value);
+      return DirectKeyResult::OK;
+    }
 
     canonical_len += EncodeDirectJoinKeyCanonical(part, value, canonical + canonical_len);
     const uint64_t bits = DirectJoinKeyBits(part, value);
@@ -1616,14 +1632,10 @@ bool DictionaryJoinKeyCache::Resolve(uint32_t code, const Compress::Dictionary &
   }
 
   std::string decoded;
-  std::string_view value = dictionary.get_view(code);
-  if (value.data() == nullptr) {
-    decoded = dictionary.get(code);
-    if (decoded.empty() && dictionary.length_of(code) != 0) return false;
-    value = std::string_view(decoded);
-  }
+  const auto value = dictionary.get_decoded_view(code, decoded);
+  if (value.empty() && dictionary.length_of(code) != 0) return false;
 
-  const char *begin = value.data() != nullptr ? value.data() : "";
+  const char *begin = value.data();
   const uint8_t *source = pointer_cast<const uint8_t *>(begin);
   const size_t character_length =
       use_padding ? max_character_length : collation->cset->numchars(collation, begin, begin + value.size());
@@ -3443,6 +3455,11 @@ bool VectorizedHashJoinIterator::TryHashDirectKey(const std::pmr::vector<ColumnC
       *result = JoinKeyResult::NULL_KEY;
       return true;
     }
+    if (m_direct_key_parts_count == 1) {
+      *hash = HashSingleDirectKey(part, value);
+      *result = JoinKeyResult::OK;
+      return true;
+    }
     canonical_len += EncodeDirectJoinKeyCanonical(part, value, canonical + canonical_len);
   }
   *hash = XXH64(canonical, canonical_len, 0);
@@ -4496,11 +4513,8 @@ void VectorizedHashJoinIterator::PrepareProbeDirectKeys() {
       } else {
         std::memcpy(&value, chunk.data_fast(row), sizeof(value));
       }
-      uint8_t canonical[kDirectJoinKeyCanonicalBytes];
-      canonical[0] = first.type;
-      std::memcpy(canonical + 1, &value, sizeof(value));
       m_probe_direct_keys[row] = DirectJoinKeyBits(first, static_cast<uint64_t>(value));
-      m_probe_direct_hashes[row] = XXH64(canonical, sizeof(canonical), 0);
+      m_probe_direct_hashes[row] = HashSingleDirectKey(first, value);
       m_probe_direct_states[row] = 0;
     }
     m_probe_direct_prepared = true;
@@ -5450,7 +5464,8 @@ class VectorizedHashJoinIterator::HashJoinProbeSource::LocalState final : public
     m_row = row;
     m_base_id = m_probe.ordinals[row] * m_source->ordinal_stride;
     m_direct_slot_key = !m_source->buffered_key && m_join.m_direct_key;
-    m_key.clear();
+    const bool single_direct = m_direct_slot_key && m_key_columns.size() == 1;
+    if (!single_direct) m_key.clear();
     m_row_null = false;
     m_direct_key = 0;
     m_row_matched = false;
@@ -5503,6 +5518,11 @@ class VectorizedHashJoinIterator::HashJoinProbeSource::LocalState final : public
           m_row_null = true;
           break;
         }
+        if (single_direct) {
+          m_direct_key = DirectJoinKeyBits(m_source->key_parts[k], value);
+          m_hash = HashSingleDirectKey(m_source->key_parts[k], value);
+          break;
+        }
         uint8_t canonical[kDirectJoinKeyCanonicalBytes];
         const size_t length = EncodeDirectJoinKeyCanonical(m_source->key_parts[k], value, canonical);
         m_key.append(reinterpret_cast<const char *>(canonical), length);
@@ -5520,7 +5540,7 @@ class VectorizedHashJoinIterator::HashJoinProbeSource::LocalState final : public
       ++m_local_stats.direct_join_key_rows;
     if (m_join.m_hash_buckets.empty()) return true;
 
-    m_hash = XXH64(m_key.data(), m_key.size(), 0);
+    if (!single_direct) m_hash = XXH64(m_key.data(), m_key.size(), 0);
     m_bucket_index = m_hash & (m_join.m_hash_table_size - 1);
     const Bucket &bucket = m_join.m_hash_buckets[m_bucket_index];
     m_mask = BucketTagMask(bucket, BucketTag(m_hash));

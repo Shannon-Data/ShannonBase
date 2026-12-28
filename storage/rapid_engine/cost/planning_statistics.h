@@ -27,6 +27,7 @@
 #define __SHANNON_PLANNING_STATISTICS_H__
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include "storage/rapid_engine/imcs/col0stats.h"
@@ -58,7 +59,7 @@ class PlanningStatistics {
   static double HavingRows(THD *thd, const TABLE *table, Item *condition, double groups);
   static bool Groups(THD *thd, const std::vector<Item *> &keys, double input_rows, double *groups);
   static bool ExtractLikePrefix(Item *condition, const Field **field, std::string *prefix);
-  static bool LikeSelectivity(THD *thd, const Field *field, const std::string &prefix, double *selectivity);
+  static bool LikeSelectivity(THD *thd, const Field *field, std::string_view prefix, double *selectivity);
 
  private:
   static PlanningStatistics *For(THD *thd);

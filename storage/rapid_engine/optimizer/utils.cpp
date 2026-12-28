@@ -26,6 +26,7 @@
 #include "storage/rapid_engine/optimizer/utils.h"
 
 #include <algorithm>
+#include <string_view>
 #include <unordered_set>
 
 #include "sql/field.h"
@@ -303,14 +304,16 @@ LikePatternInfo AnalyzeLikePattern(const Item_func *like_func) {
   if (pattern == nullptr || pattern->length() == 0) return info;
 
   info.constant = true;
-  std::string value(pattern->ptr(), pattern->length());
+  // Inspect the pattern in place; only an eligible prefix needs to outlive the
+  // caller's val_str() buffer, so it is the only thing copied.
+  std::string_view value(pattern->ptr(), pattern->length());
   info.leading_wildcard = value.front() == '%';
   info.trailing_wildcard = value.back() == '%';
 
   // A stats-queryable prefix needs a single trailing wildcard and no escapes or
   // other wildcards in the literal part.
   if (value.size() >= 2 && info.trailing_wildcard) {
-    value.pop_back();
+    value.remove_suffix(1);
     bool valid = !value.empty();
     for (char c : value) {
       if (c == '%' || c == '_' || c == '\\') {
@@ -319,7 +322,7 @@ LikePatternInfo AnalyzeLikePattern(const Item_func *like_func) {
       }
     }
     if (valid) {
-      info.prefix = std::move(value);
+      info.prefix.assign(value.data(), value.size());
       info.prefix_eligible = true;
     }
   }

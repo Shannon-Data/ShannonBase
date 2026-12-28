@@ -281,6 +281,22 @@ class Imcu : public MemoryObject {
     m_header.delete_ratio = (rows > 0) ? static_cast<double>(tombstones) / rows : 0.0;
   }
 
+  // Caller holds m_header_mutex. Applies one NULL bit without the storage-index
+  // side effect, which callers perform at their own granularity. Returns false
+  // when the column does not track NULLs.
+  inline bool set_cell_null_locked(uint32 col_idx, row_id_t local_row_id, bool is_null) {
+    if (is_null) {
+      auto *null_mask = ensure_null_mask_locked(col_idx);
+      if (null_mask == nullptr) return false;
+      Utils::Util::bit_array_set(null_mask, local_row_id);
+      return true;
+    }
+
+    if (col_idx >= m_header.null_masks.size() || !m_header.null_masks[col_idx]) return false;
+    Utils::Util::bit_array_reset(m_header.null_masks[col_idx].get(), local_row_id);
+    return true;
+  }
+
   /**
    * Set or clear one cell's NULL bit.
    *
@@ -291,17 +307,15 @@ class Imcu : public MemoryObject {
    */
   inline bool set_cell_null(uint32 col_idx, row_id_t local_row_id, bool is_null) {
     std::unique_lock lock(m_header_mutex);
-    if (!is_null) {
-      if (col_idx >= m_header.null_masks.size() || !m_header.null_masks[col_idx]) return false;
-      Utils::Util::bit_array_reset(m_header.null_masks[col_idx].get(), local_row_id);
-      return true;
-    }
-
-    bit_array_t *null_mask = ensure_null_mask_locked(col_idx);
-    if (null_mask == nullptr) return false;
-    Utils::Util::bit_array_set(null_mask, local_row_id);
-    if (m_header.storage_index) m_header.storage_index->update_null(col_idx);
+    if (!set_cell_null_locked(col_idx, local_row_id, is_null)) return false;
+    if (is_null && m_header.storage_index) m_header.storage_index->update_null(col_idx);
     return true;
+  }
+
+  // Caller holds m_header_mutex (or is a mutation path serialized by
+  // m_mutation_mutex). A missing mask means no tombstone exists yet.
+  inline bool is_tombstone_locked(row_id_t local_row_id) const {
+    return m_header.del_mask && Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id);
   }
 
   inline void set_end_row(row_id_t r) { m_header.end_row = r; }
@@ -316,8 +330,6 @@ class Imcu : public MemoryObject {
    * exclusive barrier, yielding a single logical cut across all CUs.
    */
   inline std::shared_mutex &mutation_mutex() const { return m_mutation_mutex; }
-
-  inline double deleted_ratio() const { return m_header.delete_ratio; }
 
   /**
    * Insert a row (IMCU-level entry point)
@@ -371,8 +383,12 @@ class Imcu : public MemoryObject {
   inline size_t scan(Rapid_scan_context *context, size_t offset, size_t limit,
                      const std::vector<std::unique_ptr<Predicate>> &predicates, const std::vector<uint32> &projection,
                      CallBack &&callback, size_t max_emitted = SIZE_MAX, Batch batch = nullptr) {
-    return scan_range_vectorized(context, offset, limit, predicates, projection, std::forward<CallBack>(callback),
-                                 max_emitted, batch);
+    const size_t num_rows = get_row_count();
+    if (offset >= num_rows || max_emitted == 0) return 0;
+
+    const size_t total_rows = std::min(limit, num_rows - offset);
+    return scan_vectorized<false>(context, offset, total_rows, nullptr, predicates, projection,
+                                  std::forward<CallBack>(callback), max_emitted, batch);
   }
 
   /**
@@ -471,134 +487,9 @@ class Imcu : public MemoryObject {
                               const std::vector<uint32> &projection, CallBack &&callback) {
     if (row_offsets.empty()) return 0;
 
-    // The buffers live on the scan context so that a repeated scan -- above
-    // all a point lookup, which materializes a single row per call -- reuses
-    // them instead of rebuilding them.
-    const size_t proj_size = projection.size();
-    context->row_buffer.assign(proj_size, nullptr);
-    context->visible_cells.resize(proj_size);
-    context->proj_cus.resize(proj_size);
-    context->proj_null_masks.resize(proj_size);
-    std::vector<const uchar *> &row_buffer = context->row_buffer;
-    std::vector<VisibleCell> &visible_cells = context->visible_cells;
-    std::vector<CU *> &proj_cus = context->proj_cus;
-    std::vector<bit_array_t *> &proj_null_masks = context->proj_null_masks;
-
-    // A bit-packed column has no per-row address: decode into a scratch buffer
-    // and hand out pointers into it, instead of building a cell per row.
-    std::vector<std::vector<uchar>> &packed_scratch = context->packed_scratch;
-    std::vector<size_t> &packed_widths = context->packed_widths;
-    packed_scratch.resize(proj_size);
-    packed_widths.assign(proj_size, 0);
-
-    // Reusable buffer to avoid per-chunk heap allocation.
-    std::vector<row_id_t> &ids = context->scan_ids;
-    ids.reserve(SHANNON_BATCH_NUM);
-
-    size_t scanned{0};
-
-    for (size_t chunk_start = 0; chunk_start < row_offsets.size(); chunk_start += SHANNON_BATCH_NUM) {
-      if (context->m_thd) {
-        DEBUG_SYNC(context->m_thd, "rapid_before_gather_chunk");
-      }
-      // Keep version selection, NULL bits, predicates and the callback's
-      // copies in one read critical section. Publishing a new slot atomically
-      // does not make an unsynchronized memcpy of that slot safe.
-      std::shared_lock mutation_lock(m_mutation_mutex);
-      // UPDATE may unpack a CU between batches. Inspect its encoding only
-      // inside the same read critical section as the decode and callback.
-      bool any_packed{false};
-      for (size_t j = 0; j < proj_size; ++j) {
-        const uint32 col = projection[j];
-        proj_cus[j] = get_cu(col);
-        proj_null_masks[j] = col < m_header.null_masks.size() ? m_header.null_masks[col].get() : nullptr;
-        packed_widths[j] = proj_cus[j] && proj_cus[j]->is_bitpacked() ? proj_cus[j]->get_normalized_length() : 0;
-        any_packed = any_packed || packed_widths[j] != 0;
-      }
-      size_t batch_size = std::min<size_t>(SHANNON_BATCH_NUM, row_offsets.size() - chunk_start);
-      ids.assign(row_offsets.begin() + chunk_start, row_offsets.begin() + chunk_start + batch_size);
-
-      const auto visibility_state = scan_visibility_state(context->m_trx, batch_size);
-      const bool base_image = visibility_state.base_image;
-      bit_array_t *predicate_mask_ptr{nullptr};
-      bool all_pass{false};
-      if (visibility_state.fully_visible && predicates.empty()) {
-        all_pass = true;
-      } else {
-        bit_array_t &predicate_mask = Rapid_scan_context::reuse_mask(context->predicate_mask, batch_size);
-        if (predicates.empty()) {
-          bit_array_t &visibility_mask = Rapid_scan_context::reuse_mask(context->visibility_mask, batch_size);
-          check_visibility_for_rows(context, ids, visibility_mask);
-          const size_t byte_count = (batch_size + 7) / 8;
-          std::memcpy(predicate_mask.data, visibility_mask.data, byte_count);
-        } else if (visibility_state.fully_visible) {
-          predicate_mask.reset();
-          evaluate_predicates_for_rows(context, predicates, ids, predicate_mask);
-        } else {
-          bit_array_t &visibility_mask = Rapid_scan_context::reuse_mask(context->visibility_mask, batch_size);
-          check_visibility_for_rows(context, ids, visibility_mask);
-          predicate_mask.reset();
-          evaluate_predicates_for_rows(context, predicates, ids, predicate_mask);
-          predicate_mask.and_with(visibility_mask);
-        }
-        if (predicate_mask.is_all_false()) {
-          scanned += batch_size;
-          continue;
-        }
-        all_pass = predicate_mask.is_all_true();
-        predicate_mask_ptr = &predicate_mask;
-      }
-      scanned += batch_size;
-
-      if (any_packed) {
-        for (size_t j = 0; j < proj_size; ++j) {
-          if (packed_widths[j] != 0) packed_scratch[j].resize(batch_size * packed_widths[j]);
-        }
-      }
-      size_t unpacked_rows{0};
-
-      for (size_t i = 0; i < batch_size; ++i) {
-        if (!all_pass && !Utils::Util::bit_array_get_fast(predicate_mask_ptr->data, i)) continue;
-
-        const row_id_t local_row_id = ids[i];
-        for (size_t j = 0; j < proj_size; ++j) {
-          CU *cu = proj_cus[j];
-          const bool current_is_null =
-              proj_null_masks[j] && Utils::Util::bit_array_get(proj_null_masks[j], local_row_id);
-
-          const size_t packed_width = packed_widths[j];
-          if (packed_width != 0) {
-            uchar *slot = packed_scratch[j].data() + i * packed_width;
-            if (current_is_null) {
-              row_buffer[j] = nullptr;
-              continue;
-            }
-            if (cu->decode_packed_slot(local_row_id, slot)) {
-              row_buffer[j] = slot;
-              ++unpacked_rows;
-              continue;
-            }
-            // A failed decode is not SQL NULL: let the canonical/MVCC path
-            // select the visible cell instead.
-          }
-
-          row_buffer[j] = cu ? ((base_image && !cu->is_bitpacked())
-                                    ? (current_is_null ? nullptr : cu->get_data_address(local_row_id))
-                                    : cu->visible_scan_slot(local_row_id, current_is_null, context, visible_cells[j]))
-                             : nullptr;
-        }
-
-        const row_id_t global_row_id = m_header.start_row + local_row_id;
-        callback(global_row_id, row_buffer);
-        context->rows_returned++;
-        // `scanned` already counts the whole block; report only up to row i or the
-        // rest of the block is skipped for good.
-        if (context->limit > 0 && context->rows_returned >= context->limit) return scanned - batch_size + i + 1;
-      }
-      if (unpacked_rows != 0) RAPID_COUNT(query_bitpacked_unpack_rows_total, unpacked_rows);
-    }
-
-    return scanned;
+    std::nullptr_t no_batch = nullptr;
+    return scan_vectorized<true>(context, 0, row_offsets.size(), &row_offsets, predicates, projection,
+                                 std::forward<CallBack>(callback), SIZE_MAX, no_batch);
   }
 
   /**
@@ -727,8 +618,7 @@ class Imcu : public MemoryObject {
   // Caller holds mutation_mutex(), so the physical row cannot change.
   bool is_physically_deleted(row_id_t local_row_id) const {
     std::shared_lock lock(m_header_mutex);
-    return local_row_id >= get_row_count() ||
-           (m_header.del_mask && Utils::Util::bit_array_get(m_header.del_mask.get(), local_row_id));
+    return local_row_id >= get_row_count() || is_tombstone_locked(local_row_id);
   }
 
   // The bitmaps are installed lazily, so a probe has to see the pointer only
@@ -738,12 +628,20 @@ class Imcu : public MemoryObject {
     return is_null_locked(col_idx, local_row_id);
   }
 
+  // Caller synchronizes with the writers that install NULL masks (m_header_mutex
+  // or m_mutation_mutex).
+  inline bit_array_t *null_mask_for(uint32 col_idx) const {
+    return col_idx < m_header.null_masks.size() ? m_header.null_masks[col_idx].get() : nullptr;
+  }
+
+  inline bool is_null_in_mask(uint32 col_idx, row_id_t local_row_id) const {
+    bit_array_t *null_mask = null_mask_for(col_idx);
+    return null_mask != nullptr && Utils::Util::bit_array_get(null_mask, local_row_id);
+  }
+
   // Caller holds m_header_mutex.
   inline bool is_null_locked(uint32 col_idx, row_id_t local_row_id) const {
-    if (col_idx >= m_header.null_masks.size()) return false;
-    const auto &null_mask = m_header.null_masks[col_idx];
-    if (!null_mask) return false;
-    return Utils::Util::bit_array_get(null_mask.get(), local_row_id);
+    return is_null_in_mask(col_idx, local_row_id);
   }
 
   inline double get_usage_ratio() const {
@@ -786,6 +684,13 @@ class Imcu : public MemoryObject {
 
   /** Rows visible to readers. Never includes a slot still being written. */
   inline size_t get_row_count() const { return m_frontier.published(); }
+
+  // True while allocate_row_id() has handed out `local_row_id`; mutation paths
+  // use this rather than the reader-visible frontier so they can see a row
+  // still being constructed.
+  inline bool has_allocated_row(row_id_t local_row_id) const {
+    return local_row_id < m_header.current_rows.load(std::memory_order_acquire);
+  }
 
   /**
    * Slots handed out by allocate_row_id(), including one still under
@@ -935,6 +840,10 @@ class Imcu : public MemoryObject {
    */
   void rollback_inserted_row_locked(row_id_t local_row_id);
 
+  // Caller holds m_header_mutex. Records one DELETE journal entry and marks the
+  // tombstone; returns SHANNON_SUCCESS or HA_ERR_OUT_OF_MEM.
+  int publish_delete_locked(row_id_t local_row_id, Transaction::ID txn_id, uint64_t scn);
+
   /**
    * The visibility rule both entry points share: bit i of @a visibility_mask
    * answers "is row_at(i) visible to this reader?". Takes m_header_mutex shared.
@@ -1023,23 +932,23 @@ class Imcu : public MemoryObject {
 
  private:
   /**
-  Imcu::scan_range_vectorized - Scan a contiguous range within the IMCU.
-  Uses batch SIMD predicate evaluation and batch visibility checking for
-  maximum throughput on full / range scans.  Only gather-mode index probes
-  (which have inherently non-contiguous row offsets) go through the
-  per-row scan_rows_vectorized path.
-  */
-  template <typename CallBack, typename Batch>
-  size_t scan_range_vectorized(Rapid_scan_context *context, size_t start_offset, size_t limit,
-                               const std::vector<std::unique_ptr<Predicate>> &predicates,
-                               const std::vector<uint32> &projection, CallBack &&callback, size_t max_emitted,
-                               Batch &batch) {
-    size_t num_rows = get_row_count();
-    if (start_offset >= num_rows) return 0;
-
-    size_t end = start_offset + std::min(limit, num_rows - start_offset);
-    // Same working set as scan_rows_vectorized(): it lives on the context so a
-    // repeated scan does not rebuild it.
+   * Shared body of the contiguous range scan and the gather scan.
+   *
+   * kGather=false walks [start_offset, start_offset + total_rows) with batch
+   * visibility/predicate masks, range bit-packed decoding and the optional
+   * Batch fast path. kGather=true walks `row_offsets` (copied into
+   * context->scan_ids per chunk) and evaluates visibility/predicates on the
+   * gathered ids. Both keep version selection, NULL bits, predicates and the
+   * callback's copies in one read critical section.
+   */
+  template <bool kGather, typename CallBack, typename Batch>
+  size_t scan_vectorized(Rapid_scan_context *context, size_t start_offset, size_t total_rows,
+                         const std::vector<uint32_t> *row_offsets,
+                         const std::vector<std::unique_ptr<Predicate>> &predicates,
+                         const std::vector<uint32> &projection, CallBack &&callback, size_t max_emitted, Batch &batch) {
+    // The buffers live on the scan context so that a repeated scan -- above
+    // all a point lookup, which materializes a single row per call -- reuses
+    // them instead of rebuilding them.
     const size_t proj_size = projection.size();
     context->row_buffer.assign(proj_size, nullptr);
     context->visible_cells.resize(proj_size);
@@ -1047,21 +956,32 @@ class Imcu : public MemoryObject {
     context->proj_null_masks.resize(proj_size);
     std::vector<const uchar *> &row_buffer = context->row_buffer;
     std::vector<VisibleCell> &visible_cells = context->visible_cells;
-    size_t scanned{0};
-    size_t emitted{0};
-    if (max_emitted == 0) return 0;
-
     std::vector<CU *> &proj_cus = context->proj_cus;
     std::vector<bit_array_t *> &proj_null_masks = context->proj_null_masks;
 
-    // A packed column is decoded one batch at a time into scratch, so a scan
-    // pays one tight loop per batch instead of a cell per row.
+    // A packed column has no per-row address: decode into a scratch buffer
+    // and hand out pointers into it, instead of building a cell per row.
     std::vector<std::vector<uchar>> &packed_scratch = context->packed_scratch;
     std::vector<size_t> &packed_widths = context->packed_widths;
     packed_scratch.resize(proj_size);
     packed_widths.assign(proj_size, 0);
 
-    for (size_t chunk_start = start_offset; chunk_start < end; chunk_start += SHANNON_BATCH_NUM) {
+    // Reusable buffer to avoid per-chunk heap allocation.
+    std::vector<row_id_t> &ids = context->scan_ids;
+    if constexpr (kGather) ids.reserve(SHANNON_BATCH_NUM);
+
+    size_t scanned{0};
+    size_t emitted{0};
+
+    for (size_t chunk_start = 0; chunk_start < total_rows; chunk_start += SHANNON_BATCH_NUM) {
+      if constexpr (kGather) {
+        if (context->m_thd) {
+          DEBUG_SYNC(context->m_thd, "rapid_before_gather_chunk");
+        }
+      }
+      // Keep version selection, NULL bits, predicates and the callback's
+      // copies in one read critical section. Publishing a new slot atomically
+      // does not make an unsynchronized memcpy of that slot safe.
       std::shared_lock mutation_lock(m_mutation_mutex);
       // UPDATE may unpack a CU between batches. Inspect its encoding only
       // inside the same read critical section as the decode and callback.
@@ -1073,28 +993,45 @@ class Imcu : public MemoryObject {
         packed_widths[j] = proj_cus[j] && proj_cus[j]->is_bitpacked() ? proj_cus[j]->get_normalized_length() : 0;
         any_packed = any_packed || packed_widths[j] != 0;
       }
-      size_t batch_size = std::min<size_t>(SHANNON_BATCH_NUM, end - chunk_start);
+      const size_t batch_size = std::min<size_t>(SHANNON_BATCH_NUM, total_rows - chunk_start);
+      const size_t chunk_row = start_offset + chunk_start;
+      if constexpr (kGather) {
+        ids.assign(row_offsets->begin() + chunk_start, row_offsets->begin() + chunk_start + batch_size);
+      }
 
       const auto visibility_state = scan_visibility_state(context->m_trx, batch_size);
       const bool base_image = visibility_state.base_image;
       bit_array_t *predicate_mask_ptr{nullptr};
       bool all_pass{false};
       if (visibility_state.fully_visible && predicates.empty()) {
-        // Whole-chunk pass with no filter and nothing hidden: skip both masks.
         all_pass = true;
       } else {
         bit_array_t &predicate_mask = Rapid_scan_context::reuse_mask(context->predicate_mask, batch_size);
         if (predicates.empty()) {
           bit_array_t &visibility_mask = Rapid_scan_context::reuse_mask(context->visibility_mask, batch_size);
-          check_visibility_batch(context, chunk_start, batch_size, visibility_mask);
+          if constexpr (kGather)
+            check_visibility_for_rows(context, ids, visibility_mask);
+          else
+            check_visibility_batch(context, chunk_row, batch_size, visibility_mask);
           const size_t byte_count = (batch_size + 7) / 8;
           std::memcpy(predicate_mask.data, visibility_mask.data, byte_count);
         } else if (visibility_state.fully_visible) {
-          evaluate_predicates_vectorized(context, predicates, chunk_start, batch_size, predicate_mask);
+          predicate_mask.reset();
+          if constexpr (kGather)
+            evaluate_predicates_for_rows(context, predicates, ids, predicate_mask);
+          else
+            evaluate_predicates_vectorized(context, predicates, chunk_row, batch_size, predicate_mask);
         } else {
           bit_array_t &visibility_mask = Rapid_scan_context::reuse_mask(context->visibility_mask, batch_size);
-          check_visibility_batch(context, chunk_start, batch_size, visibility_mask);
-          evaluate_predicates_vectorized(context, predicates, chunk_start, batch_size, predicate_mask);
+          if constexpr (kGather)
+            check_visibility_for_rows(context, ids, visibility_mask);
+          else
+            check_visibility_batch(context, chunk_row, batch_size, visibility_mask);
+          predicate_mask.reset();
+          if constexpr (kGather)
+            evaluate_predicates_for_rows(context, predicates, ids, predicate_mask);
+          else
+            evaluate_predicates_vectorized(context, predicates, chunk_row, batch_size, predicate_mask);
           predicate_mask.and_with(visibility_mask);
         }
         if (predicate_mask.is_all_false()) {
@@ -1109,14 +1046,16 @@ class Imcu : public MemoryObject {
         for (size_t j = 0; j < proj_size; ++j) {
           if (packed_widths[j] == 0) continue;
           packed_scratch[j].resize(batch_size * packed_widths[j]);
-          if (!proj_cus[j]->decode_packed_range(chunk_start, batch_size, packed_scratch[j].data(), packed_widths[j]))
-            packed_widths[j] = 0;  // out of the stream: fall back per row
-          else
-            RAPID_COUNT(query_bitpacked_unpack_rows_total, batch_size);
+          if constexpr (!kGather) {
+            if (!proj_cus[j]->decode_packed_range(chunk_row, batch_size, packed_scratch[j].data(), packed_widths[j]))
+              packed_widths[j] = 0;  // out of the stream: fall back per row
+            else
+              RAPID_COUNT(query_bitpacked_unpack_rows_total, batch_size);
+          }
         }
       }
 
-      if constexpr (!std::is_same_v<Batch, std::nullptr_t>) {
+      if constexpr (!kGather && !std::is_same_v<Batch, std::nullptr_t>) {
         // Stop at the last emitted row when the output fills mid-chunk. The
         // next read must resume at the following physical row, even with holes.
         size_t quota = max_emitted - emitted;
@@ -1136,7 +1075,7 @@ class Imcu : public MemoryObject {
             ++consumed;
           }
         }
-        if (batch(chunk_start, all_pass ? nullptr : offsets, count)) {
+        if (batch(chunk_row, all_pass ? nullptr : offsets, count)) {
           emitted += count;
           context->rows_returned += count;
           scanned += consumed;
@@ -1145,10 +1084,11 @@ class Imcu : public MemoryObject {
         }
       }
 
+      size_t unpacked_rows{0};
       for (size_t i = 0; i < batch_size; ++i) {
         if (!all_pass && !Utils::Util::bit_array_get_fast(predicate_mask_ptr->data, i)) continue;
 
-        const row_id_t local_row_id = chunk_start + i;
+        const row_id_t local_row_id = kGather ? ids[i] : static_cast<row_id_t>(chunk_row + i);
         for (size_t j = 0; j < proj_size; ++j) {
           CU *cu = proj_cus[j];
           const bool current_is_null =
@@ -1156,8 +1096,23 @@ class Imcu : public MemoryObject {
 
           const size_t packed_width = packed_widths[j];
           if (packed_width != 0) {
-            row_buffer[j] = current_is_null ? nullptr : packed_scratch[j].data() + i * packed_width;
-            continue;
+            if constexpr (kGather) {
+              uchar *slot = packed_scratch[j].data() + i * packed_width;
+              if (current_is_null) {
+                row_buffer[j] = nullptr;
+                continue;
+              }
+              if (cu->decode_packed_slot(local_row_id, slot)) {
+                row_buffer[j] = slot;
+                ++unpacked_rows;
+                continue;
+              }
+              // A failed decode is not SQL NULL: let the canonical/MVCC path
+              // select the visible cell instead.
+            } else {
+              row_buffer[j] = current_is_null ? nullptr : packed_scratch[j].data() + i * packed_width;
+              continue;
+            }
           }
 
           row_buffer[j] = cu ? ((base_image && !cu->is_bitpacked())
@@ -1168,12 +1123,16 @@ class Imcu : public MemoryObject {
 
         const row_id_t global_row_id = m_header.start_row + local_row_id;
         callback(global_row_id, row_buffer);
-        ++emitted;
         context->rows_returned++;
-        if (emitted >= max_emitted || (context->limit > 0 && context->rows_returned >= context->limit))
-          return scanned + i + 1;
+        if constexpr (kGather) {
+          if (context->limit > 0 && context->rows_returned >= context->limit) return scanned + i + 1;
+        } else {
+          ++emitted;
+          if (emitted >= max_emitted || (context->limit > 0 && context->rows_returned >= context->limit))
+            return scanned + i + 1;
+        }
       }
-      // Only a fully walked chunk advances the counter in bulk.
+      if (unpacked_rows != 0) RAPID_COUNT(query_bitpacked_unpack_rows_total, unpacked_rows);
       scanned += batch_size;
     }
 
@@ -1199,6 +1158,12 @@ class Imcu : public MemoryObject {
    * Increment the internal version counter
    */
   inline void increment_version() { m_version.fetch_add(1, std::memory_order_release); }
+
+  // A mutation changed rows the storage index summarized; force the next
+  // prune to rebuild from fresh zone maps.
+  inline void invalidate_pruning() {
+    if (m_header.storage_index) m_header.storage_index->invalidate_pruning();
+  }
 
   /**
    * Entry point: evaluate a list of top-level predicates over a contiguous
@@ -1232,6 +1197,11 @@ class Imcu : public MemoryObject {
    */
   TruthValue evaluate_predicate_truth_at_row(Rapid_scan_context *context, const Predicate *pred,
                                              row_id_t local_row_id) const;
+
+  // Fill result[i] from evaluate_predicate_truth_at_row(start_row + i).
+  // keep_false selects NOT(child) semantics: UNKNOWN must stay unmatched.
+  void evaluate_predicate_rows(Rapid_scan_context *context, const Predicate *pred, row_id_t start_row, size_t num_rows,
+                               bit_array_t &result, bool keep_false = false) const;
 
  private:
   /**
@@ -1312,6 +1282,13 @@ class ImcuPruningAnalyzer {
     std::string str_upper;
     bool is_string_range{false};
   };
+
+  static void SetInclusiveBounds(RangeCondition &range, double lower, double upper);
+
+  // Shared prologue: non-null condition/table with at least one numeric range.
+  bool extract_ranges(Item *condition, std::vector<RangeCondition> &ranges);
+  // Column statistics for the range's column; false when col_idx is out of range.
+  bool lookup_column_stats(const RangeCondition &rc, const ColumnStatistics **stats) const;
 
   void extract_range_conditions(Item *item, std::vector<RangeCondition> &out);
   bool extract_simple_range(Item_func *func, RangeCondition &range);

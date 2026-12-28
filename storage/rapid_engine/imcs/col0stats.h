@@ -32,6 +32,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "my_inttypes.h"  //uintxxx
@@ -297,7 +298,7 @@ class ColumnStatistics : public MemoryObject {
   double estimate_range_selectivity(double lower, double upper) const;
   double estimate_equality_selectivity(double value) const;
   double estimate_null_selectivity() const;
-  bool estimate_like_prefix_selectivity(const std::string &prefix, bool case_insensitive, double *selectivity) const;
+  bool estimate_like_prefix_selectivity(std::string_view prefix, bool case_insensitive, double *selectivity) const;
 
   bool serialize(std::ostream &out) const;
   bool deserialize(std::istream &in);

@@ -1,3 +1,4 @@
+--source include/have_debug.inc
 --source include/no_ps_protocol.inc
 --disable_query_log
 --disable_warnings
@@ -44,7 +45,9 @@ SELECT STRAIGHT_JOIN SUM(d.a) AS direct_sum FROM fact_key f
 SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_join_sizing"[^}]*"operator":[[:space:]]*"eq_ref"[^}]*"sizing_rows":[[:space:]]*30[[:space:],}]') AS propagated,
        MISSING_BYTES_BEYOND_MAX_MEM_SIZE AS missing
 FROM information_schema.OPTIMIZER_TRACE;
-# A sort expression uses filesort, which must receive the physical estimate.
+# Force the MySQL filesort fallback for an expression sort; it must receive
+# the physical estimate.
+SET SESSION debug = '+d,rapid_disable_vectorized_sort';
 --disable_result_log
 SELECT STRAIGHT_JOIN f.id FROM fact_key f
  JOIN small_pairs p IGNORE INDEX(PRIMARY) ON p.a=f.a AND p.b=f.b
@@ -52,6 +55,26 @@ SELECT STRAIGHT_JOIN f.id FROM fact_key f
 --enable_result_log
 SELECT JSON_VALUE(TRACE,'$**.filesort_summary.num_rows_estimate') AS sort_estimate,
        JSON_VALUE(TRACE,'$**.filesort_summary.num_rows_found') AS sort_rows
+FROM information_schema.OPTIMIZER_TRACE;
+SET SESSION debug = '-d,rapid_disable_vectorized_sort';
+# The default expression sort runs in the vectorized sort: verify both the
+# ordered result and that MySQL's filesort did not run.
+SET optimizer_trace='enabled=off';
+SET optimizer_trace='enabled=on';
+SELECT STRAIGHT_JOIN f.id AS sorted_id FROM fact_key f
+ JOIN small_pairs p IGNORE INDEX(PRIMARY) ON p.a=f.a AND p.b=f.b
+ WHERE f.id<=100 ORDER BY f.id+0 DESC;
+SELECT JSON_EXTRACT(TRACE,'$**.rapid_vectorized_sort') IS NOT NULL AS vectorized_sort,
+       JSON_EXTRACT(TRACE,'$**.filesort_summary') IS NULL AS no_mysql_filesort
+FROM information_schema.OPTIMIZER_TRACE;
+# LIMIT keeps the same expression key on the vectorized Top-N path.
+SET optimizer_trace='enabled=off';
+SET optimizer_trace='enabled=on';
+SELECT STRAIGHT_JOIN f.id AS sorted_id FROM fact_key f
+ JOIN small_pairs p IGNORE INDEX(PRIMARY) ON p.a=f.a AND p.b=f.b
+ WHERE f.id<=100 ORDER BY f.id+0 DESC LIMIT 3;
+SELECT JSON_VALUE(TRACE,'$**.rapid_vectorized_sort.top_n') AS top_n,
+       JSON_EXTRACT(TRACE,'$**.filesort_summary') IS NULL AS no_mysql_filesort
 FROM information_schema.OPTIMIZER_TRACE;
 SET optimizer_trace='enabled=off',use_secondary_engine=OFF;
 DROP TABLE fact_key,pairs,small_pairs;

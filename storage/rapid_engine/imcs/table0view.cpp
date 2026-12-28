@@ -985,7 +985,7 @@ bool RapidCursor::visible_index_key_matches(Imcu *imcu, const std::vector<uint32
 
   const auto &meta = m_rpd_table->meta();
   // Each BLOB Field retains its payload pointer until key encoding is done.
-  std::vector<std::vector<uchar>> payloads(desc->parts.size());
+  VarlenDataPool::VarlenReadGuard varlen_guard;
   for (size_t i = 0; i < desc->parts.size(); ++i) {
     const uint32 col = desc->parts[i].field_index;
     const auto found = std::find(projection.begin(), projection.end(), col);
@@ -993,7 +993,7 @@ bool RapidCursor::visible_index_key_matches(Imcu *imcu, const std::vector<uint32
 
     const uchar *cell = cells[found - projection.begin()];
     const size_t width = meta.fields[col].normalized_length;
-    auto resolve = [&]() { return Table::resolve_varlen_cell(imcu, col, cell, width, payloads[i]); };
+    auto resolve = [&]() { return Table::resolve_varlen_cell(imcu, col, cell, width, varlen_guard); };
     if (Table::store_cell_to_field(meta, m_data_source->field[col], col, cell, width, resolve)) return false;
   }
 
@@ -1740,7 +1740,6 @@ void ColumnChunkRecv::on_row(row_id_t rowid, const std::vector<const uchar *> &r
     }
   }
 
-  std::string varlen_scratch;
   for (size_t idx = 0; idx < effective_proj.size(); ++idx) {
     const auto col_idx = effective_proj[idx];
     if (col_idx >= chunks.size()) continue;
@@ -1757,23 +1756,32 @@ void ColumnChunkRecv::on_row(row_id_t rowid, const std::vector<const uchar *> &r
         continue;
       }
 
-      CU *cu{nullptr};
-      if (cursor != nullptr) {
+      if (cursor == nullptr) {
+        append_failed = true;
+        return;
+      }
+
+      if (cached_row_imcu == nullptr || rowid < cached_row_begin || rowid >= cached_row_end) {
+        cached_row_imcu = nullptr;
         for (const auto &imcu : cursor->m_scan_imcus) {
           if (!imcu) continue;
 
           const auto start = imcu->get_start_row();
-          if (rowid < start || rowid >= start + imcu->get_capacity()) continue;
+          const auto end = start + imcu->get_capacity();
+          if (rowid < start || rowid >= end) continue;
 
-          cu = imcu->get_cu(col_idx);
+          cached_row_imcu = imcu.get();
+          cached_row_begin = start;
+          cached_row_end = end;
           break;
         }
       }
 
-      const uchar *payload{nullptr};
-      size_t payload_len{0};
-      if (cu == nullptr || !cu->copy_varlen_cell(value, varlen_scratch, &payload, &payload_len) ||
-          !chunk.add_varlen(payload, payload_len, false)) {
+      CU *cu = cached_row_imcu != nullptr ? cached_row_imcu->get_cu(col_idx) : nullptr;
+      if (cu == nullptr ||
+          !cu->visit_varlen_cell(value, cursor->m_recv_varlen_scratch, [&](const uchar *payload, size_t payload_len) {
+            return chunk.add_varlen(payload, payload_len, false);
+          })) {
         append_failed = true;
         return;
       }

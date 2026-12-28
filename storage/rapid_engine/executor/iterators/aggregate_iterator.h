@@ -45,6 +45,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "sql/filesort.h"
 #include "sql/item_sum.h"
 #include "sql/iterators/basic_row_iterators.h"
 #include "sql/iterators/row_iterator.h"
@@ -152,6 +153,20 @@ bool IsHashGroupKeyFieldType(enum_field_types type);
  *   falls through to the row path, group by group, so a plan can never be
  *   rejected at run time for a shape the optimizer accepted.
  *
+ * Scalar keys (expression GROUP BY)
+ *   Plain Field keys are serialised directly (see Hash above). When the ORDER
+ *   tuple in m_hash_output_order contains anything else -- an expression, a
+ *   function call, or a value whose comparison needs MySQL's collation/weight
+ *   rules -- m_scalar_keys adopts the Filesort descriptor the planner already
+ *   built for that tuple. make_sortkey() then produces the key bytes, and the
+ *   same descriptor supplies Field::cmp()/cmp_varlen_keys() for comparison, so
+ *   grouping equality and ORDER BY direction match the server's sort exactly
+ *   instead of being reimplemented here. This path is serial and restores the
+ *   referenced fields from each row, because make_sortkey() evaluates Items
+ *   against TABLE buffers; parallel group builds and the batch fast paths are
+ *   bypassed. The sort key also carries the output order, so the separate
+ *   HashGroupOrderValue sidecar is not written for these groups.
+ *
  * Members, by role:
  *   memory         m_memory_reservation (outlives every retained buffer, hence
  *                  declared first), m_aux_memory, m_hash_arena / m_hash_memory_
@@ -160,7 +175,8 @@ bool IsHashGroupKeyFieldType(enum_field_types type);
  *   input          m_source, m_batch_source, m_source_supports_batch,
  *                  m_hash_input_mode (ROW or BATCH for the same algorithm)
  *   grouping       m_group_key_fields, m_group_key_fields_resolved,
- *                  m_hash_key_scratch, m_dictionary_decode_scratch
+ *                  m_hash_key_scratch, m_dictionary_decode_scratch,
+ *                  m_scalar_keys (Filesort descriptor for expression keys)
  *   batches        m_batch_col_chunks, m_expression_chunk_scratch,
  *                  m_hash_batch_selection, m_streaming_group_chunks
  *   spill          m_hash_spilled, m_hash_spill_partitions, m_hash_spill_output,
@@ -269,11 +285,17 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
  private:
   // Core members (identical to original AggregateIterator)
   unique_ptr_destroy_only<RowIterator> m_source;
-  JOIN *m_join;
-  const bool m_rollup;
+  JOIN *m_join{nullptr};
+
+  const bool m_rollup{false};
   pack_rows::TableCollection m_tables;
   AggregateStrategy m_strategy;
-  ORDER *m_hash_output_order;
+  ORDER *m_hash_output_order{nullptr};
+  // Non-null when the ordered tuple contains a non-Field key (expression,
+  // function, collated value). Adopts the removed Filesort's descriptor:
+  // make_sortkey() builds the hash key and the descriptor's comparators decide
+  // equality/order. Created in InitHashStrategy(), placed on the THD mem_root.
+  unique_ptr_destroy_only<Filesort> m_scalar_keys;
 
   BatchReadable *m_batch_source{nullptr};
   bool m_source_supports_batch{false};
@@ -305,8 +327,10 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // the index means "the first group item changed", the rollup restart point.
   int m_last_unchanged_grp_item_idx{0};
   int m_current_rollup_pos{-1};
+
   std::pmr::vector<char> m_first_row_this_storage{&m_aux_memory};
   std::pmr::vector<char> m_first_row_next_storage{&m_aux_memory};
+
   String m_first_row_this_grp;
   String m_first_row_next_grp;
   int m_output_slice{-1};
@@ -440,12 +464,14 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
         m_last_failure = ResMgmt::AllocationFailure::kBudgetExhausted;
         throw std::bad_alloc();  // std::pmr adapter; converted at Allocation.
       }
+
       void *ptr = m_pool_memory.try_allocate(bytes, alignment);
       if (!ptr) {
         m_failed_allocation_bytes = bytes;
         m_last_failure = ResMgmt::AllocationFailure::kPoolExhausted;
         throw std::bad_alloc();
       }
+
       m_used_bytes += bytes;
       m_peak_bytes = std::max(m_peak_bytes, m_used_bytes);
       return ptr;
@@ -466,6 +492,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     size_t m_used_bytes{0};
     size_t m_peak_bytes{0};
     size_t m_failed_allocation_bytes{0};
+
     ResMgmt::AllocationFailure m_last_failure{ResMgmt::AllocationFailure::kNone};
     ResMgmt::PoolMemoryResource m_pool_memory;
     std::pmr::memory_resource *m_upstream{nullptr};
@@ -480,6 +507,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     bool has_value{false};
     bool decimal_value{false};
     double real_sum{0.0};
+
     Utils::DecimalSum decimal_sum;
     std::pmr::vector<uchar> extremum;
     int64_t extremum_scaled{0};
@@ -1003,6 +1031,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   bool ReadHashSpillDecimal(HashSpillFile *file, my_decimal *value) const;
   bool ReadHashSpillString(HashSpillFile *file, std::pmr::string *data) const;
   size_t HashSpillPartitionForKey(std::string_view key, size_t depth) const;
+  bool GroupKeyLess(std::string_view left, std::string_view right) const;
   bool SpillGroupLess(const SpillGroupState &left, const SpillGroupState &right) const;
   int MaterializeSpillGroup(const SpillGroupState &group);
 
@@ -1036,6 +1065,8 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   bool ReserveHashGroupKey(std::pmr::string *key) const;
   bool BuildHashGroupKey(std::pmr::string *key) const;
   bool BuildHashGroupKeyFromBatch(size_t row_idx, std::pmr::string *key);
+  // Maps ORDER BY output fields to table Fields for the order sidecar. Not
+  // used with m_scalar_keys: those groups' order is encoded in the sort key.
   void ResolveHashOutputOrderFields();
   bool CaptureHashGroupOrderValues(GroupState *group);
   bool AppendGroupOrderValues(GroupState *group, const std::pmr::vector<SpillOrderValue> &values);
@@ -1157,8 +1188,10 @@ class VectorizedTemptableAggregateIterator final : public TableRowIterator {
 
   unique_ptr_destroy_only<RowIterator> m_agg_iterator;    // VectorizedAggregateIterator over the subquery
   unique_ptr_destroy_only<RowIterator> m_table_iterator;  // scan of the filled temp table
-  Temp_table_param *m_temp_table_param;
-  JOIN *const m_join;
+
+  Temp_table_param *m_temp_table_param{nullptr};
+  JOIN *const m_join{nullptr};
+
   const int m_ref_slice;
   bool m_materialized{false};
 

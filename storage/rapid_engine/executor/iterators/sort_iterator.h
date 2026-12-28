@@ -47,6 +47,8 @@
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
 class Filesort;
+class Item;
+struct st_sort_field;
 class Field;
 class THD;
 
@@ -56,6 +58,9 @@ class TempFile;
 }
 
 namespace Executor {
+/// Whether MySQL can encode the full scalar comparison key for sorting or grouping.
+bool CanEncodeScalarKey(THD *thd, Item *item, bool fixed_width);
+
 // Only used for DISTINCT: equal keys may choose any input representative.
 // Four-bit MSD partitions need 32 size_t counters per digit, independent of
 // row count. Callers charge this scratch to the operator's memory reservation.
@@ -214,6 +219,7 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
     size_t width{0};  // bytes of make_sort_key output, NULL marker excluded
     bool reverse{false};
     bool maybe_null{false};
+    st_sort_field *expression{nullptr};
   };
 
   // One sorted run on disk: records of [key][u32 payload length][payload].
@@ -241,14 +247,21 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
     size_t chunk_index{0};
   };
 
-  void EncodeKey(uchar *to) const;
+  bool EncodeKey(uchar *to) const;
   bool InitImpl();
   int ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows);
   bool SetupBatch();
   bool EncodeBatchKeys(size_t rows);
   long FetchBlock();
   const uchar *BlockPayload(size_t row, size_t *length);
-  bool LoadRow(const uchar *row);
+  // Fill the fixed [NULL][record] payload image directly from the input chunks,
+  // without routing it through m_row_image.
+  void WriteBatchPayload(size_t row, uchar *dst) const;
+
+  // Loads the fields for one row. When `row` is non-null it is a
+  // [NULL][record] payload image; otherwise the row is read straight from the
+  // input chunks at `batch_row`.
+  bool LoadRow(const uchar *row, size_t batch_row = SIZE_MAX);
   size_t ChunkIndex(const Field *field) const;
   int NextPayload(const uchar **row);
   bool LoadTailRow();
@@ -261,6 +274,7 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
   bool SpillRun();
   bool AdvanceRun(Run *run);
   bool MergePass();
+
   SpillStream OpenSpill(const char *prefix);
   bool ReadRunBytes(Run *run, void *data, size_t length);
   bool FlushRun(Run &run);
@@ -276,7 +290,7 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
   int ReadMerged(const uchar **row);
   bool ResetState();
 
-  Filesort *m_filesort;
+  Filesort *m_filesort{nullptr};
   unique_ptr_destroy_only<RowIterator> m_source;
   pack_rows::TableCollection m_tables;
   const size_t m_memory_budget;

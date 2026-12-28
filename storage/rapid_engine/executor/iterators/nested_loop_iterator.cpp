@@ -656,9 +656,11 @@ bool BatchNestedLoop::BindOuter() {
     if (dictionary) {
       uint32 code;
       std::memcpy(&code, chunk.data_fast(row), sizeof(code));
-      const auto length = dictionary->get(code, m_decode.data(), m_decode.size());
+      const auto decoded = DecodeDictionaryValue(*dictionary, code, m_decode, m_decode.size());
+      if (!decoded.data()) return true;
+
       Utils::ColumnMapGuard write_guard(field->table, Utils::ColumnMapGuard::TYPE::WRITE);
-      if (!length || field->store(m_decode.data(), *length, field->charset()) != TYPE_OK) return true;
+      if (field->store(decoded.data(), decoded.size(), field->charset()) != TYPE_OK) return true;
     } else
       std::memcpy(field->field_ptr(), chunk.data_fast(row), field->pack_length());
   }

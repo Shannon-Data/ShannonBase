@@ -230,6 +230,19 @@ void CheckFilter(const char *name, FilterFn filter_fn) {
   }
 }
 
+TEST(SimdKernels, BucketTagsPreserveEveryLaneAndPartialTail) {
+  constexpr uint16_t tag = 0x8001;
+  std::array<uint16_t, 32> tags{};
+  for (unsigned pattern = 0; pattern < 256; ++pattern) {
+    for (size_t i = 0; i < tags.size(); ++i) tags[i] = pattern & (1u << (i % 8)) ? tag : 0;
+    uint64_t expected = 0;
+    for (size_t count = 0; count <= tags.size(); ++count) {
+      EXPECT_EQ(expected, Utils::SIMD::bucket_tag_mask(tags.data(), count, tag));
+      if (count < tags.size() && tags[count] == tag) expected |= uint64_t{1} << count;
+    }
+  }
+}
+
 TEST(SimdKernels, AggregatesMatchScalarReference) {
   // Dispatch path, then every specialization that this build can emit.
   CheckAggregates<float>("float/dispatch", &Utils::SIMD::sum<float>, &Utils::SIMD::min<float>,

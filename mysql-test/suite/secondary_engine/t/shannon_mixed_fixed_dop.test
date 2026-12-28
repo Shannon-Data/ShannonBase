@@ -1,0 +1,142 @@
+# Copyright (c) 2026, Shannon Data AI and/or its affiliates.
+#
+# Mixed OLTP (TPC-C-like DML session) + TPC-H-like OLAP query in secondary
+# engine mode with a fixed session DOP (rapid_parallel_workers=4).
+#
+# Software-visible metrics checked here:
+#   - OLTP transaction completion and P95/P99 latency bounds
+#   - OLAP query completion and result parity with InnoDB
+#   - Redo apply lag (marker visibility through Rapid) and backlog drain
+#   - Query peak memory accounting (optimizer trace + sys_pool high-water)
+# Hardware counters (CPU cache misses, memory bandwidth) are intentionally not
+# asserted here: MTR has no portable way to read them; they need an external
+# `perf stat` run around the same workload.
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/no_ps_protocol.inc
+
+--let $avail_workers = `SELECT @@GLOBAL.rapid_parallel_max_workers`
+if ($avail_workers < 4) {
+  --skip Fixed DOP test requires at least 4 parallel workers
+}
+
+--source suite/secondary_engine/include/shannon_mixed_workload.inc
+USE sh_mixed_workload;
+
+connect (reader,localhost,root,,sh_mixed_workload);
+connection reader;
+SET use_secondary_engine=FORCED;
+--disable_warnings
+SET optimizer_switch='hypergraph_optimizer=on';
+--enable_warnings
+SET secondary_engine_cost_threshold=0;
+SET rapid_parallel_workers=4;
+SET optimizer_trace='enabled=on';
+SET optimizer_trace_max_mem_size=4194304;
+# Park the analytical statement after the 4 fixed workers are admitted.
+SET DEBUG_SYNC='rapid_parallel_workers_started SIGNAL fixed_dop_started WAIT_FOR fixed_dop_continue';
+SET @olap_start=NOW(6);
+--send
+SELECT l_returnflag, l_linestatus, COUNT(*) AS cnt, SUM(l_quantity) AS qty,
+       SUM(l_extendedprice) AS price, SUM(l_extendedprice * (1 - l_discount)) AS net
+FROM lineitem
+WHERE l_shipdate <= DATE '1998-12-01'
+GROUP BY l_returnflag, l_linestatus;
+
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR fixed_dop_started';
+--let $worker_status = query_get_value(SHOW GLOBAL STATUS LIKE 'rapid_parallel_worker_status', Value, 1)
+--let $fixed_active = `SELECT '$worker_status' LIKE 'limit=% active=4 peak=% rejected=%'`
+if ($fixed_active == 0) {
+  --echo # Unexpected worker status: $worker_status
+  --die Fixed DOP query did not hold exactly 4 parallel worker slots
+}
+SELECT COUNT(*) AS fixed_parallel_threads
+FROM performance_schema.threads
+WHERE NAME='thread/rapid/parallel_worker';
+
+# One session executes heavy TPC-C-like DML while the OLAP session holds its
+# admitted query and fixed worker slots.
+connect (writer,localhost,root,,sh_mixed_workload);
+connection writer;
+SET use_secondary_engine=OFF;
+CALL tpcc_run(300);
+INSERT INTO workload_marker VALUES (1, NOW(6));
+
+connection default;
+# Change propagation/redo apply must drain while the analytical query is parked.
+--let $wait_condition = SELECT CAST(VARIABLE_VALUE AS UNSIGNED)=0 FROM performance_schema.global_status WHERE VARIABLE_NAME='rapid_pop_data_remaining_bytes'
+--source include/wait_condition.inc
+SELECT VARIABLE_VALUE REGEXP 'queued_row_bytes=0 inflight_row_bytes=0' AS apply_backlog_cleared
+FROM performance_schema.global_status
+WHERE VARIABLE_NAME='rapid_resource_plan';
+
+# Release the parked analytical query.
+SET DEBUG_SYNC='now SIGNAL fixed_dop_continue';
+
+connection reader;
+--reap
+# The trace belongs to the timed analytical statement and must be read before
+# running anything else on this session.
+SELECT CAST(JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.workers' RETURNING UNSIGNED) AS UNSIGNED) = 4 AS fixed_dop_workers,
+       CAST(JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.input_rows' RETURNING UNSIGNED) AS UNSIGNED) > 0 AS fixed_dop_rows,
+       CAST(JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.hash_memory_limit' RETURNING UNSIGNED) AS UNSIGNED) > 0 AS query_memory_accounted
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off';
+
+# Measure redo apply lag as the time from the committed marker to visibility
+# through a forced Rapid read. The read waits for the table's apply barrier.
+SET use_secondary_engine=FORCED;
+SELECT TIMESTAMPDIFF(MICROSECOND, committed_at, NOW(6)) BETWEEN 0 AND 30000000 AS redo_apply_lag_bounded
+FROM workload_marker WHERE id=1;
+
+# Measure a timed OLAP query completion on the secondary-engine session.
+SET @olap_start=NOW(6);
+--disable_result_log
+SELECT SUM(l_extendedprice * l_discount) AS revenue
+FROM lineitem
+WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01'
+  AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24;
+--enable_result_log
+SET @olap_elapsed=TIMESTAMPDIFF(MICROSECOND, @olap_start, NOW(6));
+SELECT @olap_elapsed > 0 AND @olap_elapsed < 60000000 AS olap_completion_bounded;
+
+# OLTP latency percentiles recorded by the DML session.
+connection default;
+SELECT MAX(n) = 300 AS oltp_transactions_completed,
+       MAX(CASE WHEN rn = CEIL(0.95 * n) THEN latency_us END) IS NOT NULL AS oltp_p95_recorded,
+       MAX(CASE WHEN rn = CEIL(0.99 * n) THEN latency_us END) IS NOT NULL AS oltp_p99_recorded,
+       COALESCE(MAX(CASE WHEN rn = CEIL(0.95 * n) THEN latency_us END), 0) < 30000000 AS oltp_p95_bounded,
+       COALESCE(MAX(CASE WHEN rn = CEIL(0.99 * n) THEN latency_us END), 0) < 30000000 AS oltp_p99_bounded
+FROM (SELECT latency_us, ROW_NUMBER() OVER (ORDER BY latency_us) rn, COUNT(*) OVER () n
+      FROM tpcc_latency) ranked;
+
+# Query peak memory high-water and grant release.
+SELECT VARIABLE_VALUE REGEXP 'peak=[1-9][0-9]*' AS query_pool_peak_recorded,
+       VARIABLE_VALUE REGEXP 'reserved=0 failed_allocations=0' AS query_pool_released
+FROM performance_schema.global_status
+WHERE VARIABLE_NAME='rapid_sys_pool_status';
+
+# The concurrent OLTP changes must be visible and match InnoDB in Rapid.
+SET use_secondary_engine=FORCED;
+--let $assert_query = SELECT COUNT(*), SUM(c_balance), SUM(c_payment_cnt) FROM customer
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*), SUM(ol_amount), SUM(ol_quantity) FROM order_line
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT l_returnflag, l_linestatus, COUNT(*), SUM(l_quantity), SUM(l_extendedprice), SUM(l_extendedprice * (1 - l_discount)) FROM lineitem WHERE l_shipdate <= DATE '1998-12-01' GROUP BY l_returnflag, l_linestatus
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+--let $worker_status = query_get_value(SHOW GLOBAL STATUS LIKE 'rapid_parallel_worker_status', Value, 1)
+--let $fixed_released = `SELECT '$worker_status' LIKE 'limit=% active=0 peak=% rejected=%'`
+if ($fixed_released == 0) {
+  --echo # Unexpected worker status: $worker_status
+  --die Parallel worker slots were not released after the fixed DOP query
+}
+
+SET use_secondary_engine=OFF;
+SET DEBUG_SYNC='RESET';
+disconnect reader;
+disconnect writer;
+DROP DATABASE sh_mixed_workload;
+SET SESSION cte_max_recursion_depth=@mixed_saved_cte_depth;

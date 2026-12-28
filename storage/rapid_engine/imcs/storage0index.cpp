@@ -389,18 +389,24 @@ double StorageIndex::estimate_selectivity(const std::vector<Predicate> &predicat
   return std::max(0.0001, std::min(1.0, selectivity));
 }
 
-void StorageIndex::update_string_stats(uint32 col_idx, const std::string &value) {
+void StorageIndex::update_string_stats(uint32 col_idx, std::string_view value) {
   if (col_idx >= m_num_columns) return;
 
   auto &stats = m_column_stats[col_idx];
   std::lock_guard lock(stats.m_string_mutex);
-  if (!stats.has_string_seen || value < stats.min_string) {
-    stats.min_string = value;
+  if (!stats.has_string_seen || value < std::string_view(stats.min_string)) {
+    if (value.empty())
+      stats.min_string.clear();
+    else
+      stats.min_string.assign(value.data(), value.size());
     m_dirty.store(true, std::memory_order_relaxed);
   }
 
-  if (!stats.has_string_seen || value > stats.max_string) {
-    stats.max_string = value;
+  if (!stats.has_string_seen || value > std::string_view(stats.max_string)) {
+    if (value.empty())
+      stats.max_string.clear();
+    else
+      stats.max_string.assign(value.data(), value.size());
     m_dirty.store(true, std::memory_order_relaxed);
   }
 

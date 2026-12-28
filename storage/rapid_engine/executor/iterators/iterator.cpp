@@ -1353,20 +1353,13 @@ bool VectorizedFilterIterator::EvaluateDictionaryPredicateBatch(const std::pmr::
       matched = (*mask)[id];
     } else {
       ++scalar;
-      const std::string_view borrowed = dictionary->get_view(id);
-      if (borrowed.data() != nullptr) {
-        matched = predicate->evaluate(reinterpret_cast<const uchar *>(borrowed.data()), borrowed.size()) ==
-                  Imcs::TruthValue::TRUE_VALUE;
-      } else {
-        const auto length = dictionary->get(id, m_condition_decode.data(), m_condition_decode.size());
-        if (!length) {
-          AllocationError("Rapid dictionary predicate could not decode a value");
-          return false;
-        }
-
-        matched = predicate->evaluate(reinterpret_cast<const uchar *>(m_condition_decode.data()), *length) ==
-                  Imcs::TruthValue::TRUE_VALUE;
+      const auto value = DecodeDictionaryValue(*dictionary, id, m_condition_decode, m_condition_decode.size());
+      if (!value.data()) {
+        AllocationError("Rapid dictionary predicate could not decode a value");
+        return false;
       }
+      matched = predicate->evaluate(reinterpret_cast<const uchar *>(value.data()), value.size()) ==
+                Imcs::TruthValue::TRUE_VALUE;
     }
 
     if (matched) m_selection.push_back(row);
@@ -1813,17 +1806,13 @@ bool VectorizedFilterIterator::Init() {
 bool VectorizedFilterIterator::StoreChunkValue(Field *field, const ColumnChunk &chunk, size_t row, bool pack_image,
                                                Compress::Dictionary *dictionary) {
   if (dictionary) {
-    if (!ShannonBase::Utils::Reserve(m_condition_decode, field->pack_length())) return false;
-
-    m_condition_decode.resize(field->pack_length());
-
     uint32_t code;
     std::memcpy(&code, chunk.data_fast(row), sizeof(code));
-    const auto length = dictionary->get(code, m_condition_decode.data(), m_condition_decode.size());
-    if (!length) return false;
+    const auto decoded = DecodeDictionaryValue(*dictionary, code, m_condition_decode, field->pack_length());
+    if (!decoded.data()) return false;
 
     Utils::ColumnMapGuard write_guard(field->table, Utils::ColumnMapGuard::TYPE::WRITE);
-    return field->store(m_condition_decode.data(), *length, field->charset()) == TYPE_OK;
+    return field->store(decoded.data(), decoded.size(), field->charset()) == TYPE_OK;
   }
 
   if (pack_image) {

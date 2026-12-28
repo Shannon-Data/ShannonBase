@@ -475,6 +475,42 @@ TEST_F(DictionaryMaskTest, AdmitsEqualityButRejectsStringRangesWithBoundMetadata
 
 namespace shannon_dictionary_order_unittest {
 using ShannonBase::Compress::Dictionary;
+TEST(DictionaryOrder, ScatteredViewsPreserveOrderAndMissingEntries) {
+  using ShannonBase::Compress::ENCODING_TYPE;
+  Dictionary dictionary(ENCODING_TYPE::SORTED);
+  auto put = [&](std::string_view text) {
+    return dictionary.store(reinterpret_cast<const uchar *>(text.data()), text.size(), ENCODING_TYPE::SORTED);
+  };
+  const uint32 first = put("first"), empty = put(""), compressed = put(std::string(256, 'a'));
+  const uint32 sparse = 8193;
+  dictionary.restore_entry(sparse, reinterpret_cast<const uchar *>("last"), 4);
+  const uint32 pattern[] = {sparse, first, empty, sparse - 1, compressed, first, UINT32_MAX};
+  std::array<uint32, 67> ids;
+  for (size_t i = 0; i < ids.size(); ++i) ids[i] = pattern[i % std::size(pattern)];
+  std::array<std::string_view, 67> views;
+  dictionary.get_views(ids.data(), ids.size(), views.data());
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const auto reference = dictionary.get_view(ids[i]);
+    EXPECT_EQ(reference.data(), views[i].data());
+    EXPECT_EQ(reference.size(), views[i].size());
+  }
+  dictionary.restore_entry(first, reinterpret_cast<const uchar *>("new"), 3);
+  EXPECT_EQ("first", views[1]);
+  dictionary.get_views(ids.data(), 2, views.data());
+  EXPECT_EQ("new", views[1]);
+  EXPECT_NE(nullptr, views[2].data());
+  EXPECT_EQ(nullptr, views[4].data());
+
+  std::string scratch = "untouched";
+  EXPECT_EQ(views[1].data(), dictionary.get_decoded_view(first, scratch).data());
+  EXPECT_EQ(views[2].data(), dictionary.get_decoded_view(empty, scratch).data());
+  EXPECT_EQ("untouched", scratch);
+  const auto decoded = dictionary.get_decoded_view(compressed, scratch);
+  EXPECT_EQ(scratch.data(), decoded.data());
+  EXPECT_EQ(std::string(256, 'a'), decoded);
+  EXPECT_TRUE(dictionary.get_decoded_view(sparse - 1, scratch).empty());
+}
+
 TEST(DictionaryOrder, CollationRanksGrowthRecoveryAndStableSnapshots) {
   Dictionary dictionary;
   auto put = [&](std::string_view text) {

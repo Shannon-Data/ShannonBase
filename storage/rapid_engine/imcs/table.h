@@ -754,8 +754,11 @@ class Table : public RpdTable {
 
  private:
   /** Resolve an out-of-line varlen cell through the owning CU's pool. */
+  // Resolves an off-page cell to a borrowed payload. Pool-backed payloads are
+  // pinned by `guard`, which the caller must keep alive until it has consumed
+  // the returned pointer; inline payloads need no guard.
   static std::pair<const uchar *, size_t> resolve_varlen_cell(Imcu *imcu, uint32 col_idx, const uchar *cell,
-                                                              size_t width, std::vector<uchar> &scratch);
+                                                              size_t width, VarlenDataPool::VarlenReadGuard &guard);
 };
 
 // partitioned rapid table.

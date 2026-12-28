@@ -408,6 +408,50 @@ class CU : public MemoryObject {
   bool copy_varlen_cell(const uchar *slot, std::string &scratch, const uchar **data, size_t *length) const;
 
   /**
+   * Visit a cell's logical payload without copying pool-backed values into an
+   * intermediate buffer. `consume` runs while any pool read guard is held, so it
+   * must finish copying before returning; scratch is only used to decode a
+   * compressed dictionary entry.
+   */
+  template <typename Consume>
+  bool visit_varlen_cell(const uchar *slot, std::string &scratch, Consume &&consume) const {
+    if (!slot) return false;
+
+    if (auto *dict = dictionary();
+        dict && real_type() != MYSQL_TYPE_ENUM && real_type() != MYSQL_TYPE_SET && !is_blob_like()) {
+      uint32 dict_id{0};
+      std::memcpy(&dict_id, slot, sizeof(dict_id));
+      const std::string_view view = dict->get_view(dict_id);
+      if (view.data() != nullptr) return consume(reinterpret_cast<const uchar *>(view.data()), view.size());
+
+      scratch = dict->get(dict_id);
+      return consume(reinterpret_cast<const uchar *>(scratch.data()), scratch.size());
+    }
+
+    const size_t width = m_header.field_desc.normalized_length;
+    if (!m_varlen_pool) return consume(slot, width);
+
+    VarlenDataPool::VarlenReference ref{};
+    std::memcpy(&ref, slot, std::min(sizeof(ref), width));
+    if (ref.length == 0) {
+      static const uchar kEmpty{0};
+      return consume(&kEmpty, 0);
+    }
+
+    if (ref.is_inline()) {
+      if (width <= sizeof(ref) || ref.length > width - sizeof(ref)) return false;
+      return consume(slot + sizeof(ref), ref.length);
+    }
+
+    if (!ref.is_pool()) return false;
+
+    auto guard = m_varlen_pool->get_data_ptr(ref);
+    const uchar *data = guard.get();
+    if (data == nullptr) return false;
+    return consume(data, static_cast<size_t>(ref.length));
+  }
+
+  /**
    * Logical byte length of a cell.  Lock-free on purpose: see the note on
    * resolve_data(row_id_t, size_t &).  Prefer that overload whenever the
    * payload is read as well.
@@ -740,6 +784,15 @@ class CU : public MemoryObject {
      */
     bool get_before_image_for_snapshot(row_id_t local_row_id, Transaction::ID reader_txn_id, uint64_t reader_scn,
                                        Transaction *reader_trx, const char *table_name, BeforeImage &out) const;
+
+    /**
+     * Hot-path form for slot readers: copies only the physical before-image slot
+     * into slot_out (reusing its capacity) and skips the logical-value copy the
+     * row scan never inspects.
+     */
+    bool get_before_slot_for_snapshot(row_id_t local_row_id, Transaction::ID reader_txn_id, uint64_t reader_scn,
+                                      Transaction *reader_trx, const char *table_name, bool *is_null,
+                                      size_t *logical_length, std::vector<uchar> &slot_out) const;
 
     bool has_version_in_range(row_id_t start_row, size_t count) const;
 

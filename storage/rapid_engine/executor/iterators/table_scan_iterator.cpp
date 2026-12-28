@@ -421,15 +421,11 @@ bool VectorizedTableScanIterator::ProcessStringField(Field *field, const Shannon
   // Dictionary-encoded VARCHAR path.
   auto dict = m_rpd_table->meta().fields[fld_idx].dictionary;
   if (dict) {
-    auto *data_ptr = reinterpret_cast<const char *>(col_chunk.data(rowid));
-    auto str_id = *reinterpret_cast<uint32 *>(const_cast<char *>(data_ptr));
-    m_str_buf.resize(field->field_length + 1);
-    const auto len = dict->get(str_id, m_str_buf.data(), m_str_buf.size());
-    // A failed decode is not an empty value. Storing "" here handed the query a
-    // wrong answer with nothing to show for it.
-    if (!len.has_value()) return false;
-
-    field->store(m_str_buf.data(), *len, field->charset());
+    uint32 str_id;
+    std::memcpy(&str_id, col_chunk.data(rowid), sizeof(str_id));
+    const auto decoded = DecodeDictionaryValue(*dict, str_id, m_str_buf, field->field_length + 1);
+    if (!decoded.data()) return false;
+    field->store(decoded.data(), decoded.size(), field->charset());
     return true;
   }
 
@@ -821,6 +817,35 @@ ScanInputs ScanInputs::Capture(const Rapid_scan_context *snapshot,
   return inputs;
 }
 
+static size_t StorageScratchBytes(const ScanInputs &inputs, const std::pmr::vector<Field *> &fields) {
+  // Bound the storage scratch from the projection and predicate shape instead of
+  // a fixed guess; pipeline buffers use PMR directly.
+  size_t projected_width{0}, max_width{0}, depth{0};
+  for (auto *field : fields) projected_width += Utils::Util::normalized_length(field);
+  for (const auto &imcu : inputs.imcus) {
+    if (!imcu) continue;
+
+    for (size_t col = 0; col < imcu->get_column_count(); ++col) {
+      const auto *cu = imcu->get_cu(col);
+      if (cu && cu->field()) max_width = std::max<size_t>(max_width, cu->field()->pack_length());
+    }
+
+    break;  // Every IMCU shares the table schema.
+  }
+
+  const auto visit = [&](const auto &self, const Imcs::Predicate *pred, size_t level) -> void {
+    depth = std::max(depth, level);
+    if (pred && pred->is_compound())
+      for (const auto &child : static_cast<const Imcs::Compound_Predicate *>(pred)->children)
+        self(self, child.get(), level + 1);
+  };
+  for (const auto &predicate : inputs.predicates) visit(visit, predicate.get(), 1);
+  constexpr size_t scan_rows{ParallelSource::kBatchRows};
+  return 2 * (fields.size() * (sizeof(VisibleCell) + 3 * sizeof(void *)) + projected_width + 4 * max_width +
+              scan_rows * sizeof(const uchar *) + (depth + 3) * (sizeof(bit_array_t) + (scan_rows + 7) / 8) +
+              inputs.schema_name.size() + inputs.table_name.size() + 256);
+}
+
 TableScanSource::TableScanSource(ResMgmt::BoundedMemoryResource *memory, ScanInputs inputs,
                                  const std::pmr::vector<Field *> &fields, bool storage_index)
     : m_inputs(std::move(inputs)),
@@ -844,33 +869,7 @@ TableScanSource::TableScanSource(ResMgmt::BoundedMemoryResource *memory, ScanInp
 
   m_max_ordinal = ordinal ? ordinal - 1 : 0;
 
-  // Bound the storage scratch from the projection and predicate shape instead of
-  // a fixed guess; pipeline buffers use PMR directly.
-  size_t projected_width{0}, max_width{0}, depth{0};
-  for (auto *field : fields) projected_width += Utils::Util::normalized_length(field);
-  for (const auto &imcu : m_inputs.imcus) {
-    if (!imcu) continue;
-
-    for (size_t col = 0; col < imcu->get_column_count(); ++col) {
-      const auto *cu = imcu->get_cu(col);
-      if (cu && cu->field()) max_width = std::max<size_t>(max_width, cu->field()->pack_length());
-    }
-
-    break;  // Every IMCU shares the table schema.
-  }
-
-  const auto visit = [&](const auto &self, const Imcs::Predicate *pred, size_t level) -> void {
-    depth = std::max(depth, level);
-    if (pred && pred->is_compound())
-      for (const auto &child : static_cast<const Imcs::Compound_Predicate *>(pred)->children)
-        self(self, child.get(), level + 1);
-  };
-  for (const auto &predicate : m_inputs.predicates) visit(visit, predicate.get(), 1);
-  constexpr size_t scan_rows{kBatchRows};
-  m_storage_scratch_bytes =
-      2 * (fields.size() * (sizeof(VisibleCell) + 3 * sizeof(void *)) + projected_width + 4 * max_width +
-           scan_rows * sizeof(const uchar *) + (depth + 3) * (sizeof(bit_array_t) + (scan_rows + 7) / 8) +
-           m_inputs.schema_name.size() + m_inputs.table_name.size() + 256);
+  m_storage_scratch_bytes = StorageScratchBytes(m_inputs, fields);
   DBUG_EXECUTE_IF("rapid_parallel_scan_budget", { m_test_budget_refusal = true; });
 }
 
@@ -1030,39 +1029,9 @@ IndexScanSource::IndexScanSource(ResMgmt::BoundedMemoryResource *memory, const R
   m_projection.reserve(fields.size());
   for (auto *field : fields) m_projection.push_back(field->field_index());
 
-  // Same storage scratch shape as TableScanSource: predicates and the row gather
-  // are the only allocations a worker makes on top of the pipeline buffers.
-  size_t projected_width{0}, max_width{0}, depth{0};
-  for (auto *field : fields) projected_width += Utils::Util::normalized_length(field);
-
-  for (const auto &imcu : m_inputs.imcus) {
-    if (!imcu) continue;
-
-    for (size_t col = 0; col < imcu->get_column_count(); ++col) {
-      const auto *cu = imcu->get_cu(col);
-      if (cu && cu->field()) max_width = std::max<size_t>(max_width, cu->field()->pack_length());
-    }
-
-    break;  // Every IMCU shares the table schema.
-  }
-
-  const auto visit = [&](const auto &self, const Imcs::Predicate *pred, size_t level) -> void {
-    depth = std::max(depth, level);
-    if (pred && pred->is_compound())
-      for (const auto &child : static_cast<const Imcs::Compound_Predicate *>(pred)->children)
-        self(self, child.get(), level + 1);
-  };
-  for (const auto &predicate : m_inputs.predicates) visit(visit, predicate.get(), 1);
-  constexpr size_t scan_rows{ParallelSource::kBatchRows};
+  // Index workers also gather offsets and row IDs.
   m_storage_scratch_bytes =
-      2 * (fields.size() * (sizeof(VisibleCell) + 3 * sizeof(void *)) + projected_width + 4 * max_width +
-           scan_rows * sizeof(const uchar *) + (depth + 3) * (sizeof(bit_array_t) + (scan_rows + 7) / 8) +
-           m_inputs.schema_name.size() + m_inputs.table_name.size() + 256);
-
-  // scan_rows_vectorized requires a std::vector for the gather offsets.
-  m_storage_scratch_bytes += scan_rows * sizeof(uint32_t);
-
-  m_storage_scratch_bytes += scan_rows * sizeof(row_id_t);
+      StorageScratchBytes(m_inputs, fields) + ParallelSource::kBatchRows * (sizeof(uint32_t) + sizeof(row_id_t));
   m_ranges.reserve(imcus.size());
   for (size_t i = 0; i < imcus.size(); ++i) {
     if (!imcus[i]) continue;

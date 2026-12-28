@@ -653,7 +653,7 @@ double ColumnStatistics::estimate_null_selectivity() const {
   // null_fraction is a plain double set in finalize(); no atomic needed.
   return m_basic_stats.null_fraction;
 }
-bool ColumnStatistics::estimate_like_prefix_selectivity(const std::string &prefix, bool case_insensitive,
+bool ColumnStatistics::estimate_like_prefix_selectivity(std::string_view prefix, bool case_insensitive,
                                                         double *selectivity) const {
   if (!selectivity || prefix.empty() || !m_string_stats) return false;
 
@@ -667,7 +667,7 @@ bool ColumnStatistics::estimate_like_prefix_selectivity(const std::string &prefi
   auto matches = [&](const std::string &value) {
     if (value.size() < prefix.size()) return false;
 
-    if (!case_insensitive) return value.compare(0, prefix.size(), prefix) == 0;
+    if (!case_insensitive) return std::string_view(value).substr(0, prefix.size()) == prefix;
 
     for (size_t i = 0; i < prefix.size(); ++i) {
       if (ascii_lower(static_cast<unsigned char>(value[i])) != ascii_lower(static_cast<unsigned char>(prefix[i])))

@@ -53,6 +53,7 @@
 #include "storage/rapid_engine/optimizer/optimizer.h"
 #include "storage/rapid_engine/optimizer/rules/join_reorder.h"
 #include "storage/rapid_engine/optimizer/utils.h"
+#include "storage/rapid_engine/utils/SIMD.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
@@ -103,450 +104,29 @@ double FinishCost(double startup, double streaming, double reusable, double *sta
   if (reusable_out != nullptr) *reusable_out = reusable;
   return startup + streaming;
 }
+
+// Multiplier applied to the calibrated CPU factor (1.0 = no vector gain).
+// rapid_arch_inf.h decides which ISA kernels this build carries;
+// SIMD::simd_support() reports the tier the running CPU can actually dispatch to,
+// the same routing the executor's kernels use. Do not probe CPU features
+// independently here: a build without AVX2 kernels cannot earn an AVX2 price.
+double VectorizationFactor() {
+  using ShannonBase::Utils::SIMD::SIMDType;
+  switch (ShannonBase::Utils::SIMD::simd_support()) {
+    case SIMDType::AVX2:
+      return 0.4;  // 2.5x
+    case SIMDType::AVX:
+      return 0.5;  // 2x width over 128-bit
+    case SIMDType::NEON:
+      return 0.5;  // 2x (4 floats / 2 doubles per vector)
+    case SIMDType::SSE4_2:
+    case SIMDType::SSE4_1:
+      return 0.6;  // 1.67x
+    default:
+      return 0.9;  // no dispatched SIMD kernel
+  }
+}
 }  // namespace
-
-std::unordered_map<CostEstimator::EngineType, CostEstimator *> CostModelServer::instances_;
-std::mutex CostModelServer::instance_mutex_;
-
-/**
- *   MySQL Cost Model Reference:
- * - Row evaluation cost: 0.1 (CPU cost per row)
- * - Key comparison cost: 0.05 (CPU cost per key comparison)
- * - Memory block read cost: 0.25 (reading a block from memory)
- * - Disk block read cost: 1.0 (reading a block from disk)
- * - Disk seek cost: 2.0 (seek operation cost)
- */
-CostEstimator *CostModelServer::Instance(CostEstimator::EngineType type) {
-  std::lock_guard<std::mutex> lock(instance_mutex_);
-  auto it = instances_.find(type);
-  if (it != instances_.end()) return it->second;
-
-  if (type == CostEstimator::EngineType::RAPID) {
-    double cpu_factor{MySQLCostConstants::ROW_EVALUATE_COST}, mem_factor{MySQLCostConstants::MEMORY_BLOCK_READ},
-        io_factor{MySQLCostConstants::IO_BLOCK_READ};
-    double vectorization_speedup{1.0};  // Will adjust based on SIMD
-    double columnar_efficiency{RapidCostConstants::kColumnarEfficiency};
-    double compression_benefit{RapidCostConstants::kCompressionBenefit};
-#ifdef SHANNON_X86_PLATFORM
-    bool has_avx512 = __builtin_cpu_supports("avx512f");
-    bool has_avx2 = __builtin_cpu_supports("avx2");
-    bool has_sse4_2 = __builtin_cpu_supports("sse4.2");
-
-    if (has_avx512) {
-      // AVX-512: process 16 floats or 8 doubles per instruction
-      vectorization_speedup = 0.25;  // 4x speedup (75% cost reduction)
-    } else if (has_avx2) {
-      // AVX2: process 8 floats or 4 doubles per instruction
-      vectorization_speedup = 0.4;  // 2.5x speedup (60% cost reduction)
-    } else if (has_sse4_2) {
-      // SSE4.2: process 4 floats or 2 doubles per instruction
-      vectorization_speedup = 0.6;  // 1.67x speedup (40% cost reduction)
-    } else {
-      // No SIMD: minimal vectorization benefit
-      vectorization_speedup = 0.9;  // 1.11x speedup (10% cost reduction)
-    }
-#elif defined(SHANNON_ARM_PLATFORM)
-#ifdef SHANNON_ARM_VECT_SUPPORTED
-    // ARM NEON: process 4 floats or 2 doubles per instruction
-    vectorization_speedup = 0.5;  // 2x speedup (50% cost reduction)
-#else
-    // No SIMD support
-    vectorization_speedup = 0.9;  // Minimal benefit
-#endif
-#else
-    // Unknown platform: conservative estimate
-    vectorization_speedup = 0.8;
-#endif
-    // No intra-query parallelism discount: see kParallelismFactor. This used to
-    // scale the CPU factor down by core count (0.5 at 64 cores), promising the
-    // hypergraph optimizer a speedup the executor cannot deliver.
-    const double parallelism_factor{RapidCostConstants::kParallelismFactor};
-    // CPU factor: MySQL baseline * columnar * vectorization * parallelism
-    cpu_factor =
-        MySQLCostConstants::ROW_EVALUATE_COST * columnar_efficiency * vectorization_speedup * parallelism_factor;
-
-    // Memory factor: MySQL baseline * columnar efficiency
-    // (Columnar access has better cache locality)
-    mem_factor = MySQLCostConstants::MEMORY_BLOCK_READ * columnar_efficiency;
-
-    // I/O factor: MySQL baseline * compression benefit
-    // (Compression significantly reduces I/O)
-    // Note: Rapid is in-memory, so I/O is actually memory access
-    io_factor = MySQLCostConstants::MEMORY_BLOCK_READ * compression_benefit;
-
-    cpu_factor = std::max(cpu_factor, MIN_CPU_FACTOR);
-    mem_factor = std::max(mem_factor, MIN_MEM_FACTOR);
-    io_factor = std::max(io_factor, MIN_IO_FACTOR);
-    auto *estimator = new RpdCostEstimator(cpu_factor, mem_factor, io_factor);
-    instances_[type] = estimator;
-    return estimator;
-  }
-
-  // EngineType has no other member with an estimator behind it: RAPID is
-  // the only engine Rapid costs, and MYSQL exists to spell "no Rapid
-  // estimator". Every caller null-checks the result, so returning nullptr is
-  // the contract rather than a gap to fill.
-  return nullptr;
-}
-
-double SelectivityEstimator::estimate_selectivity(const TABLE *table, const Item *condition) {
-  bool dummy{false};
-  return SelectivityEstimator::estimate_predicate_selectivity_internal(table, condition, &dummy);
-}
-
-double SelectivityEstimator::estimate_selectivity(const JoinHypergraph &graph, AccessPath *path) {
-  if (!path) return 1.0;
-
-  switch (path->type) {
-    case AccessPath::FILTER:
-      return estimate_filter_selectivity(graph, path);
-    case AccessPath::AGGREGATE:
-      return estimate_aggregate_selectivity(graph, path);
-    case AccessPath::HASH_JOIN:
-    case AccessPath::NESTED_LOOP_JOIN:
-      return estimate_join_selectivity(graph, path);
-    default:
-      return 1.0;
-  }
-
-  return 1.0;
-}
-
-double SelectivityEstimator::estimate_join_selectivity(const Item_field *left_field, const Item_field *right_field) {
-  if (!left_field || !left_field->field || !left_field->field->table || !right_field || !right_field->field ||
-      !right_field->field->table)
-    return SelectivityEstimator::kDefaultJoinSelectivity;
-
-  Imcs::RpdTable *left_rpd = Utils::rpd_lookup_func()(left_field->field->table);
-  Imcs::RpdTable *right_rpd = Utils::rpd_lookup_func()(right_field->field->table);
-
-  if (!left_rpd || !right_rpd) return SelectivityEstimator::kDefaultJoinSelectivity;
-
-  //  using NDV
-  uint32_t left_col_idx = left_field->field->field_index();
-  uint32_t right_col_idx = right_field->field->field_index();
-
-  size_t left_ndv{0};
-  size_t right_ndv{0};
-  if (auto *left_stats = left_rpd->get_column_stats(left_col_idx))
-    left_ndv = static_cast<size_t>(left_stats->planning_snapshot(*left_rpd).ndv);
-
-  if (auto *right_stats = right_rpd->get_column_stats(right_col_idx))
-    right_ndv = static_cast<size_t>(right_stats->planning_snapshot(*right_rpd).ndv);
-
-  if (left_ndv == 0 || right_ndv == 0) return SelectivityEstimator::kDefaultJoinSelectivity;
-
-  // calc: 1 / max(NDV_L, NDV_R)
-  double sel = 1.0 / static_cast<double>(std::max(left_ndv, right_ndv));
-  return std::max(SelectivityEstimator::kMinJoinSelectivity, std::min(SelectivityEstimator::kMaxJoinSelectivity, sel));
-}
-
-double SelectivityEstimator::estimate_join_selectivity(const std::vector<Item *> &join_conditions) {
-  if (join_conditions.empty()) return SelectivityEstimator::kDefaultJoinSelectivity;
-
-  double combined{1.0};
-  int eq_count{0};
-
-  for (const Item *cond : join_conditions) {
-    if (!cond) continue;
-
-    double sel = estimate_join_item_selectivity(cond);
-    if (sel < SelectivityEstimator::kDefaultJoinSelectivity + 1e-9 &&
-        sel > SelectivityEstimator::kDefaultJoinSelectivity - 1e-9) {
-      if (!cond || cond->type() != Item::FUNC_ITEM) continue;
-      const auto *f = static_cast<const Item_func *>(cond);
-      if (f->functype() != Item_func::EQ_FUNC) continue;
-      if (f->argument_count() != 2) continue;
-    }
-
-    combined *= sel;
-    ++eq_count;
-  }
-  if (eq_count == 0) return SelectivityEstimator::kDefaultJoinSelectivity;
-
-  return std::max(SelectivityEstimator::kMinJoinSelectivity,
-                  std::min(SelectivityEstimator::kMaxJoinSelectivity, combined));
-}
-
-double SelectivityEstimator::estimate_join_item_selectivity(const Item *condition) {
-  if (!condition || condition->type() != Item::FUNC_ITEM) return SelectivityEstimator::kDefaultJoinSelectivity;
-
-  const auto *func = static_cast<const Item_func *>(condition);
-
-  // only deal with `EQ_FUNC ( t1.a = t2.b )`
-  if (func->functype() != Item_func::EQ_FUNC || func->argument_count() != 2)
-    return SelectivityEstimator::kDefaultJoinSelectivity;
-
-  const Item *lhs = func->arguments()[0];
-  const Item *rhs = func->arguments()[1];
-
-  if (lhs->type() != Item::FIELD_ITEM || rhs->type() != Item::FIELD_ITEM)
-    return SelectivityEstimator::kDefaultJoinSelectivity;
-
-  return SelectivityEstimator::estimate_join_selectivity(static_cast<const Item_field *>(lhs),
-                                                         static_cast<const Item_field *>(rhs));
-}
-
-double SelectivityEstimator::estimate_filter_selectivity(const JoinHypergraph &graph, AccessPath *path) {
-  if (path->type != AccessPath::FILTER) return 1.0;
-
-  auto &f = path->filter();
-  if (!f.condition) return 1.0;
-
-  table_map covered_tables = Utils::get_tablescovered(f.child);
-  std::vector<TABLE *> tables = get_tables_from_tablemap(covered_tables, graph);
-  if (tables.empty()) return 1.0;
-
-  double combined_selectivity{1.0};
-  bool has_any_estimate{false};
-
-  auto *est = CostModelServer::Instance(CostEstimator::EngineType::RAPID);
-  if (!est) return RapidCostConstants::kUnknownPredicateSelectivity;
-
-  for (TABLE *table : tables) {
-    double table_selectivity = SelectivityEstimator::estimate_selectivity(table, f.condition);
-    if (table_selectivity < 1.0) {
-      combined_selectivity *= table_selectivity;
-      has_any_estimate = true;
-    }
-  }
-
-  if (!has_any_estimate) combined_selectivity = RapidCostConstants::kUnestimatedFilterSelectivity;
-  return std::max(0.0001, std::min(1.0, combined_selectivity));
-}
-
-double SelectivityEstimator::estimate_aggregate_selectivity(const JoinHypergraph &graph, AccessPath *path) {
-  if (path->type != AccessPath::AGGREGATE) return 1.0;
-
-  auto &agg = path->aggregate();
-  if (!agg.child) return 1.0;
-
-  double input_rows = agg.child->num_output_rows();
-  if (input_rows <= 1.0) return 1.0;
-
-  table_map covered = ShannonBase::Optimizer::Utils::get_tablescovered(path);
-  std::vector<TABLE *> tables = get_tables_from_tablemap(covered, graph);
-
-  if (tables.empty()) return std::sqrt(input_rows) / input_rows;
-
-  TABLE *primary_table = tables[0];
-  auto *rpd_table = Utils::rpd_lookup_func()(primary_table);
-
-  if (!rpd_table) return std::sqrt(input_rows) / input_rows;
-
-  const auto &table_meta = rpd_table->meta();
-  std::vector<uint64_t> ndv_values;
-  for (const auto &field : table_meta.fields) {
-    if (field.statistics) {
-      const uint64_t ndv = field.statistics->get_basic_stats().distinct_count.load(std::memory_order_acquire);
-      if (ndv > 0) {
-        ndv_values.push_back(ndv);
-      }
-    }
-  }
-
-  if (ndv_values.empty()) return std::sqrt(input_rows) / input_rows;
-
-  std::sort(ndv_values.begin(), ndv_values.end(), std::greater<uint64_t>());
-
-  uint64_t estimated_ndv{0};
-  if (ndv_values.size() == 1) {
-    estimated_ndv = ndv_values[0];
-  } else {
-    estimated_ndv = estimate_multicolumnNDV(ndv_values, input_rows);
-  }
-
-  double output_rows = std::min(static_cast<double>(estimated_ndv), input_rows);
-  output_rows = std::max(output_rows, std::sqrt(input_rows));
-  return output_rows / input_rows;
-}
-
-double SelectivityEstimator::estimate_join_selectivity(const JoinHypergraph &graph, AccessPath *path) {
-  if (!path) return kDefaultJoinSelectivity;
-
-  // Collect the join conditions from the access path node.
-  std::vector<Item *> join_conds;
-
-  if (path->type == AccessPath::HASH_JOIN) {
-    const auto &hj = path->hash_join();
-    // hj.join_predicate is a vector of Item pointers pushed down from the
-    // optimizer; each element may be a compound Item_cond or a leaf func.
-    for (const Item_eq_base *eq : hj.join_predicate->expr->equijoin_conditions)
-      join_conds.push_back(const_cast<Item_eq_base *>(eq));
-    for (Item *extra : hj.join_predicate->expr->join_conditions) join_conds.push_back(extra);
-  } else if (path->type == AccessPath::NESTED_LOOP_JOIN) {
-    const auto &nlj = path->nested_loop_join();
-    for (const Item_eq_base *eq : nlj.join_predicate->expr->equijoin_conditions)
-      join_conds.push_back(const_cast<Item_eq_base *>(eq));
-    for (Item *extra : nlj.join_predicate->expr->join_conditions) join_conds.push_back(extra);
-  }
-
-  if (join_conds.empty()) return kDefaultJoinSelectivity;
-
-  double combined{1.0};
-  int matched{0};
-
-  for (const Item *cond : join_conds) {
-    if (!cond) continue;
-    double sel = estimate_join_item_selectivity(cond);
-    // estimate_join_item_selectivity returns kDefaultJoinSelectivity (0.1)
-    // when it cannot resolve statistics.  Only fold in estimates that are
-    // genuinely stat-derived (i.e. not exactly the fallback magic number).
-    const bool is_fallback = (std::fabs(sel - kDefaultJoinSelectivity) < 1e-9);
-    combined *= sel;
-    if (!is_fallback) ++matched;
-  }
-
-  if (matched == 0) return kDefaultJoinSelectivity;
-
-  return std::max(kMinJoinSelectivity, std::min(kMaxJoinSelectivity, combined));
-}
-
-std::vector<TABLE *> SelectivityEstimator::get_tables_from_tablemap(table_map tmap, const JoinHypergraph &graph) {
-  std::vector<TABLE *> tables;
-
-  for (size_t node_idx = 0; node_idx < graph.nodes.size(); ++node_idx) {
-    TABLE *table = graph.nodes[node_idx].table();
-    if (!table) continue;
-
-    table_map table_bit = table->pos_in_table_list->map();
-    if (tmap & table_bit) {
-      tables.push_back(table);
-    }
-  }
-
-  return tables;
-}
-
-uint64_t SelectivityEstimator::estimate_singlecolumnNDV(TABLE *table, Item *group_item, double input_rows) {
-  if (!table || !group_item) return 0;
-
-  if (group_item->type() != Item::FIELD_ITEM) return static_cast<uint64_t>(std::sqrt(input_rows));
-
-  auto *field_item = static_cast<Item_field *>(group_item);
-  if (field_item->field->table != table) return 0;
-
-  uint32_t col_idx = field_item->field->field_index();
-  auto *col_stats = SelectivityEstimator::get_column_statistics(table, col_idx);
-
-  if (!col_stats) return static_cast<uint64_t>(std::sqrt(input_rows));
-
-  const auto &basic = col_stats->get_basic_stats();
-  uint64_t ndv = basic.distinct_count;
-  return std::min(ndv, static_cast<uint64_t>(input_rows));
-}
-
-uint64_t SelectivityEstimator::estimate_multicolumnNDV(const std::vector<uint64_t> &column_ndvs, double input_rows) {
-  if (column_ndvs.empty()) return 0;
-  if (column_ndvs.size() == 1) return column_ndvs[0];
-
-  uint64_t ndv1 = column_ndvs[0];
-  uint64_t ndv2 = column_ndvs[1];
-
-  double geometric_mean = std::sqrt(static_cast<double>(ndv1) * static_cast<double>(ndv2));
-
-  constexpr double correlation_factor{1.5};
-  uint64_t combined_ndv = static_cast<uint64_t>(geometric_mean * correlation_factor);
-
-  if (column_ndvs.size() > 2) {
-    for (size_t i = 2; i < column_ndvs.size(); ++i) {
-      double growth_factor = 1.0 + 0.5 / i;
-      combined_ndv = static_cast<uint64_t>(combined_ndv * growth_factor);
-    }
-  }
-
-  combined_ndv = std::min(combined_ndv, static_cast<uint64_t>(input_rows));
-  combined_ndv = std::max(combined_ndv, ndv1);
-
-  return combined_ndv;
-}
-
-Imcs::ColumnStatistics *SelectivityEstimator::get_column_statistics(TABLE *table, uint32_t col_idx) {
-  if (!table) return nullptr;
-
-  auto *rpd_table = Utils::rpd_lookup_func()(table);
-  if (!rpd_table) return nullptr;
-
-  const auto &table_meta = rpd_table->meta();
-  if (col_idx >= table_meta.fields.size()) return nullptr;
-
-  return table_meta.fields[col_idx].statistics.get();
-}
-
-double SelectivityEstimator::estimate_predicate_selectivity_internal(const TABLE *table, const Item *condition,
-                                                                     bool *can_use_storage_index) {
-  if (!condition) return 1.0;
-  *can_use_storage_index = false;
-  auto get_rapid_table = [&](const TABLE *table) -> Imcs::RpdTable * {
-    if (!table || !table->file) return nullptr;
-    auto share = ShannonBase::loaded_tables()->get(table->s->db.str, table->s->table_name.str);
-    if (!share) return nullptr;
-    return ShannonBase::Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
-  };
-
-  // Get Rapid table for statistics
-  auto *rpd_table = get_rapid_table(table);
-  if (!rpd_table) {
-    return SelectivityEstimator::estimate_selectivity_fallback(condition);
-  }
-
-  // Parse Item tree to extract predicates
-  PredicateAnalyzer analyzer(table, rpd_table);
-  double selectivity = analyzer.analyze(condition, can_use_storage_index);
-  return selectivity;
-}
-
-double SelectivityEstimator::estimate_selectivity_fallback(const Item *condition) {
-  if (!condition) return 1.0;
-
-  // Simple heuristics based on Item type
-  switch (condition->type()) {
-    case Item::FUNC_ITEM: {
-      Item_func *func = static_cast<Item_func *>(const_cast<Item *>(condition));
-      switch (func->functype()) {
-        case Item_func::EQ_FUNC:
-          return 0.1;  // Equality: 10%
-        case Item_func::LT_FUNC:
-        case Item_func::LE_FUNC:
-        case Item_func::GT_FUNC:
-        case Item_func::GE_FUNC:
-          return 0.33;  // Range: 33%
-        case Item_func::BETWEEN:
-          return 0.25;  // Between: 25%
-        case Item_func::IN_FUNC:
-          return 0.2;  // IN: 20%
-        default:
-          return RapidCostConstants::kUnknownPredicateSelectivity;  // Unknown: 50%
-      }
-    } break;
-    case Item::COND_ITEM: {
-      Item_cond *cond = static_cast<Item_cond *>(const_cast<Item *>(condition));
-      if (cond->functype() == Item_func::COND_AND_FUNC) {
-        // AND: multiply selectivities
-        double sel{1.0};
-        List_iterator<Item> li(*cond->argument_list());
-        Item *arg;
-        while ((arg = li++)) {
-          sel *= SelectivityEstimator::estimate_selectivity_fallback(arg);
-        }
-        return sel;
-      } else if (cond->functype() == Item_func::COND_OR_FUNC) {
-        // OR: 1 - product of (1 - selectivity)
-        double prob_none{1.0};
-        List_iterator<Item> li(*cond->argument_list());
-        Item *arg;
-        while ((arg = li++)) {
-          double s = SelectivityEstimator::estimate_selectivity_fallback(arg);
-          prob_none *= (1.0 - s);
-        }
-        return 1.0 - prob_none;
-      }
-      return RapidCostConstants::kUnknownPredicateSelectivity;
-    } break;
-    default:
-      return RapidCostConstants::kUnknownPredicateSelectivity;  // Unknown: 50%
-  }
-}
 
 /**
  * for fast estimation under without tree structure (only metadata) situations.
@@ -1248,30 +828,7 @@ double RpdCostEstimator::calculate_memory_bandwidth_cost(TABLE *table, ha_rows t
  *
  * Returns a discount factor based on SIMD capabilities
  */
-double RpdCostEstimator::get_vectorization_efficiency_factor() {
-  double factor{1.0};
-#ifdef SHANNON_X86_PLATFORM
-  bool has_avx512 = __builtin_cpu_supports("avx512f");
-  bool has_avx2 = __builtin_cpu_supports("avx2");
-
-  if (has_avx512) {
-    factor = 0.6;  // 40% speedup from AVX-512
-  } else if (has_avx2) {
-    factor = 0.75;  // 25% speedup from AVX2
-  } else {
-    factor = 0.9;  // 10% speedup from SSE
-  }
-#elif defined(SHANNON_ARM_PLATFORM)
-#ifdef SHANNON_ARM_VECT_SUPPORTED
-  factor = 0.75;  // NEON vectorization
-#else
-  factor = 0.95;  // Limited vectorization
-#endif
-#else
-  factor = 0.95;  // Generic platform
-#endif
-  return factor;
-}
+double RpdCostEstimator::get_vectorization_efficiency_factor() { return VectorizationFactor(); }
 
 /**
  * Detailed hash join cost calculation
@@ -1319,6 +876,101 @@ Imcs::RpdTable *RpdCostEstimator::get_rapid_table(TABLE *table) {
   if (!share) return nullptr;
 
   return ShannonBase::Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
+}
+
+/**
+ * calc the cost of `query_plan`, the total query tree.
+ */
+double RpdCostEstimator::cost(const Plan &plan) {
+  if (!plan) return 0.0;
+
+  double total_cost{0.0};
+  for (const auto &child : plan->children) {
+    total_cost += cost(child);
+  }
+
+  double node_self_cost{0.0};
+  switch (plan->type()) {
+    case PlanNode::Type::SCAN: {
+      auto *scan = static_cast<const ScanTable *>(plan.get());
+      size_t num_imcus = scan->rpd_table ? scan->rpd_table->meta().total_imcus.load() : 0;
+      // Base cost = (IMCU count * IO factor) + (estimated rows * CPU factor)
+      node_self_cost =
+          (num_imcus * m_io_factor) + (scan->estimated_rows * m_cpu_factor * RapidCostConstants::kPlanScanPerRow);
+
+      // If Storage Index pruning is enabled (set in prune.cpp)
+      // Assume only a small portion of IMCUs need to be scanned
+      if (scan->use_storage_index) {
+        node_self_cost *= RapidCostConstants::kPlanStorageIndexDiscount;
+      }
+
+      if (scan->limit || scan->order) {
+        // more a bit of  CPU cost and heap management cost
+        node_self_cost += scan->estimated_rows * m_cpu_factor * RapidCostConstants::kPlanSortPrepPerRow;
+      }
+    } break;
+    case PlanNode::Type::HASH_JOIN: {
+      // Costs of left and right subtrees are already included in total_cost
+      // Calculate the matching cost of Hash Join itself here
+      double probe_rows = plan->children[0]->estimated_rows;
+      double build_rows = plan->children[1]->estimated_rows;
+
+      // Hash build cost (usually on the right) + hash probe cost (left)
+      double build_cost = build_rows * m_memory_factor * RapidCostConstants::kPlanHashBuildPerRow;
+      double probe_cost = probe_rows * m_cpu_factor * RapidCostConstants::kPlanHashProbePerRow;
+      node_self_cost = build_cost + probe_cost;
+    } break;
+    case PlanNode::Type::FILTER: {
+      // CPU consumption of vectorized Filter is very low
+      node_self_cost = plan->children[0]->estimated_rows * m_cpu_factor * RapidCostConstants::kPlanFilterPerRow;
+    } break;
+    case PlanNode::Type::LOCAL_AGGREGATE:
+    case PlanNode::Type::GLOBAL_AGGREGATE: {
+      // Aggregation overhead: depends on input row count
+      node_self_cost = plan->children[0]->estimated_rows * m_cpu_factor * RapidCostConstants::kPlanAggregatePerRow;
+    } break;
+    case PlanNode::Type::TOP_N: {
+      if (plan->children.empty() || !plan->children[0]) {
+        node_self_cost = 0.0;
+        break;
+      }
+
+      auto *top_n = static_cast<const TopN *>(plan.get());
+      double input_rows = plan->children[0]->estimated_rows;
+      double limit_rows = static_cast<double>(top_n->limit);
+      if (input_rows <= 0) {
+        node_self_cost = 0.0;
+        break;
+      }
+
+      if (limit_rows > 0 && limit_rows < input_rows) {
+        // case A: heap sort (Top-K) - O(N log K)
+        node_self_cost =
+            input_rows * std::log2(limit_rows + 1) * m_cpu_factor * RapidCostConstants::kPlanHeapSortPerRow;
+      } else {
+        // case B: full sort - O(N log N)
+        node_self_cost =
+            input_rows * std::log2(input_rows + 1) * m_cpu_factor * RapidCostConstants::kPlanFullSortPerRow;
+      }
+    } break;
+    case PlanNode::Type::LIMIT: {
+      // Mainly sorting or truncation of result sets
+      node_self_cost = m_cpu_factor * RapidCostConstants::kPlanLimitCost;
+    } break;
+    case PlanNode::Type::MYSQL_NATIVE: {
+      auto *mysql = static_cast<const MySQLNative *>(plan.get());
+      // fallback to MySQL, then using MySQL original cost. That cost is expressed in MySQL's
+      // own units (calibrated around ROW_EVALUATE_COST); convert it into Rapid units with the
+      // same ratio used to derive m_cpu_factor from ROW_EVALUATE_COST, so hybrid plans don't sum
+      // InnoDB-scale and Rapid-scale numbers directly.
+      double native_to_rapid_ratio = m_cpu_factor / MySQLCostConstants::ROW_EVALUATE_COST;
+      node_self_cost = mysql->original_path->cost() * native_to_rapid_ratio;
+    } break;
+    default:
+      node_self_cost = m_cpu_factor;
+      break;
+  }
+  return total_cost + node_self_cost;
 }
 
 double PredicateAnalyzer::analyze(const Item *condition, bool *can_use_si) {
@@ -1557,99 +1209,417 @@ double PredicateAnalyzer::extract_numeric_value(const Item *item) {
   }
 }
 
-/**
- * calc the cost of `query_plan`, the total query tree.
- */
-double RpdCostEstimator::cost(const Plan &plan) {
-  if (!plan) return 0.0;
+double SelectivityEstimator::estimate_selectivity(const TABLE *table, const Item *condition) {
+  bool dummy{false};
+  return SelectivityEstimator::estimate_predicate_selectivity_internal(table, condition, &dummy);
+}
 
-  double total_cost{0.0};
-  for (const auto &child : plan->children) {
-    total_cost += cost(child);
+double SelectivityEstimator::estimate_selectivity(const JoinHypergraph &graph, AccessPath *path) {
+  if (!path) return 1.0;
+
+  switch (path->type) {
+    case AccessPath::FILTER:
+      return estimate_filter_selectivity(graph, path);
+    case AccessPath::AGGREGATE:
+      return estimate_aggregate_selectivity(graph, path);
+    case AccessPath::HASH_JOIN:
+    case AccessPath::NESTED_LOOP_JOIN:
+      return estimate_join_selectivity(graph, path);
+    default:
+      return 1.0;
   }
 
-  double node_self_cost{0.0};
-  switch (plan->type()) {
-    case PlanNode::Type::SCAN: {
-      auto *scan = static_cast<const ScanTable *>(plan.get());
-      size_t num_imcus = scan->rpd_table ? scan->rpd_table->meta().total_imcus.load() : 0;
-      // Base cost = (IMCU count * IO factor) + (estimated rows * CPU factor)
-      node_self_cost =
-          (num_imcus * m_io_factor) + (scan->estimated_rows * m_cpu_factor * RapidCostConstants::kPlanScanPerRow);
+  return 1.0;
+}
 
-      // If Storage Index pruning is enabled (set in prune.cpp)
-      // Assume only a small portion of IMCUs need to be scanned
-      if (scan->use_storage_index) {
-        node_self_cost *= RapidCostConstants::kPlanStorageIndexDiscount;
-      }
+double SelectivityEstimator::estimate_join_selectivity(const Item_field *left_field, const Item_field *right_field) {
+  if (!left_field || !left_field->field || !left_field->field->table || !right_field || !right_field->field ||
+      !right_field->field->table)
+    return SelectivityEstimator::kDefaultJoinSelectivity;
 
-      if (scan->limit || scan->order) {
-        // more a bit of  CPU cost and heap management cost
-        node_self_cost += scan->estimated_rows * m_cpu_factor * RapidCostConstants::kPlanSortPrepPerRow;
-      }
-    } break;
-    case PlanNode::Type::HASH_JOIN: {
-      // Costs of left and right subtrees are already included in total_cost
-      // Calculate the matching cost of Hash Join itself here
-      double probe_rows = plan->children[0]->estimated_rows;
-      double build_rows = plan->children[1]->estimated_rows;
+  Imcs::RpdTable *left_rpd = Utils::rpd_lookup_func()(left_field->field->table);
+  Imcs::RpdTable *right_rpd = Utils::rpd_lookup_func()(right_field->field->table);
 
-      // Hash build cost (usually on the right) + hash probe cost (left)
-      double build_cost = build_rows * m_memory_factor * RapidCostConstants::kPlanHashBuildPerRow;
-      double probe_cost = probe_rows * m_cpu_factor * RapidCostConstants::kPlanHashProbePerRow;
-      node_self_cost = build_cost + probe_cost;
-    } break;
-    case PlanNode::Type::FILTER: {
-      // CPU consumption of vectorized Filter is very low
-      node_self_cost = plan->children[0]->estimated_rows * m_cpu_factor * RapidCostConstants::kPlanFilterPerRow;
-    } break;
-    case PlanNode::Type::LOCAL_AGGREGATE:
-    case PlanNode::Type::GLOBAL_AGGREGATE: {
-      // Aggregation overhead: depends on input row count
-      node_self_cost = plan->children[0]->estimated_rows * m_cpu_factor * RapidCostConstants::kPlanAggregatePerRow;
-    } break;
-    case PlanNode::Type::TOP_N: {
-      if (plan->children.empty() || !plan->children[0]) {
-        node_self_cost = 0.0;
-        break;
-      }
+  if (!left_rpd || !right_rpd) return SelectivityEstimator::kDefaultJoinSelectivity;
 
-      auto *top_n = static_cast<const TopN *>(plan.get());
-      double input_rows = plan->children[0]->estimated_rows;
-      double limit_rows = static_cast<double>(top_n->limit);
-      if (input_rows <= 0) {
-        node_self_cost = 0.0;
-        break;
-      }
+  //  using NDV
+  uint32_t left_col_idx = left_field->field->field_index();
+  uint32_t right_col_idx = right_field->field->field_index();
 
-      if (limit_rows > 0 && limit_rows < input_rows) {
-        // case A: heap sort (Top-K) - O(N log K)
-        node_self_cost =
-            input_rows * std::log2(limit_rows + 1) * m_cpu_factor * RapidCostConstants::kPlanHeapSortPerRow;
-      } else {
-        // case B: full sort - O(N log N)
-        node_self_cost =
-            input_rows * std::log2(input_rows + 1) * m_cpu_factor * RapidCostConstants::kPlanFullSortPerRow;
+  size_t left_ndv{0};
+  size_t right_ndv{0};
+  if (auto *left_stats = left_rpd->get_column_stats(left_col_idx))
+    left_ndv = static_cast<size_t>(left_stats->planning_snapshot(*left_rpd).ndv);
+
+  if (auto *right_stats = right_rpd->get_column_stats(right_col_idx))
+    right_ndv = static_cast<size_t>(right_stats->planning_snapshot(*right_rpd).ndv);
+
+  if (left_ndv == 0 || right_ndv == 0) return SelectivityEstimator::kDefaultJoinSelectivity;
+
+  // calc: 1 / max(NDV_L, NDV_R)
+  double sel = 1.0 / static_cast<double>(std::max(left_ndv, right_ndv));
+  return std::max(SelectivityEstimator::kMinJoinSelectivity, std::min(SelectivityEstimator::kMaxJoinSelectivity, sel));
+}
+
+double SelectivityEstimator::estimate_join_selectivity(const std::vector<Item *> &join_conditions) {
+  if (join_conditions.empty()) return SelectivityEstimator::kDefaultJoinSelectivity;
+
+  double combined{1.0};
+  int eq_count{0};
+
+  for (const Item *cond : join_conditions) {
+    if (!cond) continue;
+
+    double sel = estimate_join_item_selectivity(cond);
+    if (sel < SelectivityEstimator::kDefaultJoinSelectivity + 1e-9 &&
+        sel > SelectivityEstimator::kDefaultJoinSelectivity - 1e-9) {
+      if (!cond || cond->type() != Item::FUNC_ITEM) continue;
+
+      const auto *f = static_cast<const Item_func *>(cond);
+      if (f->functype() != Item_func::EQ_FUNC) continue;
+      if (f->argument_count() != 2) continue;
+    }
+
+    combined *= sel;
+    ++eq_count;
+  }
+  if (eq_count == 0) return SelectivityEstimator::kDefaultJoinSelectivity;
+
+  return std::max(SelectivityEstimator::kMinJoinSelectivity,
+                  std::min(SelectivityEstimator::kMaxJoinSelectivity, combined));
+}
+
+double SelectivityEstimator::estimate_join_item_selectivity(const Item *condition) {
+  if (!condition || condition->type() != Item::FUNC_ITEM) return SelectivityEstimator::kDefaultJoinSelectivity;
+
+  const auto *func = static_cast<const Item_func *>(condition);
+
+  // only deal with `EQ_FUNC ( t1.a = t2.b )`
+  if (func->functype() != Item_func::EQ_FUNC || func->argument_count() != 2)
+    return SelectivityEstimator::kDefaultJoinSelectivity;
+
+  const Item *lhs = func->arguments()[0];
+  const Item *rhs = func->arguments()[1];
+
+  if (lhs->type() != Item::FIELD_ITEM || rhs->type() != Item::FIELD_ITEM)
+    return SelectivityEstimator::kDefaultJoinSelectivity;
+
+  return SelectivityEstimator::estimate_join_selectivity(static_cast<const Item_field *>(lhs),
+                                                         static_cast<const Item_field *>(rhs));
+}
+
+double SelectivityEstimator::estimate_filter_selectivity(const JoinHypergraph &graph, AccessPath *path) {
+  if (path->type != AccessPath::FILTER) return 1.0;
+
+  auto &f = path->filter();
+  if (!f.condition) return 1.0;
+
+  table_map covered_tables = Utils::get_tablescovered(f.child);
+  std::vector<TABLE *> tables = get_tables_from_tablemap(covered_tables, graph);
+  if (tables.empty()) return 1.0;
+
+  double combined_selectivity{1.0};
+  bool has_any_estimate{false};
+
+  auto *est = CostModelServer::Instance(CostEstimator::EngineType::RAPID);
+  if (!est) return RapidCostConstants::kUnknownPredicateSelectivity;
+
+  for (TABLE *table : tables) {
+    double table_selectivity = SelectivityEstimator::estimate_selectivity(table, f.condition);
+    if (table_selectivity < 1.0) {
+      combined_selectivity *= table_selectivity;
+      has_any_estimate = true;
+    }
+  }
+
+  if (!has_any_estimate) combined_selectivity = RapidCostConstants::kUnestimatedFilterSelectivity;
+  return std::max(0.0001, std::min(1.0, combined_selectivity));
+}
+
+double SelectivityEstimator::estimate_aggregate_selectivity(const JoinHypergraph &graph, AccessPath *path) {
+  if (path->type != AccessPath::AGGREGATE) return 1.0;
+
+  auto &agg = path->aggregate();
+  if (!agg.child) return 1.0;
+
+  double input_rows = agg.child->num_output_rows();
+  if (input_rows <= 1.0) return 1.0;
+
+  table_map covered = ShannonBase::Optimizer::Utils::get_tablescovered(path);
+  std::vector<TABLE *> tables = get_tables_from_tablemap(covered, graph);
+
+  if (tables.empty()) return std::sqrt(input_rows) / input_rows;
+
+  TABLE *primary_table = tables[0];
+  auto *rpd_table = Utils::rpd_lookup_func()(primary_table);
+
+  if (!rpd_table) return std::sqrt(input_rows) / input_rows;
+
+  const auto &table_meta = rpd_table->meta();
+  std::vector<uint64_t> ndv_values;
+  for (const auto &field : table_meta.fields) {
+    if (field.statistics) {
+      const uint64_t ndv = field.statistics->get_basic_stats().distinct_count.load(std::memory_order_acquire);
+      if (ndv > 0) {
+        ndv_values.push_back(ndv);
+      }
+    }
+  }
+
+  if (ndv_values.empty()) return std::sqrt(input_rows) / input_rows;
+
+  std::sort(ndv_values.begin(), ndv_values.end(), std::greater<uint64_t>());
+
+  uint64_t estimated_ndv{0};
+  if (ndv_values.size() == 1) {
+    estimated_ndv = ndv_values[0];
+  } else {
+    estimated_ndv = estimate_multicolumnNDV(ndv_values, input_rows);
+  }
+
+  double output_rows = std::min(static_cast<double>(estimated_ndv), input_rows);
+  output_rows = std::max(output_rows, std::sqrt(input_rows));
+  return output_rows / input_rows;
+}
+
+double SelectivityEstimator::estimate_join_selectivity(const JoinHypergraph &graph, AccessPath *path) {
+  if (!path) return kDefaultJoinSelectivity;
+
+  // Collect the join conditions from the access path node.
+  std::vector<Item *> join_conds;
+
+  if (path->type == AccessPath::HASH_JOIN) {
+    const auto &hj = path->hash_join();
+    // hj.join_predicate is a vector of Item pointers pushed down from the
+    // optimizer; each element may be a compound Item_cond or a leaf func.
+    for (const Item_eq_base *eq : hj.join_predicate->expr->equijoin_conditions)
+      join_conds.push_back(const_cast<Item_eq_base *>(eq));
+    for (Item *extra : hj.join_predicate->expr->join_conditions) join_conds.push_back(extra);
+  } else if (path->type == AccessPath::NESTED_LOOP_JOIN) {
+    const auto &nlj = path->nested_loop_join();
+    for (const Item_eq_base *eq : nlj.join_predicate->expr->equijoin_conditions)
+      join_conds.push_back(const_cast<Item_eq_base *>(eq));
+    for (Item *extra : nlj.join_predicate->expr->join_conditions) join_conds.push_back(extra);
+  }
+
+  if (join_conds.empty()) return kDefaultJoinSelectivity;
+
+  double combined{1.0};
+  int matched{0};
+
+  for (const Item *cond : join_conds) {
+    if (!cond) continue;
+    double sel = estimate_join_item_selectivity(cond);
+    // estimate_join_item_selectivity returns kDefaultJoinSelectivity (0.1)
+    // when it cannot resolve statistics.  Only fold in estimates that are
+    // genuinely stat-derived (i.e. not exactly the fallback magic number).
+    const bool is_fallback = (std::fabs(sel - kDefaultJoinSelectivity) < 1e-9);
+    combined *= sel;
+    if (!is_fallback) ++matched;
+  }
+
+  if (matched == 0) return kDefaultJoinSelectivity;
+
+  return std::max(kMinJoinSelectivity, std::min(kMaxJoinSelectivity, combined));
+}
+
+std::vector<TABLE *> SelectivityEstimator::get_tables_from_tablemap(table_map tmap, const JoinHypergraph &graph) {
+  std::vector<TABLE *> tables;
+
+  for (size_t node_idx = 0; node_idx < graph.nodes.size(); ++node_idx) {
+    TABLE *table = graph.nodes[node_idx].table();
+    if (!table) continue;
+
+    table_map table_bit = table->pos_in_table_list->map();
+    if (tmap & table_bit) {
+      tables.push_back(table);
+    }
+  }
+
+  return tables;
+}
+
+uint64_t SelectivityEstimator::estimate_singlecolumnNDV(TABLE *table, Item *group_item, double input_rows) {
+  if (!table || !group_item) return 0;
+
+  if (group_item->type() != Item::FIELD_ITEM) return static_cast<uint64_t>(std::sqrt(input_rows));
+
+  auto *field_item = static_cast<Item_field *>(group_item);
+  if (field_item->field->table != table) return 0;
+
+  uint32_t col_idx = field_item->field->field_index();
+  auto *col_stats = SelectivityEstimator::get_column_statistics(table, col_idx);
+
+  if (!col_stats) return static_cast<uint64_t>(std::sqrt(input_rows));
+
+  const auto &basic = col_stats->get_basic_stats();
+  uint64_t ndv = basic.distinct_count;
+  return std::min(ndv, static_cast<uint64_t>(input_rows));
+}
+
+uint64_t SelectivityEstimator::estimate_multicolumnNDV(const std::vector<uint64_t> &column_ndvs, double input_rows) {
+  if (column_ndvs.empty()) return 0;
+  if (column_ndvs.size() == 1) return column_ndvs[0];
+
+  uint64_t ndv1 = column_ndvs[0];
+  uint64_t ndv2 = column_ndvs[1];
+
+  double geometric_mean = std::sqrt(static_cast<double>(ndv1) * static_cast<double>(ndv2));
+
+  constexpr double correlation_factor{1.5};
+  uint64_t combined_ndv = static_cast<uint64_t>(geometric_mean * correlation_factor);
+
+  if (column_ndvs.size() > 2) {
+    for (size_t i = 2; i < column_ndvs.size(); ++i) {
+      double growth_factor = 1.0 + 0.5 / i;
+      combined_ndv = static_cast<uint64_t>(combined_ndv * growth_factor);
+    }
+  }
+
+  combined_ndv = std::min(combined_ndv, static_cast<uint64_t>(input_rows));
+  combined_ndv = std::max(combined_ndv, ndv1);
+
+  return combined_ndv;
+}
+
+Imcs::ColumnStatistics *SelectivityEstimator::get_column_statistics(TABLE *table, uint32_t col_idx) {
+  if (!table) return nullptr;
+
+  auto *rpd_table = Utils::rpd_lookup_func()(table);
+  if (!rpd_table) return nullptr;
+
+  const auto &table_meta = rpd_table->meta();
+  if (col_idx >= table_meta.fields.size()) return nullptr;
+
+  return table_meta.fields[col_idx].statistics.get();
+}
+
+double SelectivityEstimator::estimate_predicate_selectivity_internal(const TABLE *table, const Item *condition,
+                                                                     bool *can_use_storage_index) {
+  if (!condition) return 1.0;
+  *can_use_storage_index = false;
+  auto get_rapid_table = [&](const TABLE *table) -> Imcs::RpdTable * {
+    if (!table || !table->file) return nullptr;
+    auto share = ShannonBase::loaded_tables()->get(table->s->db.str, table->s->table_name.str);
+    if (!share) return nullptr;
+    return ShannonBase::Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
+  };
+
+  // Get Rapid table for statistics
+  auto *rpd_table = get_rapid_table(table);
+  if (!rpd_table) {
+    return SelectivityEstimator::estimate_selectivity_fallback(condition);
+  }
+
+  // Parse Item tree to extract predicates
+  PredicateAnalyzer analyzer(table, rpd_table);
+  double selectivity = analyzer.analyze(condition, can_use_storage_index);
+  return selectivity;
+}
+
+double SelectivityEstimator::estimate_selectivity_fallback(const Item *condition) {
+  if (!condition) return 1.0;
+
+  // Simple heuristics based on Item type
+  switch (condition->type()) {
+    case Item::FUNC_ITEM: {
+      Item_func *func = static_cast<Item_func *>(const_cast<Item *>(condition));
+      switch (func->functype()) {
+        case Item_func::EQ_FUNC:
+          return 0.1;  // Equality: 10%
+        case Item_func::LT_FUNC:
+        case Item_func::LE_FUNC:
+        case Item_func::GT_FUNC:
+        case Item_func::GE_FUNC:
+          return 0.33;  // Range: 33%
+        case Item_func::BETWEEN:
+          return 0.25;  // Between: 25%
+        case Item_func::IN_FUNC:
+          return 0.2;  // IN: 20%
+        default:
+          return RapidCostConstants::kUnknownPredicateSelectivity;  // Unknown: 50%
       }
     } break;
-    case PlanNode::Type::LIMIT: {
-      // Mainly sorting or truncation of result sets
-      node_self_cost = m_cpu_factor * RapidCostConstants::kPlanLimitCost;
-    } break;
-    case PlanNode::Type::MYSQL_NATIVE: {
-      auto *mysql = static_cast<const MySQLNative *>(plan.get());
-      // fallback to MySQL, then using MySQL original cost. That cost is expressed in MySQL's
-      // own units (calibrated around ROW_EVALUATE_COST); convert it into Rapid units with the
-      // same ratio used to derive m_cpu_factor from ROW_EVALUATE_COST, so hybrid plans don't sum
-      // InnoDB-scale and Rapid-scale numbers directly.
-      double native_to_rapid_ratio = m_cpu_factor / MySQLCostConstants::ROW_EVALUATE_COST;
-      node_self_cost = mysql->original_path->cost() * native_to_rapid_ratio;
+    case Item::COND_ITEM: {
+      Item_cond *cond = static_cast<Item_cond *>(const_cast<Item *>(condition));
+      if (cond->functype() == Item_func::COND_AND_FUNC) {
+        // AND: multiply selectivities
+        double sel{1.0};
+        List_iterator<Item> li(*cond->argument_list());
+        Item *arg;
+        while ((arg = li++)) {
+          sel *= SelectivityEstimator::estimate_selectivity_fallback(arg);
+        }
+        return sel;
+      } else if (cond->functype() == Item_func::COND_OR_FUNC) {
+        // OR: 1 - product of (1 - selectivity)
+        double prob_none{1.0};
+        List_iterator<Item> li(*cond->argument_list());
+        Item *arg;
+        while ((arg = li++)) {
+          double s = SelectivityEstimator::estimate_selectivity_fallback(arg);
+          prob_none *= (1.0 - s);
+        }
+        return 1.0 - prob_none;
+      }
+      return RapidCostConstants::kUnknownPredicateSelectivity;
     } break;
     default:
-      node_self_cost = m_cpu_factor;
-      break;
+      return RapidCostConstants::kUnknownPredicateSelectivity;  // Unknown: 50%
   }
-  return total_cost + node_self_cost;
+}
+
+std::unordered_map<CostEstimator::EngineType, CostEstimator *> CostModelServer::instances_;
+std::mutex CostModelServer::instance_mutex_;
+
+/**
+ *   MySQL Cost Model Reference:
+ * - Row evaluation cost: 0.1 (CPU cost per row)
+ * - Key comparison cost: 0.05 (CPU cost per key comparison)
+ * - Memory block read cost: 0.25 (reading a block from memory)
+ * - Disk block read cost: 1.0 (reading a block from disk)
+ * - Disk seek cost: 2.0 (seek operation cost)
+ */
+CostEstimator *CostModelServer::Instance(CostEstimator::EngineType type) {
+  std::lock_guard<std::mutex> lock(instance_mutex_);
+  auto it = instances_.find(type);
+  if (it != instances_.end()) return it->second;
+
+  if (type == CostEstimator::EngineType::RAPID) {
+    double cpu_factor{MySQLCostConstants::ROW_EVALUATE_COST}, mem_factor{MySQLCostConstants::MEMORY_BLOCK_READ},
+        io_factor{MySQLCostConstants::IO_BLOCK_READ};
+    const double columnar_efficiency{RapidCostConstants::kColumnarEfficiency};
+    const double compression_benefit{RapidCostConstants::kCompressionBenefit};
+    // No intra-query parallelism discount: see kParallelismFactor. This used to
+    // scale the CPU factor down by core count (0.5 at 64 cores), promising the
+    // hypergraph optimizer a speedup the executor cannot deliver.
+    const double parallelism_factor{RapidCostConstants::kParallelismFactor};
+    // CPU factor: MySQL baseline * columnar * vectorization * parallelism
+    cpu_factor =
+        MySQLCostConstants::ROW_EVALUATE_COST * columnar_efficiency * VectorizationFactor() * parallelism_factor;
+
+    // Memory factor: MySQL baseline * columnar efficiency
+    // (Columnar access has better cache locality)
+    mem_factor = MySQLCostConstants::MEMORY_BLOCK_READ * columnar_efficiency;
+
+    // I/O factor: MySQL baseline * compression benefit
+    // (Compression significantly reduces I/O)
+    // Note: Rapid is in-memory, so I/O is actually memory access
+    io_factor = MySQLCostConstants::MEMORY_BLOCK_READ * compression_benefit;
+
+    cpu_factor = std::max(cpu_factor, MIN_CPU_FACTOR);
+    mem_factor = std::max(mem_factor, MIN_MEM_FACTOR);
+    io_factor = std::max(io_factor, MIN_IO_FACTOR);
+    auto *estimator = new RpdCostEstimator(cpu_factor, mem_factor, io_factor);
+    instances_[type] = estimator;
+    return estimator;
+  }
+
+  // EngineType has no other member with an estimator behind it: RAPID is
+  // the only engine Rapid costs, and MYSQL exists to spell "no Rapid
+  // estimator". Every caller null-checks the result, so returning nullptr is
+  // the contract rather than a gap to fill.
+  return nullptr;
 }
 
 // GROUP BY and both implementations of DISTINCT must agree on cardinality.

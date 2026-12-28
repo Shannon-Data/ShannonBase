@@ -733,6 +733,10 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
 
   // Bit i is set when inline slot i carries the tag, one vector compare per bucket.
   static uint64_t BucketTagMask(const Bucket &bucket, uint16_t tag) {
+#if defined(SHANNON_X86_PLATFORM) && (defined(__SSE2__) || defined(_M_X64))
+    // A fixed eight-lane bucket needs no per-row ISA dispatch or tail loop.
+    if constexpr (kBucketSlots == 8) return Utils::SIMD::bucket_tag_mask_sse2(bucket.tag, tag);
+#endif
     return Utils::SIMD::bucket_tag_mask(bucket.tag, kBucketSlots, tag);
   }
 
