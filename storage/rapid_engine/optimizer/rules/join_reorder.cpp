@@ -83,40 +83,6 @@ ScanTable *StarScan(PlanNode *node) {
 }
 }  // namespace
 
-double JoinReOrder::LookupProbeRows(THD *thd, const AccessPath *outer) {
-  const double rows = outer->num_output_rows();
-  if (!(rows > 0.0)) return rows;
-
-  // A composite EQ_REF can be priced as independent equalities by MySQL.
-  // Carry the correction through subsequent unique lookups only. A filter,
-  // fan-out or outer join breaks that relationship.
-  const AccessPath *path = outer;
-  while (path->type == AccessPath::NESTED_LOOP_JOIN) {
-    const auto &edge = path->nested_loop_join();
-    if (edge.join_type != JoinType::INNER || !edge.inner || !edge.outer || edge.inner->type != AccessPath::EQ_REF ||
-        !edge.inner->eq_ref().ref)
-      break;
-    if (edge.inner->eq_ref().ref->key_parts > 1) {
-      const double before = path->num_output_rows();
-      const double input = edge.outer->num_output_rows();
-      if (!(before > 0.0 && input > before)) break;
-      const double corrected = RefineUniqueLookupRows(thd, edge.inner, input, before);
-      if (corrected > before) return rows * (corrected / before);
-      break;
-    }
-    path = edge.outer;
-  }
-  // A hash join can bind the same composite unique key as EQ_REF. Its
-  // corrected estimate was local to costing, so recover it for downstream
-  // lookups without changing the hypergraph's stored cardinality.
-  if (path->type == AccessPath::HASH_JOIN && path->num_output_rows() > 0) {
-    const double before = path->num_output_rows();
-    const double corrected = RefineHashJoinRows(thd, path);
-    if (corrected > before) return rows * (corrected / before);
-  }
-  return rows;
-}
-
 void JoinReOrder::apply(Plan &root) {
   if (!root) return DeclineReorder("no_plan");
   if (root->type() != PlanNode::Type::LOCAL_AGGREGATE || root->children.size() != 1)

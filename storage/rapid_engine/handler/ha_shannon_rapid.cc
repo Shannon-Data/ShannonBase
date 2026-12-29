@@ -1618,7 +1618,7 @@ static bool ModifyAccessPathCost(THD *thd, const JoinHypergraph &hypergraph, Acc
   auto *rapid_ctx = down_cast<ShannonBase::Rapid_execution_context *>(thd->lex->secondary_engine_execution_context());
   if (!rapid_ctx) return false;
 
-  ShannonBase::Optimizer::RefinePathRows(thd, hypergraph, path);
+  ShannonBase::Optimizer::SelectivityEstimator::estimate_path_rows(thd, hypergraph, path);
   if (thd->is_error()) return true;
 
   bool rejected{false};

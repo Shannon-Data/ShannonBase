@@ -87,6 +87,9 @@ class TableScanSource final : public ParallelSource {
 
   uint64_t MaxOrdinal() const override { return m_max_ordinal; }
 
+  // Every scanned row is a distinct table row, visited once.
+  bool ProducesUniqueRows() const override { return true; }
+
   size_t LocalStateBytes() const override;
 
   std::unique_ptr<LocalSourceState> CreateLocalState(ExecutionContext &context) override;
@@ -190,7 +193,9 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
 
   // Synchronous consumer: the callback and its owner never escape this call.
   // 1 keeps the row, 0 rejects it, and -1 reports an execution error.
-  using RuntimeFilter = int (*)(void *, const std::pmr::vector<ColumnChunk> &, size_t);
+  // Batch row filter: fills `selection` with the kept row indexes of the
+  // batch; returns 0 on success and a negative value on failure.
+  using RuntimeFilter = int (*)(void *, const std::pmr::vector<ColumnChunk> &, size_t, std::pmr::vector<uint32_t> &);
 
   bool SupportsRuntimeFilter() const { return m_limit == HA_POS_ERROR && m_offset == 0 && !m_filter; }
 

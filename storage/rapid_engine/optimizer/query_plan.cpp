@@ -131,7 +131,7 @@ double JoinSizingRows(THD *thd, const AccessPath *path, bool unique_inner) {
          expr->type != RelationalExpression::MULTI_INNER_JOIN))
       return rows;
     probe = join.outer;
-    if (expr->equijoin_conditions.size() > 1) refined = RefineHashJoinRows(thd, path);
+    if (expr->equijoin_conditions.size() > 1) refined = SelectivityEstimator::estimate_hash_join_rows(thd, path);
 
     // The scan may have gained a more selective storage predicate after
     // enumeration. For a direct REF expansion, use the selected scan rows
@@ -150,7 +150,7 @@ double JoinSizingRows(THD *thd, const AccessPath *path, bool unique_inner) {
     const auto &join = path->nested_loop_join();
     if (!unique_inner || join.join_type != JoinType::INNER) return rows;
     probe = join.outer;
-    refined = RefineUniqueLookupRows(thd, join.inner, probe->num_output_rows(), rows);
+    refined = SelectivityEstimator::estimate_unique_lookup_rows(thd, join.inner, probe->num_output_rows(), rows);
   }
 
   if (unique_inner && probe->num_output_rows() > 0.0) {

@@ -225,6 +225,10 @@ class ParallelSource {
   // Upper bound on the output ordinal range (ShannonBase-specific contract).
   virtual uint64_t MaxOrdinal() const = 0;
 
+  // True when each underlying table row is emitted at most once, as for a base
+  // table scan or a filter over one. A join or aggregate can repeat rows.
+  virtual bool ProducesUniqueRows() const { return false; }
+
   // Complete per-worker scratch requirement in bytes (DuckDB has no direct
   // analogue; the allocator accounts for it there).
   virtual size_t LocalStateBytes() const { return 0; }

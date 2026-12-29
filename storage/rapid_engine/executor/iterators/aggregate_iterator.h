@@ -882,7 +882,8 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
             // Bound growth to one batch per size class. A geometric chunk
             // request can otherwise force a spill in a nearly full partition.
             group_pool(std::pmr::pool_options{Parallel::ParallelSource::kBatchRows, 0}, &memory),
-            groups(std::in_place, &group_pool) {}
+            groups(std::in_place, &group_pool),
+            unique(&group_pool) {}
 
       std::mutex mutex;
       WorkerMemory memory;
@@ -891,6 +892,9 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
       // pool chunk replaces dozens of contended global-pool allocations.
       std::pmr::unsynchronized_pool_resource group_pool;
       std::optional<PartialMap> groups;
+      // One partial per input row when the grouping key is unique; written by
+      // one worker and referenced by the resident output after workers join.
+      std::pmr::vector<PartialGroup> unique;
       // Node addresses survive unordered_map rehash, but not a partition flush.
       std::pmr::vector<PartialGroup *> slots{&memory};
       ResMgmt::BoundedMemoryResource::Reservation file_charge, retained_charge;

@@ -6624,6 +6624,11 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
       }))
     return allocation_error();
   if (thd()->is_error() || thd()->killed) return 1;
+  // PrepareCountScan proved the group column is the outer table's primary key
+  // and the outer source visits each row once, so every emitted row is already
+  // a distinct group. Skip key encoding, partition locks and the group map.
+  const bool unique_groups =
+      partial_count && count_scan && lookup->OuterKeyUnique() && partitioned && !tiny_budget && !m_hash_output_order;
   std::atomic<uint64_t> input_rows{0}, local_spills{0};
   const auto run = Parallel::WorkerScheduler::ScheduleParallel(
       thd(), admission, [&](size_t worker_index, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
@@ -6725,6 +6730,40 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
                 !expressions[a].GetResultView(&view.numbers, &view.nulls, &view.scale)) {
               return request_retry();
             }
+          }
+
+          if (unique_groups) {
+            constexpr size_t kCancelCheckMask{127};
+            auto &part = *partitions[worker_index];
+            if (!ShannonBase::Utils::Grow(part.unique, part.unique.size() + selected)) return request_retry();
+            const auto &count_chunk = chunks.back();
+            if (!count_chunk.valid() || count_chunk.width() != sizeof(uint32_t)) return request_retry();
+            for (size_t pos = 0; pos < selected; ++pos) {
+              if ((pos & kCancelCheckMask) == 0 && cancelled.load(std::memory_order_acquire)) return false;
+              const size_t row = selection.empty() ? pos : selection[pos];
+              if (!ShannonBase::Utils::Allocation([&] {
+                    part.unique.emplace_back(&part.group_pool);
+                    PartialGroup &group = part.unique.back();
+                    group.ordinal = ordinals[row];
+                    group.row.reserve(row_bytes);
+                    group.values.resize(expressions.size());
+                    for (size_t col = 0; col < fields.size(); ++col) {
+                      const auto &chunk = chunks[col];
+                      const bool null = chunk.nullable_fast(row);
+                      group.row.push_back(null ? 1 : 0);
+                      if (null)
+                        group.row.insert(group.row.end(), chunk.width(), 0);
+                      else
+                        group.row.insert(group.row.end(), chunk.data_fast(row), chunk.data_fast(row) + chunk.width());
+                    }
+                    uint32_t count{0};
+                    std::memcpy(&count, count_chunk.data_fast(row), sizeof(count));
+                    group.values.front().count = count;
+                  }))
+                return request_retry();
+            }
+            input_rows.fetch_add(selected, std::memory_order_relaxed);
+            return false;
           }
 
           const auto encode = [&](size_t row, std::pmr::string &key) {
@@ -6960,6 +6999,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
         .add("partitioned", partitioned)
         .add("lookup_partial_count", partial_count)
         .add("lookup_count_scan", count_scan)
+        .add("lookup_unique_groups", unique_groups)
         .add("hash_memory_limit", static_cast<ulonglong>(m_hash_memory_limit))
         .add("worker_limit", static_cast<ulonglong>(worker_limit))
         .add("scratch_bytes", static_cast<ulonglong>(scratch_bytes))
@@ -7018,7 +7058,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
 
   if (partitioned && !tiny_budget && !spill_locally.load() && (!m_hash_output_order || order_field)) {
     size_t count{0};
-    for (const auto &part : partials) count += part.groups->size();
+    for (const auto &part : partials) count += unique_groups ? part.unique.size() : part.groups->size();
 
     auto output = std::unique_ptr<ParallelOutput>(new (std::nothrow) ParallelOutput(&m_aux_memory));
     if (output && Utils::Reserve(output->order, count) && Utils::Reserve(output->columns, fields.size())) {
@@ -7029,7 +7069,11 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
 
       if (output->columns.size() == fields.size() && !output->columns.back().failed()) {
         for (const auto &part : partials) {
-          for (const auto &entry : *part.groups) output->order.push_back(&entry.second);
+          if (unique_groups) {
+            for (const auto &group : part.unique) output->order.push_back(&group);
+          } else {
+            for (const auto &entry : *part.groups) output->order.push_back(&entry.second);
+          }
         }
 
         std::sort(output->order.begin(), output->order.end(), [&](const PartialGroup *a, const PartialGroup *b) {
@@ -7053,6 +7097,9 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
         return SHANNON_SUCCESS;
       }
     }
+    // The unique-key path keeps its partials only in part.unique; the map
+    // merge below cannot recover them.
+    if (unique_groups) return allocation_error();
   }
 
   // The workers have joined. Transfer the resident maps' share of the existing

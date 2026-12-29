@@ -27,9 +27,11 @@
 
 #include <algorithm>
 #include <optional>
+#include <shared_mutex>
 #include <utility>
 
 #include "scope_guard.h"
+#include "sql/debug_sync.h"
 #include "sql/item.h"
 #include "sql/iterators/timing_iterator.h"
 #include "sql/join_optimizer/access_path.h"
@@ -739,6 +741,64 @@ static inline void CopyLookupCell(uchar *out, const uchar *cell, size_t width) {
   }
 }
 
+struct AcceptAllRows {
+  bool operator()(size_t, const std::vector<const uchar *> &) const { return true; }
+};
+
+// For an unfiltered, fully visible IMCU, resolve each column once and
+// gather directly into the original ART slots. Fall back before writing
+// anything if the normal scan needs to decode or resolve versions.
+bool LookupBatch::GatherVisibleRows(Imcs::Imcu &imcu, Rapid_scan_context &scan, const Candidate *rows, size_t count,
+                                    const std::vector<uint32_t> &projection, const std::vector<size_t> &widths,
+                                    uchar *values, size_t stride) {
+  if (count > SHANNON_BATCH_NUM || scan.limit || projection.size() != widths.size()) return false;
+  if (scan.m_thd) {
+    DEBUG_SYNC(scan.m_thd, "rapid_before_gather_chunk");
+  }
+  std::shared_lock lock(imcu.mutation_mutex());
+  if (!imcu.scan_visibility_state(scan.m_trx).fully_visible) return false;
+  const size_t size = imcu.get_row_count();
+  for (size_t i = 0; i < count; ++i)
+    if (rows[i].offset >= size) return false;
+
+  auto &bases = scan.row_buffer;
+  auto &masks = scan.proj_null_masks;
+  bases.resize(widths.size());
+  masks.resize(widths.size());
+  for (size_t col = 0; col < widths.size(); ++col) {
+    auto *cu = imcu.get_cu(projection[col]);
+    if (!cu || cu->is_bitpacked() || cu->is_compressed() || cu->get_normalized_length() != widths[col]) return false;
+    bases[col] = cu->get_data_address(0);
+    if (!bases[col]) return false;
+    masks[col] = imcu.null_mask_for(projection[col]);
+  }
+
+  const size_t mask_bytes = IndexProbeWindow::MaskBytes(widths.size());
+  for (size_t i = 0; i < count; ++i) {
+    auto *mask = values + rows[i].slot * stride;
+    mask[0] = 1;
+    if (mask_bytes > 1) std::memset(mask + 1, 0, mask_bytes - 1);
+  }
+  size_t offset = mask_bytes;
+  for (size_t col = 0; col < widths.size(); ++col) {
+    const auto *base = bases[col];
+    const auto *nulls = masks[col] ? masks[col]->data : nullptr;
+    const size_t width = widths[col];
+    for (size_t i = 0; i < count; ++i) {
+      const auto [row, slot] = rows[i];
+      uchar *dst = values + slot * stride;
+      if (nulls && Utils::Util::bit_array_get_fast(nulls, row))
+        dst[(col + 1) / 8] |= 1u << ((col + 1) % 8);
+      else
+        CopyLookupCell(dst + offset, base + row * width, width);
+    }
+    offset += width;
+  }
+  scan.rows_returned += count;
+  RAPID_COUNT(query_visibility_base_image_rows_total, count);
+  return true;
+}
+
 // Visit the same IDs twice in logical order. The prefix sums start as
 // write cursors and become exclusive ends after the stable scatter.
 template <class Visit, class Accept>
@@ -776,6 +836,14 @@ bool LookupBatch::Read(Parallel::ExecutionContext &context, const std::vector<st
     if (begin == end) continue;
     if (context.Cancelled()) return false;
 
+    if constexpr (std::is_same_v<Accept, AcceptAllRows>) {
+      if (predicates.empty() && GatherVisibleRows(*imcus[i], scan, m_candidates.data() + begin, end - begin, projection,
+                                                  widths, values, stride)) {
+        begin = end;
+        continue;
+      }
+    }
+
     const row_id_t imcu_start = imcus[i]->get_start_row();
     m_offsets.clear();
     for (size_t j = begin; j < end; ++j) m_offsets.push_back(m_candidates[j].offset);
@@ -794,8 +862,12 @@ bool LookupBatch::Read(Parallel::ExecutionContext &context, const std::vector<st
 
       // Copy under the IMCU read lock. No version-image pointer escapes.
       uchar *mask = values + target * stride;
-      std::memset(mask, 0, mask_bytes);
-      mask[0] = 1;
+      if (mask_bytes == 1) {
+        mask[0] = 1;
+      } else {
+        std::memset(mask, 0, mask_bytes);
+        mask[0] = 1;
+      }
       uchar *out = mask + mask_bytes;
       for (size_t col = 0; col < widths.size(); ++col) {
         if (col < cells.size() && cells[col])
@@ -858,7 +930,7 @@ bool LookupGather::ReadRange(size_t first, size_t end, Ranges &ranges, const Imc
       }
     };
     if (!m_batch.Read(ctx, imcus, span, m_empty, projection, widths, values.data() + base * stride, stride, rows, visit,
-                      [](size_t, const auto &) { return true; }))
+                      AcceptAllRows{}))
       return false;
     base += rows;
     first = limit;
@@ -930,7 +1002,7 @@ bool LookupJoinSource::EnablePartialCount(size_t group_column, size_t count_colu
 // too small for this optional directory.
 bool LookupJoinSource::PrepareCountScan(THD *thd, size_t group_column, double estimated_groups) {
   if (m_count_field == SIZE_MAX || !m_residual_programs.empty() || m_key_width != sizeof(uint32_t) ||
-      m_output_columns[group_column].source != m_outer_key_source)
+      m_output_columns[group_column].source != m_outer_key_source || !m_outer->ProducesUniqueRows())
     return false;
 
   const Field *key = m_outer_fields[m_outer_key_source];
@@ -985,6 +1057,7 @@ bool LookupJoinSource::PrepareCountScan(THD *thd, size_t group_column, double es
     }
   }
   m_counts.swap(counts);
+  m_outer_key_unique = true;
   return true;
 }
 
@@ -1326,11 +1399,10 @@ bool LookupJoinSource::LocalState::BuildWindow(Parallel::ExecutionContext &conte
     auto accept = [&](size_t slot, const std::vector<const uchar *> &cells) {
       return !m_residual_retry && ResidualPass(cells, m_slot_outer_phys[slot]);
     };
-    auto accept_all = [](size_t, const std::vector<const uchar *> &) { return true; };
     const bool read =
         m_residuals.empty()
             ? m_batch.Read(context, m_source->m_snapshot.imcus, span, m_predicates, m_source->m_projection,
-                           m_source->m_inner_widths, m_values.data(), stride, slots, visit, accept_all)
+                           m_source->m_inner_widths, m_values.data(), stride, slots, visit, AcceptAllRows{})
             : m_batch.Read(context, m_source->m_snapshot.imcus, span, m_predicates, m_source->m_projection,
                            m_source->m_inner_widths, m_values.data(), stride, slots, visit, accept);
     if (!read || m_residual_retry) {

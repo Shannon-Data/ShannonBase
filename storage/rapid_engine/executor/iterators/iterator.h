@@ -843,6 +843,8 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
 
     uint64_t MaxOrdinal() const override { return child->MaxOrdinal(); }
 
+    bool ProducesUniqueRows() const override { return child && child->ProducesUniqueRows(); }
+
     size_t LocalStateBytes() const override;
     std::unique_ptr<Parallel::LocalSourceState> CreateLocalState(Parallel::ExecutionContext &context) override;
 

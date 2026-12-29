@@ -154,9 +154,11 @@ class ARTIterator {
       if (prefix_decision == PrefixDecision::TARGET_SMALLER) {
         return descend_leftmost(std::move(current), true);
       }
+
       if (prefix_decision == PrefixDecision::TARGET_GREATER) {
         return move_to_successor_subtree(true);
       }
+
       if (prefix_decision == PrefixDecision::TARGET_EXHAUSTED) {
         return inclusive ? descend_leftmost(std::move(current), true) : move_to_successor_subtree(true);
       }
@@ -181,9 +183,11 @@ class ARTIterator {
     }
 
     if (!current || !ART::is_leaf(current.get())) return false;
+
     auto leaf = std::static_pointer_cast<ART::Art_leaf>(std::move(current));
     const int cmp = boundary_compare(leaf->key(), leaf->key_length(), target, target_len);
     if (cmp > 0 || (cmp == 0 && inclusive)) return set_leaf(std::move(leaf), false, true);
+
     return move_to_successor_subtree(true);
   }
 
@@ -201,9 +205,11 @@ class ARTIterator {
       if (prefix_decision == PrefixDecision::TARGET_SMALLER) {
         return move_to_predecessor_subtree(true);
       }
+
       if (prefix_decision == PrefixDecision::TARGET_GREATER) {
         return descend_rightmost(std::move(current), true);
       }
+
       if (prefix_decision == PrefixDecision::TARGET_EXHAUSTED) {
         return inclusive ? descend_rightmost(std::move(current), true) : move_to_predecessor_subtree(true);
       }
@@ -226,8 +232,10 @@ class ARTIterator {
     }
 
     if (!current || !ART::is_leaf(current.get())) return false;
+
     auto leaf = std::static_pointer_cast<ART::Art_leaf>(std::move(current));
     const int cmp = boundary_compare(leaf->key(), leaf->key_length(), target, target_len);
+
     if (cmp < 0 || (cmp == 0 && inclusive)) return set_leaf(std::move(leaf), true, true);
     return move_to_predecessor_subtree(true);
   }
@@ -257,6 +265,7 @@ class ARTIterator {
       } else if (!advance_forward()) {
         return false;
       }
+
       if (!m_leaf) return false;
       // An emptied leaf (deleted while we held it) has no key: skip it in BOTH
       // directions rather than letting key_in_range() misread it as BELOW_START.
@@ -280,6 +289,7 @@ class ARTIterator {
       } else if (!advance_backward()) {
         return false;
       }
+
       if (!m_leaf) return false;
       if (m_leaf->key_length() == 0) continue;
 
@@ -350,6 +360,7 @@ class ARTIterator {
    */
   bool resync_if_changed(bool forward) {
     if (!m_tree) return m_leaf != nullptr;
+
     const uint64_t v = m_tree->version.load(std::memory_order_acquire);
     if (v == m_seen_version) return true;
 
@@ -367,6 +378,7 @@ class ARTIterator {
       (void)seek_ge(key.data(), static_cast<uint32_t>(key.size()), true);
     else
       (void)seek_le(key.data(), static_cast<uint32_t>(key.size()), true);
+
     m_seen_version = v;
     if (!m_leaf) return false;
 
@@ -385,6 +397,7 @@ class ARTIterator {
         }
       }
     }
+
     if (pos >= 0) {
       m_value_idx = pos;
       m_pending_current = false;
@@ -586,9 +599,11 @@ class ARTIterator {
 
   bool descend_rightmost(ART::ArtNodePtr node, bool pending_current) {
     if (!node) return false;
+
     while (!ART::is_leaf(node.get())) {
       ChildResult child = find_child_le(node.get(), 255);
       if (!child) return false;
+
       ART::ArtNodePtr next = child.ref();
       m_path.push_back({std::move(node), child.label});
       node = std::move(next);
@@ -647,6 +662,7 @@ class ARTIterator {
 
   bool advance_backward() {
     if (!m_leaf) return false;
+
     if (m_leaf->value_count() && m_value_idx > 0) {
       m_value_idx = std::min<int64_t>(m_value_idx - 1, static_cast<int64_t>(m_leaf->value_count()) - 1);
       return true;
@@ -656,6 +672,7 @@ class ARTIterator {
 
   bool emit_current(const key_t **key_out, uint32_t *key_len_out, value_t *value_out) {
     if (!m_leaf || m_value_idx < 0) return false;
+
     if (static_cast<uint32_t>(m_value_idx) >= m_leaf->value_count()) return false;
     if (m_leaf->value_length() < sizeof(value_t)) return false;
 

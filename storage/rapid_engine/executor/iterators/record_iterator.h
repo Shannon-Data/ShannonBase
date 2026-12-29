@@ -148,6 +148,10 @@ class LookupBatch {
   Rapid_scan_context scan;
 
  private:
+  bool GatherVisibleRows(Imcs::Imcu &imcu, Rapid_scan_context &scan, const Candidate *rows, size_t count,
+                         const std::vector<uint32_t> &projection, const std::vector<size_t> &widths, uchar *values,
+                         size_t stride);
+
   std::vector<Candidate> m_candidates;
   std::vector<size_t> m_ends;
   std::vector<uint32_t> m_offsets;
@@ -217,6 +221,9 @@ class LookupJoinSource final : public Parallel::ParallelSource {
   // Emit the first representative and a trailing INT partial per outer row.
   bool EnablePartialCount(size_t group_column, size_t count_column);
   bool PrepareCountScan(THD *thd, size_t group_column, double estimated_groups);
+  // True after PrepareCountScan proved the grouping column is the outer table's
+  // primary key and the outer source visits each table row at most once.
+  bool OuterKeyUnique() const { return m_outer_key_unique; }
 
   LookupJoinSource(ResMgmt::BoundedMemoryResource *memory, std::unique_ptr<Parallel::ParallelSource> outer,
                    JoinType type, const std::pmr::vector<Field *> &output_fields,
@@ -245,6 +252,7 @@ class LookupJoinSource final : public Parallel::ParallelSource {
   std::vector<size_t> m_inner_widths, m_inner_value_offsets;
   size_t m_value_stride{1};
   size_t m_count_field{SIZE_MAX};
+  bool m_outer_key_unique{false};
   struct CountEntry {
     uint32_t first{UINT32_MAX};
     uint32_t count{0};
