@@ -29,6 +29,7 @@
 #include <string_view>
 #include <unordered_set>
 
+#include "my_dbug.h"
 #include "sql/field.h"
 #include "sql/join_optimizer/join_optimizer.h"
 #include "sql/join_optimizer/make_join_hypergraph.h"
@@ -40,11 +41,66 @@
 #include "storage/rapid_engine/imcs/predicate.h"
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/optimizer/query_plan.h"
+#include "storage/rapid_engine/resource_management/res_mgmt.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
 namespace Optimizer {
 namespace Utils {
+namespace {
+// This is a requested grant, not a claim on the same unreserved global
+// headroom by every operator. Constructors acquire an owning lease below.
+size_t rapid_operator_memory_budget(uint64 floor_bytes [[maybe_unused]]) {
+  DBUG_EXECUTE_IF("rapid_operator_budget_floor", { return static_cast<size_t>(floor_bytes); });
+  DBUG_EXECUTE_IF("rapid_operator_tiny_budget", { return 64 * 1024; });
+  // The calibrated floor, not the adaptive ceiling: this value is both the
+  // operator's initial grant and the number the cost model prices a spill
+  // against. Execution grows from here on demand (ResMgmt::grow_query_memory),
+  // so a plan is chosen as if memory were tight and cannot drift with pool
+  // occupancy.
+  return ResMgmt::system_memory_limits().operation;
+}
+}  // namespace
+
+size_t hash_join_memory_budget(const THD *thd) {
+  return rapid_operator_memory_budget((thd != nullptr) ? thd->variables.join_buff_size : 0);
+}
+
+size_t sort_memory_budget(const THD *thd) {
+  // Lets a test push a small input through sorted runs on disk.
+  DBUG_EXECUTE_IF("rapid_sort_tiny_budget", { return static_cast<size_t>(64 * 1024); });
+  return rapid_operator_memory_budget((thd != nullptr) ? thd->variables.sortbuff_size : 0);
+}
+
+size_t hash_aggregate_memory_budget(const THD *thd [[maybe_unused]], size_t floor_bytes) {
+  // Lets a test push a small group set through the spill/replay path.
+  DBUG_EXECUTE_IF("rapid_hash_aggregate_tiny_budget", { return static_cast<size_t>(64 * 1024); });
+  return rapid_operator_memory_budget(floor_bytes);
+}
+
+ProjectedColumnLayout projected_column_layout(const TABLE *table) {
+  ProjectedColumnLayout layout;
+  if (table == nullptr || table->s == nullptr) return layout;
+
+  if (table->read_set == nullptr) {
+    layout.row_bytes = table->s->rec_buff_length;
+    layout.numeric_only = false;
+    return layout;
+  }
+
+  for (uint i = 0; i < table->s->fields; ++i) {
+    if (!bitmap_is_set(table->read_set, i)) continue;
+    const Field *field = table->field[i];
+    if (field == nullptr || field->is_flag_set(NOT_SECONDARY_FLAG)) continue;
+
+    if (ShannonBase::Utils::Util::is_string(field->type()) || ShannonBase::Utils::Util::is_off_page(field))
+      layout.numeric_only = false;
+    layout.row_bytes +=
+        std::max<size_t>(field->pack_length(), ShannonBase::Utils::Util::normalized_length(field)) + 0.125;
+  }
+  return layout;
+}
+
 RpdTableLookup rpd_lookup_func() {
   return [](TABLE *table) -> Imcs::RpdTable * {
     if (!table || !table->s) return nullptr;
@@ -75,7 +131,7 @@ ProjectedInputLayout projected_input_layout(const AccessPath *input) {
           visited |= map;
         }
 
-        const auto table_layout = ShannonBase::Utils::Util::projected_column_layout(table);
+        const auto table_layout = projected_column_layout(table);
         layout.row_width += table_layout.row_bytes;
         if (!table_layout.numeric_only) layout.numeric_only = false;
         return false;

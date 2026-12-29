@@ -144,9 +144,10 @@ bool SelectVectorizedLookup(THD *thd, AccessPath *path, bool costed_batch_consum
   using Optimizer::RapidCostConstants;
   const auto work = Optimizer::RpdCostEstimator::NestedLoopBatchEstimator::estimate(
       path->num_output_rows(), columns, strings, width, record_width,
-      std::min<size_t>(Utils::Util::hash_join_memory_budget(thd), 2 * SHANNON_MB), RapidCostConstants::kHashBuildPerRow,
-      RapidCostConstants::kVectorDecompCostPerCell, RapidCostConstants::kHashLookupPerRow,
-      RapidCostConstants::kArtRangeSetupCost, RapidCostConstants::kHashBuildCopyPerByte);
+      std::min<size_t>(Optimizer::Utils::hash_join_memory_budget(thd), 2 * SHANNON_MB),
+      RapidCostConstants::kHashBuildPerRow, RapidCostConstants::kVectorDecompCostPerCell,
+      RapidCostConstants::kHashLookupPerRow, RapidCostConstants::kArtRangeSetupCost,
+      RapidCostConstants::kHashBuildCopyPerByte);
   // A selected batch NLJ already priced transport, so do not re-price per probe.
   return costed_batch_consumer ? work.valid : work.choose_batches();
 }
@@ -669,6 +670,15 @@ Field *VectorizedLookup::ParallelProbeField() const {
   return field;
 }
 
+// Parallel probes bind one fixed-width integer. A composite index can
+// still have trailing parts, in which case the probe names a prefix.
+static size_t LookupRowIds(Imcs::Index::ART *index, const Imcs::ArtIndexDescriptor &descriptor,
+                           Imcs::Index::Art_Iterator &cursor, const Imcs::Index::RapidKeyCodec::KeyBuffer &key,
+                           row_id_t *out, size_t capacity) {
+  if (descriptor.parts.size() == 1) return index->ART_search_rowids(key.data(), key.size(), out, capacity);
+  return cursor.init_scan_rowids(key.data(), key.size(), true, key.data(), key.size(), true, out, capacity, false);
+}
+
 Parallel::ParallelResultType LookupSource::Local::GetData(Parallel::ExecutionContext &ctx, DataChunk &chunk) {
   using Result = Parallel::ParallelResultType;
   using Codec = Imcs::Index::RapidKeyCodec;
@@ -694,8 +704,8 @@ Parallel::ParallelResultType LookupSource::Local::GetData(Parallel::ExecutionCon
       return Result::kFinished;
     }
 
-    m_cursor.init_scan(m_key.data(), m_key.size(), true, m_key.data(), m_key.size(), true);
-    range.count = m_cursor.read_rowids(range.ids, std::size(range.ids), false);
+    range.count =
+        LookupRowIds(m_source.m_index, m_source.m_descriptor, m_cursor, m_key, range.ids, std::size(range.ids));
     if (range.count == std::size(range.ids)) {
       // The range might continue. Replay the unpublished window with
       // the ordinary resumable cursor rather than truncating a key.
@@ -755,7 +765,8 @@ bool LookupBatch::Read(Parallel::ExecutionContext &context, const std::vector<st
   visit([&](row_id_t id) {
     // Invisible and rejected rows only need a cleared presence bit.
     values[slot * stride] = 0;
-    m_candidates[m_ends[id / span]++] = {static_cast<uint32_t>(id % span), slot++};
+    const size_t imcu = id / span;
+    m_candidates[m_ends[imcu]++] = {static_cast<uint32_t>(id - imcu * span), slot++};
   });
 
   const size_t mask_bytes = IndexProbeWindow::MaskBytes(widths.size());
@@ -765,11 +776,14 @@ bool LookupBatch::Read(Parallel::ExecutionContext &context, const std::vector<st
     if (begin == end) continue;
     if (context.Cancelled()) return false;
 
+    const row_id_t imcu_start = imcus[i]->get_start_row();
     m_offsets.clear();
     for (size_t j = begin; j < end; ++j) m_offsets.push_back(m_candidates[j].offset);
     size_t next = begin;
     auto collect = [&](row_id_t id, const std::vector<const uchar *> &cells) {
-      const auto offset = id % span;
+      // scan_rows_vectorized passes the global row id; subtracting this IMCU's
+      // start row avoids an integer division per gathered row.
+      const size_t offset = static_cast<size_t>(id - imcu_start);
       while (next < end && m_candidates[next].offset != offset) ++next;
       if (next == end) {
         valid = false;
@@ -808,12 +822,11 @@ LookupGather::LookupGather(THD *worker, const Rapid_scan_context &snapshot) {
   m_batch.scan.limit = m_batch.scan.rows_returned = 0;
 }
 
-bool LookupGather::Read(size_t slot, Ranges &ranges, const Imcus &imcus, size_t span,
-                        const std::vector<uint32_t> &projection, const std::vector<size_t> &widths,
-                        std::pmr::vector<uchar> &values, std::atomic<size_t> &used, size_t stride,
-                        Parallel::ExecutionContext &ctx) {
-  const size_t first = slot * LookupSource::kKeys;
-  size_t end = std::min(ranges.size(), first + LookupSource::kKeys);
+bool LookupGather::ReadRange(size_t first, size_t end, Ranges &ranges, const Imcus &imcus, size_t span,
+                             const std::vector<uint32_t> &projection, const std::vector<size_t> &widths,
+                             std::pmr::vector<uchar> &values, std::atomic<size_t> &used, size_t stride,
+                             Parallel::ExecutionContext &ctx) {
+  end = std::min(end, ranges.size());
   size_t count = 0;
   for (size_t i = first; i < end; ++i) count += ranges[i].count;
   if (!count) return true;
@@ -829,19 +842,28 @@ bool LookupGather::Read(size_t slot, Ranges &ranges, const Imcus &imcus, size_t 
     if (used.compare_exchange_weak(base, base + count, std::memory_order_relaxed)) break;
   }
 
-  size_t offset = base * stride;
-  for (size_t i = first; i < end; ++i) {
-    ranges[i].value_offset = offset;
-    offset += ranges[i].count * stride;
-  }
-  auto visit = [&](auto emit) {
-    for (size_t i = first; i < end; ++i) {
-      const auto &range = ranges[i];
-      for (size_t j = 0; j < range.count; ++j) emit(range.ids[j]);
+  // Coalesce adjacent ART claims up to the scratch limit. Split only
+  // between keys so a range always has one contiguous value_offset.
+  while (first < end) {
+    size_t limit = first, rows = 0;
+    while (limit < end && rows + ranges[limit].count <= kMaxCandidates) {
+      auto &range = ranges[limit++];
+      range.value_offset = (base + rows) * stride;
+      rows += range.count;
     }
-  };
-  return m_batch.Read(ctx, imcus, span, m_empty, projection, widths, values.data() + base * stride, stride, count,
-                      visit, [](size_t, const auto &) { return true; });
+    auto visit = [&](auto emit) {
+      for (size_t i = first; i < limit; ++i) {
+        const auto &range = ranges[i];
+        for (size_t j = 0; j < range.count; ++j) emit(range.ids[j]);
+      }
+    };
+    if (!m_batch.Read(ctx, imcus, span, m_empty, projection, widths, values.data() + base * stride, stride, rows, visit,
+                      [](size_t, const auto &) { return true; }))
+      return false;
+    base += rows;
+    first = limit;
+  }
+  return true;
 }
 
 size_t LookupGather::ScratchBytes(size_t imcus, size_t stride) {
@@ -862,6 +884,7 @@ LookupJoinSource::LookupJoinSource(
       m_outer_fields(outer_fields, memory),
       m_inner_fields(inner_fields, memory),
       m_output_columns(output_columns, memory),
+      m_counts(memory),
       m_outer_key_source(outer_key_source),
       m_key_width(key_width),
       m_art(art),
@@ -884,6 +907,85 @@ LookupJoinSource::LookupJoinSource(
   m_value_stride = value_offset;
   const uint64_t last = m_outer->MaxOrdinal();
   m_max_ordinal = last >= UINT64_MAX / kOrdinalStride ? UINT64_MAX : (last + 1) * kOrdinalStride - 1;
+}
+
+bool LookupJoinSource::EnablePartialCount(size_t group_column, size_t count_column) {
+  if (m_type != JoinType::OUTER || m_count_field != SIZE_MAX || group_column >= m_output_columns.size() ||
+      count_column >= m_output_columns.size() || m_output_columns[group_column].inner ||
+      !m_output_columns[count_column].inner)
+    return false;
+
+  // Reuse the group column's fixed INT layout for the private partial.
+  // Only the original fields participate in representative row storage.
+  Field *layout = m_output_fields[group_column];
+  if (layout->type() != MYSQL_TYPE_LONG || !Utils::Reserve(m_output_fields, m_output_fields.size() + 1)) return false;
+  m_output_fields.push_back(layout);
+  m_count_field = m_output_columns[count_column].source;
+  return true;
+}
+
+// Count the filtered inner side once for a dense outer primary-key scan.
+// Keep just the first matching RowID for representative field restoration.
+// The ordinary window handles sparse keys, correlated predicates and grants
+// too small for this optional directory.
+bool LookupJoinSource::PrepareCountScan(THD *thd, size_t group_column, double estimated_groups) {
+  if (m_count_field == SIZE_MAX || !m_residual_programs.empty() || m_key_width != sizeof(uint32_t) ||
+      m_output_columns[group_column].source != m_outer_key_source)
+    return false;
+
+  const Field *key = m_outer_fields[m_outer_key_source];
+  const TABLE *table = key->table;
+  const uint pk = table->s->primary_key;
+  if (pk >= table->s->keys || table->key_info[pk].user_defined_key_parts != 1 ||
+      table->key_info[pk].key_part[0].field != key)
+    return false;
+
+  const uint64_t last = m_outer->MaxOrdinal();
+  if (last >= UINT32_MAX || estimated_groups < (last + 1) / 2.0) return false;
+  const size_t domain = last + 2;  // Include both zero- and one-based IDs.
+  uint64_t rows = 0;
+  for (const auto &imcu : m_snapshot.imcus) {
+    if (!imcu) return false;
+    rows += imcu->get_row_count();
+  }
+  if (rows < domain || rows > UINT32_MAX || rows > domain * IndexProbeWindow::kRangeRows) return false;
+
+  std::pmr::vector<CountEntry> counts(m_counts.get_allocator());
+  if (!Utils::Reserve(counts, domain)) return false;
+  counts.resize(domain);
+  Rapid_scan_context scan;
+  scan.m_thd = thd;
+  scan.m_trx = m_snapshot.trx;
+  scan.m_extra_info.m_trxid = m_snapshot.trxid;
+  scan.m_extra_info.m_scn = m_snapshot.scn;
+  scan.m_extra_info.m_keynr = m_snapshot.keynr;
+  scan.m_schema_name = m_snapshot.schema_name;
+  scan.m_table_name = m_snapshot.table_name;
+  scan.limit = scan.rows_returned = 0;
+  const std::vector<uint32_t> projection{m_snapshot.key_column, m_projection[m_count_field]};
+  bool supported = true;
+  for (const auto &imcu : m_snapshot.imcus) {
+    const size_t size = imcu->get_row_count();
+    for (size_t offset = 0; offset < size; offset += Parallel::ParallelScanState::kClaimRows) {
+      if (thd->killed) return false;
+      imcu->scan(&scan, offset, Parallel::ParallelScanState::kClaimRows, m_storage_predicates, projection,
+                 [&](row_id_t id, const std::vector<const uchar *> &cells) {
+                   if (!cells[0]) return;
+                   uint32_t index;
+                   std::memcpy(&index, cells[0], sizeof(index));
+                   if (index >= domain || id >= UINT32_MAX) {
+                     supported = false;
+                     return;
+                   }
+                   auto &entry = counts[index];
+                   if (entry.first == UINT32_MAX) entry.first = static_cast<uint32_t>(id);
+                   entry.count += cells[1] != nullptr;
+                 });
+      if (!supported || thd->is_error()) return false;
+    }
+  }
+  m_counts.swap(counts);
+  return true;
 }
 
 size_t LookupJoinSource::MaxThreads() const { return m_outer->MaxThreads(); }
@@ -911,8 +1013,7 @@ LookupJoinSource::LocalState::LocalState(LookupJoinSource *source, Parallel::Exe
   m_ids.resize(LookupJoinSource::kOrdinalStride);
   m_key.reserve(source->m_descriptor != nullptr ? source->m_descriptor->max_art_key_length : 0);
   m_slot_rowids.reserve(LookupJoinSource::kMaxCandidates);
-  m_slot_ordinals.reserve(LookupJoinSource::kMaxCandidates);
-  m_slot_outer_phys.reserve(LookupJoinSource::kMaxCandidates);
+  if (!source->m_residual_programs.empty()) m_slot_outer_phys.reserve(LookupJoinSource::kMaxCandidates);
 }
 
 bool LookupJoinSource::LocalState::Init(Parallel::ExecutionContext &context) {
@@ -924,6 +1025,7 @@ bool LookupJoinSource::LocalState::Init(Parallel::ExecutionContext &context) {
 
   if (!m_source->m_residual_fields.empty() && !Utils::Reserve(m_residual_chunks, m_source->m_residual_fields.size()))
     return false;
+
   for (const auto &field : m_source->m_residual_fields) {
     m_residual_chunks.emplace_back(field.field, 1, context.memory);
     if (m_residual_chunks.back().failed()) return false;
@@ -931,6 +1033,7 @@ bool LookupJoinSource::LocalState::Init(Parallel::ExecutionContext &context) {
 
   if (!m_source->m_residual_programs.empty() && !Utils::Reserve(m_residuals, m_source->m_residual_programs.size()))
     return false;
+
   for (const auto &program : m_source->m_residual_programs) {
     m_residuals.emplace_back(context.memory);
     if (!m_residuals.back().CopyProgram(program)) return false;
@@ -949,6 +1052,7 @@ Parallel::ParallelResultType LookupJoinSource::LocalState::GetData(Parallel::Exe
   constexpr size_t capacity{Parallel::ParallelSource::kBatchRows};
   for (;;) {
     if (context.Cancelled()) return Result::kFinished;
+
     if (m_outer_finished) {
       if (!chunk.ordinals.empty()) return Emit(chunk);
       return Result::kFinished;
@@ -961,10 +1065,12 @@ Parallel::ParallelResultType LookupJoinSource::LocalState::GetData(Parallel::Exe
         m_outer_finished = true;
         continue;
       }
+
       if (m_outer_chunk.ordinals.size() < m_outer_chunk.rows) {
         context.RequestSerialRetry();
         return Result::kFinished;
       }
+
       m_outer_loaded = true;
       m_outer_pos = 0;
       m_outer_count = m_outer_chunk.selection.empty() ? m_outer_chunk.rows : m_outer_chunk.selection.size();
@@ -976,6 +1082,7 @@ Parallel::ParallelResultType LookupJoinSource::LocalState::GetData(Parallel::Exe
         m_outer_loaded = false;
         continue;
       }
+
       if (!BuildWindow(context)) return Result::kFinished;
     }
 
@@ -984,6 +1091,7 @@ Parallel::ParallelResultType LookupJoinSource::LocalState::GetData(Parallel::Exe
         m_window_loaded = false;
         break;
       }
+
       if (chunk.ordinals.size() >= capacity) break;
 
       const WindowRow &row = m_window_rows[m_emit_row];
@@ -994,6 +1102,37 @@ Parallel::ParallelResultType LookupJoinSource::LocalState::GetData(Parallel::Exe
         m_emit_found = false;
       };
 
+      if (m_source->m_count_field != SIZE_MAX) {
+        // A window never splits one outer row. Preserve the first visible
+        // match even when its COUNT argument is NULL. Only an empty match
+        // set needs the null-complemented representative.
+        const size_t bit = m_source->m_count_field + 1;
+        size_t first = SIZE_MAX;
+        uint32_t count = 0;
+        for (size_t slot = row.begin_slot; slot < row.begin_slot + row.slot_count; ++slot) {
+          if (!Present(slot)) continue;
+          if (first == SIZE_MAX) first = slot;
+          const uchar *stored = m_values.data() + slot * m_source->m_value_stride;
+          count += (stored[bit / 8] & (1u << (bit % 8))) == 0;
+        }
+        if (!m_source->m_counts.empty()) {
+          if (row.slot_count && first == SIZE_MAX) {
+            context.RequestSerialRetry();
+            return Result::kFinished;
+          }
+          count = row.partial_count;
+        }
+        const bool ok = first == SIZE_MAX
+                            ? AppendComplement(chunk, row)
+                            : AppendStoredMatch(chunk, row, first, row.base_ordinal + (first - row.begin_slot));
+        if (!ok || !chunk.columns.back().add(reinterpret_cast<const uchar *>(&count), sizeof(count), false)) {
+          context.Fail();
+          return Result::kFinished;
+        }
+        row_done();
+        continue;
+      }
+
       if (type == JoinType::SEMI) {
         size_t slot = m_emit_slot;
         while (slot < row.slot_count && !Present(row.begin_slot + slot)) ++slot;
@@ -1001,10 +1140,12 @@ Parallel::ParallelResultType LookupJoinSource::LocalState::GetData(Parallel::Exe
           row_done();
           continue;
         }
-        if (!AppendStoredMatch(chunk, row, row.begin_slot + slot, m_slot_ordinals[row.begin_slot + slot])) {
+
+        if (!AppendStoredMatch(chunk, row, row.begin_slot + slot, row.base_ordinal + slot)) {
           context.Fail();
           return Result::kFinished;
         }
+
         row_done();
         continue;
       }
@@ -1013,28 +1154,33 @@ Parallel::ParallelResultType LookupJoinSource::LocalState::GetData(Parallel::Exe
         if (!m_emit_found) {
           size_t slot = m_emit_slot;
           while (slot < row.slot_count && !Present(row.begin_slot + slot)) ++slot;
+
           m_emit_slot = slot;
           if (slot < row.slot_count) {
             m_emit_found = true;
             row_done();
             continue;
           }
+
           if (!AppendComplement(chunk, row)) {
             context.Fail();
             return Result::kFinished;
           }
+
           row_done();
           continue;
         }
+
         row_done();
         continue;
       }
 
       size_t slot = m_emit_slot;
       while (slot < row.slot_count && !Present(row.begin_slot + slot)) ++slot;
+
       m_emit_slot = slot;
       if (slot < row.slot_count) {
-        if (!AppendStoredMatch(chunk, row, row.begin_slot + slot, m_slot_ordinals[row.begin_slot + slot])) {
+        if (!AppendStoredMatch(chunk, row, row.begin_slot + slot, row.base_ordinal + slot)) {
           context.Fail();
           return Result::kFinished;
         }
@@ -1049,6 +1195,7 @@ Parallel::ParallelResultType LookupJoinSource::LocalState::GetData(Parallel::Exe
           return Result::kFinished;
         }
       }
+
       row_done();
     }
 
@@ -1073,19 +1220,21 @@ bool LookupJoinSource::LocalState::LoadIds(Parallel::ExecutionContext &context) 
     context.RequestSerialRetry();
     return false;
   }
+
   const auto &keys = m_outer_chunk.columns[m_source->m_outer_key_source];
   if (!keys.valid() || keys.width() != m_source->m_key_width) {
     context.RequestSerialRetry();
     return false;
   }
+
   if (keys.nullable_fast(m_outer_phys)) return true;
   if (!Imcs::Index::RapidKeyCodec::EncodeSearchKey(*m_source->m_descriptor, keys.data_fast(m_outer_phys),
                                                    m_source->m_key_width, m_source->m_key_width, &m_key)) {
     context.RequestSerialRetry();
     return false;
   }
-  m_cursor.init_scan(m_key.data(), m_key.size(), true, m_key.data(), m_key.size(), true);
-  m_ids_count = m_cursor.read_rowids(m_ids.data(), LookupJoinSource::kOrdinalStride, false);
+
+  m_ids_count = LookupRowIds(m_source->m_art, *m_source->m_descriptor, m_cursor, m_key, m_ids.data(), m_ids.size());
   if (m_ids_count == LookupJoinSource::kOrdinalStride) {
     context.RequestSerialRetry();
     return false;
@@ -1096,7 +1245,6 @@ bool LookupJoinSource::LocalState::LoadIds(Parallel::ExecutionContext &context) 
 bool LookupJoinSource::LocalState::BuildWindow(Parallel::ExecutionContext &context) {
   m_window_rows.clear();
   m_slot_rowids.clear();
-  m_slot_ordinals.clear();
   m_slot_outer_phys.clear();
   m_window_loaded = false;
   m_emit_row = m_emit_slot = 0;
@@ -1115,27 +1263,44 @@ bool LookupJoinSource::LocalState::BuildWindow(Parallel::ExecutionContext &conte
       context.RequestSerialRetry();
       return false;
     }
+
     m_outer_phys = row;
     const uint64_t ordinal = m_outer_chunk.ordinals[row];
     if (ordinal > UINT64_MAX / LookupJoinSource::kOrdinalStride) {
       context.RequestSerialRetry();
       return false;
     }
+
     const uint64_t base = ordinal * LookupJoinSource::kOrdinalStride;
-    if (!LoadIds(context)) return false;
+    WindowRow window_row;
+    if (!m_source->m_counts.empty()) {
+      const auto &keys = m_outer_chunk.columns[m_source->m_outer_key_source];
+      if (!keys.valid() || row >= keys.size() || keys.width() != sizeof(uint32_t)) {
+        context.RequestSerialRetry();
+        return false;
+      }
+      m_ids_count = 0;
+      if (!keys.nullable_fast(row)) {
+        uint32_t index;
+        std::memcpy(&index, keys.data_fast(row), sizeof(index));
+        if (index < m_source->m_counts.size()) {
+          const auto &entry = m_source->m_counts[index];
+          window_row.partial_count = entry.count;
+          if (entry.first != UINT32_MAX) m_ids[m_ids_count++] = entry.first;
+        }
+      }
+    } else if (!LoadIds(context)) {
+      return false;
+    }
     if (slots + m_ids_count > LookupJoinSource::kMaxCandidates && !m_window_rows.empty()) break;
 
-    WindowRow window_row;
     window_row.outer_phys = row;
     window_row.base_ordinal = base;
     window_row.begin_slot = slots;
     window_row.slot_count = m_ids_count;
     m_window_rows.push_back(window_row);
-    for (size_t i = 0; i < m_ids_count; ++i) {
-      m_slot_rowids.push_back(m_ids[i]);
-      m_slot_ordinals.push_back(base + i);
-      m_slot_outer_phys.push_back(row);
-    }
+    m_slot_rowids.insert(m_slot_rowids.end(), m_ids.begin(), m_ids.begin() + m_ids_count);
+    if (!m_residuals.empty()) m_slot_outer_phys.insert(m_slot_outer_phys.end(), m_ids_count, row);
     slots += m_ids_count;
     ++m_outer_pos;
     if (slots >= LookupJoinSource::kMaxCandidates) break;
@@ -1157,12 +1322,18 @@ bool LookupJoinSource::LocalState::BuildWindow(Parallel::ExecutionContext &conte
     auto visit = [&](auto emit) {
       for (row_id_t id : m_slot_rowids) emit(id);
     };
+
     auto accept = [&](size_t slot, const std::vector<const uchar *> &cells) {
       return !m_residual_retry && ResidualPass(cells, m_slot_outer_phys[slot]);
     };
-    if (!m_batch.Read(context, m_source->m_snapshot.imcus, span, m_predicates, m_source->m_projection,
-                      m_source->m_inner_widths, m_values.data(), stride, slots, visit, accept) ||
-        m_residual_retry) {
+    auto accept_all = [](size_t, const std::vector<const uchar *> &) { return true; };
+    const bool read =
+        m_residuals.empty()
+            ? m_batch.Read(context, m_source->m_snapshot.imcus, span, m_predicates, m_source->m_projection,
+                           m_source->m_inner_widths, m_values.data(), stride, slots, visit, accept_all)
+            : m_batch.Read(context, m_source->m_snapshot.imcus, span, m_predicates, m_source->m_projection,
+                           m_source->m_inner_widths, m_values.data(), stride, slots, visit, accept);
+    if (!read || m_residual_retry) {
       if (!context.Cancelled()) context.RequestSerialRetry();
       return false;
     }
@@ -1185,6 +1356,7 @@ bool LookupJoinSource::LocalState::ResidualPass(const std::vector<const uchar *>
         m_residual_retry = true;
         return false;
       }
+
       const uchar *cell = cells[field.index];
       if (cell != nullptr) {
         if (!chunk.add(cell, field.width, false)) {
@@ -1200,6 +1372,7 @@ bool LookupJoinSource::LocalState::ResidualPass(const std::vector<const uchar *>
         m_residual_retry = true;
         return false;
       }
+
       const auto &source = m_outer_chunk.columns[field.index];
       if (source.nullable_fast(outer_phys)) {
         if (!chunk.add(nullptr, 0, true)) {
@@ -1248,6 +1421,7 @@ bool LookupJoinSource::LocalState::AppendComplement(DataChunk &chunk, const Wind
   for (const auto &column : m_source->m_output_columns) {
     auto &target = chunk.columns[column.target];
     if (!target.valid()) continue;
+
     if (column.inner) {
       if (!target.add(nullptr, 0, true)) return false;
     } else if (!target.append_from(m_outer_chunk.columns[column.source], row.outer_phys)) {
@@ -1260,11 +1434,12 @@ bool LookupJoinSource::LocalState::AppendComplement(DataChunk &chunk, const Wind
 }
 
 size_t LookupJoinSource::LocalStateBytes() const {
-  size_t bytes = m_outer->LocalStateBytes() + 64 * 1024;
+  size_t bytes = m_outer->LocalStateBytes() + 64 * SHANNON_KB;
   const auto chunk_bytes = [](const std::pmr::vector<Field *> &fields) {
     size_t total{0};
-    for (const Field *field : fields)
-      total += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(field) + 1) + 1024;
+    for (const Field *field : fields) {
+      total += sizeof(ColumnChunk) + kBatchRows * (Utils::Util::normalized_length(field) + 1) + SHANNON_KB;
+    }
     return total;
   };
 
@@ -1272,14 +1447,15 @@ size_t LookupJoinSource::LocalStateBytes() const {
   size_t projected{0};
   for (const Field *field : m_inner_fields) projected += Utils::Util::normalized_length(field);
 
-  bytes += SHANNON_BATCH_NUM * (sizeof(const uchar *) * (m_projection.size() + 8) + 2 * projected) + 1024;
+  bytes += SHANNON_BATCH_NUM * (sizeof(const uchar *) * (m_projection.size() + 8) + 2 * projected) + SHANNON_KB;
   bytes += kOrdinalStride * sizeof(row_id_t);
   bytes += m_descriptor != nullptr ? m_descriptor->max_art_key_length : 0;
 
   for (const auto &field : m_residual_fields) bytes += sizeof(ColumnChunk) + field.width + 64;
 
   for (const auto &program : m_residual_programs) bytes += program.row_bytes() + 256;
-  bytes += kMaxCandidates * (m_value_stride + sizeof(row_id_t) + sizeof(uint64_t) + sizeof(size_t) + 16) + 1024 * 64;
+  bytes += kMaxCandidates * (m_value_stride + sizeof(row_id_t) + 16) + SHANNON_KB * 64;
+  if (!m_residual_programs.empty()) bytes += kMaxCandidates * sizeof(size_t);
   return bytes;
 }
 
@@ -1289,6 +1465,7 @@ std::unique_ptr<Parallel::LocalSourceState> LookupJoinSource::CreateLocalState(P
     if (context.Ok()) context.Fail();
     return nullptr;
   }
+
   auto state = std::make_unique<LocalState>(this, context, std::move(outer));
   if (!state->Init(context)) {
     context.Fail();
@@ -1306,8 +1483,10 @@ bool LookupPredicateLeavesSafe(const Imcs::Predicate *predicate) {
   if (predicate->is_compound()) {
     const auto *compound = static_cast<const Imcs::Compound_Predicate *>(predicate);
     if (compound->children.empty()) return false;
-    for (const auto &child : compound->children)
+
+    for (const auto &child : compound->children) {
       if (!LookupPredicateLeavesSafe(child.get())) return false;
+    }
     return true;
   }
   return Optimizer::Utils::is_storage_index_predicate_safe(predicate);
@@ -1390,15 +1569,18 @@ std::unique_ptr<Parallel::ParallelSource> VectorizedLookup::CreateParallelJoin(
 
   auto *cursor = m_handler->m_cursor.get();
   if (!cursor || !cursor->m_scan_context || cursor->m_scan_imcus.empty()) return {};
+
   auto *table = m_handler->m_rpd_table;
   const size_t span = table->meta().rows_per_imcu;
   if (span == 0) return {};
+
   auto *index = table->get_index(m_ref->key);
   const auto *descriptor = table->get_art_index_descriptor(m_ref->key);
   if (!descriptor || !index || !index->initialized() || !index->impl() || index->has_versioned_keys()) return {};
 
   Item *item = m_ref->items[0]->real_item();
   if (item->type() != Item::FIELD_ITEM) return {};
+
   Field *key_field = down_cast<Item_field *>(item)->field;
   const auto &part = m_table->key_info[m_ref->key].key_part[0];
   if (!key_field || key_field->is_nullable() || key_field->table->is_nullable() || part.null_bit ||
@@ -1424,6 +1606,7 @@ std::unique_ptr<Parallel::ParallelSource> VectorizedLookup::CreateParallelJoin(
   std::vector<std::unique_ptr<Imcs::Predicate>> storage_predicates;
   std::vector<Item *> residual_items;
   if (condition != nullptr && condition->is_non_deterministic()) return {};
+
   SplitLookupCondition(thd(), condition, storage_predicates, residual_items);
 
   std::pmr::vector<VectorizedExpression> programs(memory);
@@ -1431,12 +1614,15 @@ std::unique_ptr<Parallel::ParallelSource> VectorizedLookup::CreateParallelJoin(
   for (Item *residual : residual_items) {
     programs.emplace_back(memory);
     if (!programs.back().Compile(residual)) return {};
+
     std::vector<Field *> fields;
     if (!programs.back().FieldList(&fields)) return {};
+
     for (Field *field : fields) {
       if (field == nullptr || Utils::Util::is_off_page(field) ||
           Utils::Util::normalized_length(field) != field->pack_length())
         return {};
+
       if (std::find(residual_fields.begin(), residual_fields.end(), field) == residual_fields.end())
         residual_fields.push_back(field);
     }
@@ -1455,6 +1641,7 @@ std::unique_ptr<Parallel::ParallelSource> VectorizedLookup::CreateParallelJoin(
         break;
       }
     }
+
     if (index == SIZE_MAX) {
       for (size_t i = 0; i < outer_fields.size(); ++i) {
         if (outer_fields[i] == field) {
@@ -1463,6 +1650,7 @@ std::unique_ptr<Parallel::ParallelSource> VectorizedLookup::CreateParallelJoin(
         }
       }
     }
+
     if (index == SIZE_MAX) return {};
     residual_source_fields.push_back({field, inner, index, width});
   }
@@ -1477,6 +1665,7 @@ std::unique_ptr<Parallel::ParallelSource> VectorizedLookup::CreateParallelJoin(
   snapshot.imcus = cursor->m_scan_imcus;
   snapshot.span = span;
   snapshot.keynr = scan.m_extra_info.m_keynr;
+  snapshot.key_column = part.field->field_index();
 
   return std::make_unique<LookupJoinSource>(
       memory, std::move(outer), join_type, output_fields, outer_fields, inner_fields, output_columns, outer_key_source,
@@ -1547,15 +1736,18 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
   // batched ART and visibility checks, but avoid a launch barrier for
   // a single pipeline batch of candidates. Nonunique probes can still
   // expand to many batches, even with very few keys.
-  const bool local_gather = gather && m_unique && window.count <= Parallel::ParallelSource::kBatchRows;
+  const bool local_gather = gather && m_unique && window.count < Parallel::ParallelSource::kBatchRows / 2;
   auto admission = local_gather ? ResMgmt::WorkGovernor::WorkerLease{}
                                 : ResMgmt::work_governor().try_acquire_parallel_workers(workers, 2);
   if (!local_gather && !admission) return 0;
+
   workers = local_gather ? 1 : admission.size();
   if (gather) {
     const size_t temporary = workers * per_worker;
     size_t bytes = std::min(room - workers * per_worker, window.count * (m_unique ? stride : min_values));
+
     DBUG_EXECUTE_IF("rapid_lookup_one_range_budget", { bytes = min_values; });
+
     // Release before growing: reserve() alone would require both allocations
     // at peak. Keep the existing buffer when it fits the next dispatch.
     if (values.capacity() > room - workers * per_worker || values.capacity() < bytes)
@@ -1567,35 +1759,43 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
     gather = !values.empty();
   }
 
-  std::atomic<size_t> used{0}, next{0};
+  std::atomic<size_t> used{0};
   std::atomic<bool> fallback{false};
-  const auto probe = [&](size_t, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
+  const auto probe = [&](size_t index, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
     ResMgmt::BoundedMemoryResource memory(source.LocalStateBytes());
     Parallel::ExecutionContext context{worker, &memory, &cancelled};
     DataChunk chunk(&memory);
     LookupSource::Local local(source);
-    std::optional<LookupGather> reader;
-    // A claim owns both the ART walk and its disjoint gather range.
-    while (!context.Cancelled() && !source.retry.load(std::memory_order_relaxed)) {
-      const size_t slot = next.fetch_add(1, std::memory_order_relaxed);
-      if (slot >= claims) break;
+    const size_t claim_begin = index * claims / workers;
+    const size_t claim_end = (index + 1) * claims / workers;
+    for (size_t slot = claim_begin; slot < claim_end; ++slot) {
       local.Assign(slot);
       if (local.GetData(context, chunk) != Parallel::ParallelResultType::kHaveMoreOutput) break;
-      if (!gather || fallback.load(std::memory_order_relaxed)) continue;
-      if (!reader) reader.emplace(worker, *cursor->m_scan_context);
-      if (!reader->Read(slot, ranges, imcus, span, projection, widths, values, used, stride, context))
+    }
+
+    if (gather && context.Ok() && !context.Cancelled() && !source.retry.load(std::memory_order_relaxed) &&
+        !fallback.load(std::memory_order_relaxed)) {
+      LookupGather reader(worker, *cursor->m_scan_context);
+      if (!reader.ReadRange(claim_begin * LookupSource::kKeys, claim_end * LookupSource::kKeys, ranges, imcus, span,
+                            projection, widths, values, used, stride, context))
         fallback.store(true, std::memory_order_relaxed);
     }
+
     if (context.result == Parallel::ParallelResult::kSerialRetry) source.retry.store(true);
     return context.result == Parallel::ParallelResult::kError ? "Rapid parallel lookup failed" : nullptr;
   };
+
   if (local_gather) {
     const std::atomic<bool> cancelled{false};
+    bool failed{false};
     if (!Utils::Allocation([&] {
-          if (const char *error = probe(0, thd(), cancelled)) my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), error);
+          if (const char *error = probe(0, thd(), cancelled)) {
+            my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), error);
+            failed = true;
+          }
         }))
       return 0;
-    if (thd()->is_error()) return 1;
+    if (failed || thd()->is_error()) return 1;
   } else {
     const auto result = Parallel::WorkerScheduler::ScheduleParallel(thd(), admission, probe);
     if (result == Parallel::ScheduleResult::kError) return 1;
@@ -1656,12 +1856,14 @@ int VectorizedLookup::ReadWindow(std::pmr::vector<ColumnChunk> &chunks, size_t c
       thd()->send_kill_message();
       return 1;
     }
+
     if (!window.positioned) {
       const size_t row = window.physical_row();
       if (window.keys->nullable_fast(row)) {
         ++window.next;
         continue;
       }
+
       if (!window.ranges) {
         const int error = m_handler->rnd_pos(window.keys->data_fast(row), m_ref->key_length, false);
         if (error) return Error(error);
@@ -1683,12 +1885,14 @@ int VectorizedLookup::ReadWindow(std::pmr::vector<ColumnChunk> &chunks, size_t c
       Opt_trace_object trace(&thd()->opt_trace, "rapid_lookup_gather");
       trace.add("extra_seeks", static_cast<ulonglong>(window.extra_seeks)).add("rows", static_cast<ulonglong>(found));
     }
+
     rows += found;
     if (done || !found) {
       ++window.next;
       window.offset = 0;
       window.positioned = false;
     }
+
     if (m_examined) *m_examined += found;
   }
 

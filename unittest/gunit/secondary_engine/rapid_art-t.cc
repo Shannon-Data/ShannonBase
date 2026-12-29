@@ -665,6 +665,20 @@ TEST_P(RapidArtCursor, WalksEveryRowInBothDirections) {
   EXPECT_EQ(reversed, cursor.Backward(nullptr, false, nullptr, false));
 }
 
+TEST_P(RapidArtCursor, ExactLookupCopiesOnlyTheRequestedDuplicateRows) {
+  LoadShuffled(3);
+  for (const auto &[key, expected] : m_oracle) {
+    ShannonBase::row_id_t ids[4]{};
+    ASSERT_EQ(0u, m_tree.ART_search_rowids(Bytes(key), KeyLen(key), ids, 0));
+    ASSERT_EQ(2u, m_tree.ART_search_rowids(Bytes(key), KeyLen(key), ids, 2));
+    EXPECT_EQ(expected[0], ids[0]);
+    EXPECT_EQ(expected[1], ids[1]);
+    EXPECT_EQ(0u, ids[2]);
+    ASSERT_EQ(expected.size(), m_tree.ART_search_rowids(Bytes(key), KeyLen(key), ids, std::size(ids)));
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), ids));
+  }
+}
+
 TEST_P(RapidArtCursor, RowIdWindowsCanSplitDuplicateKeys) {
   LoadShuffled(3);
   ShannonBase::Imcs::Index::Art_Iterator cursor(&m_tree);

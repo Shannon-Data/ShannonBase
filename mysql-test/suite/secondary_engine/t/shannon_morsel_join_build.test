@@ -51,6 +51,20 @@ while ($workers <= 8) {
 --remove_file $MYSQLTEST_VARDIR/log/build_serial.out
 --remove_file $MYSQLTEST_VARDIR/log/build_parallel.out
 SET rapid_parallel_workers=2;
+# A primary-key build can skip ordinal sorting. Duplicate keys on the
+# probe side still produce independent matches, including negative keys.
+--let $assert_query = SELECT p.g,COUNT(b.s),SUM(b.id) FROM p JOIN b ON p.k=b.id GROUP BY p.g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# The high probe IDs miss for entire batches after an initial run of
+# multi-match keys. Skipping those batches must still drain the last output.
+--let $assert_query = SELECT p.g,COUNT(*),SUM(b.id) FROM p JOIN b ON p.id=b.k GROUP BY p.g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Runs of matches include nullable payloads and unmatched left rows.
+--let $assert_query = SELECT p.id,COUNT(b.s) FROM p LEFT JOIN b ON p.k=b.k GROUP BY p.id
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# A NULL-complemented group must not mark later NOT NULL build keys NULL.
+--let $assert_query = SELECT b.id,COUNT(b.id),COUNT(*) FROM p LEFT JOIN b ON p.k=b.k GROUP BY b.id
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 --echo # Budget refusals in either stage discard all private state before serial replay.
 --let $hook = rapid_parallel_join_build_budget
 --let $stages = 2

@@ -123,12 +123,10 @@ inline bool DirectJoinKeyFieldsCompatible(const Field *left, const Field *right)
   return true;
 }
 
-inline DirectJoinKeyStatus DecodeDirectJoinKeyValue(const ColumnChunk &chunk, size_t row, const DirectJoinKeyPart &part,
-                                                    uint64_t *value) {
-  if (value == nullptr || !chunk.valid() || row >= chunk.size() || chunk.width() != part.width)
-    return DirectJoinKeyStatus::ERROR;
+// Caller has validated the chunk layout and row bounds.
+inline DirectJoinKeyStatus DecodeDirectJoinKeyValueUnchecked(const ColumnChunk &chunk, size_t row,
+                                                             const DirectJoinKeyPart &part, uint64_t *value) {
   if (chunk.nullable_fast(row)) return DirectJoinKeyStatus::NULL_KEY;
-
   const uchar *data = chunk.data_fast(row);
   switch (part.field_type) {
     case MYSQL_TYPE_TINY: {
@@ -177,6 +175,13 @@ inline DirectJoinKeyStatus DecodeDirectJoinKeyValue(const ColumnChunk &chunk, si
   }
 }
 
+inline DirectJoinKeyStatus DecodeDirectJoinKeyValue(const ColumnChunk &chunk, size_t row, const DirectJoinKeyPart &part,
+                                                    uint64_t *value) {
+  if (value == nullptr || !chunk.valid() || row >= chunk.size() || chunk.width() != part.width)
+    return DirectJoinKeyStatus::ERROR;
+  return DecodeDirectJoinKeyValueUnchecked(chunk, row, part, value);
+}
+
 inline uint64_t DirectJoinKeyBits(const DirectJoinKeyPart &part, uint64_t value) {
   if (part.width >= sizeof(uint64_t)) return value;
   return value & ((uint64_t{1} << (part.width * 8)) - 1);
@@ -187,6 +192,30 @@ inline size_t EncodeDirectJoinKeyCanonical(const DirectJoinKeyPart &part, uint64
   const int64_t canonical = static_cast<int64_t>(value);
   std::memcpy(out + 1, &canonical, sizeof(canonical));
   return kDirectJoinKeyCanonicalBytes;
+}
+
+// A single- and multi-part direct key hash agree because both fold the same
+// (type tag, sign-extended value) pairs. The splitmix finalizer replaces
+// XXH64 on the fixed 9-byte canonical part, which dominated wide join probes.
+constexpr uint64_t kDirectJoinHashSeed{0x9e3779b97f4a7c15ULL};
+
+inline uint64_t MixDirectJoinKeyPart(uint64_t hash, uint8_t type, uint64_t value) {
+  uint64_t mixed = value ^ hash ^ (static_cast<uint64_t>(type) * 0xbf58476d1ce4e5b9ULL);
+  mixed ^= mixed >> 30;
+  mixed *= 0xbf58476d1ce4e5b9ULL;
+  mixed ^= mixed >> 27;
+  mixed *= 0x94d049bb133111ebULL;
+  return mixed ^ (mixed >> 31);
+}
+
+inline uint64_t HashCanonicalDirectJoinKey(const uint8_t *canonical, size_t length) {
+  uint64_t hash{kDirectJoinHashSeed};
+  for (size_t offset = 0; offset + kDirectJoinKeyCanonicalBytes <= length; offset += kDirectJoinKeyCanonicalBytes) {
+    int64_t value{0};
+    std::memcpy(&value, canonical + offset + 1, sizeof(value));
+    hash = MixDirectJoinKeyPart(hash, canonical[offset], static_cast<uint64_t>(value));
+  }
+  return hash;
 }
 
 struct DictionaryStringJoinKeyPart {

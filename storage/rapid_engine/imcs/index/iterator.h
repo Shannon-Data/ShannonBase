@@ -134,6 +134,28 @@ class Art_Iterator : public Iterator {
   size_t read_rowids(row_id_t *out, size_t count, bool reverse) {
     if (!m_art_iter || !m_art_tree || !out || !count) return 0;
     std::shared_lock lock(m_art_tree->tree_mutex);
+    return read_rowids_locked(out, count, reverse);
+  }
+
+  // Seek and drain the range under one tree lock. Point and range lookups use
+  // this instead of init_scan() followed by read_rowids(), which took the
+  // shared lock twice per key.
+  size_t init_scan_rowids(const uchar *startkey, int startkey_len, bool start_inclusive, const uchar *endkey,
+                          int endkey_len, bool end_inclusive, row_id_t *out, size_t count, bool reverse) {
+    if (!m_art_iter || !m_art_tree || !out || !count) return 0;
+    std::shared_lock lock(m_art_tree->tree_mutex);
+    if (reverse)
+      m_art_iter->init_reverse_scan(startkey, startkey_len, start_inclusive, endkey, endkey_len, end_inclusive);
+    else
+      m_art_iter->init_scan(startkey, startkey_len, start_inclusive, endkey, endkey_len, end_inclusive);
+    m_initialized = true;
+    return read_rowids_locked(out, count, reverse);
+  }
+
+  bool initialized() const override { return m_initialized; }
+
+ private:
+  size_t read_rowids_locked(row_id_t *out, size_t count, bool reverse) {
     const uchar *key{nullptr};
     uint32_t length{0};
     size_t n{0};
@@ -144,9 +166,6 @@ class Art_Iterator : public Iterator {
     return n;
   }
 
-  bool initialized() const override { return m_initialized; }
-
- private:
   bool step(bool forward, const uchar **key_out, uint32_t *key_len_out, void *value_out) {
     if (!m_art_iter || !m_art_tree || !key_out || !key_len_out || !value_out) return false;
 

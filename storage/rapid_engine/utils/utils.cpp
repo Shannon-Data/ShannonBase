@@ -64,35 +64,6 @@
 
 namespace ShannonBase {
 namespace Utils {
-// This is a requested grant, not a claim on the same unreserved global
-// headroom by every operator. Constructors acquire an owning lease below.
-static size_t rapid_operator_memory_budget(uint64 floor_bytes [[maybe_unused]]) {
-  DBUG_EXECUTE_IF("rapid_operator_budget_floor", { return static_cast<size_t>(floor_bytes); });
-  DBUG_EXECUTE_IF("rapid_operator_tiny_budget", { return 64 * 1024; });
-  // The calibrated floor, not the adaptive ceiling: this value is both the
-  // operator's initial grant and the number the cost model prices a spill
-  // against. Execution grows from here on demand (ResMgmt::grow_query_memory),
-  // so a plan is chosen as if memory were tight and cannot drift with pool
-  // occupancy.
-  return ResMgmt::system_memory_limits().operation;
-}
-
-size_t Util::hash_join_memory_budget(const THD *thd) {
-  return rapid_operator_memory_budget((thd != nullptr) ? thd->variables.join_buff_size : 0);
-}
-
-size_t Util::sort_memory_budget(const THD *thd) {
-  // Lets a test push a small input through sorted runs on disk.
-  DBUG_EXECUTE_IF("rapid_sort_tiny_budget", { return static_cast<size_t>(64 * 1024); });
-  return rapid_operator_memory_budget((thd != nullptr) ? thd->variables.sortbuff_size : 0);
-}
-
-size_t Util::hash_aggregate_memory_budget(const THD *thd [[maybe_unused]], size_t floor_bytes) {
-  // Lets a test push a small group set through the spill/replay path.
-  DBUG_EXECUTE_IF("rapid_hash_aggregate_tiny_budget", { return static_cast<size_t>(64 * 1024); });
-  return rapid_operator_memory_budget(floor_bytes);
-}
-
 TABLE *Util::open_table_by_name(THD *thd, std::string schema_name, std::string table_name, thr_lock_type lk_mode) {
   /**
    * due to in function, `select xxxx`, when the statment executed, it enter lock table mode
@@ -350,27 +321,6 @@ uint Util::normalized_length(const Field *field) {
     return (real_type == MYSQL_TYPE_ENUM || real_type == MYSQL_TYPE_SET) ? field->pack_length() : sizeof(uint32);
   }
   return field->pack_length();
-}
-
-ProjectedColumnLayout Util::projected_column_layout(const TABLE *table) {
-  ProjectedColumnLayout layout;
-  if (table == nullptr || table->s == nullptr) return layout;
-
-  if (table->read_set == nullptr) {
-    layout.row_bytes = table->s->rec_buff_length;
-    layout.numeric_only = false;
-    return layout;
-  }
-
-  for (uint i = 0; i < table->s->fields; ++i) {
-    if (!bitmap_is_set(table->read_set, i)) continue;
-    const Field *field = table->field[i];
-    if (field == nullptr || field->is_flag_set(NOT_SECONDARY_FLAG)) continue;
-
-    if (is_string(field->type()) || is_off_page(field)) layout.numeric_only = false;
-    layout.row_bytes += std::max<size_t>(field->pack_length(), normalized_length(field)) + 0.125;
-  }
-  return layout;
 }
 
 bool Util::wait_for_server_bootup(int timeout_seconds) {

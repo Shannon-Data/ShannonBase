@@ -2287,7 +2287,15 @@ bool ModifyIndexScanCost(THD *thd, const JoinHypergraph &graph [[maybe_unused]],
         std::max(1.0, std::min(estimated_rows, total_rows * RapidCostConstants::kIndexLookupMaxSelectivity));
     double art_range_cost =
         RapidCostConstants::kArtRangeSetupCost + estimated_rows * RapidCostConstants::kArtRangePerRow;
-    const double row_fetch_cost = estimated_rows * row_fetch;
+    // Scattered REF probes stage the extra matches in a gather window
+    // before copying them to the join output. Charge that write by fanout
+    // and projected width, independently of ART traversal and decoding.
+    double row_fetch_cost = estimated_rows * row_fetch;
+    if (index && scattered && estimated_rows > 1.0) {
+      const double bytes = Utils::projected_column_layout(table).row_bytes;
+      row_fetch_cost += (estimated_rows - 1.0) *
+                        (RapidCostConstants::kMemoryWritePerRow + bytes * RapidCostConstants::kHashBuildCopyPerByte);
+    }
     index_cost = index != nullptr
                      ? art_range_cost + row_fetch_cost
                      : static_cast<double>(total_rows) * RapidCostConstants::kVectorCpuPerRow + row_fetch_cost;
@@ -2399,7 +2407,7 @@ HashSpillEstimate EstimateHashSpillBytes(THD *thd, double build_rows, double bui
   // quarters of the grant (hash_join_iterator) and the grant grows up to the
   // per-query limit. Both come from the configured pool limits, so plan choice
   // stays deterministic and independent of live occupancy.
-  const size_t requested = ShannonBase::Utils::Util::hash_join_memory_budget(thd);
+  const size_t requested = Utils::hash_join_memory_budget(thd);
   const auto limits = ShannonBase::ResMgmt::system_memory_limits();
   const bool pinned_budget = DBUG_EVALUATE_IF("rapid_operator_budget_floor", true, false) ||
                              DBUG_EVALUATE_IF("rapid_operator_tiny_budget", true, false);
@@ -2567,7 +2575,7 @@ bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, b
   // build pays the same spill and projected-column copy costs as HASH_JOIN.
   const double build_rows = build_outer ? outer_rows : rows;
   const double probe_rows = build_outer ? rows : outer_rows;
-  const double table_width = ShannonBase::Utils::Util::projected_column_layout(table).row_bytes;
+  const double table_width = Utils::projected_column_layout(table).row_bytes;
   const double outer_width = outer ? ProjectedJoinWidth(outer) : 0;
   const double build_width = build_outer ? outer_width : table_width;
   const double probe_width = build_outer ? table_width : outer_width;

@@ -174,7 +174,7 @@ void JoinReOrder::apply(Plan &root) {
   // Charge the first join's projected intermediate and the next probe.
   // Price only the columns crossing this join. Walking a materialization's
   // inputs would charge their unprojected base tables a second time.
-  const double fact_width = ShannonBase::Utils::Util::projected_column_layout(probe_table).row_bytes;
+  const double fact_width = Utils::projected_column_layout(probe_table).row_bytes;
   const auto intermediate_cost = [&](ScanTable *dimension, double fraction) {
     const double width = fact_width + Utils::projected_input_layout(dimension->original_path).row_width;
     return fact->estimated_rows * fraction *

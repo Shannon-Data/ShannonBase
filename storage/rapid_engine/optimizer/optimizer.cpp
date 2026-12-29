@@ -250,8 +250,8 @@ bool PreferOrderedAggregate(THD *thd, const JOIN *join, const AccessPath *input)
       row_bytes + field->pack_length() + Executor::VectorizedAggregateIterator::HashGroupFixedBytes(aggregates);
   // Price the initial hash arena using the same split as the executor.
   // Adaptive growth is not guaranteed at planning time.
-  const size_t grant = ShannonBase::Utils::Util::hash_aggregate_memory_budget(
-      thd, Executor::VectorizedAggregateIterator::kDefaultHashMemoryLimit);
+  const size_t grant =
+      Utils::hash_aggregate_memory_budget(thd, Executor::VectorizedAggregateIterator::kDefaultHashMemoryLimit);
   const double budget = Executor::VectorizedAggregateIterator::HashArenaBudget(grant);
   // Input aggregation work is common. Hash additionally allocates group state;
   // an ordered scan instead walks the ART. When hash state exceeds the grant,
@@ -661,27 +661,24 @@ bool IsGroupOrderedIndexScan(const AccessPath *path, const JOIN *join) {
 bool AccessPathHasParameterization(const AccessPath *root) { return Utils::has_parameterization(root); }
 
 bool NoSpillBuildWouldNotFit(const THD *thd, AccessPath *build_side, AccessPath *probe_side) {
-  // The same ceiling the iterator will use; asking join_buff_size here made the
-  // planner send joins native that the executor would have kept in memory.
-  const size_t budget = ShannonBase::Utils::Util::hash_join_memory_budget(thd);
+  const size_t budget = Utils::hash_join_memory_budget(thd);
   if (budget == 0 || build_side == nullptr) return false;
 
   const double row_width = Utils::projected_input_layout(build_side).row_width;
-  if (row_width <= 1.0) return false;  // No width information; leave the decision to the executor.
+  if (row_width <= 1.0) return false;
 
   const double build_rows = std::max(0.0, build_side->num_output_rows());
-  if (build_rows * row_width <= static_cast<double>(budget)) return false;  // fits; no spill
+  if (build_rows * row_width <= static_cast<double>(budget)) return false;
 
-  // Overflow alone is fine. Only bail out when the build side is also far
-  // larger than the probe side, i.e. when the forced orientation is what makes
-  // the spill expensive rather than the data volume itself.
+  // Overflow alone is fine. Only bail out when the forced orientation is also
+  // far larger than the probe side, so the spill is caused by the orientation.
   const double probe_rows = (probe_side != nullptr) ? std::max(1.0, probe_side->num_output_rows()) : 1.0;
   constexpr double kAbsurdBuildToProbeRatio{8.0};
   return build_rows > probe_rows * kAbsurdBuildToProbeRatio;
 }
 
 bool BuildExceedsMemoryBudget(const THD *thd, const AccessPath *build_side) {
-  const size_t budget = ShannonBase::Utils::Util::hash_join_memory_budget(thd);
+  const size_t budget = Utils::hash_join_memory_budget(thd);
   if (budget == 0 || build_side == nullptr) return false;
 
   const double row_width = Utils::projected_input_layout(build_side).row_width;
@@ -728,7 +725,7 @@ bool OuterIsCheaperBuildThanTable(const AccessPath *outer, const TABLE *table, d
 
   const double inner_rows = TableRowsForJoin(table);
   const double outer_width = Utils::projected_input_layout(outer).row_width;
-  const double inner_width = ShannonBase::Utils::Util::projected_column_layout(table).row_bytes;
+  const double inner_width = Utils::projected_column_layout(table).row_bytes;
   if (!(outer_rows > 0.0) || !(inner_rows > 0.0) || !(outer_width > 0.0) || !(inner_width > 0.0)) return false;
   return outer_rows * outer_width * 2.0 <= inner_rows * inner_width;
 }
@@ -1833,13 +1830,11 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
 
       // Once the outer side is the cheaper build, build there instead of keeping the point lookup.
       const bool swap_build = nlj.join_type == JoinType::INNER && OuterIsCheaperBuild(thd, nlj.outer, inner_child);
-      // EQ_REF also pays for every row of a widened build. Compare with
-      // the same corrected probe count used to price the lookup above.
-      const bool oversized_widened_build =
-          inner_child && raw_outer_rows > 0 && inner_child->num_output_rows() > raw_outer_rows * 2.0;
+      // Do not force a spill-prone orientation for a build far larger than the
+      // probe side; keep the point lookup in that shape. The size-only revert
+      // was removed so fan-out lookup costs retain their widening decision.
       const bool sorted_outer = nlj.outer != nullptr && nlj.outer->type == AccessPath::SORT;
-      if (widened_lookup && !sorted_outer && !swap_build &&
-          (NoSpillBuildWouldNotFit(thd, inner_child, nlj.outer) || oversized_widened_build)) {
+      if (widened_lookup && !sorted_outer && !swap_build && NoSpillBuildWouldNotFit(thd, inner_child, nlj.outer)) {
         inner_child = nlj.inner;
         keep_point_lookup = true;
         widened_lookup = false;
@@ -1988,6 +1983,13 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
         node->children.push_back(std::move(outer_state.plan_node));
         node->children.push_back(std::move(inner_plan));
       }
+
+      // Preserve the SQL join type and per-child multiplicity after widening;
+      // rules such as AggregationPushDown and JoinReOrder rely on them.
+      node->join_type =
+          nlj.join_predicate && nlj.join_predicate->expr ? ToJoinType(nlj.join_predicate->expr->type) : nlj.join_type;
+      node->child_multiplicity[0] = Utils::prove_at_most_one(node->children[0].get(), node->join_conditions);
+      node->child_multiplicity[1] = Utils::prove_at_most_one(node->children[1].get(), node->join_conditions);
 
       // Hash join emits probe rows in input order. The sorted outer side stays
       // the probe (children[0]), so its ordering is preserved for a streaming

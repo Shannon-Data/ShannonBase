@@ -36,6 +36,7 @@
 
 #include "storage/rapid_engine/optimizer/query_plan.h"  // PlanNode, JoinMultiplicity
 
+class THD;
 class TABLE;
 
 namespace ShannonBase {
@@ -48,6 +49,28 @@ namespace Optimizer {
 namespace Utils {
 using RpdTableLookup = std::function<Imcs::RpdTable *(TABLE *)>;
 RpdTableLookup rpd_lookup_func();
+
+// Per-row footprint of the ColumnChunks a vectorized operator materializes for
+// one table.
+struct ProjectedColumnLayout {
+  double row_bytes{0.0};
+  bool numeric_only{true};
+};
+ProjectedColumnLayout projected_column_layout(const TABLE *table);
+
+/**
+ * Build-side memory ceiling for the vectorized hash join, in bytes: the
+ * unreserved part of rapid_memory_size_max, bounded by the host's
+ * MemAvailable and floored at join_buffer_size.
+ * The planner and the iterator must ask the same question, so both call this.
+ */
+size_t hash_join_memory_budget(const THD *thd);
+
+/** Same ceiling for the vectorized hash aggregate, floored at floor_bytes. */
+size_t hash_aggregate_memory_budget(const THD *thd, size_t floor_bytes);
+
+/** Same ceiling for the vectorized sort, floored at sort_buffer_size. */
+size_t sort_memory_budget(const THD *thd);
 
 // Projected column footprint of an access path's input, in bytes per row.
 struct ProjectedInputLayout {

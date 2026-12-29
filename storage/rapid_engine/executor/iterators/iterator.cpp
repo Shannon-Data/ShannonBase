@@ -554,12 +554,18 @@ bool ColumnChunk::add(const uchar *data, size_t length, bool null) {
           std::memcpy(dest, &value, sizeof(value));
           return true;
         }
+        case 3:
+          std::memcpy(dest, data, 3);
+          return true;
         case 4: {
           uint32_t value;
           std::memcpy(&value, data, sizeof(value));
           std::memcpy(dest, &value, sizeof(value));
           return true;
         }
+        case 7:
+          std::memcpy(dest, data, 7);
+          return true;
         case 8: {
           uint64_t value;
           std::memcpy(&value, data, sizeof(value));
@@ -592,7 +598,54 @@ bool ColumnChunk::append_from(const ColumnChunk &source, size_t source_row) {
     return add_varlen(payload, length, is_null);
   }
 
-  return add(is_null ? nullptr : source.data_fast(source_row), is_null ? 0 : source.width(), is_null);
+  const size_t index = m_current_size;
+  if (index >= m_chunk_size) return false;
+
+  // Same layout is already checked above: append the fixed-width slot without
+  // repeating valid()/width/null dispatch through add().
+  m_current_size = index + 1;
+  const size_t byte_index = index >> 3;
+  const uint8_t bit = static_cast<uint8_t>(1u << (index & 7));
+  if (is_null) {
+    m_null_mask_data[byte_index] |= bit;
+    return true;
+  }
+
+  m_null_mask_data[byte_index] &= static_cast<uint8_t>(~bit);
+  const uchar *data = source.data_fast(source_row);
+  uchar *dest = m_cols_buffer_data + index * m_field_width;
+  switch (m_field_width) {
+    case 1:
+      *dest = *data;
+      return true;
+    case 2: {
+      uint16_t value;
+      std::memcpy(&value, data, sizeof(value));
+      std::memcpy(dest, &value, sizeof(value));
+      return true;
+    }
+    case 3:
+      std::memcpy(dest, data, 3);
+      return true;
+    case 4: {
+      uint32_t value;
+      std::memcpy(&value, data, sizeof(value));
+      std::memcpy(dest, &value, sizeof(value));
+      return true;
+    }
+    case 7:
+      std::memcpy(dest, data, 7);
+      return true;
+    case 8: {
+      uint64_t value;
+      std::memcpy(&value, data, sizeof(value));
+      std::memcpy(dest, &value, sizeof(value));
+      return true;
+    }
+    default:
+      std::memcpy(dest, data, m_field_width);
+      return true;
+  }
 }
 
 bool ColumnChunk::append_range_from(const ColumnChunk &source, size_t source_row, size_t count) {

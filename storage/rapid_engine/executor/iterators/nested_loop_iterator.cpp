@@ -25,6 +25,7 @@
 */
 #include "storage/rapid_engine/executor/iterators/nested_loop_iterator.h"
 
+#include <cmath>
 #include <utility>
 
 #include "sql/item.h"
@@ -109,7 +110,7 @@ bool SelectVectorizedNestedLoop(THD *thd, AccessPath *path, bool batch_consumer)
       true);
   using NestedLoopBatchEstimator = ShannonBase::Optimizer::RpdCostEstimator::NestedLoopBatchEstimator;
   using ShannonBase::Optimizer::RapidCostConstants;
-  const double budget = std::min<size_t>(Utils::Util::hash_join_memory_budget(thd), 2 * 1024 * 1024);
+  const double budget = std::min<size_t>(Optimizer::Utils::hash_join_memory_budget(thd), 2 * SHANNON_MB);
   auto work = NestedLoopBatchEstimator::estimate(
       path->num_output_rows(), columns, strings, width, record_width, budget, RapidCostConstants::kHashBuildPerRow,
       RapidCostConstants::kVectorDecompCostPerCell, RapidCostConstants::kHashLookupPerRow,
@@ -184,14 +185,30 @@ bool BatchNestedLoop::Init() {
   }
 
   m_capacity = SelectBatchRows(width, m_reservation.bytes(), 4);
-  // An EQ_REF produces at most one row per key. Size its lookup window
-  // for one cache-resident key batch, retaining the four-buffer memory
-  // bound and the two range copies required by StartLookupWindow.
-  if (m_inner_single_row && Parallel::MaxThreads(thd()) > 1) {
+  // A parallel inner lookup can gather several batches per dispatch.
+  // Keep space for both keys and expanding results in cache (only keys
+  // for EQ_REF), retaining the four-buffer and two-range memory bound.
+  auto *record = dynamic_cast<VectorizedRecordIterator *>(m_inner_batch);
+  const double fanout = m_type == JoinType::INNER && record ? record->LookupFanout() : -1.0;
+  if ((m_inner_single_row || fanout > 1.0) && Parallel::MaxThreads(thd()) > 1) {
     const size_t bytes = m_reservation.bytes();
-    const size_t window = std::min({Parallel::ParallelSource::kBatchRows, SelectBatchRows(width, bytes),
-                                    bytes / (4 * width + 2 * sizeof(IndexProbeWindow::Range))});
-    m_capacity = std::max(m_capacity, window);
+    const size_t cache_rows = SelectBatchRows(width, bytes, m_inner_single_row ? 1 : 2);
+    const size_t key_bytes = 4 * width + 2 * sizeof(IndexProbeWindow::Range);
+    const size_t window = std::min({Parallel::ParallelSource::kBatchRows, cache_rows, bytes / key_bytes});
+    if (m_inner_single_row) {
+      m_capacity = std::max(m_capacity, window);
+    } else if (window > m_capacity && fanout <= IndexProbeWindow::kRangeRows) {
+      // Enlarging just the RowID window can leave the first gather too
+      // little space and force a cursor replay. Request idle memory for
+      // projected matches first. Keep the original size on refusal.
+      size_t inner_bytes = 1;
+      for (const auto &entry : m_inner_tables.tables()) {
+        for (const auto &column : entry.columns) inner_bytes += Utils::Util::normalized_length(column.field) + 1;
+      }
+      const size_t want = window * (key_bytes + static_cast<size_t>(std::ceil(fanout)) * inner_bytes);
+      m_memory.set_limit(ResMgmt::grow_query_memory(m_reservation, ResMgmt::QueryMemoryOperator::kNestedLoop, want));
+      if (m_memory.limit() >= want) m_capacity = window;
+    }
   }
   if (m_capacity == 0) return AllocationError("Rapid batch nested loop row exceeds its workspace");
 
@@ -351,7 +368,13 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
     // Consume a lookup's matching run column by column. A partial output
     // batch resumes at the next logical match of this same outer row.
     size_t count = std::min(capacity - rows, m_inner_rows - m_inner_pos);
-    if (m_window_active) {
+    // An inner window needs no complements for skipped outer keys. Gather
+    // the outer positions once and copy the inner columns across key
+    // boundaries, even when a consumer drains only part of the window.
+    const bool across_keys = m_window_active && m_type == JoinType::INNER && !m_inner_single_row;
+    if (across_keys) {
+      count = std::min(count, Parallel::ParallelSource::kBatchRows);
+    } else if (m_window_active) {
       size_t run = 1;
       while (run < count) {
         const size_t pos = m_inner_pos + run;
@@ -363,6 +386,17 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
 
     if (count > 1 && !m_inner_single_row && m_type != JoinType::SEMI) {
       const size_t outer = CurrentOuterRow();
+      uint32_t positions[Parallel::ParallelSource::kBatchRows];
+      if (across_keys) {
+        for (size_t i = 0; i < count; ++i) {
+          const size_t pos = m_inner_pos + i;
+          const size_t logical = m_probe_positions[m_inner_selection.empty() ? pos : m_inner_selection[pos]];
+          if (logical >= m_outer_rows) return 1;
+          positions[i] = m_outer_selection.empty() ? logical : m_outer_selection[logical];
+          m_output_nulls.push_back(m_outer_nulls[logical] | m_inner_nulls[pos]);
+          m_outer_pos = logical;
+        }
+      }
       for (const auto &column : m_output_columns) {
         auto &target = chunks[column.target];
         if (column.inner) {
@@ -372,6 +406,8 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
           } else if (!target.append_rows_from(source, m_inner_selection.data() + m_inner_pos, count)) {
             return 1;
           }
+        } else if (across_keys) {
+          if (!target.append_rows_from(m_outer_chunks[column.source], positions, count)) return 1;
         } else {
           const auto &source = m_outer_chunks[column.source];
           for (size_t i = 0; i < count; ++i) {
@@ -380,8 +416,10 @@ int BatchNestedLoop::ReadBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t
         }
       }
 
-      const uint64_t flags = m_outer_nulls[m_outer_pos];
-      for (size_t i = 0; i < count; ++i) m_output_nulls.push_back(flags | m_inner_nulls[m_inner_pos + i]);
+      if (!across_keys) {
+        const uint64_t flags = m_outer_nulls[m_outer_pos];
+        for (size_t i = 0; i < count; ++i) m_output_nulls.push_back(flags | m_inner_nulls[m_inner_pos + i]);
+      }
       rows += count;
       m_inner_pos += count;
       continue;
@@ -942,7 +980,7 @@ std::unique_ptr<Parallel::ParallelSource> BatchNestedLoop::CreateParallelSource(
     auto outer = m_outer_batch->CreateParallelSource(memory, outer_fields);
     if (!outer || outer->MaxThreads() < 2) return {};
 
-    if (outer->MaxOrdinal() >= UINT64_MAX / 1024) return {};
+    if (outer->MaxOrdinal() >= UINT64_MAX / SHANNON_KB) return {};
 
     return lookup->CreateParallelJoin(memory, condition, m_type, std::move(outer), fields, outer_fields, inner_fields,
                                       output_columns);

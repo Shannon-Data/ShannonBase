@@ -669,7 +669,7 @@ MemoryBudget::Reservation reserve_query_memory(const void *query, QueryMemoryOpe
 //
 // This is the execution-side budget. Plan choice keeps reading the calibrated
 // floor (`SystemMemoryLimits::operation`) through
-// Util::hash_join_memory_budget()/hash_aggregate_memory_budget(), so a plan is
+// Optimizer::Utils::hash_join_memory_budget()/hash_aggregate_memory_budget(), so a plan is
 // chosen as if memory were tight and only execution adapts.
 size_t grow_query_memory(MemoryBudget::Reservation &grant, QueryMemoryOperator op, size_t want_total,
                          const Evictable *requester = nullptr);

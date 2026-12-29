@@ -39,6 +39,7 @@
 #include "scope_guard.h"
 #include "sql/iterators/timing_iterator.h"
 #include "unittest/gunit/test_utils.h"
+#include "storage/rapid_engine/imcs/worker.h"  // MaintenanceWait
 #include "storage/rapid_engine/utils/memory_pool.h"
 #include "storage/rapid_engine/utils/utils.h"
 
@@ -833,7 +834,7 @@ TEST(RapidResourcesTest, FailedAllocationUnwindsReservation) {
 }
 }  // namespace ShannonBase::ResMgmt
 
-namespace ShannonBase::Utils {
+namespace ShannonBase::Imcs {
 TEST(MaintenanceWaitTest, ShorteningRestartsDeadline) {
   using namespace std::chrono_literals;
   MaintenanceWait timer(10s);
@@ -878,7 +879,7 @@ TEST(MaintenanceWaitTest, ConfiguredStartupAndRestartUseCurrentInterval) {
   EXPECT_TRUE(timer.wait());
   timer.stop();
 }
-}  // namespace ShannonBase::Utils
+}  // namespace ShannonBase::Imcs
 
 namespace ShannonBase::ResMgmt {
 TEST(RapidAutoResourcesTest, InsufficientPhysicalCoresUseSoftwareAdmission) {
