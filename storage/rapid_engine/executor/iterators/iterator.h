@@ -63,6 +63,7 @@
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
 #include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/include/rapid_types.h"
+#include "storage/rapid_engine/optimizer/utils.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 #include "storage/rapid_engine/utils/SIMD.h"
 #include "storage/rapid_engine/utils/utils.h"
@@ -733,9 +734,9 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   VectorizedFilterIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, Item *condition,
                            double estimated_rows = -1.0)
       : RowIterator(thd),
-        m_reservation(
-            ResMgmt::reserve_query_memory(thd, ResMgmt::QueryMemoryOperator::kBatchTransport,
-                                          std::min<size_t>(Utils::Util::hash_join_memory_budget(thd), 256 * 1024))),
+        m_reservation(ResMgmt::reserve_query_memory(
+            thd, ResMgmt::QueryMemoryOperator::kBatchTransport,
+            std::min<size_t>(Optimizer::Utils::hash_join_memory_budget(thd), 256 * SHANNON_KB))),
         m_memory(m_reservation.bytes()),
         m_source(std::move(source)),
         m_condition(condition),

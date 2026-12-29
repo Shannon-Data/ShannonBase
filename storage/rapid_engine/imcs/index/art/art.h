@@ -516,6 +516,19 @@ class ART {
    * False when the key is absent or the stored values are not `out_len` wide.
    */
   bool ART_search_copy(const unsigned char *key, int key_len, void *out, uint32_t out_len);
+  // A full key identifies one leaf. Copy its inline row IDs in insertion
+  // order under the tree lock. A full buffer signals possible truncation
+  // to the caller, which can replay with a resumable cursor.
+  size_t ART_search_rowids(const unsigned char *key, int key_len, row_id_t *out, size_t capacity) {
+    if (!key || key_len <= 0 || !out || !capacity || !m_inited.load(std::memory_order_acquire)) return 0;
+    std::shared_lock lock(m_tree->tree_mutex);
+    const Art_leaf *leaf = Find_leaf(key, key_len);
+    if (!leaf || !leaf->value_count() || leaf->value_length() != sizeof(row_id_t)) return 0;
+    const size_t count = std::min<size_t>(capacity, leaf->value_count());
+    std::memcpy(out, leaf->value_at(0), count * sizeof(row_id_t));
+    return count;
+  }
+
   std::vector<std::vector<uint8_t>> ART_search_all(const unsigned char *key, int key_len);
   int ART_iter(ART_Func cb, void *data);
 

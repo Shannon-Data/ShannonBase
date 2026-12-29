@@ -1575,11 +1575,28 @@ bool AppendScanColumns(Rapid_scan_context &context, size_t start, const uint16_t
     uchar *dst = chunk.mutable_data_base() + chunk.size() * width;
     if (!offsets) {
       std::memcpy(dst, src, count * width);
-    } else if (width == sizeof(uint32_t)) {
-      for (size_t j = 0; j < count; ++j)
-        std::memcpy(dst + j * sizeof(uint32_t), src + offsets[j] * sizeof(uint32_t), sizeof(uint32_t));
     } else {
-      for (size_t j = 0; j < count; ++j) std::memcpy(dst + j * width, src + offsets[j] * width, width);
+      // Dispatch once per selected column. DATE and packed DECIMAL slots
+      // need exact-width loads even at the end of the CU.
+      const auto gather = [&](size_t bytes) {
+        for (size_t j = 0; j < count; ++j) std::memcpy(dst + j * bytes, src + offsets[j] * bytes, bytes);
+      };
+      switch (width) {
+        case 3:
+          gather(3);
+          break;
+        case 4:
+          gather(4);
+          break;
+        case 7:
+          gather(7);
+          break;
+        case 8:
+          gather(8);
+          break;
+        default:
+          gather(width);
+      }
     }
     // clear() reuses the bitmap. Preserve earlier rows in the first byte.
     auto *bits = chunk.mutable_null_mask_data();

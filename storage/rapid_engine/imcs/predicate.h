@@ -542,7 +542,8 @@ class Simple_Predicate : public Predicate {
         low_order(other.low_order.load(std::memory_order_acquire)),
         column_type(other.column_type.load(std::memory_order_acquire)),
         m_like_oper(other.m_like_oper),
-        m_literal_like(prepare_literal_like()) {
+        m_literal_like(prepare_literal_like()),
+        m_dictionary_cache(other.m_dictionary_cache) {
     // Regex will be lazily initialized if needed
   }
 
@@ -603,7 +604,7 @@ class Simple_Predicate : public Predicate {
   bool has_mysql_like() const { return m_like_oper.has_value(); }
 
   std::shared_ptr<const std::vector<uint8_t>> dictionary_mask(const std::shared_ptr<Compress::Dictionary> &dictionary,
-                                                              size_t max_entries = size_t{1} << 16) const;
+                                                              size_t max_entries = size_t{1} << 22) const;
 
  private:
   TruthValue evaluate_impl(const uchar *input_value, size_t input_length, bool has_input_length) const;
@@ -734,10 +735,16 @@ class Simple_Predicate : public Predicate {
   bool matches_mysql_like(std::string_view text) const;
   std::optional<LikeOper> m_like_oper;
   std::optional<LiteralLikePattern> m_literal_like;
-  mutable uint64_t m_dictionary_generation{0};
-  mutable std::mutex m_dictionary_mutex;
-  mutable std::shared_ptr<Compress::Dictionary> m_dictionary;
-  mutable std::shared_ptr<const std::vector<uint8_t>> m_dictionary_mask;
+
+  // Clones share this cache: parallel lookup workers evaluate the same
+  // predicate over one column dictionary, so only one of them builds the mask.
+  struct DictionaryMaskCache {
+    std::mutex mutex;
+    uint64_t generation{0};
+    std::shared_ptr<Compress::Dictionary> dictionary;
+    std::shared_ptr<const std::vector<uint8_t>> mask;
+  };
+  mutable std::shared_ptr<DictionaryMaskCache> m_dictionary_cache{std::make_shared<DictionaryMaskCache>()};
 };
 
 /**

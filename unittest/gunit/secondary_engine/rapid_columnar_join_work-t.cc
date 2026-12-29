@@ -134,8 +134,7 @@ TEST(RapidAggregatePlacement, RequiresMeaningfulSavingsAtExtremeCardinalities) {
 #include "unittest/gunit/fake_table.h"
 #include "unittest/gunit/test_utils.h"
 
-namespace {
-using namespace ShannonBase::Optimizer;
+namespace ShannonBase::Optimizer {
 
 class RapidAggregatePlacementRule : public ::testing::Test {
  protected:
@@ -176,6 +175,11 @@ class RapidAggregatePlacementRule : public ::testing::Test {
     agg->children.push_back(std::move(join));
     return agg;
   }
+
+  // Exercise the placement proofs and cost comparison independently of
+  // whether the executor can carry a grouped result through a hash join.
+  void TryPlacement(Plan &plan) { plan = AggregationPushDown().try_push_below_join(std::move(plan)); }
+
   my_testing::Server_initializer server;
   std::unique_ptr<Fake_TABLE> probe, build;
 };
@@ -183,7 +187,7 @@ class RapidAggregatePlacementRule : public ::testing::Test {
 TEST_F(RapidAggregatePlacementRule, SelectiveJoinKeepsOriginalTree) {
   Plan plan = make_plan(1000, 100);
   auto *original = plan.get();
-  AggregationPushDown().apply(plan);
+  TryPlacement(plan);
   EXPECT_EQ(original, plan.get());
   EXPECT_EQ(PlanNode::Type::HASH_JOIN, plan->children[0]->type());
 }
@@ -218,6 +222,21 @@ TEST_F(RapidAggregatePlacementRule, NativeAggregatePreservesPhysicalGroupingCach
   EXPECT_TRUE(join.streaming_aggregation);
 }
 
+TEST_F(RapidAggregatePlacementRule, HashJoinCannotCarryPerGroupSum) {
+  Plan plan = make_plan(100000, 100);
+  auto *aggregate = static_cast<LocalAgg *>(plan.get());
+  auto *join = aggregate->children[0].get();
+  auto *sum = aggregate->aggregates.front();
+  // Even when pre-grouping is cheaper, Item_sum holds only the current
+  // group's result. The join cannot publish that value for each output row.
+  AggregationPushDown().apply(plan);
+  ASSERT_EQ(aggregate, plan.get());
+  ASSERT_EQ(1U, aggregate->children.size());
+  EXPECT_EQ(join, aggregate->children[0].get());
+  ASSERT_EQ(1U, aggregate->aggregates.size());
+  EXPECT_EQ(sum, aggregate->aggregates.front());
+}
+
 TEST_F(RapidAggregatePlacementRule, DenseJoinMovesSameAggregateBelowProbe) {
   Plan plan = make_plan(100000, 100);
   auto *input_join = plan->children[0].get();
@@ -227,7 +246,7 @@ TEST_F(RapidAggregatePlacementRule, DenseJoinMovesSameAggregateBelowProbe) {
   const auto comparison = AggregatePlacementCost::estimate(100000, 100000, 100, false);
   const double unchanged = std::max(0.0, 400 - 230 - 100000 * RapidCostConstants::kHashProbePerRow);
   auto *aggregate = plan.get();
-  AggregationPushDown().apply(plan);
+  TryPlacement(plan);
   ASSERT_EQ(PlanNode::Type::HASH_JOIN, plan->type());
   EXPECT_EQ(aggregate, plan->children[0].get());
   EXPECT_EQ(PlanNode::Type::SCAN, plan->children[0]->children[0]->type());
@@ -241,7 +260,7 @@ TEST_F(RapidAggregatePlacementRule, HashPlacementCostCannotSelectStreamingAlgori
   Plan plan = make_plan(100000, 100);
   auto *aggregate = static_cast<LocalAgg *>(plan.get());
   aggregate->strategy = ShannonBase::AggregateStrategy::STREAMING;
-  AggregationPushDown().apply(plan);
+  TryPlacement(plan);
   EXPECT_EQ(aggregate, plan.get());
   EXPECT_EQ(PlanNode::Type::HASH_JOIN, plan->children[0]->type());
 }
@@ -255,7 +274,7 @@ TEST_F(RapidAggregatePlacementRule, CheapPushStillRequiresUniqueInnerJoin) {
       join->join_type = JoinType::OUTER;
     else
       join->child_multiplicity[1] = JoinMultiplicity::kUnknown;
-    AggregationPushDown().apply(plan);
+    TryPlacement(plan);
     EXPECT_EQ(original, plan.get());
   }
 }
@@ -264,7 +283,7 @@ TEST_F(RapidAggregatePlacementRule, ExpressionDoesNotPreserveJoinKey) {
   auto *original = plan.get();
   auto *agg = static_cast<LocalAgg *>(plan.get());
   agg->group_by[0] = new Item_func_mod(agg->group_by[0], new Item_int(10));
-  AggregationPushDown().apply(plan);
+  TryPlacement(plan);
   EXPECT_EQ(original, plan.get());
 }
 
@@ -272,7 +291,7 @@ TEST_F(RapidAggregatePlacementRule, DirectKeyAlongsideExpressionIsPreserved) {
   Plan plan = make_plan(100000, 100);
   auto *agg = static_cast<LocalAgg *>(plan.get());
   agg->group_by.push_back(new Item_func_mod(agg->group_by[0], new Item_int(10)));
-  AggregationPushDown().apply(plan);
+  TryPlacement(plan);
   EXPECT_EQ(PlanNode::Type::HASH_JOIN, plan->type());
 }
 
@@ -291,7 +310,7 @@ TEST_F(RapidAggregatePlacementRule, FilterPreservesOnlyProvenUniqueness) {
   build->key_info[0].flags &= ~HA_NULL_PART_KEY;
   join->children[1] = std::move(outer);
   join->child_multiplicity[1] = Utils::prove_at_most_one(join->children[1].get(), join->join_conditions);
-  AggregationPushDown().apply(plan);
+  TryPlacement(plan);
   EXPECT_EQ(PlanNode::Type::HASH_JOIN, plan->type());
 }
 
@@ -301,7 +320,7 @@ TEST_F(RapidAggregatePlacementRule, EmptyFilterHasNoUniquenessProof) {
   filter.children.push_back(nullptr);
   EXPECT_EQ(JoinMultiplicity::kUnknown, Utils::prove_at_most_one(&filter, {}));
 }
-}  // namespace
+}  // namespace ShannonBase::Optimizer
 
 #include "sql/opt_trace.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"

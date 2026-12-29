@@ -1030,7 +1030,11 @@ Plan AggregationPushDown::handle_aggregation_node(Plan &agg_node) {
   // child-multiplicity proof (HashJoin::join_type, HashJoin::child_multiplicity) this rewrite
   // requires; NestLoopJoin has no such metadata, so it stays an opaque boundary.
   if (agg->children[0]->type() == PlanNode::Type::HASH_JOIN) {
-    return try_push_below_join(std::move(agg_node));
+    // The aggregate publishes each result on its Item_sum object; a parent
+    // hash join only carries joined table columns, so every output row would
+    // observe the last probed row's aggregate cache. Keep the aggregate above
+    // the join until the join can carry aggregate result columns per row.
+    return std::move(agg_node);
   }
   return std::move(agg_node);
 }

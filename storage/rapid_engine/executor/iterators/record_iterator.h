@@ -163,9 +163,10 @@ class LookupGather {
 
   LookupGather(THD *worker, const Rapid_scan_context &snapshot);
 
-  bool Read(size_t slot, Ranges &ranges, const Imcus &imcus, size_t span, const std::vector<uint32_t> &projection,
-            const std::vector<size_t> &widths, std::pmr::vector<uchar> &values, std::atomic<size_t> &used,
-            size_t stride, Parallel::ExecutionContext &ctx);
+  bool ReadRange(size_t first, size_t end, Ranges &ranges, const Imcus &imcus, size_t span,
+                 const std::vector<uint32_t> &projection, const std::vector<size_t> &widths,
+                 std::pmr::vector<uchar> &values, std::atomic<size_t> &used, size_t stride,
+                 Parallel::ExecutionContext &ctx);
 
   static size_t ScratchBytes(size_t imcus, size_t stride);
 
@@ -202,6 +203,7 @@ class LookupJoinSource final : public Parallel::ParallelSource {
     std::vector<std::shared_ptr<Imcs::Imcu>> imcus;
     size_t span{0};
     size_t keynr{0};
+    uint32_t key_column{0};
   };
 
   struct ResidualField {
@@ -210,6 +212,11 @@ class LookupJoinSource final : public Parallel::ParallelSource {
     size_t index{0};
     size_t width{0};
   };
+
+  // For a direct GROUP BY outer_int, COUNT(inner_field) consumer only.
+  // Emit the first representative and a trailing INT partial per outer row.
+  bool EnablePartialCount(size_t group_column, size_t count_column);
+  bool PrepareCountScan(THD *thd, size_t group_column, double estimated_groups);
 
   LookupJoinSource(ResMgmt::BoundedMemoryResource *memory, std::unique_ptr<Parallel::ParallelSource> outer,
                    JoinType type, const std::pmr::vector<Field *> &output_fields,
@@ -237,6 +244,12 @@ class LookupJoinSource final : public Parallel::ParallelSource {
   std::vector<uint32_t> m_projection;
   std::vector<size_t> m_inner_widths, m_inner_value_offsets;
   size_t m_value_stride{1};
+  size_t m_count_field{SIZE_MAX};
+  struct CountEntry {
+    uint32_t first{UINT32_MAX};
+    uint32_t count{0};
+  };
+  std::pmr::vector<CountEntry> m_counts;
   size_t m_outer_key_source{0};
   size_t m_key_width{0};
   Imcs::Index::ART *m_art{nullptr};
@@ -266,6 +279,7 @@ class LookupJoinSource::LocalState final : public Parallel::LocalSourceState {
     uint64_t base_ordinal{0};
     size_t begin_slot{0};
     size_t slot_count{0};
+    uint32_t partial_count{0};
   };
 
   bool Present(size_t slot) const;
@@ -288,7 +302,6 @@ class LookupJoinSource::LocalState final : public Parallel::LocalSourceState {
   std::vector<row_id_t> m_ids;
   std::vector<WindowRow> m_window_rows;
   std::vector<row_id_t> m_slot_rowids;
-  std::vector<uint64_t> m_slot_ordinals;
   std::vector<size_t> m_slot_outer_phys;
   size_t m_ids_count{0};
   size_t m_outer_count{0}, m_outer_pos{0}, m_outer_phys{0};
@@ -425,6 +438,11 @@ class VectorizedRecordIterator : public RowIterator, public BatchReadable {
   bool SupportsBatchRead() const override;
 
   bool PreservesBatchNullRows() const override { return true; }
+
+  // Layout planning precedes the inner iterator's first Init().
+  double LookupFanout() const {
+    return dynamic_cast<detail::VectorizedLookup *>(m_source->real_iterator()) ? m_cardinality.estimate() : -1.0;
+  }
 
   detail::VectorizedLookup *LookupInput() const { return dynamic_cast<detail::VectorizedLookup *>(m_batch_source); }
 

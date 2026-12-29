@@ -92,6 +92,9 @@ CREATE TABLE many_keys(id INT PRIMARY KEY,k INT NOT NULL,skew INT NOT NULL,mid_k
 INSERT INTO many_keys WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<257)
  SELECT n,2+n%3,IF(n=257,1,2+n%3),5 FROM seq;
 ALTER TABLE many_keys SECONDARY_LOAD;
+CREATE TABLE count_keys(id INT PRIMARY KEY) SECONDARY_ENGINE=rapid;
+INSERT INTO count_keys SELECT id FROM probe_rows WHERE id<=9010;
+ALTER TABLE count_keys SECONDARY_LOAD;
 SET use_secondary_engine=FORCED,rapid_parallel_workers=4,optimizer_trace='enabled=on';
 SELECT COUNT(*) AS outer_rows,COUNT(b.id) AS matched,SUM(b.id) AS total
  FROM many_keys a LEFT JOIN probe_rows b FORCE INDEX(ix) ON a.k=b.k AND b.s NOT LIKE '%skip%';
@@ -112,6 +115,16 @@ SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
 # every inner match before returning each aggregate.
 --let $assert_query = SELECT a.k,SUM(b.id),COUNT(b.s) FROM many_keys a LEFT JOIN probe_rows b FORCE INDEX(ix) ON a.mid_key=b.k GROUP BY a.k ORDER BY SUM(b.id) DESC,a.k
 --let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Inner windows cross key boundaries and output batches. Include gaps
+# and repeated outer keys, with projected values from both sides.
+--let $assert_query = SELECT a.id,b.id,b.s FROM many_keys a STRAIGHT_JOIN probe_rows b FORCE INDEX(ix) ON a.k=b.k WHERE a.id%5<>0
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT a.id,b.id,b.s FROM many_keys a STRAIGHT_JOIN probe_rows b FORCE INDEX(ix) ON a.mid_key=b.k
 --let $assert_queries_off = 1
 --let $assert_warnings_off = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
@@ -161,6 +174,22 @@ SET SESSION debug='-d,rapid_lookup_no_gather_budget';
 # A long range in the last claim must replay the entire unpublished window.
 SELECT COUNT(*) AS replayed,COUNT(b.id) AS matched,SUM(b.id) AS total
  FROM many_keys a LEFT JOIN probe_rows b FORCE INDEX(ix) ON a.skew=b.k AND b.s NOT LIKE '%skip%';
+# The dense COUNT scan must retain unmatched rows, ignore NULL arguments
+# and count a single key with more matches than the ART window can hold.
+--let $assert_query = SELECT a.id,COUNT(b.s) FROM count_keys a LEFT JOIN probe_rows b FORCE INDEX(ix) ON a.id=b.k GROUP BY a.id
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT a.id,COUNT(b.id) FROM count_keys a LEFT JOIN probe_rows b FORCE INDEX(ix) ON a.id=b.k AND b.s NOT LIKE '%skip%' GROUP BY a.id
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Parallel lookup counts combine repeated outer groups, nullable values,
+# unmatched keys and rows rejected by the join condition.
+--let $assert_query = SELECT a.k,COUNT(b.s) FROM probe_rows a LEFT JOIN probe_rows b FORCE INDEX(ix) ON a.id=b.k AND b.id>9000 WHERE a.id>1 GROUP BY a.k
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 # A worker must use the coordinator's RR snapshot after a concurrent
 # non-key update. Wait for publication using a fresh Rapid read.
 --let $read_matches = SELECT COUNT(b.id) AS visible_matches FROM many_keys a LEFT JOIN probe_rows b FORCE INDEX(ix) ON a.k=b.k AND b.s NOT LIKE '%skip%'
@@ -184,7 +213,7 @@ SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
 COMMIT;
 --eval $read_matches
 SET use_secondary_engine=OFF,rapid_parallel_workers=DEFAULT;
-DROP TABLE many_keys,probe_keys,probe_rows;
+DROP TABLE count_keys,many_keys,probe_keys,probe_rows;
 SET use_secondary_engine=FORCED,optimizer_switch='hypergraph_optimizer=off',cte_max_recursion_depth=DEFAULT;
 --enable_warnings
 --enable_query_log

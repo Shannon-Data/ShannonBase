@@ -81,12 +81,30 @@ bool Simple_Predicate::LiteralLikePattern::prepare(const CHARSET_INFO *charset, 
 }
 
 namespace {
+// The first and last byte have already matched. Small literals stay inline
+// instead of entering the libc memcmp dispatcher for every candidate.
+inline bool LiteralTailMatches(const char *text, const char *needle, size_t n) {
+  if (n <= 2) return true;
+  if (n <= 16) {
+    for (size_t i = 1; i + 1 < n; ++i) {
+      if (text[i] != needle[i]) return false;
+    }
+    return true;
+  }
+  return std::memcmp(text + 1, needle + 1, n - 2) == 0;
+}
+
 // string_view::find() is memchr(first byte) + memcmp per candidate. On short
 // English text with a common first byte that is a chain of library calls per
-// row. Filter 16 positions at once on the first AND last byte instead.
+// row. Filter 16 positions at once on the first AND last byte when the text
+// is long enough for overlapping SSE loads; shorter texts scan inline instead
+// of falling back to memchr.
 inline size_t FindLiteral(std::string_view text, std::string_view needle) {
-#if defined(__SSE2__)
   const size_t n = needle.size();
+  if (n == 0) return 0;
+  if (text.size() < n) return std::string_view::npos;
+
+#if defined(__SSE2__)
   if (n >= 2 && text.size() >= n + 15) {
     const __m128i first = _mm_set1_epi8(needle.front());
     const __m128i last = _mm_set1_epi8(needle.back());
@@ -97,13 +115,21 @@ inline size_t FindLiteral(std::string_view text, std::string_view needle) {
       unsigned mask = _mm_movemask_epi8(_mm_and_si128(_mm_cmpeq_epi8(head, first), _mm_cmpeq_epi8(tail, last)));
       for (; mask != 0; mask &= mask - 1) {
         const size_t at = pos + __builtin_ctz(mask);
-        if (std::memcmp(text.data() + at + 1, needle.data() + 1, n - 2) == 0) return at;
+        if (LiteralTailMatches(text.data() + at, needle.data(), n)) return at;
       }
       if (pos == last_block) return std::string_view::npos;
     }
   }
 #endif
-  return text.find(needle);
+  const char first = needle.front();
+  const char last = needle.back();
+  const size_t limit = text.size() - n;
+  for (size_t at = 0; at <= limit; ++at) {
+    if (text[at] == first &&
+        (n == 1 || (text[at + n - 1] == last && LiteralTailMatches(text.data() + at, needle.data(), n))))
+      return at;
+  }
+  return std::string_view::npos;
 }
 }  // namespace
 
@@ -169,37 +195,77 @@ std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
   }
 
   const size_t entries = dictionary->publish_next_id();
-  if (entries == 0 || entries > max_entries) return {};
+  if (entries == 0 || entries > max_entries || entries - 1 > UINT32_MAX) return {};
 
-  std::lock_guard lock(m_dictionary_mutex);
+  auto &cache = *m_dictionary_cache;
+  std::lock_guard lock(cache.mutex);
   const uint64_t generation = dictionary->generation();
-  if (m_dictionary == dictionary && m_dictionary_mask && m_dictionary_mask->size() == entries &&
-      m_dictionary_generation == generation)
-    return m_dictionary_mask;
+  if (cache.dictionary == dictionary && cache.mask && cache.mask->size() == entries && cache.generation == generation)
+    return cache.mask;
+
+  // Independent statements can reuse a bytewise literal mask. Keep the
+  // shared working set bounded to four 1 MiB masks and short patterns.
+  // A weak identity must not keep an unloaded table's dictionary alive.
+  struct LiteralMask {
+    std::weak_ptr<Compress::Dictionary> owner;
+    uint64_t generation;
+    std::string pattern;
+    PredicateOperator op;
+    std::shared_ptr<const std::vector<uint8_t>> mask;
+  };
+  static std::mutex shared_mutex;
+  static LiteralMask recent[4]{};
+  static size_t next{0};
+  const auto literal = literal_like_pattern();
+  const bool reusable = literal && literal->pattern.size() <= 256 && entries <= (size_t{1} << 20);
+  if (reusable) {
+    std::lock_guard shared_lock(shared_mutex);
+    for (const auto &entry : recent) {
+      if (!entry.mask || entry.generation != generation || entry.mask->size() != entries || entry.op != m_oper ||
+          entry.pattern != literal->pattern || entry.owner.lock() != dictionary)
+        continue;
+      cache.generation = generation;
+      cache.dictionary = dictionary;
+      cache.mask = entry.mask;
+      return cache.mask;
+    }
+  }
 
   try {
     auto mask = std::make_shared<std::vector<uint8_t>>(entries, 0);
-    const auto literal = literal_like_pattern();
-    for (size_t id = 1; id < entries; ++id) {
-      std::string decoded;
-      std::string_view text = dictionary->get_view(id);
-      if (text.data() == nullptr) {
-        decoded = dictionary->get(id);
-        text = decoded;
+    // Batch independent slot, entry and payload loads just as the gather
+    // kernel does. Compressed entries still need an owned decoded value.
+    uint32 ids[32];
+    std::string_view views[std::size(ids)];
+    for (size_t first = 1; first < entries; first += std::size(ids)) {
+      const size_t count = std::min(entries - first, std::size(ids));
+      for (size_t i = 0; i < count; ++i) ids[i] = static_cast<uint32>(first + i);
+      dictionary->get_views(ids, count, views);
+      for (size_t i = 0; i < count; ++i) {
+        std::string decoded;
+        std::string_view text = views[i];
+        if (text.data() == nullptr) {
+          decoded = dictionary->get(ids[i]);
+          text = decoded;
+        }
+        (*mask)[first + i] =
+            literal ? literal->matches(text) != (m_oper == PredicateOperator::NOT_LIKE)
+                    : evaluate(reinterpret_cast<const uchar *>(text.data()), text.size()) == TruthValue::TRUE_VALUE;
       }
-
-      if (literal)
-        (*mask)[id] = literal->matches(text) != (m_oper == PredicateOperator::NOT_LIKE);
-      else
-        (*mask)[id] = evaluate(reinterpret_cast<const uchar *>(text.data()), text.size()) == TruthValue::TRUE_VALUE;
     }
     // A writer may publish an entry while the mask is built. Never cache a
     // mixed generation; the caller can safely evaluate the batch scalar-wise.
     if (dictionary->generation() != generation) return {};
-    m_dictionary_generation = generation;
-    m_dictionary = dictionary;
-    m_dictionary_mask = std::move(mask);
-    return m_dictionary_mask;
+    if (reusable) {
+      LiteralMask entry{dictionary, generation, std::string(literal->pattern), m_oper, mask};
+      std::lock_guard shared_lock(shared_mutex);
+      recent[next] = std::move(entry);
+      next = (next + 1) % std::size(recent);
+    }
+    cache.generation = generation;
+    cache.dictionary = dictionary;
+    cache.mask = std::move(mask);
+    return cache.mask;
   } catch (const std::bad_alloc &) {
     return {};
   }

@@ -52,7 +52,6 @@
 #include "storage/rapid_engine/imcs/table.h"                             // RpdTable
 #include "storage/rapid_engine/optimizer/writable_access_path.inc"       // Rapid Params
 #include "storage/rapid_engine/resource_management/res_mgmt.h"           // system_memory_limits
-#include "storage/rapid_engine/utils/utils.h"                            // hash_aggregate_memory_budget
 
 namespace ShannonBase {
 namespace Optimizer {
@@ -352,7 +351,7 @@ AccessPath *NestLoopJoin::ToAccessPath(THD *thd) {
   path->secondary_engine_data = nullptr;
   if (path->vectorized) {
     auto *params = new (thd->mem_root) RapidNestedLoopParameters;
-    params->memory_budget = std::min<size_t>(ShannonBase::Utils::Util::hash_join_memory_budget(thd), 2 * 1024 * 1024);
+    params->memory_budget = std::min<size_t>(Utils::hash_join_memory_budget(thd), 2 * SHANNON_MB);
     params->inner_single_row =
         path->nested_loop_join().inner != nullptr && path->nested_loop_join().inner->type == AccessPath::EQ_REF;
     params->sizing_rows = JoinSizingRows(thd, path, params->inner_single_row);
@@ -751,7 +750,7 @@ bool LocalAgg::FitsHashMemoryBudget(THD *thd) const {
   // row-at-a-time native plan.
   const auto limits = ShannonBase::ResMgmt::system_memory_limits();
   const double budget = limits.query != 0 ? static_cast<double>(limits.query)
-                                          : static_cast<double>(ShannonBase::Utils::Util::hash_aggregate_memory_budget(
+                                          : static_cast<double>(Utils::hash_aggregate_memory_budget(
                                                 thd, Executor::VectorizedAggregateIterator::kDefaultHashMemoryLimit));
   return groups * group_bytes <= budget;
 }

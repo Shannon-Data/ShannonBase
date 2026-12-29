@@ -59,6 +59,43 @@ namespace Imcs {
 class RpdTable;
 class Imcu;
 
+// Configuration and shutdown share the wait mutex, so notifications cannot be
+// lost between checking the predicate and entering the condition-variable wait.
+class MaintenanceWait {
+ public:
+  using Duration = std::chrono::steady_clock::duration;
+
+  explicit MaintenanceWait(Duration interval);
+
+  void set_interval(Duration interval);
+  Duration interval() const;
+  void start();
+  void stop();
+
+  // Return true only when the current interval expires. Changing the interval
+  // restarts the deadline rather than performing maintenance immediately.
+  bool wait();
+
+  // The callback observes wait entry while configuration remains locked.
+  template <typename BeforeWait>
+  bool wait(BeforeWait before_wait) {
+    std::unique_lock<std::mutex> lock(m_mutex);
+    before_wait();
+    while (!m_stopped) {
+      const auto generation = m_generation;
+      if (!m_cv.wait_for(lock, m_interval, [&] { return m_stopped || generation != m_generation; })) return true;
+    }
+    return false;
+  }
+
+ private:
+  mutable std::mutex m_mutex;
+  std::condition_variable m_cv;
+  Duration m_interval;
+  unsigned long long m_generation{0};
+  bool m_stopped{false};
+};
+
 /**
  * @brief Background worker pool for handling maintenance tasks asynchronously
  *
@@ -275,7 +312,7 @@ class BkgWorkerPool : public MemoryObject {
   static std::chrono::milliseconds calculate_backoff(const RetryPolicy &policy, uint32_t retry_index);
 
   static std::unique_ptr<BkgWorkerPool> m_instance;
-  static Utils::MaintenanceWait m_maintenance_wait;
+  static MaintenanceWait m_maintenance_wait;
 
   mutable std::mutex m_mutex;
   std::condition_variable m_worker_cv;

@@ -49,7 +49,40 @@
 namespace ShannonBase {
 
 namespace Imcs {
-Utils::MaintenanceWait BkgWorkerPool::m_maintenance_wait{
+MaintenanceWait::MaintenanceWait(Duration interval) : m_interval(interval) {}
+
+void MaintenanceWait::set_interval(Duration interval) {
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_interval = interval;
+    ++m_generation;
+  }
+  m_cv.notify_all();
+}
+
+MaintenanceWait::Duration MaintenanceWait::interval() const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return m_interval;
+}
+
+void MaintenanceWait::start() {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_stopped = false;
+}
+
+void MaintenanceWait::stop() {
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_stopped = true;
+  }
+  m_cv.notify_all();
+}
+
+bool MaintenanceWait::wait() {
+  return wait([] {});
+}
+
+MaintenanceWait BkgWorkerPool::m_maintenance_wait{
     std::chrono::seconds(ShannonBase::SHANNON_DEFAULT_MAX_PURGER_TIMEOUT)};
 
 std::atomic<uint64_t> BkgWorkerPool::m_last_gc_scn{0};

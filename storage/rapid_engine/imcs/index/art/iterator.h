@@ -262,7 +262,7 @@ class ARTIterator {
       // directions rather than letting key_in_range() misread it as BELOW_START.
       if (m_leaf->key_length() == 0) continue;
 
-      const RangeCheckResult rc = key_in_range(m_leaf->key(), m_leaf->key_length());
+      const RangeCheckResult rc = leaf_range_status();
       if (rc == RangeCheckResult::ABOVE_END) return false;
       if (rc == RangeCheckResult::BELOW_START) continue;
       if (emit_current(key_out, key_len_out, value_out)) return true;
@@ -283,7 +283,7 @@ class ARTIterator {
       if (!m_leaf) return false;
       if (m_leaf->key_length() == 0) continue;
 
-      const RangeCheckResult rc = key_in_range(m_leaf->key(), m_leaf->key_length());
+      const RangeCheckResult rc = leaf_range_status();
       if (rc == RangeCheckResult::BELOW_START) return false;
       if (rc == RangeCheckResult::ABOVE_END) continue;
       if (emit_current(key_out, key_len_out, value_out)) return true;
@@ -320,6 +320,7 @@ class ARTIterator {
     m_leaf.reset();
     m_value_idx = -1;
     m_pending_current = false;
+    m_range_leaf = nullptr;
   }
 
   const ART::ArtNodePtr &tree_root_ref() const {
@@ -420,6 +421,16 @@ class ARTIterator {
     if (cmp != 0) return cmp;
     if (key_len < boundary_len) return -1;
     return 0;
+  }
+
+  // A leaf's key does not change while values from it are emitted, so the
+  // boundary comparisons are cached until the cursor moves to another leaf.
+  RangeCheckResult leaf_range_status() {
+    if (m_range_leaf != m_leaf.get()) {
+      m_range_leaf = m_leaf.get();
+      m_range_status = key_in_range(m_leaf->key(), m_leaf->key_length());
+    }
+    return m_range_status;
   }
 
   RangeCheckResult key_in_range(const unsigned char *key, uint32_t key_len) const {
@@ -669,6 +680,8 @@ class ARTIterator {
 
   // Resynchronisation state (see resync_if_changed).
   uint64_t m_seen_version{0};
+  const ART::Art_leaf *m_range_leaf{nullptr};
+  RangeCheckResult m_range_status{RangeCheckResult::IN_RANGE};
   bool m_reverse{false};
   bool m_has_last{false};
   std::vector<unsigned char> m_last_key;

@@ -392,6 +392,24 @@ TEST(LikePredicateTest, DictionaryMaskRefreshesAndKeepsPriorSnapshotValid) {
   EXPECT_EQ(0, like.dictionary_mask(replacement)->at(id));
 }
 
+TEST(LikePredicateTest, IndependentLiteralMasksRespectOperatorAndGeneration) {
+  auto dictionary = std::make_shared<ShannonBase::Compress::Dictionary>();
+  const auto id = dictionary->store(reinterpret_cast<const uchar *>("alpha"), 5);
+  auto mask = [&](PredicateOperator op, const char *pattern) {
+    Simple_Predicate pred(0, op, PredicateValue(std::string(pattern)), MYSQL_TYPE_VARCHAR, &my_charset_bin, 92);
+    return pred.dictionary_mask(dictionary);
+  };
+  auto first = mask(PredicateOperator::LIKE, "a%");
+  ASSERT_TRUE(first);
+  EXPECT_EQ(1, first->at(id));
+  EXPECT_EQ(first, mask(PredicateOperator::LIKE, "a%"));
+  EXPECT_EQ(0, mask(PredicateOperator::NOT_LIKE, "a%")->at(id));
+  EXPECT_EQ(0, mask(PredicateOperator::LIKE, "b%")->at(id));
+  dictionary->restore_entry(id, reinterpret_cast<const uchar *>("beta"), 4);
+  EXPECT_EQ(0, mask(PredicateOperator::LIKE, "a%")->at(id));
+  EXPECT_EQ(1, first->at(id));
+}
+
 TEST(LikePredicateTest, CopiedLiteralPatternUsesItsOwnStorage) {
   const std::string pattern = "%special%requests%";
   Simple_Predicate original(0, PredicateOperator::NOT_LIKE, PredicateValue(pattern), MYSQL_TYPE_VARCHAR,
@@ -570,7 +588,10 @@ TEST(DictionaryOrder, CompressedEntriesUseDecodedCollationValues) {
 TEST(DictionaryOrder, LikeMaskMatchesMysqlForOrderedLiteralsAndFallbacks) {
   using namespace ShannonBase::Imcs;
   auto dictionary = std::make_shared<Dictionary>();
-  const std::vector<std::string> texts = {"abc", "abbc", "special requests", "requests special", "a%b", "abcdefghi"};
+  std::vector<std::string> texts = {"abc", "abbc", "special requests", "requests special", "a%b", "abcdefghi"};
+  // Exercise both sides of the 32-entry gather boundary and a partial tail.
+  for (size_t i = texts.size(); i < 67; ++i)
+    texts.push_back(std::to_string(i) + (i % 2 ? " special requests" : " requests special"));
   std::vector<size_t> ids;
   for (const auto &text : texts)
     ids.push_back(dictionary->store(reinterpret_cast<const uchar *>(text.data()), text.size()));
@@ -607,14 +628,18 @@ TEST(DictionaryOrder, LikeMaskInvalidatesOnReplacementWithoutSizeChange) {
   EXPECT_EQ(1, before->at(id));
 }
 
-TEST(DictionaryOrder, HighCardinalityUsesScalarFallback) {
+TEST(DictionaryOrder, ExplicitCapFallsBackAndDefaultAdmitsLargeDictionary) {
   using namespace ShannonBase::Imcs;
   auto dictionary = std::make_shared<Dictionary>();
-  dictionary->restore_entry(1u << 16, reinterpret_cast<const uchar *>("alpha"), 5);
+  constexpr uint32 sparse_id{1u << 16};
+  dictionary->restore_entry(sparse_id, reinterpret_cast<const uchar *>("alpha"), 5);
   EXPECT_FALSE(dictionary->order_ranks(&my_charset_bin, false));
   Simple_Predicate pred(0, PredicateOperator::NOT_LIKE, PredicateValue(std::string("b%")), MYSQL_TYPE_VARCHAR,
                         &my_charset_bin, '\\');
-  EXPECT_FALSE(pred.dictionary_mask(dictionary));
+  EXPECT_FALSE(pred.dictionary_mask(dictionary, size_t{1} << 16));
+  auto mask = pred.dictionary_mask(dictionary);
+  ASSERT_TRUE(mask);
+  EXPECT_EQ(1, mask->at(sparse_id));
   EXPECT_EQ(TruthValue::TRUE_VALUE, pred.evaluate(reinterpret_cast<const uchar *>("alpha"), 5));
 }
 }  // namespace shannon_dictionary_order_unittest

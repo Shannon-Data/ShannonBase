@@ -79,6 +79,7 @@
 #include "storage/rapid_engine/executor/iterators/window_iterator.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"  // ha_rapid, for explain_extra
 #include "storage/rapid_engine/include/rapid_config.h"
+#include "storage/rapid_engine/optimizer/utils.h"
 #include "storage/rapid_engine/optimizer/writable_access_path.inc"  //RapidScanParameters
 #include "storage/rapid_engine/utils/utils.h"
 
@@ -486,7 +487,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
   // can consume two shares and leave the root without a grant.
   const auto shared_budget = [thd](size_t bytes) { return ResMgmt::PlanningMemoryScope::limit_request(thd, bytes); };
   const auto transport_budget = [&]() {
-    return shared_budget(std::min<size_t>(ShannonBase::Utils::Util::hash_join_memory_budget(thd), 2 * 1024 * 1024));
+    return shared_budget(std::min<size_t>(Utils::hash_join_memory_budget(thd), 2 * SHANNON_MB));
   };
 
   unique_ptr_destroy_only<RowIterator> ret;
@@ -1045,10 +1046,10 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
         if (use_vectorized_hash_join) {
           iterator = NewIterator<ShannonBase::Executor::VectorizedHashJoinIterator>(
               thd, mem_root, std::move(job.children[1]), build_tables, estimated_build_rows, std::move(job.children[0]),
-              probe_tables, param.store_rowids, param.tables_to_get_rowid_for,
-              ShannonBase::Utils::Util::hash_join_memory_budget(thd), std::move(conditions), param.allow_spill_to_disk,
-              join_type, *extra_conditions, first_input, probe_input_batch_mode, hash_table_generation, job.outer_rows,
-              path->num_output_rows(), preserve_probe_order, hash_params != nullptr ? hash_params->key_set : nullptr,
+              probe_tables, param.store_rowids, param.tables_to_get_rowid_for, Utils::hash_join_memory_budget(thd),
+              std::move(conditions), param.allow_spill_to_disk, join_type, *extra_conditions, first_input,
+              probe_input_batch_mode, hash_table_generation, job.outer_rows, path->num_output_rows(),
+              preserve_probe_order, hash_params != nullptr ? hash_params->key_set : nullptr,
               hash_params != nullptr ? hash_params->key_set_capture_field : nullptr);
         } else {
           iterator = NewIterator<HashJoinIterator>(
@@ -1102,7 +1103,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
               thd, mem_root, filesort, std::move(job.children[0]),
               TableCollection(GetUsedTables(param.child, /*include_pruned_tables=*/true), /*store_rowids=*/false,
                               /*tables_to_get_rowid_for=*/0, GetNullableEqRefTables(param.child)),
-              ShannonBase::Utils::Util::sort_memory_budget(thd), examined_rows);
+              Utils::sort_memory_budget(thd), examined_rows);
           break;
         }
 
@@ -1142,7 +1143,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
               TableCollection(tables, /*store_rowids=*/false,
                               /*tables_to_get_rowid_for=*/0, GetNullableEqRefTables(param.child)),
               param.olap == ROLLUP_TYPE, params->strategy, params->hash_output_order, path->num_output_rows(),
-              ShannonBase::Utils::Util::hash_aggregate_memory_budget(
+              Utils::hash_aggregate_memory_budget(
                   thd, ShannonBase::Executor::VectorizedAggregateIterator::kDefaultHashMemoryLimit),
               params->key_set, params->key_set_group_field, params->having);
 
@@ -1193,7 +1194,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
               TableCollection(agg_tables, /*store_rowids=*/false, /*tables_to_get_rowid_for=*/0,
                               GetNullableEqRefTables(param.subquery_path)),
               /*rollup=*/false, params->strategy, params->hash_output_order, path->num_output_rows(),
-              ShannonBase::Utils::Util::hash_aggregate_memory_budget(
+              Utils::hash_aggregate_memory_budget(
                   thd, ShannonBase::Executor::VectorizedAggregateIterator::kDefaultHashMemoryLimit));
 
           path->secondary_engine_data = nullptr;
@@ -1302,8 +1303,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
               thd, mem_root, std::move(job.children[1]), input.temp_table_param, param->table, false, input.join,
               param->ref_slice, GetUsedTables(input.subquery_path, true), transport_budget());
           iterator = NewIterator<ShannonBase::Executor::VectorizedMaterializeIterator>(
-              thd, mem_root, std::move(iterator), param->table, ShannonBase::Utils::Util::hash_join_memory_budget(thd),
-              param->limit_rows);
+              thd, mem_root, std::move(iterator), param->table, Utils::hash_join_memory_budget(thd), param->limit_rows);
           job.children[0].reset();
           break;
         }
@@ -1321,15 +1321,14 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
                                                                               false)) {
               iterator = NewIterator<ShannonBase::Executor::VectorizedStreamIterator>(
                   thd, mem_root, std::move(job.children[1]), input.temp_table_param, param->table, false, input.join,
-                  -1, GetUsedTables(input.subquery_path, true),
-                  shared_budget(ShannonBase::Utils::Util::hash_join_memory_budget(thd)));
+                  -1, GetUsedTables(input.subquery_path, true), shared_budget(Utils::hash_join_memory_budget(thd)));
             } else {
               iterator = NewIterator<StreamingIterator>(thd, mem_root, std::move(job.children[1]),
                                                         input.temp_table_param, param->table, false, input.join, -1);
             }
             iterator = NewIterator<ShannonBase::Executor::VectorizedMaterializeIterator>(
-                thd, mem_root, std::move(iterator), param->table,
-                ShannonBase::Utils::Util::hash_join_memory_budget(thd), param->limit_rows);
+                thd, mem_root, std::move(iterator), param->table, Utils::hash_join_memory_budget(thd),
+                param->limit_rows);
             job.children[0].reset();
             break;
           }
@@ -1371,7 +1370,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
             materialize_iterator::CreateIterator(thd, std::move(operands), param, std::move(table_iterator), subjoin));
         if (path->vectorized && ShannonBase::Executor::VectorizedMaterializeIterator::CanVectorize(path)) {
           iterator = NewIterator<ShannonBase::Executor::VectorizedMaterializeIterator>(
-              thd, mem_root, std::move(iterator), param->table, ShannonBase::Utils::Util::hash_join_memory_budget(thd));
+              thd, mem_root, std::move(iterator), param->table, Utils::hash_join_memory_budget(thd));
         }
 
         break;
@@ -1453,8 +1452,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
         }
         if (path->vectorized) {
           const auto tables = GetUsedTables(param.child, true);
-          const size_t budget =
-              shared_budget(std::min<size_t>(ShannonBase::Utils::Util::sort_memory_budget(thd), 2 * 1024 * 1024));
+          const size_t budget = shared_budget(std::min<size_t>(Utils::sort_memory_budget(thd), 2 * SHANNON_MB));
           auto input = NewIterator<ShannonBase::Executor::VectorizedRemoveDuplicatesIterator>(
               thd, mem_root, std::move(job.children[0]), tables,
               down_cast<Item_field *>(param.group_items[0]->real_item())->field, budget / 2,
@@ -1544,8 +1542,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
       iterator = ShannonBase::Executor::CreateVectorizedLookup(thd, std::move(iterator), path, examined_rows);
       iterator = NewIterator<ShannonBase::Executor::VectorizedRecordIterator>(
           thd, mem_root, std::move(iterator), GetUsedTables(path, true),
-          std::min<size_t>(ShannonBase::Utils::Util::hash_join_memory_budget(thd), 2 * 1024 * 1024),
-          path->num_output_rows(), "ref");
+          std::min<size_t>(Utils::hash_join_memory_budget(thd), 2 * SHANNON_MB), path->num_output_rows(), "ref");
     }
     binding_transaction.BindPath(path, iterator.get());
     *job.destination = std::move(iterator);

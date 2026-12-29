@@ -123,9 +123,12 @@ class RuntimeBloomFilter {
 
     const auto &block = m_blocks[block_index(hash)];
     const uint32_t key = static_cast<uint32_t>(hash);
-    for (size_t i = 0; i < block.size(); ++i) {
-      if ((block[i] & mask(key, i)) == 0) return false;
-    }
+    // Blocked Bloom bit test: unroll the fixed 8 lanes instead of indexing
+    // the salt table through a loop on every scanned row.
+    if ((block[0] & mask(key, 0)) == 0 || (block[1] & mask(key, 1)) == 0 || (block[2] & mask(key, 2)) == 0 ||
+        (block[3] & mask(key, 3)) == 0 || (block[4] & mask(key, 4)) == 0 || (block[5] & mask(key, 5)) == 0 ||
+        (block[6] & mask(key, 6)) == 0 || (block[7] & mask(key, 7)) == 0)
+      return false;
     return true;
   }
 
@@ -390,6 +393,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   JoinKeyResult BuildJoinKey(const std::pmr::vector<ColumnChunk> &columns, size_t row_idx,
                              const pack_rows::TableCollection &tables);
   bool TryBuildDirectJoinKey(const std::pmr::vector<ColumnChunk> &columns, size_t row_idx, JoinKeyResult *result);
+  uint64_t HashJoinKeyBuffer() const;
 
   enum class DirectKeyResult { OK = 0, NULL_KEY, ERROR };
   using DirectKeyPart = DirectJoinKeyPart;
@@ -397,6 +401,10 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   DirectKeyResult ReadDirectKey(bool build, size_t row, uint64_t *key, uint64_t *hash) const;
   bool TryHashDirectKey(const std::pmr::vector<ColumnChunk> &columns, size_t row, uint64_t *hash,
                         JoinKeyResult *result) const;
+  mutable const void *m_filter_columns_owner{nullptr};
+  mutable size_t m_filter_columns_count{0};
+  mutable bool m_filter_direct_valid{false};
+  mutable std::array<const ColumnChunk *, kMaxDirectJoinKeyParts> m_filter_direct_chunks{};
   bool m_direct_key{false};
   size_t m_direct_key_parts_count{0};
   std::array<DirectKeyPart, kMaxDirectJoinKeyParts> m_direct_key_parts{};
@@ -472,6 +480,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // so a lone join is not pinned to join_buffer_size-derived floor. Returns
   // true when the grant actually grew.
   bool TryGrowBuildBudget();
+  void TrimBuildBudget();
   // Called between build batches: grows proactively while the build still fits.
   void MaybeGrowBuildBudget();
   bool m_in_build_loop{false};
@@ -687,6 +696,7 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
     uint32_t slot[kBucketSlots]{};
     uint32_t overflow{0};
     uint32_t overflow_tail{0};
+    uint16_t used_mask{0};  // bits set for occupied inline slots
   };
 
   struct HashSlot {

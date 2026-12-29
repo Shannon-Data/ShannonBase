@@ -114,67 +114,6 @@ static inline bool is_system_schema(const char *schema_name) {
 // platform mapping -- native compiler builtins, or the portable fallback --
 // lives in rapid_arch_inf.h so every component shares one definition.
 
-// Configuration and shutdown share the wait mutex, so notifications cannot be
-// lost between checking the predicate and entering the condition-variable wait.
-class MaintenanceWait {
- public:
-  using Duration = std::chrono::steady_clock::duration;
-
-  explicit MaintenanceWait(Duration interval) : m_interval(interval) {}
-
-  void set_interval(Duration interval) {
-    {
-      std::lock_guard<std::mutex> lock(m_mutex);
-      m_interval = interval;
-      ++m_generation;
-    }
-    m_cv.notify_all();
-  }
-
-  Duration interval() const {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_interval;
-  }
-
-  void start() {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stopped = false;
-  }
-
-  void stop() {
-    {
-      std::lock_guard<std::mutex> lock(m_mutex);
-      m_stopped = true;
-    }
-    m_cv.notify_all();
-  }
-
-  // Return true only when the current interval expires. Changing the interval
-  // restarts the deadline rather than performing maintenance immediately.
-  bool wait() {
-    return wait([] {});
-  }
-
-  // The callback observes wait entry while configuration remains locked.
-  template <typename BeforeWait>
-  bool wait(BeforeWait before_wait) {
-    std::unique_lock<std::mutex> lock(m_mutex);
-    before_wait();
-    while (!m_stopped) {
-      const auto generation = m_generation;
-      if (!m_cv.wait_for(lock, m_interval, [&] { return m_stopped || generation != m_generation; })) return true;
-    }
-    return false;
-  }
-
- private:
-  mutable std::mutex m_mutex;
-  std::condition_variable m_cv;
-  Duration m_interval;
-  unsigned long long m_generation{0};
-  bool m_stopped{false};
-};
-
 /**
  * Build the Rapid routing key of one physical partition.
  *
@@ -193,29 +132,8 @@ inline std::string rapid_partition_key(partition_info *part_info, uint32 part_id
   return key;
 }
 
-// Per-row footprint of the ColumnChunks a vectorized operator materializes for
-// one table.
-struct ProjectedColumnLayout {
-  double row_bytes{0.0};
-  bool numeric_only{true};
-};
-
 class Util {
  public:
-  /**
-   * Build-side memory ceiling for the vectorized hash join, in bytes: the
-   * unreserved part of rapid_memory_size_max, bounded by the host's
-   * MemAvailable and floored at join_buffer_size.
-   * The planner and the iterator must ask the same question, so both call this.
-   */
-  static size_t hash_join_memory_budget(const THD *thd);
-
-  /** Same ceiling for the vectorized hash aggregate, floored at floor_bytes. */
-  static size_t hash_aggregate_memory_budget(const THD *thd, size_t floor_bytes);
-
-  /** Same ceiling for the vectorized sort, floored at sort_buffer_size. */
-  static size_t sort_memory_budget(const THD *thd);
-
   // open a table via schema name and table name.
   static TABLE *open_table_by_name(THD *thd, std::string schema_name, std::string table_name, thr_lock_type mode);
 
@@ -393,8 +311,6 @@ class Util {
   static std::vector<std::string> split(const std::string &str, char delimiter);
 
   static uint normalized_length(const Field *field);
-
-  static ProjectedColumnLayout projected_column_layout(const TABLE *table);
 
   static inline std::string currenttime_to_string() {
     auto now = std::chrono::system_clock::now();

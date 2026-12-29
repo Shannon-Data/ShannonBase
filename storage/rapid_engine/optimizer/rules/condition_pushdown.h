@@ -221,6 +221,8 @@ class AggregationPushDown : public Rule {
   void apply(Plan &root) override;
 
  private:
+  friend class RapidAggregatePlacementRule;
+
   /**
    * @brief Recursively push aggregation nodes down the plan tree
    * @param node Current plan node
