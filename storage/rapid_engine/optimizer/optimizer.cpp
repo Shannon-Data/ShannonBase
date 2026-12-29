@@ -697,8 +697,8 @@ bool OuterIsCheaperBuild(THD *thd, const AccessPath *outer, const AccessPath *in
 
   // A composite unique-key correction also applies to retained build rows.
   // Carry it through subsequent one-to-one lookups on either side.
-  const double outer_rows = JoinReOrder::LookupProbeRows(thd, outer);
-  const double inner_rows = JoinReOrder::LookupProbeRows(thd, inner);
+  const double outer_rows = SelectivityEstimator::estimate_output_rows(thd, outer);
+  const double inner_rows = SelectivityEstimator::estimate_output_rows(thd, inner);
   if (!(outer_rows > 0.0) || !(inner_rows > 0.0)) return false;
 
   const double outer_width = Utils::projected_input_layout(outer).row_width;
@@ -1636,7 +1636,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       }
       // Transport pricing cannot preempt an already cheaper hash-join candidate.
       const double raw_outer_rows = nlj.outer && lookup && thd->lex->using_hypergraph_optimizer()
-                                        ? JoinReOrder::LookupProbeRows(thd, nlj.outer)
+                                        ? SelectivityEstimator::estimate_output_rows(thd, nlj.outer)
                                         : (nlj.outer ? nlj.outer->num_output_rows() : -1.0);
       const double nlj_outer_rows = PathHasUnestimatedAggregateFilter(nlj.outer) && raw_outer_rows > 0
                                         ? std::max(1.0, raw_outer_rows * 0.01)

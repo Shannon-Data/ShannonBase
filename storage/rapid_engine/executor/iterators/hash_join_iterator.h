@@ -355,9 +355,18 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // Build hash table from build input
   bool BuildHashTable();
   // -1: untouched input, use the serial/spilling builder; 0: published; 1: error.
-  int TryBuildParallelHashTable();
-  int TryBuildParallelSpill();
-  int TryBuildAntiSummary();
+  int BuildParallelHashTable();
+  // Parallel build phases. Every phase has the worker-pool signature plus its
+  // own context; BuildParallelHashTable schedules them by function pointer.
+  bool ProcessParallelBuildBatch(void *context, const DataChunk &batch);
+
+  const char *BuildScanPhase(THD *thd, void *context, size_t worker, const std::atomic<bool> &cancelled);
+  const char *CountPhase(THD *thd, void *context, size_t worker, const std::atomic<bool> &cancelled);
+  const char *ScatterPhase(THD *thd, void *context, size_t worker, const std::atomic<bool> &cancelled);
+  const char *FinalizePhase(THD *thd, void *context, size_t worker, const std::atomic<bool> &cancelled);
+
+  int BuildParallelSpill();
+  int BuildAntiSummary();
   struct ParallelBuildState;
   std::unique_ptr<ParallelBuildState> m_parallel_build;
   // Resolve a canonical build row into its exclusively built column partition.
@@ -371,6 +380,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   bool RejectRuntimeHash(uint64_t hash);
   bool CanPushRuntimeFilter() const;
   static int FilterScanRow(void *owner, const std::pmr::vector<ColumnChunk> &columns, size_t row);
+  static int FilterScanBatch(void *owner, const std::pmr::vector<ColumnChunk> &columns, size_t rows,
+                             std::pmr::vector<uint32_t> &selection);
 
   // Emit at most one joined row and retain the exact match position so a high
   // fanout probe row never needs a materialized output vector.
@@ -392,15 +403,15 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   enum class JoinKeyResult { OK = 0, NULL_KEY, ERROR };
   JoinKeyResult BuildJoinKey(const std::pmr::vector<ColumnChunk> &columns, size_t row_idx,
                              const pack_rows::TableCollection &tables);
-  bool TryBuildDirectJoinKey(const std::pmr::vector<ColumnChunk> &columns, size_t row_idx, JoinKeyResult *result);
+  bool BuildDirectJoinKey(const std::pmr::vector<ColumnChunk> &columns, size_t row_idx, JoinKeyResult *result);
   uint64_t HashJoinKeyBuffer() const;
 
   enum class DirectKeyResult { OK = 0, NULL_KEY, ERROR };
   using DirectKeyPart = DirectJoinKeyPart;
   bool ResolveDirectKey();
   DirectKeyResult ReadDirectKey(bool build, size_t row, uint64_t *key, uint64_t *hash) const;
-  bool TryHashDirectKey(const std::pmr::vector<ColumnChunk> &columns, size_t row, uint64_t *hash,
-                        JoinKeyResult *result) const;
+  bool HashDirectKey(const std::pmr::vector<ColumnChunk> &columns, size_t row, uint64_t *hash,
+                     JoinKeyResult *result) const;
   mutable const void *m_filter_columns_owner{nullptr};
   mutable size_t m_filter_columns_count{0};
   mutable bool m_filter_direct_valid{false};
@@ -438,8 +449,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // Extra condition evaluation
   bool EvaluateExtraConditions();
   void CompileExtraConditionExpression();
-  bool TryEvaluateExtraConditionsVectorized(const std::pmr::vector<ColumnChunk> &build_columns, size_t build_row,
-                                            size_t probe_row, bool *result);
+  bool EvaluateExtraConditionsVectorized(const std::pmr::vector<ColumnChunk> &build_columns, size_t build_row,
+                                         size_t probe_row, bool *result);
   struct ExtraConditionField {
     Field *field{nullptr};
     bool from_build{false};
@@ -472,17 +483,17 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   size_t CurrentBuildMemoryUsage() const;
   bool BuildMemoryWouldExceed(size_t additional_bytes) const;
   bool ReportBuildMemoryLimit();
-  // Records "the build buffer cannot grow" without failing the query, so the
-  // caller can spill instead.
+  // Records "the build buffer cannot grow" without failing the query, so the caller can spill instead.
   bool SignalBuildOverflow();
   bool m_build_capacity_exceeded{false};
   // Grows the operator grant (doubling) and re-derives the build/aux budgets,
   // so a lone join is not pinned to join_buffer_size-derived floor. Returns
   // true when the grant actually grew.
-  bool TryGrowBuildBudget();
+  bool GrowBuildBudget();
   void TrimBuildBudget();
   // Called between build batches: grows proactively while the build still fits.
   void MaybeGrowBuildBudget();
+
   bool m_in_build_loop{false};
   bool m_evict_requested{false};
   bool m_build_growth_exhausted{false};

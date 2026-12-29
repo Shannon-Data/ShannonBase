@@ -1777,8 +1777,9 @@ double CorrectUniqueKeySelectivity(THD *thd, const std::unordered_map<TABLE *, s
 }  // namespace
 
 // Refine inner-join rows when the equijoin binds all parts of a composite unique key.
-static double RefineCompositeJoinRows(THD *thd, const RelationalExpression *expr, const AccessPath *outer,
-                                      const AccessPath *inner, double current_rows) {
+double SelectivityEstimator::estimate_composite_join_rows(THD *thd, const RelationalExpression *expr,
+                                                          const AccessPath *outer, const AccessPath *inner,
+                                                          double current_rows) {
   const double left_rows = outer->num_output_rows();
   const double right_rows = inner->num_output_rows();
   if (thd == nullptr || expr == nullptr || !std::isfinite(current_rows) || current_rows <= 0.0 ||
@@ -1816,13 +1817,14 @@ static double RefineCompositeJoinRows(THD *thd, const RelationalExpression *expr
                                      GetBasicTable(inner));
 }
 
-double RefineHashJoinRows(THD *thd, const AccessPath *path) {
+double SelectivityEstimator::estimate_hash_join_rows(THD *thd, const AccessPath *path) {
   const auto &join = path->hash_join();
   const auto *expr = join.join_predicate ? join.join_predicate->expr : nullptr;
-  return RefineCompositeJoinRows(thd, expr, join.outer, join.inner, path->num_output_rows());
+  return estimate_composite_join_rows(thd, expr, join.outer, join.inner, path->num_output_rows());
 }
 
-double RefineUniqueLookupRows(THD *thd, const AccessPath *lookup, double input_rows, double current_rows) {
+double SelectivityEstimator::estimate_unique_lookup_rows(THD *thd, const AccessPath *lookup, double input_rows,
+                                                         double current_rows) {
   if (!lookup || lookup->type != AccessPath::EQ_REF || !(current_rows > 0 && input_rows > current_rows))
     return current_rows;
 
@@ -1844,14 +1846,51 @@ double RefineUniqueLookupRows(THD *thd, const AccessPath *lookup, double input_r
   return CorrectUniqueKeySelectivity(thd, fields, current_rows, input_rows, 1.0, nullptr, eq.table);
 }
 
+double SelectivityEstimator::estimate_output_rows(THD *thd, const AccessPath *input) {
+  const double rows = input->num_output_rows();
+  if (!(rows > 0.0)) return rows;
+
+  // A composite EQ_REF can be priced as independent equalities by MySQL.
+  // Carry the correction through subsequent unique lookups only. A filter,
+  // fan-out or outer join breaks that relationship.
+  const AccessPath *path = input;
+  while (path->type == AccessPath::NESTED_LOOP_JOIN) {
+    const auto &edge = path->nested_loop_join();
+    if (edge.join_type != JoinType::INNER || !edge.inner || !edge.outer || edge.inner->type != AccessPath::EQ_REF ||
+        !edge.inner->eq_ref().ref)
+      break;
+
+    if (edge.inner->eq_ref().ref->key_parts > 1) {
+      const double before = path->num_output_rows();
+      const double outer = edge.outer->num_output_rows();
+      if (!(before > 0.0 && outer > before)) break;
+
+      const double corrected = SelectivityEstimator::estimate_unique_lookup_rows(thd, edge.inner, outer, before);
+      if (corrected > before) return rows * (corrected / before);
+      break;
+    }
+    path = edge.outer;
+  }
+  // A hash join can bind the same composite unique key as EQ_REF. Its
+  // corrected estimate was local to costing, so recover it for downstream
+  // lookups without changing the hypergraph's stored cardinality.
+  if (path->type == AccessPath::HASH_JOIN && path->num_output_rows() > 0) {
+    const double before = path->num_output_rows();
+    const double corrected = SelectivityEstimator::estimate_hash_join_rows(thd, path);
+    if (corrected > before) return rows * (corrected / before);
+  }
+
+  return rows;
+}
+
 // Composite-key join refinement is applied to cost estimates by the callers
 // below. It must not rewrite AccessPath::num_output_rows during hypergraph
 // enumeration: candidate paths for the same subgraph may have different join
 // splits (and therefore different predicate subsets), and the optimizer asserts
 // that all of them report the same row count.
 
-// Refine residual equality estimates on base accesses.
-void RefinePathRows(THD *thd, const JoinHypergraph &graph, AccessPath *path) {
+// Estimate residual equality rows on base accesses.
+void SelectivityEstimator::estimate_path_rows(THD *thd, const JoinHypergraph &graph, AccessPath *path) {
   // HAVING is proposed after grouping, before the outer query enumerates
   // joins against the materialized result. Use the same estimate for
   // every physical alternative. Joins and rollup can repeat input values.
@@ -2444,8 +2483,10 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
                         ShannonBase::Rapid_execution_context *rapid_ctx) {
   auto &hj = path->hash_join();
 
-  double outer_rows = hj.outer->num_output_rows();
-  double inner_rows = hj.inner->num_output_rows();
+  // Hash input work sees the same composite-key correction as an
+  // indexed lookup over this child. Leave logical cardinalities alone.
+  const double outer_rows = SelectivityEstimator::estimate_output_rows(thd, hj.outer);
+  const double inner_rows = SelectivityEstimator::estimate_output_rows(thd, hj.inner);
   double outer_cost = hj.outer->cost();
   double inner_cost = hj.inner->cost();
   if (!std::isfinite(inner_rows) || !std::isfinite(outer_rows) || inner_rows < 0 || outer_rows < 0 ||
@@ -2457,7 +2498,7 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
   // Composite unique-key refinement is applied to the costing copy only so the
   // stored AccessPath cardinality stays consistent across candidate paths.
   const RelationalExpression *hj_expr = hj.join_predicate ? hj.join_predicate->expr : nullptr;
-  const double output_rows = RefineHashJoinRows(thd, path);
+  const double output_rows = SelectivityEstimator::estimate_hash_join_rows(thd, path);
   if (!std::isfinite(output_rows) || output_rows < 0) return false;
 
   const bool build_side_is_a_choice = hj_expr != nullptr && (hj_expr->type == RelationalExpression::INNER_JOIN ||
@@ -2506,7 +2547,8 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
     build_work_cost += copy;
   }
 
-  const auto spill = EstimateHashSpill(thd, hj.inner, hj.outer, output_rows, key_width);
+  const auto spill = EstimateHashSpillBytes(thd, inner_rows, build_width, outer_rows, ProjectedJoinWidth(hj.outer),
+                                            output_rows, key_width);
   const unsigned parallel_workers = Executor::Parallel::MaxThreads(thd);
   if (parallel_workers > 1 && use_columnar_width && !spill.blocking) {
     // A dependent lookup cannot supply independent probe morsels. The
@@ -2640,7 +2682,7 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
       inner_lookup != nullptr && (inner_lookup->type == AccessPath::REF || inner_lookup->type == AccessPath::EQ_REF);
   // Charge the same number of random probes during enumeration and lowering.
   // Keep the correction local to costing, as required by the hypergraph.
-  if (inner_lookup_is_ref) outer_rows = JoinReOrder::LookupProbeRows(thd, nlj.outer);
+  if (inner_lookup_is_ref) outer_rows = SelectivityEstimator::estimate_output_rows(thd, nlj.outer);
 
   // Compare the lookup loop with the build+probe cost of a hash join using the
   // actual table size and outer row estimate instead of a fixed cutoff.
@@ -2716,7 +2758,7 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
 
   const RelationalExpression *nlj_expr = nlj.join_predicate ? nlj.join_predicate->expr : nullptr;
   const double refined_output_rows =
-      RefineCompositeJoinRows(thd, nlj_expr, nlj.outer, nlj.inner, path->num_output_rows());
+      SelectivityEstimator::estimate_composite_join_rows(thd, nlj_expr, nlj.outer, nlj.inner, path->num_output_rows());
   const auto spill = (convertible && !inner_is_lookup && !is_lateral && !inner_parameterized)
                          ? EstimateHashSpill(thd, nlj.inner, nlj.outer, refined_output_rows)
                          : HashSpillEstimate{};

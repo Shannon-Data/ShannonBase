@@ -760,13 +760,7 @@ int VectorizedTableScanIterator::ReadFilteredBatch(std::pmr::vector<ColumnChunk>
     selection.clear();
     if (!Utils::Reserve(selection, input_rows)) return HA_ERR_OUT_OF_MEM;
 
-    for (size_t row = 0; row < input_rows; ++row) {
-      const int keep = filter(owner, chunks, row);
-      if (keep < 0) return HA_ERR_GENERIC;
-
-      if (keep) selection.push_back(static_cast<uint32_t>(row));
-    }
-
+    if (filter(owner, chunks, input_rows, selection) < 0) return HA_ERR_GENERIC;
     rows_read = selection.size();
     if (rows_read == input_rows) selection.clear();  // Identity selection.
     m_operator_stats.rows_out -= input_rows - rows_read;

@@ -43,6 +43,7 @@ class Item_func;
 class JOIN;
 class AccessPath;
 struct JoinHypergraph;
+struct RelationalExpression;
 
 namespace ShannonBase {
 class Rapid_execution_context;
@@ -703,6 +704,31 @@ class SelectivityEstimator : public MemoryObject {
   static double estimate_selectivity(const JoinHypergraph &graph, AccessPath *path);
 
   /**
+   * Estimate and update the row count of `path` in place before costing a
+   * candidate in Rapid's secondary engine hook.
+   * @param thd: Thread context used for statistics lookups
+   * @param graph: Join hypergraph containing table and join information
+   * @param path: AccessPath whose row estimate is updated in place
+   */
+  static void estimate_path_rows(THD *thd, const JoinHypergraph &graph, AccessPath *path);
+
+  /**
+   * Estimate output rows for `path`, carrying composite unique-key corrections
+   * through subsequent joins. Leaves stored AccessPath cardinalities unchanged.
+   */
+  static double estimate_output_rows(THD *thd, const AccessPath *path);
+
+  /**
+   * Estimate the probe count for a unique lookup after the hypergraph has chosen its plan.
+   */
+  static double estimate_unique_lookup_rows(THD *thd, const AccessPath *lookup, double input_rows, double current_rows);
+
+  /**
+   * Estimate the output rows for a hash join after the hypergraph has chosen its plan.
+   */
+  static double estimate_hash_join_rows(THD *thd, const AccessPath *path);
+
+  /**
    * Estimate selectivity of an equijoin condition between two columns, using column statistics if available.
    * This is used to adjust join cost estimates based on expected output size.
    * @param left_field: Left column in the equijoin condition
@@ -714,6 +740,9 @@ class SelectivityEstimator : public MemoryObject {
   static constexpr double kDefaultJoinSelectivity{0.1};
 
  private:
+  static double estimate_composite_join_rows(THD *thd, const RelationalExpression *expr, const AccessPath *outer,
+                                             const AccessPath *inner, double current_rows);
+
   static double estimate_predicate_selectivity_internal(const TABLE *table, const Item *condition,
                                                         bool *can_use_storage_index);
   static double estimate_selectivity_fallback(const Item *condition);
@@ -738,6 +767,8 @@ class SelectivityEstimator : public MemoryObject {
   static constexpr double kMinJoinSelectivity{0.001};
   static constexpr double kMaxJoinSelectivity{1.0};
   friend class RpdCostEstimator;
+  friend bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
+                                       Rapid_execution_context *rapid_ctx);
 };
 
 /**
@@ -770,9 +801,6 @@ class CostModelServer : public Cost_model_server {
   static std::mutex instance_mutex_;
 };
 
-// Refine cardinality before costing a candidate in Rapid's secondary engine hook.
-void RefinePathRows(THD *thd, const JoinHypergraph &graph, AccessPath *path);
-
 /**
  * Per-AccessPath-type cost model, one function per AccessPath::Type. Each replaces MySQL's
  * InnoDB-statistics-based cost for that node type with Rapid's IMCS-based cost.
@@ -793,10 +821,6 @@ bool ModifyRemoveDuplicatesCost(THD *thd, const JoinHypergraph &graph, AccessPat
                                 Rapid_execution_context *rapid_ctx);
 bool ModifyLimitCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
 bool ModifyMaterializeCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
-
-// Correct the probe count after the hypergraph has chosen its plan.
-double RefineUniqueLookupRows(THD *thd, const AccessPath *lookup, double input_rows, double current_rows);
-double RefineHashJoinRows(THD *thd, const AccessPath *path);
 
 /**
  * Whether a nested loop's REF/EQ_REF inner is cheaper widened into a full scan
