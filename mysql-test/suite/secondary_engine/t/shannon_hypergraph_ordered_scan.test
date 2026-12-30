@@ -82,17 +82,30 @@ INSERT INTO t_ord VALUES (0,'Zero',0);
 --let $assert_digest = SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t_ord WHERE id BETWEEN 1 AND 4 ORDER BY id ASC LIMIT 100) d
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 --echo # ok: $assert_digest
+--let $assert_digest = SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t_ord WHERE id BETWEEN 1 AND 4 ORDER BY id DESC LIMIT 100) d
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--echo # ok: $assert_digest
+--let $assert_digest = SELECT GROUP_CONCAT(score) FROM (SELECT score FROM t_ord WHERE score BETWEEN 10 AND 40 ORDER BY score DESC LIMIT 100) d
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--echo # ok: $assert_digest
 
 --echo #
---echo # Reverse range scan is a known gap: RapidCursor::index_read() rejects a
---echo # reverse start range, so the offload is declined rather than served in
---echo # the wrong order. Under FORCED that surfaces as ER_ILLEGAL_HA.
---echo # Pinning it here so the day it starts working is a visible change.
+--echo # Show the reverse range rows served by Rapid.
 --echo #
---error ER_ILLEGAL_HA
+--let $_hgord_se_was = `SELECT @@SESSION.use_secondary_engine`
+--let $_hgord_hg_was = `SELECT IF(@@SESSION.optimizer_switch LIKE '%hypergraph_optimizer=on%','on','off')`
+--disable_query_log
+--disable_warnings
+SET USE_SECONDARY_ENGINE=FORCED;
+SET SESSION optimizer_switch='hypergraph_optimizer=on';
+--enable_warnings
+--enable_query_log
 SELECT id FROM t_ord WHERE id BETWEEN 1 AND 4 ORDER BY id DESC;
---error ER_ILLEGAL_HA
 SELECT score FROM t_ord WHERE score BETWEEN 10 AND 40 ORDER BY score DESC;
+--disable_query_log
+--eval SET SESSION optimizer_switch='hypergraph_optimizer=$_hgord_hg_was'
+--eval SET USE_SECONDARY_ENGINE=$_hgord_se_was
+--enable_query_log
 
 --echo #
 --echo # Ordering with LIMIT: the top-N shape that first exposed this.

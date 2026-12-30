@@ -113,8 +113,7 @@ class Art_Iterator : public Iterator {
    *
    * Acquires tree_mutex shared for the duration of each step so that the
    * ARTIterator's node references remain valid.  The underlying ARTIterator
-   * already holds shared_ptr refs to each node on its parent/edge path; the lock here
-   * provides a consistent view for the single call.
+   * checks the tree version before reusing its borrowed path.
    *
    * NOTE: For long-running scans, callers may want to release and re-acquire
    *       tree_mutex between rows to allow writers to proceed (i.e. call
@@ -134,7 +133,7 @@ class Art_Iterator : public Iterator {
   size_t read_rowids(row_id_t *out, size_t count, bool reverse) {
     if (!m_art_iter || !m_art_tree || !out || !count) return 0;
     std::shared_lock lock(m_art_tree->tree_mutex);
-    return read_rowids_locked(out, count, reverse);
+    return m_art_iter->read_rowids(out, count, reverse);
   }
 
   // Seek and drain the range under one tree lock. Point and range lookups use
@@ -149,23 +148,12 @@ class Art_Iterator : public Iterator {
     else
       m_art_iter->init_scan(startkey, startkey_len, start_inclusive, endkey, endkey_len, end_inclusive);
     m_initialized = true;
-    return read_rowids_locked(out, count, reverse);
+    return m_art_iter->read_rowids(out, count, reverse);
   }
 
   bool initialized() const override { return m_initialized; }
 
  private:
-  size_t read_rowids_locked(row_id_t *out, size_t count, bool reverse) {
-    const uchar *key{nullptr};
-    uint32_t length{0};
-    size_t n{0};
-    while (n < count &&
-           (reverse ? m_art_iter->prev(&key, &length, out + n) : m_art_iter->next(&key, &length, out + n))) {
-      ++n;
-    }
-    return n;
-  }
-
   bool step(bool forward, const uchar **key_out, uint32_t *key_len_out, void *value_out) {
     if (!m_art_iter || !m_art_tree || !key_out || !key_len_out || !value_out) return false;
 

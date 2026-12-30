@@ -57,40 +57,23 @@ namespace Index {
  * This matches the range semantics previously implemented by scanning from the
  * left and applying prefix_compare(), but does so in O(tree height).
  *
- * Stability across lock releases: Art_Iterator drops the shared lock between
- * rows, so writers can run mid-scan.  Nodes are kept alive by shared_ptr, but
- * a writer may orphan a node on our path (Node4 -> Node16 growth, collapse)
- * and clear() leaves reachable only through that orphan.  Walking such a path
- * used to end the scan early.  Every mutation bumps Art_tree::version; if it
- * moved since the last step, the cursor re-seeks by the last key it emitted
- * (restoring the value slot within the leaf) instead of trusting its path.
- *
- * Locking: this class takes no locks of its own.  It reads internal nodes and
- * leaf payloads directly and holds shared_ptr references to them across calls,
- * so every call must be made with ART::tree()->tree_mutex held at least
- * shared -- see Art_Iterator in imcs/index/iterator.h, which owns that lock.
- * The leaves used to carry a mutex of their own that covered the value array
- * only; nothing covered the node path, and the leaf mutex cost 56 bytes on
- * every indexed row.
+ * The caller holds tree_mutex for every step. Path entries and leaf
+ * pointers are borrowed. A writer can recycle them between steps, so
+ * resync_if_changed checks the tree version before dereferencing any
+ * retained position and re-seeks using the saved key/value.
  */
 template <typename key_t, typename value_t>
 class ARTIterator {
   struct PathEntry {
-    std::shared_ptr<ART::Art_node> node;
+    ART::ArtNodePtr node;
     int edge_label{-1};
   };
 
   enum class RangeCheckResult { BELOW_START = 0, IN_RANGE, ABOVE_END };
 
-  // Refers to the child slot inside the parent's children[] instead of copying
-  // the shared_ptr out of it. Every walk runs under ART::tree_mutex, held by
-  // Art_Iterator, so the slot cannot move underneath us; a reference is taken
-  // only for the nodes the iterator actually retains across calls.
   struct ChildResult {
     const ART::ArtNodePtr *slot{nullptr};
     int label{-1};
-
-    ART::Art_node *node() const { return slot ? slot->get() : nullptr; }
 
     const ART::ArtNodePtr &ref() const { return *slot; }
 
@@ -107,31 +90,14 @@ class ARTIterator {
   void init_scan(const key_t *startkey, int startkey_len, bool start_inclusive, const key_t *endkey, int endkey_len,
                  bool end_inclusive) {
     set_range(startkey, startkey_len, start_inclusive, endkey, endkey_len, end_inclusive);
-    m_reverse = false;
-    m_has_last = false;
-    clear_position();
-
-    if (!tree_root_ref().get()) return;
-    if (startkey && startkey_len > 0)
-      (void)seek_ge(reinterpret_cast<const unsigned char *>(startkey), static_cast<uint32_t>(startkey_len),
-                    start_inclusive);
-    else
-      (void)first();
+    seek_ge(m_start_key.data(), static_cast<uint32_t>(m_start_key.size()), m_start_incl);
   }
 
   /** Configure a reverse range and position on its last physical candidate. */
   void init_reverse_scan(const key_t *startkey, int startkey_len, bool start_inclusive, const key_t *endkey,
                          int endkey_len, bool end_inclusive) {
     set_range(startkey, startkey_len, start_inclusive, endkey, endkey_len, end_inclusive);
-    m_reverse = true;
-    m_has_last = false;
-    clear_position();
-
-    if (!tree_root_ref().get()) return;
-    if (endkey && endkey_len > 0)
-      (void)seek_le(reinterpret_cast<const unsigned char *>(endkey), static_cast<uint32_t>(endkey_len), end_inclusive);
-    else
-      (void)last();
+    seek_le(m_end_key.data(), static_cast<uint32_t>(m_end_key.size()), m_end_incl);
   }
 
   /** B+Tree-style lower_bound: position at the first key >= target. */
@@ -142,15 +108,49 @@ class ARTIterator {
 
   /** Position at the first key >= target (or strictly after target's prefix group). */
   bool seek_ge(const unsigned char *target, uint32_t target_len, bool inclusive = true) {
-    clear_position();
-    if (!target || target_len == 0) return first();
+    return position(target, target_len, inclusive, false);
+  }
 
+  /** Position at the last key <= target (or strictly before target's prefix group). */
+  bool seek_le(const unsigned char *target, uint32_t target_len, bool inclusive = true) {
+    return position(target, target_len, inclusive, true);
+  }
+
+  bool first() { return seek_ge(nullptr, 0); }
+  bool last() { return seek_le(nullptr, 0); }
+
+ private:
+  // A public seek supersedes any previous result. Save its exact target
+  // until the first emission, even when it differs from the scan bounds.
+  bool position(const unsigned char *target, uint32_t len, bool inclusive, bool reverse) {
+    m_has_last = false;
+    m_reverse = reverse;
+    m_seek_inclusive = inclusive;
+    if (target && len)
+      m_last_key.assign(target, target + len);
+    else
+      m_last_key.clear();
+    return reposition(reverse, inclusive);
+  }
+
+  bool reposition(bool reverse, bool inclusive) {
+    clear_position();
+    if (m_last_key.empty()) {
+      auto root = tree_root();
+      return root && (reverse ? descend_rightmost(root, true) : descend_leftmost(root, true));
+    }
+    const auto len = static_cast<uint32_t>(m_last_key.size());
+    return reverse ? seek_le_impl(m_last_key.data(), len, inclusive) : seek_ge_impl(m_last_key.data(), len, inclusive);
+  }
+
+  bool seek_ge_impl(const unsigned char *target, uint32_t target_len, bool inclusive) {
     ART::ArtNodePtr current = tree_root();
     if (!current) return false;
     uint32_t depth{0};
 
-    while (current && !ART::is_leaf(current.get())) {
-      const PrefixDecision prefix_decision = compare_target_with_node_prefix(current.get(), target, target_len, depth);
+    while (current && !current.leaf(m_tree->pool)) {
+      const PrefixDecision prefix_decision =
+          compare_target_with_node_prefix(current.get(m_tree->pool), target, target_len, depth);
       if (prefix_decision == PrefixDecision::TARGET_SMALLER) {
         return descend_leftmost(std::move(current), true);
       }
@@ -163,17 +163,15 @@ class ARTIterator {
         return inclusive ? descend_leftmost(std::move(current), true) : move_to_successor_subtree(true);
       }
 
-      depth += ART::to_inner(current.get())->partial_len;
+      depth += ART::to_inner(current.get(m_tree->pool))->partial_len;
       if (depth >= target_len) {
         return inclusive ? descend_leftmost(std::move(current), true) : move_to_successor_subtree(true);
       }
 
       const unsigned char target_byte = target[depth];
-      ChildResult cr = find_child_ge(current.get(), target_byte);
+      ChildResult cr = find_child_ge(current.get(m_tree->pool), target_byte);
       if (!cr) return move_to_successor_subtree(true);
 
-      // One reference for the child, then hand the parent to m_path by move:
-      // the descent costs a single refcount update per level.
       ART::ArtNodePtr child = cr.ref();
       m_path.push_back({std::move(current), cr.label});
       if (cr.label > static_cast<int>(target_byte)) return descend_leftmost(std::move(child), true);
@@ -182,26 +180,23 @@ class ARTIterator {
       ++depth;
     }
 
-    if (!current || !ART::is_leaf(current.get())) return false;
+    if (!current || !current.leaf(m_tree->pool)) return false;
 
-    auto leaf = std::static_pointer_cast<ART::Art_leaf>(std::move(current));
+    auto leaf = read_leaf(current);
     const int cmp = boundary_compare(leaf->key(), leaf->key_length(), target, target_len);
-    if (cmp > 0 || (cmp == 0 && inclusive)) return set_leaf(std::move(leaf), false, true);
+    if (cmp > 0 || (cmp == 0 && inclusive)) return set_leaf(leaf, false, true);
 
     return move_to_successor_subtree(true);
   }
 
-  /** Position at the last key <= target (or strictly before target's prefix group). */
-  bool seek_le(const unsigned char *target, uint32_t target_len, bool inclusive = true) {
-    clear_position();
-    if (!target || target_len == 0) return last();
-
+  bool seek_le_impl(const unsigned char *target, uint32_t target_len, bool inclusive) {
     ART::ArtNodePtr current = tree_root();
     if (!current) return false;
     uint32_t depth{0};
 
-    while (current && !ART::is_leaf(current.get())) {
-      const PrefixDecision prefix_decision = compare_target_with_node_prefix(current.get(), target, target_len, depth);
+    while (current && !current.leaf(m_tree->pool)) {
+      const PrefixDecision prefix_decision =
+          compare_target_with_node_prefix(current.get(m_tree->pool), target, target_len, depth);
       if (prefix_decision == PrefixDecision::TARGET_SMALLER) {
         return move_to_predecessor_subtree(true);
       }
@@ -214,13 +209,13 @@ class ARTIterator {
         return inclusive ? descend_rightmost(std::move(current), true) : move_to_predecessor_subtree(true);
       }
 
-      depth += ART::to_inner(current.get())->partial_len;
+      depth += ART::to_inner(current.get(m_tree->pool))->partial_len;
       if (depth >= target_len) {
         return inclusive ? descend_rightmost(std::move(current), true) : move_to_predecessor_subtree(true);
       }
 
       const unsigned char target_byte = target[depth];
-      ChildResult cr = find_child_le(current.get(), target_byte);
+      ChildResult cr = find_child_le(current.get(m_tree->pool), target_byte);
       if (!cr) return move_to_predecessor_subtree(true);
 
       ART::ArtNodePtr child = cr.ref();
@@ -231,29 +226,16 @@ class ARTIterator {
       ++depth;
     }
 
-    if (!current || !ART::is_leaf(current.get())) return false;
+    if (!current || !current.leaf(m_tree->pool)) return false;
 
-    auto leaf = std::static_pointer_cast<ART::Art_leaf>(std::move(current));
+    auto leaf = read_leaf(current);
     const int cmp = boundary_compare(leaf->key(), leaf->key_length(), target, target_len);
 
-    if (cmp < 0 || (cmp == 0 && inclusive)) return set_leaf(std::move(leaf), true, true);
+    if (cmp < 0 || (cmp == 0 && inclusive)) return set_leaf(leaf, true, true);
     return move_to_predecessor_subtree(true);
   }
 
-  /** Position at the first physical key/value pair. */
-  bool first() {
-    clear_position();
-    auto root = tree_root();
-    return root ? descend_leftmost(std::move(root), true) : false;
-  }
-
-  /** Position at the last physical key/value pair. */
-  bool last() {
-    clear_position();
-    auto root = tree_root();
-    return root ? descend_rightmost(std::move(root), true) : false;
-  }
-
+ public:
   /** Emit current on the first call after positioning, then advance forward. */
   bool next(const key_t **key_out, uint32_t *key_len_out, value_t *value_out) {
     if (!key_out || !key_len_out || !value_out || !m_leaf) return false;
@@ -267,8 +249,6 @@ class ARTIterator {
       }
 
       if (!m_leaf) return false;
-      // An emptied leaf (deleted while we held it) has no key: skip it in BOTH
-      // directions rather than letting key_in_range() misread it as BELOW_START.
       if (m_leaf->key_length() == 0) continue;
 
       const RangeCheckResult rc = leaf_range_status();
@@ -300,6 +280,30 @@ class ARTIterator {
     }
   }
 
+  // The caller holds the shared tree lock for this window. Once the
+  // first row is in range, take its remaining duplicates in one copy.
+  // Save the final row as the resume position before releasing the lock.
+  size_t read_rowids(value_t *out, size_t capacity, bool reverse) {
+    const key_t *key{nullptr};
+    uint32_t length{0};
+    size_t n{0};
+    while (n < capacity && (reverse ? prev(&key, &length, out + n) : next(&key, &length, out + n))) {
+      ++n;
+      if (n == capacity || m_leaf->value_count() == 1 || m_leaf->value_length() != sizeof(value_t)) continue;
+      const size_t index = static_cast<size_t>(m_value_idx);
+      const size_t available = reverse ? index : m_leaf->value_count() - index - 1;
+      const size_t take = std::min(available, capacity - n);
+      if (!take) continue;
+      const size_t first = reverse ? index - take : index + 1;
+      std::memcpy(out + n, m_leaf->value_at(static_cast<uint32_t>(first)), take * sizeof(value_t));
+      if (reverse) std::reverse(out + n, out + n + take);
+      n += take;
+      m_value_idx = static_cast<int64_t>(reverse ? first : index + take);
+      remember_position(out + n - 1);
+    }
+    return n;
+  }
+
  private:
   enum class PrefixDecision { MATCHED = 0, TARGET_SMALLER, TARGET_GREATER, TARGET_EXHAUSTED };
 
@@ -327,7 +331,7 @@ class ARTIterator {
   void clear_position() {
     m_seen_version = m_tree ? m_tree->version.load(std::memory_order_acquire) : 0;
     m_path.clear();
-    m_leaf.reset();
+    m_leaf = nullptr;
     m_value_idx = -1;
     m_pending_current = false;
     m_range_leaf = nullptr;
@@ -336,21 +340,6 @@ class ARTIterator {
   const ART::ArtNodePtr &tree_root_ref() const {
     static const ART::ArtNodePtr kNull;
     return m_tree ? m_tree->root : kNull;  // m_tree cached at construction: see ctor
-  }
-
-  // Re-run the positioning the scan started with (no key has been emitted yet).
-  void reseek_initial() {
-    if (m_reverse) {
-      if (!m_end_key.empty())
-        (void)seek_le(m_end_key.data(), static_cast<uint32_t>(m_end_key.size()), m_end_incl);
-      else
-        (void)last();
-    } else {
-      if (!m_start_key.empty())
-        (void)seek_ge(m_start_key.data(), static_cast<uint32_t>(m_start_key.size()), m_start_incl);
-      else
-        (void)first();
-    }
   }
 
   /**
@@ -364,23 +353,9 @@ class ARTIterator {
     const uint64_t v = m_tree->version.load(std::memory_order_acquire);
     if (v == m_seen_version) return true;
 
-    if (!m_has_last) {
-      reseek_initial();  // positioned but nothing emitted yet
-      m_seen_version = v;
-      return m_leaf != nullptr;
-    }
-
-    const std::vector<unsigned char> key = m_last_key;  // seeks clear our state
-    const value_t val = m_last_val;
-    const int64_t idx = m_last_idx;
-
-    if (forward)
-      (void)seek_ge(key.data(), static_cast<uint32_t>(key.size()), true);
-    else
-      (void)seek_le(key.data(), static_cast<uint32_t>(key.size()), true);
-
-    m_seen_version = v;
-    if (!m_leaf) return false;
+    if (!m_has_last) return reposition(m_reverse, m_seek_inclusive);
+    if (!reposition(!forward, true)) return false;
+    const auto &key = m_last_key;
 
     // Landed on a neighbouring key (ours was deleted): the seek left it pending,
     // so it is emitted next.  Landed on our own key: continue after our value.
@@ -391,7 +366,7 @@ class ARTIterator {
     int64_t pos{-1};
     if (m_leaf->value_length() == sizeof(value_t)) {
       for (int64_t i = 0; i < cnt; ++i) {
-        if (std::memcmp(m_leaf->value_at(static_cast<uint32_t>(i)), &val, sizeof(value_t)) == 0) {
+        if (std::memcmp(m_leaf->value_at(static_cast<uint32_t>(i)), &m_last_val, sizeof(value_t)) == 0) {
           pos = i;
           break;
         }
@@ -401,23 +376,20 @@ class ARTIterator {
     if (pos >= 0) {
       m_value_idx = pos;
       m_pending_current = false;
-    } else if (forward) {  // our value was removed: its successor slid into idx
-      if (idx < cnt) {
-        m_value_idx = idx;
-        m_pending_current = true;
-      } else {
-        m_value_idx = cnt - 1;
-        m_pending_current = false;
+    } else {
+      // Deletion compacts duplicate values and insertion appends. Match
+      // the surviving prefix in order, since several earlier values may
+      // have disappeared along with our anchor between lock acquisitions.
+      int64_t boundary = 0;
+      if (m_leaf->value_length() == sizeof(value_t)) {
+        for (const auto &prior : m_before) {
+          if (boundary == cnt) break;
+          if (!std::memcmp(m_leaf->value_at(static_cast<uint32_t>(boundary)), &prior, sizeof(value_t))) ++boundary;
+        }
       }
-    } else {  // unemitted values are the ones below idx, which did not move
-      const int64_t i = std::min(idx, cnt) - 1;
-      if (i >= 0) {
-        m_value_idx = i;
-        m_pending_current = true;
-      } else {
-        m_value_idx = 0;
-        m_pending_current = false;
-      }
+      m_value_idx = forward ? boundary : boundary - 1;
+      m_pending_current = m_value_idx >= 0 && m_value_idx < cnt;
+      if (!m_pending_current) m_value_idx = forward ? cnt - 1 : 0;
     }
     return true;
   }
@@ -439,8 +411,8 @@ class ARTIterator {
   // A leaf's key does not change while values from it are emitted, so the
   // boundary comparisons are cached until the cursor moves to another leaf.
   RangeCheckResult leaf_range_status() {
-    if (m_range_leaf != m_leaf.get()) {
-      m_range_leaf = m_leaf.get();
+    if (m_range_leaf != m_leaf) {
+      m_range_leaf = m_leaf;
       m_range_status = key_in_range(m_leaf->key(), m_leaf->key_length());
     }
     return m_range_status;
@@ -462,15 +434,13 @@ class ARTIterator {
     return RangeCheckResult::IN_RANGE;
   }
 
-  // Borrows the subtree instead of pinning every node on the way down. The
-  // caller holds a reference to `node` and runs under tree_mutex, so the leaf
-  // this reaches stays alive for as long as the returned pointer is read.
+  // Only long prefixes need a representative. Their keys cannot be inline.
   const ART::Art_leaf *representative_leaf(const ART::Art_node *node) const {
     const ART::Art_node *current = node;
     while (current && !ART::is_leaf(current)) {
       ChildResult first_child = find_child_ge(current, 0);
       if (!first_child) return nullptr;
-      current = first_child.node();
+      current = first_child.ref().get(m_tree->pool);
     }
     return ART::to_leaf(current);
   }
@@ -577,9 +547,21 @@ class ARTIterator {
     return {};
   }
 
-  bool set_leaf(std::shared_ptr<ART::Art_leaf> leaf, bool use_last_value, bool pending_current) {
+  ART::Art_leaf *read_leaf(ART::ArtNodePtr slot) {
+    ART::KeyPath path;
+    if (slot.terminal()) {
+      for (const auto &entry : m_path) path.append(ART::to_inner(entry.node.get(m_tree->pool)), entry.edge_label);
+      assert(path.length == static_cast<unsigned>(slot.path_length()));
+    }
+    return slot.read(m_tree->pool, m_inline_leaf, path.bytes);
+  }
+
+  bool set_leaf(ART::Art_leaf *leaf, bool use_last_value, bool pending_current) {
     if (!leaf || leaf->value_count() == 0) return false;
-    m_leaf = std::move(leaf);
+
+    m_leaf = leaf;
+    m_new_leaf = true;
+    m_range_leaf = nullptr;
     m_value_idx = use_last_value ? static_cast<int64_t>(m_leaf->value_count()) - 1 : 0;
     m_pending_current = pending_current;
     return true;
@@ -587,28 +569,29 @@ class ARTIterator {
 
   bool descend_leftmost(ART::ArtNodePtr node, bool pending_current) {
     if (!node) return false;
-    while (!ART::is_leaf(node.get())) {
-      ChildResult child = find_child_ge(node.get(), 0);
+    while (!node.leaf(m_tree->pool)) {
+      ChildResult child = find_child_ge(node.get(m_tree->pool), 0);
       if (!child) return false;
+
       ART::ArtNodePtr next = child.ref();
       m_path.push_back({std::move(node), child.label});
       node = std::move(next);
     }
-    return set_leaf(std::static_pointer_cast<ART::Art_leaf>(std::move(node)), false, pending_current);
+    return set_leaf(read_leaf(node), false, pending_current);
   }
 
   bool descend_rightmost(ART::ArtNodePtr node, bool pending_current) {
     if (!node) return false;
 
-    while (!ART::is_leaf(node.get())) {
-      ChildResult child = find_child_le(node.get(), 255);
+    while (!node.leaf(m_tree->pool)) {
+      ChildResult child = find_child_le(node.get(m_tree->pool), 255);
       if (!child) return false;
 
       ART::ArtNodePtr next = child.ref();
       m_path.push_back({std::move(node), child.label});
       node = std::move(next);
     }
-    return set_leaf(std::static_pointer_cast<ART::Art_leaf>(std::move(node)), true, pending_current);
+    return set_leaf(read_leaf(node), true, pending_current);
   }
 
   // `m_path` already describes the ancestors of the subtree/leaf being
@@ -619,13 +602,13 @@ class ARTIterator {
     // reverse direction from the current key.
     for (size_t i = m_path.size(); i > 0; --i) {
       PathEntry &parent = m_path[i - 1];
-      ChildResult sibling = find_child_ge(parent.node.get(), parent.edge_label + 1);
+      ChildResult sibling = find_child_ge(parent.node.get(m_tree->pool), parent.edge_label + 1);
       if (!sibling) continue;
 
       ART::ArtNodePtr subtree = sibling.ref();
       m_path.resize(i);
       m_path.back().edge_label = sibling.label;
-      m_leaf.reset();
+      m_leaf = nullptr;
       m_value_idx = -1;
       m_pending_current = false;
       return descend_leftmost(std::move(subtree), pending_current);
@@ -637,13 +620,13 @@ class ARTIterator {
   bool move_to_predecessor_subtree(bool pending_current) {
     for (size_t i = m_path.size(); i > 0; --i) {
       PathEntry &parent = m_path[i - 1];
-      ChildResult sibling = find_child_le(parent.node.get(), parent.edge_label - 1);
+      ChildResult sibling = find_child_le(parent.node.get(m_tree->pool), parent.edge_label - 1);
       if (!sibling) continue;
 
       ART::ArtNodePtr subtree = sibling.ref();
       m_path.resize(i);
       m_path.back().edge_label = sibling.label;
-      m_leaf.reset();
+      m_leaf = nullptr;
       m_value_idx = -1;
       m_pending_current = false;
       return descend_rightmost(std::move(subtree), pending_current);
@@ -653,6 +636,7 @@ class ARTIterator {
 
   bool advance_forward() {
     if (!m_leaf) return false;
+
     if (m_value_idx >= 0 && static_cast<uint32_t>(m_value_idx + 1) < m_leaf->value_count()) {
       ++m_value_idx;
       return true;
@@ -680,18 +664,35 @@ class ARTIterator {
     *key_len_out = m_leaf->key_length();
     std::memcpy(value_out, m_leaf->value_at(static_cast<uint32_t>(m_value_idx)), sizeof(value_t));
 
-    // Remember where we are so a later step can recover if the path goes stale.
-    m_last_key.assign(m_leaf->key(), m_leaf->key() + m_leaf->key_length());
-    std::memcpy(&m_last_val, value_out, sizeof(value_t));
-    m_last_idx = m_value_idx;
-    m_has_last = true;
+    remember_position(value_out);
     return true;
+  }
+
+  void remember_position(const value_t *value_out) {
+    if (m_new_leaf) {
+      m_last_key.assign(m_leaf->key(), m_leaf->key() + m_leaf->key_length());
+      m_before.clear();
+      m_new_leaf = false;
+    }
+
+    if (m_leaf->value_length() == sizeof(value_t)) {
+      const size_t prefix = static_cast<size_t>(m_value_idx);
+      const size_t saved = m_before.size();
+      m_before.resize(prefix);
+      if (prefix > saved)
+        std::memcpy(m_before.data() + saved, m_leaf->value_at(static_cast<uint32_t>(saved)),
+                    (prefix - saved) * sizeof(value_t));
+    }
+
+    std::memcpy(&m_last_val, value_out, sizeof(value_t));
+    m_has_last = true;
   }
 
   ART *m_art{nullptr};
   ART::Art_tree *m_tree{nullptr};
   std::vector<PathEntry> m_path;
-  std::shared_ptr<ART::Art_leaf> m_leaf;
+  std::optional<ART::Art_leaf> m_inline_leaf;
+  ART::Art_leaf *m_leaf{nullptr};
   int64_t m_value_idx{-1};
   bool m_pending_current{false};
 
@@ -703,7 +704,9 @@ class ARTIterator {
   bool m_has_last{false};
   std::vector<unsigned char> m_last_key;
   value_t m_last_val{};
-  int64_t m_last_idx{-1};
+  bool m_new_leaf{true};
+  bool m_seek_inclusive{false};
+  std::vector<value_t> m_before;
 
   std::vector<unsigned char> m_start_key;
   bool m_start_incl{false};

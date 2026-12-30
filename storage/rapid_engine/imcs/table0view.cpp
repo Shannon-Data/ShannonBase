@@ -1112,6 +1112,9 @@ int RapidCursor::position_index(const uchar *key, uint key_len, ha_rkey_function
       m_index_iter->init_scan(start_ptr, start_len, false, end_ptr, end_len, end_incl);
     } break;
 
+    // ReverseIndexRangeScanIterator uses PREFIX_LAST_OR_PREV for a
+    // closed upper bound. Missing prefixes must fall back to a predecessor.
+    case HA_READ_PREFIX_LAST_OR_PREV:
     case HA_READ_KEY_OR_PREV: {  // (<=), native ART seek_le().
       if (!start_ptr) return HA_ERR_WRONG_COMMAND;
 

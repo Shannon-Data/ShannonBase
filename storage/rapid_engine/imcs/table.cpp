@@ -922,12 +922,14 @@ int Table::rebuild_indexes(const Rapid_load_context *context, TABLE *source) {
 
   if (m_art_index_descriptors.empty()) return ShannonBase::SHANNON_SUCCESS;
 
-  // Every column has to be materialised, not just the indexed ones: a key part
-  // is read out of the record image by offset, and EncodeRowKey() walks that
-  // image whole.
-  const uint32 num_cols = static_cast<uint32>(m_metadata.num_columns);
-  std::vector<uint32> projection(num_cols);
-  std::iota(projection.begin(), projection.end(), 0u);
+  // Snapshots persist the column cells. EncodeRowKey only touches the
+  // fields named by its parts, so decode the union once per restored row.
+  std::vector<uint32> projection;
+  for (const auto &descriptor : m_art_index_descriptors) {
+    for (const auto &part : descriptor.parts) projection.push_back(part.field_index);
+  }
+  std::sort(projection.begin(), projection.end());
+  projection.erase(std::unique(projection.begin(), projection.end()), projection.end());
 
   // Visibility is not in question here. The rows in the CUs are the recovered
   // base state: the load paths stamp them with OperType::LOAD and so leave no
@@ -960,12 +962,13 @@ int Table::rebuild_indexes(const Rapid_load_context *context, TABLE *source) {
                                [&](row_id_t global_row_id, const std::vector<const uchar *> &row_data) {
                                  if (rc != ShannonBase::SHANNON_SUCCESS) return;
 
-                                 for (uint32 col_idx = 0; col_idx < num_cols; ++col_idx) {
+                                 for (size_t j = 0; j < projection.size(); ++j) {
+                                   const uint32 col_idx = projection[j];
                                    Field *fld = source->field[col_idx];
                                    if (fld == nullptr || fld->is_flag_set(NOT_SECONDARY_FLAG)) continue;
 
                                    const size_t width = m_metadata.fields[col_idx].normalized_length;
-                                   const uchar *cell = row_data[col_idx];
+                                   const uchar *cell = row_data[j];
                                    auto resolve = [&]() -> std::pair<const uchar *, size_t> {
                                      return resolve_varlen_cell(imcu.get(), col_idx, cell, width, varlen_guard);
                                    };
