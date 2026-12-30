@@ -37,10 +37,30 @@
 #include "storage/rapid_engine/imcs/imcs.h"  // imcs:pool
 #include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/trx/transaction.h"  // TransactionJournal
+#include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
 namespace Imcs {
+namespace {
+// Returns 1 when converted, 0 when the column keeps its packed image, and -1
+// when the record image could not be decoded.
+int ToNativeDecimalSlot(Field *field, const uchar *data, size_t len, uchar *slot, uint8_t *slot_len) {
+  if (field == nullptr || field->type() != MYSQL_TYPE_NEWDECIMAL) return 0;
+
+  const uint8_t width = Utils::Decimal::WidthForField(field);
+  if (width == 0) return 0;
+
+  const auto *decimal = down_cast<Field_new_decimal *>(field);
+  int128_t scaled{0};
+  if (!Utils::Decimal::DecodePackedToScaled(data, len, decimal->precision, decimal->decimals(), &scaled)) return -1;
+
+  Utils::Decimal::Store(scaled, width, slot);
+  *slot_len = width;
+  return 1;
+}
+}  // namespace
+
 RowBuffer::ColumnValue::ColumnValue() : data(nullptr), length(0), type(MYSQL_TYPE_NULL) {
   std::memset(&flags, 0, sizeof(flags));
 }
@@ -269,10 +289,19 @@ int RowBuffer::copy_from_mysql_fields(const Rapid_load_context *context, uchar *
       return HA_ERR_GENERIC;
     }
 
-    if (info.is_null)
+    if (info.is_null) {
       set_column_null(idx);
-    else  // Copy mode (safe)
-      set_column_copy(idx, info.data_ptr, info.data_len, fld->type());
+    } else {
+      uchar native[16];
+      uint8_t native_len{0};
+      const int converted = ToNativeDecimalSlot(fld, info.data_ptr, info.data_len, native, &native_len);
+      if (converted < 0) return HA_ERR_GENERIC;
+
+      if (converted > 0)
+        set_column_copy(idx, native, native_len, fld->type());
+      else  // Copy mode (safe)
+        set_column_copy(idx, info.data_ptr, info.data_len, fld->type());
+    }
   }
 
   return ShannonBase::SHANNON_SUCCESS;
@@ -300,10 +329,19 @@ int RowBuffer::zero_copy_from_mysql_fields(const Rapid_load_context *context, uc
       return HA_ERR_GENERIC;
     }
 
-    if (info.is_null)
+    if (info.is_null) {
       set_column_null(idx);
-    else  // Zero-copy mode (references caller's buffer directly)
-      set_column_zero_copy(idx, info.data_ptr, info.data_len, fld->type());
+    } else {
+      uchar native[16];
+      uint8_t native_len{0};
+      const int converted = ToNativeDecimalSlot(fld, info.data_ptr, info.data_len, native, &native_len);
+      if (converted < 0) return HA_ERR_GENERIC;
+
+      if (converted > 0)
+        set_column_copy(idx, native, native_len, fld->type());
+      else  // Zero-copy mode (references caller's buffer directly)
+        set_column_zero_copy(idx, info.data_ptr, info.data_len, fld->type());
+    }
   }
 
   return ShannonBase::SHANNON_SUCCESS;

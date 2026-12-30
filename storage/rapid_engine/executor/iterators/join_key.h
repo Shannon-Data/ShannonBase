@@ -34,7 +34,7 @@
 #include "sql/field.h"
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
-#include "storage/rapid_engine/utils/decimal64.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 
 namespace ShannonBase {
 namespace Executor {
@@ -50,7 +50,6 @@ struct DirectJoinKeyPart {
   uint8_t type{0};
   enum_field_types field_type{MYSQL_TYPE_NULL};
   bool decimal64{false};
-  Utils::Decimal64Layout decimal_layout{};
 };
 
 enum class DirectJoinKeyStatus { OK = 0, NULL_KEY, ERROR };
@@ -63,7 +62,6 @@ inline bool BuildDirectJoinKeyPart(const Field *field, DirectJoinKeyPart *part) 
   *part = DirectJoinKeyPart{};
   uint8_t width{0};
   bool decimal64{false};
-  Utils::Decimal64Layout layout;
 
   switch (field->type()) {
     case MYSQL_TYPE_TINY:
@@ -94,8 +92,7 @@ inline bool BuildDirectJoinKeyPart(const Field *field, DirectJoinKeyPart *part) 
       if (field->is_unsigned()) return false;
       const auto *decimal = down_cast<const Field_new_decimal *>(field);
       if (decimal->precision == 0 || decimal->precision > 18) return false;
-      if (!Utils::BuildDecimal64Layout(decimal->precision, decimal->decimals(), &layout)) return false;
-      width = static_cast<uint8_t>(layout.total_bytes);
+      width = Utils::Decimal::WidthForPrecision(decimal->precision);
       if (width == 0 || width > sizeof(int64_t)) return false;
       decimal64 = true;
     } break;
@@ -107,7 +104,6 @@ inline bool BuildDirectJoinKeyPart(const Field *field, DirectJoinKeyPart *part) 
   part->type = static_cast<uint8_t>(field->type());
   part->field_type = field->type();
   part->decimal64 = decimal64;
-  part->decimal_layout = layout;
   return true;
 }
 
@@ -165,8 +161,7 @@ inline DirectJoinKeyStatus DecodeDirectJoinKeyValueUnchecked(const ColumnChunk &
     }
     case MYSQL_TYPE_NEWDECIMAL: {
       int64_t decoded{0};
-      if (!part.decimal64 || !Utils::DecodePackedDecimal64(data, part.decimal_layout, &decoded))
-        return DirectJoinKeyStatus::ERROR;
+      if (!part.decimal64 || !Utils::Decimal::Load64(data, part.width, &decoded)) return DirectJoinKeyStatus::ERROR;
       *value = static_cast<uint64_t>(decoded);
       return DirectJoinKeyStatus::OK;
     }
@@ -175,9 +170,17 @@ inline DirectJoinKeyStatus DecodeDirectJoinKeyValueUnchecked(const ColumnChunk &
   }
 }
 
+// A native-DECIMAL part can only decode CU-normalized slots, never a raw
+// MySQL record-image chunk whose width happens to match the native slot width.
+inline bool DirectJoinKeyChunkCompatible(const ColumnChunk &chunk, const DirectJoinKeyPart &part) {
+  if (!chunk.valid() || chunk.width() != part.width) return false;
+
+  return !(part.field_type == MYSQL_TYPE_NEWDECIMAL && part.decimal64 && !chunk.holds_native_slots());
+}
+
 inline DirectJoinKeyStatus DecodeDirectJoinKeyValue(const ColumnChunk &chunk, size_t row, const DirectJoinKeyPart &part,
                                                     uint64_t *value) {
-  if (value == nullptr || !chunk.valid() || row >= chunk.size() || chunk.width() != part.width)
+  if (value == nullptr || row >= chunk.size() || !DirectJoinKeyChunkCompatible(chunk, part))
     return DirectJoinKeyStatus::ERROR;
   return DecodeDirectJoinKeyValueUnchecked(chunk, row, part, value);
 }

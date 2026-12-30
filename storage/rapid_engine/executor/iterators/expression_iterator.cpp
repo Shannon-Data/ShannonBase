@@ -32,14 +32,14 @@
 #include "my_time.h"
 #include "sql/item_cmpfunc.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
-#include "storage/rapid_engine/utils/decimal_sum.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
 namespace Executor {
 namespace {
 // int128 holds 38 decimal digits exactly. Wider DECIMAL columns are accepted and
-// the batches whose values do not fit are refused by DecodePackedDecimal128().
+// the batches whose values do not fit are refused by DecodePackedToScaled().
 constexpr unsigned kMaxExactPrecision{38};
 
 bool Rescale(int128_t value, unsigned scale, int128_t *result) {
@@ -49,38 +49,6 @@ bool Rescale(int128_t value, unsigned scale, int128_t *result) {
 
   *result = value;
   return true;
-}
-
-// Inverse of DecodePackedDecimal128. No Field buffer or decimal text round trip.
-bool EncodeDecimal(int128_t value, unsigned precision, unsigned scale, uchar *output) {
-  if (!precision || precision > DECIMAL_MAX_PRECISION || scale > precision || scale > DECIMAL_MAX_SCALE) return false;
-
-  constexpr unsigned bytes[] = {0, 1, 1, 2, 2, 3, 3, 4, 4, 4};
-  constexpr uint32_t powers[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
-  const bool negative = value < 0;
-  uint128_t magnitude = negative ? static_cast<uint128_t>(-(value + 1)) + 1 : value;
-  size_t offset = decimal_bin_size(precision, scale);
-
-  const auto group = [&](unsigned digits) {
-    uint32_t part = magnitude % powers[digits];
-    magnitude /= powers[digits];
-    for (unsigned i = 0; i < bytes[digits]; ++i) {
-      output[--offset] = static_cast<uchar>(part) ^ (negative ? 0xff : 0);
-      part >>= 8;
-    }
-  };
-
-  if (scale % 9) group(scale % 9);
-
-  for (unsigned i = 0; i < scale / 9; ++i) group(9);
-
-  const unsigned integers = precision - scale;
-  for (unsigned i = 0; i < integers / 9; ++i) group(9);
-
-  if (integers % 9) group(integers % 9);
-
-  output[0] ^= 0x80;
-  return magnitude == 0;
 }
 }  // namespace
 
@@ -410,16 +378,9 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
         break;
       case MYSQL_TYPE_NEWDATE:
         break;
-      case MYSQL_TYPE_NEWDECIMAL: {
+      case MYSQL_TYPE_NEWDECIMAL:
         // Accepted at any precision; Evaluate() refuses the batches that do not fit.
-        const auto *decimal_field = down_cast<Field_new_decimal *>(node.field);
-        if (node.scale == decimal_field->decimals() && decimal_field->precision <= 18 &&
-            Utils::BuildDecimal64Layout(decimal_field->precision, decimal_field->decimals(), &node.decimal_layout) &&
-            node.decimal_layout.total_bytes == node.field->pack_length()) {
-        } else {
-          node.decimal_layout = Utils::Decimal64Layout{};
-        }
-      } break;
+        break;
       default:
         return false;
     }
@@ -435,8 +396,8 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
     if (!precision || precision > DECIMAL_MAX_PRECISION || node.scale > precision) return false;
 
     if (!value || my_decimal2binary(E_DEC_FATAL_ERROR, value, packed, precision, node.scale) != E_DEC_OK ||
-        !Utils::DecodePackedDecimal128(packed, decimal_bin_size(precision, node.scale), precision, node.scale,
-                                       &node.constant.number))
+        !Utils::Decimal::DecodePackedToScaled(packed, decimal_bin_size(precision, node.scale), precision, node.scale,
+                                              &node.constant.number))
       return false;
 
     node.constant.is_null = false;
@@ -608,14 +569,18 @@ bool VectorizedExpression::EvaluateWithPrefix(const std::pmr::vector<ColumnChunk
         }
       }
 
-      if (!input || input->width() != node.field->pack_length()) return false;
+      const Field *field = node.field;
+      const uint8_t decimal_width =
+          field->real_type() == MYSQL_TYPE_NEWDECIMAL ? Utils::Decimal::WidthForField(field) : 0;
+      const size_t expected_width = decimal_width != 0 ? decimal_width : field->pack_length();
+      if (!input || input->width() != expected_width || (decimal_width != 0 && !input->holds_native_slots()))
+        return false;
 
       const bool has_selection = selection != nullptr && !selection->empty();
       const size_t capacity = input->size();
       if (!has_selection && rows > capacity) return false;
 
       const size_t width = input->width();
-      const Field *field = node.field;
 
       const auto decode_rows = [&](auto &&decode) -> bool {
         for (size_t row = 0; row < rows; ++row) {
@@ -681,18 +646,13 @@ bool VectorizedExpression::EvaluateWithPrefix(const std::pmr::vector<ColumnChunk
           });
           break;
         case MYSQL_TYPE_NEWDECIMAL:
-          if (node.decimal_layout.valid && width == node.decimal_layout.total_bytes) {
-            ok = decode_rows([&](const uchar *data, int128_t *value) {
-              int64_t decoded;
-              if (!Utils::DecodePackedDecimal64(data, node.decimal_layout, &decoded)) return false;
-
-              *value = decoded;
-              return true;
-            });
+          if (decimal_width != 0) {
+            ok = decode_rows(
+                [&](const uchar *data, int128_t *value) { return Utils::Decimal::Load(data, decimal_width, value); });
           } else {
             const unsigned precision = down_cast<Field_new_decimal *>(node.field)->precision;
             ok = decode_rows([&](const uchar *data, int128_t *value) {
-              return Utils::DecodePackedDecimal128(data, width, precision, node.scale, value);
+              return Utils::Decimal::DecodePackedToScaled(data, width, precision, node.scale, value);
             });
           }
 
@@ -883,10 +843,24 @@ bool VectorizedExpression::Store(ColumnChunk *target, size_t rows) const {
 
   const int128_t *values = m_numbers.data() + (m_nodes.size() - 1) * rows;
   const uint8_t *nulls = m_nulls.data() + (m_nodes.size() - 1) * rows;
+  const uint8_t native_width = Utils::Decimal::WidthForField(field);
+  if (native_width != 0) {
+    uchar slot[16];
+    for (size_t row = 0; row < rows; ++row) {
+      const bool is_null = nulls[row] != 0;
+      if (!is_null) Utils::Decimal::Store(values[row], native_width, slot);
+
+      if (!target->add(is_null ? nullptr : slot, is_null ? 0 : native_width, is_null)) return false;
+    }
+
+    return true;
+  }
+
   uchar packed[DECIMAL_MAX_FIELD_SIZE];
   for (size_t row = 0; row < rows; ++row) {
     const bool is_null = nulls[row] != 0;
-    if (!is_null && !EncodeDecimal(values[row], field->precision, field->decimals(), packed)) return false;
+    if (!is_null && !Utils::Decimal::EncodeScaledToPacked(values[row], field->precision, field->decimals(), packed))
+      return false;
 
     if (!target->add(is_null ? nullptr : packed, is_null ? 0 : target->width(), is_null)) return false;
   }

@@ -69,12 +69,12 @@ FieldMetadata native_field() {
   field.compression_level = Compress::COMPRESS_LEVEL::NONE;
   return field;
 }
-// Independent CU v2 record: two fixed-width integer slots and a valid CRC.
+// Independent CU v3 record: two fixed-width integer slots and a valid CRC.
 std::string native_record(bool empty = false) {
   std::string bytes;
   auto pod = [&](auto value) { bytes.append(reinterpret_cast<const char *>(&value), sizeof(value)); };
   pod(CU_SERIAL_MAGIC);
-  pod(uint16_t{2});
+  pod(CU_FORMAT_VERSION);
   pod(uint8_t{0});   // flags
   pod(uint32_t{0});  // column ID
   pod(static_cast<uint8_t>(MYSQL_TYPE_LONG));
@@ -110,14 +110,14 @@ FieldMetadata native_bitpack_field(enum_field_types type, size_t slot_width) {
   return field;
 }
 
-// Independent CU v2 record for a bit-packable integer column. The payload is
+// Independent CU v3 record for a bit-packable integer column. The payload is
 // the canonical little-endian slot image, which is what a load writes before
 // CU::pack() runs.
 std::string native_packed_record(enum_field_types type, size_t slot_width, const std::vector<int64_t> &values) {
   std::string bytes;
   auto pod = [&](auto value) { bytes.append(reinterpret_cast<const char *>(&value), sizeof(value)); };
   pod(CU_SERIAL_MAGIC);
-  pod(uint16_t{2});
+  pod(CU_FORMAT_VERSION);
   pod(uint8_t{0});   // flags
   pod(uint32_t{0});  // column ID
   pod(static_cast<uint8_t>(type));

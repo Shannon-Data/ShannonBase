@@ -31,7 +31,6 @@
 #include <vector>
 
 #include "storage/rapid_engine/include/rapid_const.h"
-#include "storage/rapid_engine/utils/decimal64.h"
 
 class Field;
 class Item;
@@ -91,7 +90,6 @@ class VectorizedExpression {
     size_t left{0}, right{0};
     unsigned scale{0};
     bool integer{false};
-    Utils::Decimal64Layout decimal_layout;
   };
 
   bool CompileNode(Item *expression, size_t *index, unsigned depth);

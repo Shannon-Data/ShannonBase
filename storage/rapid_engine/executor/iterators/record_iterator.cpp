@@ -49,6 +49,7 @@
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 #include "storage/rapid_engine/optimizer/optimizer.h"
 #include "storage/rapid_engine/optimizer/utils.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
@@ -95,7 +96,8 @@ bool CanBatchRecords(TABLE *table) {
     if (Utils::Util::is_string(field->type()) && field->real_type() != MYSQL_TYPE_ENUM &&
         field->real_type() != MYSQL_TYPE_SET) {
       if (!RecordDictionary(field)) return false;
-    } else if (Utils::Util::normalized_length(field) != field->pack_length())
+    } else if (Utils::Decimal::WidthForField(field) == 0 &&
+               Utils::Util::normalized_length(field) != field->pack_length())
       return false;
   }
 
@@ -335,6 +337,11 @@ bool VectorizedRecordIterator::AppendRow(std::pmr::vector<ColumnChunk> &chunks) 
 
       const uint32 code = static_cast<uint32>(id);
       if (!chunk.add(reinterpret_cast<const uchar *>(&code), sizeof(code), false)) return true;
+    } else if (chunk.holds_native_slots() && Utils::Decimal::WidthForField(field) != 0) {
+      uchar slot[16];
+      if (!Utils::Decimal::EncodeFieldImageToSlot(field, field->field_ptr(), field->pack_length(), slot) ||
+          !chunk.add(slot, Utils::Decimal::WidthForField(field), false))
+        return true;
     } else if (!chunk.add(field->field_ptr(), field->pack_length(), false))
       return true;
 
@@ -377,6 +384,8 @@ bool VectorizedRecordIterator::RestoreRow(const std::pmr::vector<ColumnChunk> &c
 
       Utils::ColumnMapGuard write_guard(field->table, Utils::ColumnMapGuard::TYPE::WRITE);
       if (field->store(decoded.data(), decoded.size(), field->charset()) != TYPE_OK) return true;
+    } else if (chunk.holds_native_slots() && Utils::Decimal::WidthForField(field) != 0) {
+      if (!Utils::Decimal::StoreSlotToField(field, chunk.data_fast(row), chunk.width())) return true;
     } else
       std::memcpy(field->field_ptr(), chunk.data_fast(row), field->pack_length());
   }

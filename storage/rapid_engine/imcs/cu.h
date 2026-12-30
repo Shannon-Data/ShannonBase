@@ -76,7 +76,9 @@ static constexpr uint32_t CU_SERIAL_MAGIC{0x55484353u};
 // prefix. Version 1 blobs have a different byte layout inside every
 // compressed stripe and dictionary, so they must be rejected by version
 // rather than read and reported as corruption.
-static constexpr uint16_t CU_FORMAT_VERSION{2u};
+// 3: DECIMAL(p<=38) slots hold native scaled integers (2/4/8/16 bytes) instead
+// of MySQL's packed binary image; version 2 slots are incompatible.
+static constexpr uint16_t CU_FORMAT_VERSION{3u};
 
 // Bit-flags in the 1-byte Flags field of the binary header.
 static constexpr uint8_t CU_FLAG_COMPRESSED{0x01u};

@@ -45,7 +45,8 @@
 #include "storage/innobase/include/univ.i"  // ut_a
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/imcs/storage0index.h"
-#include "storage/rapid_engine/utils/SIMD.h"   // filter_compare_*_bitmap / filter_range_*_bitmap
+#include "storage/rapid_engine/utils/SIMD.h"  // filter_compare_*_bitmap / filter_range_*_bitmap
+#include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/utils.h"  //bit_array_xxx
 
 namespace ShannonBase {
@@ -1309,6 +1310,76 @@ void Simple_Predicate::evaluate_decimal_packed(const std::vector<const uchar *> 
   }
 }
 
+void Simple_Predicate::evaluate_decimal_native(const std::vector<const uchar *> &col_data, size_t num_rows,
+                                               bit_array_t &result, const Field *field) {
+  const auto *decimal = down_cast<const Field_new_decimal *>(field);
+  const uint8_t width = Utils::Decimal::WidthForPrecision(decimal->precision);
+  const int precision = static_cast<int>(decimal->precision);
+  const int scale = static_cast<int>(decimal->decimals());
+
+  const auto bound_to_scaled = [&](const PredicateValue &bound, int128_t *out) -> bool {
+    my_decimal dec;
+    switch (bound.type) {
+      case PredicateValueType::DECIMAL:
+      case PredicateValueType::STRING:
+        if (bound.string_value.empty()) return false;
+        if (str2my_decimal(kAcceptNothing, bound.string_value.data(), bound.string_value.size(), &my_charset_numeric,
+                           &dec) != E_DEC_OK)
+          return false;
+        break;
+      case PredicateValueType::INT64:
+        if (int2my_decimal(kAcceptNothing, bound.int_value, bound.unsigned_int64, &dec) != E_DEC_OK) return false;
+        break;
+      default:
+        return false;
+    }
+
+    uchar packed[DECIMAL_MAX_FIELD_SIZE] = {0};
+    if (my_decimal2binary(kAcceptNothing, &dec, packed, precision, scale) != E_DEC_OK) return false;
+    return Utils::Decimal::DecodePackedToScaled(packed, decimal_bin_size(precision, scale), precision, scale, out);
+  };
+
+  int128_t lower{0}, upper{0};
+  if (!bound_to_scaled(value, &lower)) {
+    EvaluateScalarPrefix(*this, col_data, num_rows, result);
+    return;
+  }
+
+  const bool two_bounds = (m_oper == PredicateOperator::BETWEEN || m_oper == PredicateOperator::NOT_BETWEEN);
+  if (two_bounds && !bound_to_scaled(value2, &upper)) {
+    EvaluateScalarPrefix(*this, col_data, num_rows, result);
+    return;
+  }
+
+  const size_t rows = std::min({num_rows, result.rows, col_data.size()});
+  for (size_t i = 0; i < rows; ++i) {
+    const uchar *cell = col_data[i];
+    bool row_matches{false};
+    if (cell != nullptr) {
+      int128_t cell_value{0};
+      if (!Utils::Decimal::Load(cell, width, &cell_value)) {
+        EvaluateScalarPrefix(*this, col_data, num_rows, result);
+        return;
+      }
+
+      if (two_bounds) {
+        const int lower_order = cell_value < lower ? -1 : (cell_value > lower ? 1 : 0);
+        const int upper_order = cell_value < upper ? -1 : (cell_value > upper ? 1 : 0);
+        row_matches = InsideBounds(m_oper, lower_order, upper_order);
+      } else {
+        const int order = cell_value < lower ? -1 : (cell_value > lower ? 1 : 0);
+        row_matches = OrderingMatches(m_oper, order);
+      }
+    }
+
+    if (row_matches) {
+      Utils::Util::bit_array_set(&result, i);
+    } else {
+      Utils::Util::bit_array_reset(&result, i);
+    }
+  }
+}
+
 void Simple_Predicate::evaluate_decimal_vectorized(const std::vector<const uchar *> &col_data, size_t num_rows,
                                                    bit_array_t &result) {
   auto is_simd_comparable = [](PredicateOperator oper) -> bool {
@@ -1333,6 +1404,16 @@ void Simple_Predicate::evaluate_decimal_vectorized(const std::vector<const uchar
   }
 
   Field *fm = field_meta.load(std::memory_order_acquire);
+  if (Utils::Decimal::WidthForField(fm) != 0) {
+    if (value.is_null()) {
+      EvaluateScalarPrefix(*this, col_data, num_rows, result);
+      return;
+    }
+
+    evaluate_decimal_native(col_data, num_rows, result, fm);
+    return;
+  }
+
   // MySQL's binary DECIMAL is byte-comparable at a fixed (precision, scale), so
   // a packed bound answers the comparison without decoding every cell.
   if (packed_decimal_bounds(fm) != 0) {
@@ -1899,11 +1980,22 @@ PredicateValue Simple_Predicate::extract_value(const uchar *data, bool low_order
       // one.
       if (fm != nullptr && fm->type() == MYSQL_TYPE_NEWDECIMAL) {
         const auto *dec_fld = down_cast<const Field_new_decimal *>(fm);
-        my_decimal dv;
-        if (binary2my_decimal(kAcceptRoundingAndBadNum, data, &dv, dec_fld->precision, dec_fld->decimals(), true) ==
-            E_DEC_OK) {
-          PredicateValue cell_value = PredicateValue::from_decimal(&dv);
-          if (!cell_value.is_null()) return cell_value;
+        const uint8_t native_width = Utils::Decimal::WidthForField(fm);
+        if (native_width != 0) {
+          int128_t scaled{0};
+          my_decimal dv;
+          if (Utils::Decimal::Load(data, native_width, &scaled) &&
+              Utils::Decimal::ScaledToMyDecimal(scaled, dec_fld->decimals(), &dv)) {
+            PredicateValue cell_value = PredicateValue::from_decimal(&dv);
+            if (!cell_value.is_null()) return cell_value;
+          }
+        } else {
+          my_decimal dv;
+          if (binary2my_decimal(kAcceptRoundingAndBadNum, data, &dv, dec_fld->precision, dec_fld->decimals(), true) ==
+              E_DEC_OK) {
+            PredicateValue cell_value = PredicateValue::from_decimal(&dv);
+            if (!cell_value.is_null()) return cell_value;
+          }
         }
       }
 

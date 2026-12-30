@@ -24,6 +24,7 @@
    Copyright (c) 2023, Shannon Data AI and/or its affiliates.
 */
 #include "storage/rapid_engine/utils/utils.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -319,6 +320,10 @@ uint Util::normalized_length(const Field *field) {
   if (Utils::Util::is_varstring(type) || Utils::Util::is_string(type)) {
     const enum_field_types real_type = field->real_type();
     return (real_type == MYSQL_TYPE_ENUM || real_type == MYSQL_TYPE_SET) ? field->pack_length() : sizeof(uint32);
+  }
+  if (type == MYSQL_TYPE_NEWDECIMAL) {
+    const uint8_t native_width = Decimal::WidthForField(field);
+    if (native_width != 0) return native_width;
   }
   return field->pack_length();
 }

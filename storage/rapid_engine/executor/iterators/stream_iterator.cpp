@@ -38,6 +38,7 @@
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/executor/iterators/record_iterator.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
@@ -140,7 +141,8 @@ bool VectorizedStreamIterator::CanVectorize(const Temp_table_param *param, TABLE
 
     if (Utils::Util::is_string(source->type())) {
       if (!RecordDictionary(source)) return false;
-    } else if (Utils::Util::normalized_length(source) != source->pack_length())
+    } else if (Utils::Util::normalized_length(source) != source->pack_length() &&
+               Utils::Decimal::WidthForField(source) == 0)
       return false;
   }
 
@@ -241,7 +243,9 @@ bool VectorizedStreamIterator::Init() {
     auto dictionary = batch->Dictionary(source);
     if (Utils::Util::is_string(source->type()) && dictionary == nullptr) return fall_back();
 
-    if (!dictionary && Utils::Util::normalized_length(source) != source->pack_length()) return fall_back();
+    if (!dictionary && Utils::Util::normalized_length(source) != source->pack_length() &&
+        Utils::Decimal::WidthForField(source) == 0)
+      return fall_back();
 
     m_bindings.push_back({source, target, static_cast<size_t>(found - m_input_fields.begin()), std::move(dictionary)});
   }

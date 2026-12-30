@@ -123,6 +123,7 @@ bool bitpackable_type(enum_field_types type) {
     case MYSQL_TYPE_INT24:
     case MYSQL_TYPE_LONG:
     case MYSQL_TYPE_LONGLONG:
+    case MYSQL_TYPE_NEWDECIMAL:
       return true;
     default:
       return false;
