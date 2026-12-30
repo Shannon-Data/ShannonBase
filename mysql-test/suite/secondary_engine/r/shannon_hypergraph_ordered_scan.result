@@ -26,16 +26,23 @@ INSERT INTO t_ord VALUES (0,'Zero',0);
 # Ordered range scans, forward and reverse.
 #
 # ok: SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t_ord WHERE id BETWEEN 1 AND 4 ORDER BY id ASC LIMIT 100) d
+# ok: SELECT GROUP_CONCAT(id) FROM (SELECT id FROM t_ord WHERE id BETWEEN 1 AND 4 ORDER BY id DESC LIMIT 100) d
+# ok: SELECT GROUP_CONCAT(score) FROM (SELECT score FROM t_ord WHERE score BETWEEN 10 AND 40 ORDER BY score DESC LIMIT 100) d
 #
-# Reverse range scan is a known gap: RapidCursor::index_read() rejects a
-# reverse start range, so the offload is declined rather than served in
-# the wrong order. Under FORCED that surfaces as ER_ILLEGAL_HA.
-# Pinning it here so the day it starts working is a visible change.
+# Show the reverse range rows served by Rapid.
 #
 SELECT id FROM t_ord WHERE id BETWEEN 1 AND 4 ORDER BY id DESC;
-ERROR HY000: Table storage engine for 't_ord' doesn't have this option
+id
+4
+3
+2
+1
 SELECT score FROM t_ord WHERE score BETWEEN 10 AND 40 ORDER BY score DESC;
-ERROR HY000: Table storage engine for 't_ord' doesn't have this option
+score
+40
+30
+20
+10
 #
 # Ordering with LIMIT: the top-N shape that first exposed this.
 #

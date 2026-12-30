@@ -153,6 +153,7 @@ enum class Shape {
   RANDOM_BE64,    // random integers: wide fan-out just below the root
   COMPOSITE,      // (BIGINT, INT): the TPC-H lineitem primary key shape
   LONG_PREFIX,    // 64 shared bytes, past MAX_PREFIX_LEN
+  FRAMED_BIGINT,  // 18-byte keys with the final terminator implicit at dense leaves
   FRAMED_VARLEN,  // RapidKeyCodec framing at every length from 1 upward
   EMBEDDED_NUL,   // NUL bytes inside the key, not just around it
   WIDE_FANOUT,    // all 256 first bytes: Node4 -> 16 -> 48 -> 256 and back
@@ -181,10 +182,11 @@ std::vector<Key> MakeKeys(Shape shape, size_t n, std::mt19937_64 *rng) {
   keys.reserve(n);
   switch (shape) {
     case Shape::SEQ_BE64:
+    case Shape::FRAMED_BIGINT:
       for (size_t i = 0; i < n; ++i) {
         Key k;
         AppendBigEndian(&k, i, 8);
-        keys.push_back(std::move(k));
+        keys.push_back(shape == Shape::FRAMED_BIGINT ? FramedPart(k) : std::move(k));
       }
       break;
     case Shape::RANDOM_BE64: {
@@ -240,6 +242,8 @@ const char *ShapeName(Shape s) {
   switch (s) {
     case Shape::SEQ_BE64:
       return "SEQ_BE64";
+    case Shape::FRAMED_BIGINT:
+      return "FRAMED_BIGINT";
     case Shape::RANDOM_BE64:
       return "RANDOM_BE64";
     case Shape::COMPOSITE:
@@ -262,15 +266,31 @@ size_t KeyCountFor(Shape s) { return s == Shape::FRAMED_VARLEN ? 200 : 2000; }
 // ------------------------------------------------------------- leaf internals
 
 TEST(RapidArtLeaf, LayoutIsCompact) {
-  // These are the numbers the index's memory footprint rests on: one leaf is
-  // paid per indexed row, and at 40 bytes make_shared turns it plus its
-  // 16-byte control block into a single small heap chunk. A leaf that grows a
-  // vtable, a prefix buffer or a lock word again costs that on every row of
-  // every loaded table, so pin it here rather than discovering it in an OOM.
+  // Keep the pooled leaf compact while covering a framed BIGINT and a row ID.
+  EXPECT_GE(ART::Art_leaf::INLINE_CAPACITY, 18u + sizeof(RowId));
   EXPECT_EQ(1u, sizeof(ART::Art_node));
   EXPECT_EQ(24u, sizeof(ART::Art_inner_node));
   EXPECT_EQ(40u, sizeof(ART::Art_leaf));
   EXPECT_EQ(ART::LEAF, ART::Art_leaf().type());
+}
+
+TEST(RapidArtLeaf, FramedBigintReclaimsOverflowAfterDelete) {
+  const Key key = FramedPart("abcdefgh");
+  RowId first = 1, second = 2;
+  ART::Art_leaf leaf(Bytes(key), KeyLen(key), &first, sizeof(first));
+  const auto *resident = leaf.key();
+  ASSERT_TRUE(leaf.add_value(&second, sizeof(second)));
+  EXPECT_NE(resident, leaf.key());
+  ASSERT_TRUE(leaf.remove_value(&first, sizeof(first)));
+  EXPECT_EQ(resident, leaf.key());
+  EXPECT_EQ(0, std::memcmp(leaf.key(), Bytes(key), key.size()));
+  EXPECT_EQ(0, std::memcmp(leaf.value_at(0), &second, sizeof(second)));
+  for (RowId i = 3; i < 400; ++i) ASSERT_TRUE(leaf.add_value(&i, sizeof(i)));
+  EXPECT_EQ(398u, leaf.value_count());
+  leaf.clear();
+  EXPECT_EQ(0u, leaf.value_count());
+  ASSERT_TRUE(leaf.add_value(&first, sizeof(first)));
+  EXPECT_EQ(0, std::memcmp(leaf.value_at(0), &first, sizeof(first)));
 }
 
 TEST(RapidArtLeaf, StoresKeyAndValuesAcrossSpills) {
@@ -409,7 +429,8 @@ class RapidArtShape : public ::testing::TestWithParam<Shape> {
 
 INSTANTIATE_TEST_SUITE_P(AllShapes, RapidArtShape,
                          ::testing::Values(Shape::SEQ_BE64, Shape::RANDOM_BE64, Shape::COMPOSITE, Shape::LONG_PREFIX,
-                                           Shape::FRAMED_VARLEN, Shape::EMBEDDED_NUL, Shape::WIDE_FANOUT),
+                                           Shape::FRAMED_BIGINT, Shape::FRAMED_VARLEN, Shape::EMBEDDED_NUL,
+                                           Shape::WIDE_FANOUT),
                          [](const ::testing::TestParamInfo<Shape> &shape_info) { return ShapeName(shape_info.param); });
 
 TEST_P(RapidArtShape, StoresAndFindsEveryKey) {
@@ -651,7 +672,8 @@ class RapidArtCursor : public RapidArtShape {};
 
 INSTANTIATE_TEST_SUITE_P(AllShapes, RapidArtCursor,
                          ::testing::Values(Shape::SEQ_BE64, Shape::RANDOM_BE64, Shape::COMPOSITE, Shape::LONG_PREFIX,
-                                           Shape::FRAMED_VARLEN, Shape::EMBEDDED_NUL, Shape::WIDE_FANOUT),
+                                           Shape::FRAMED_BIGINT, Shape::FRAMED_VARLEN, Shape::EMBEDDED_NUL,
+                                           Shape::WIDE_FANOUT),
                          [](const ::testing::TestParamInfo<Shape> &shape_info) { return ShapeName(shape_info.param); });
 
 TEST_P(RapidArtCursor, WalksEveryRowInBothDirections) {
@@ -987,6 +1009,47 @@ TEST(RapidArtLeaf, WideFanoutNodeCountsEveryChild) {
 
 // ------------------------------------------------------------ cursor robustness
 
+TEST(RapidArtCursor, ExplicitSeekSurvivesWriterBeforeFirstStep) {
+  ART tree;
+  tree.ART_tree_init();
+  for (RowId i = 1; i <= 5; ++i) tree.ART_insert(Bytes(BeKey(i)), 8, &i, sizeof(i));
+  ARTIterator<unsigned char, RowId> it(&tree);
+  const unsigned char *key;
+  uint32_t len;
+  RowId out;
+  for (bool reverse : {false, true}) {
+    {
+      std::shared_lock guard(tree.tree()->tree_mutex);
+      ASSERT_TRUE(it.first());
+      ASSERT_TRUE(it.next(&key, &len, &out));
+      ASSERT_TRUE(reverse ? it.seek_le(Bytes(BeKey(3)), 8, false) : it.upper_bound(Bytes(BeKey(3)), 8));
+    }
+    RowId extra = reverse ? 7 : 6;
+    tree.ART_insert(Bytes(BeKey(extra)), 8, &extra, sizeof(extra));
+    std::shared_lock guard(tree.tree()->tree_mutex);
+    ASSERT_TRUE(reverse ? it.prev(&key, &len, &out) : it.next(&key, &len, &out));
+    EXPECT_EQ(reverse ? 2u : 4u, out);
+  }
+}
+
+TEST(RapidArtCursor, MultipleDuplicateDeletesBetweenWindows) {
+  for (bool reverse : {false, true}) {
+    ART tree;
+    tree.ART_tree_init();
+    const Key key = FramedPart("abcd");
+    for (RowId id : {31, 19, 45, 12, 5}) tree.ART_insert(Bytes(key), KeyLen(key), &id, sizeof(id));
+    ShannonBase::Imcs::Index::Art_Iterator it(&tree);
+    RowId ids[5];
+    ASSERT_EQ(3u, it.init_scan_rowids(nullptr, 0, false, nullptr, 0, false, ids, 3, reverse));
+    ASSERT_EQ(45u, ids[2]);
+    for (RowId id : {19, 45}) ASSERT_NE(nullptr, tree.ART_delete_value(Bytes(key), KeyLen(key), &id, sizeof(id)));
+    const auto count = it.read_rowids(ids, 5, reverse);
+    ASSERT_EQ(reverse ? 1u : 2u, count);
+    EXPECT_EQ(reverse ? 31u : 12u, ids[0]);
+    if (!reverse) EXPECT_EQ(5u, ids[1]);
+  }
+}
+
 TEST(RapidArtCursor, PositionSurvivesNodeGrowthAndNeighbourDelete) {
   // Both operations replace a node on the cursor's cached path.
   for (bool reverse : {false, true}) {
@@ -1225,6 +1288,247 @@ TEST(RapidArtEncoder, KnownVectors) {
   EXPECT_EQ(0x05, static_cast<int>(a[7]));
   Encoder<unsigned long>::Encode(5, a);
   EXPECT_EQ(0x05, static_cast<int>(a[7]));
+}
+
+TEST(RapidArtCompact, InlineKeysRoundTripAndPromoteOnDuplicates) {
+  static_assert(sizeof(ART::ArtNodePtr) == sizeof(void *));
+  const Key raw("\x00\xff\x01\x80", 4);
+  Key desc = FramedPart(raw);
+  for (char &c : desc) c = ~c;
+  ART tree;
+  for (const auto &key : {raw, FramedPart(raw), desc}) {
+    tree.ART_tree_init();
+    RowId first = (1ULL << 30) - 1, second = 0;
+    tree.ART_insert(Bytes(key), KeyLen(key), &first, sizeof(first));
+    EXPECT_EQ(sizeof(void *) == 8, tree.tree()->root.inlined());
+    EXPECT_EQ(std::vector<RowId>{first}, SearchAll(&tree, key));
+    EXPECT_EQ(nullptr, tree.ART_search(Bytes(key), KeyLen(key) - 1));
+    EXPECT_EQ(sizeof(void *) == 8, tree.tree()->root.inlined());
+    tree.ART_insert(Bytes(key), KeyLen(key), &second, sizeof(second));
+    EXPECT_FALSE(tree.tree()->root.inlined());
+    EXPECT_EQ((std::vector<RowId>{first, second}), SearchAll(&tree, key));
+    tree.ART_delete_value(Bytes(key), KeyLen(key), &first, sizeof(first));
+    EXPECT_EQ(sizeof(void *) == 8, tree.tree()->root.inlined());
+    RowId value = 1;
+    ASSERT_TRUE(SearchLast(&tree, key, &value));
+    EXPECT_EQ(second, value);
+    EXPECT_FALSE(tree.tree()->root.inlined());
+  }
+}
+
+TEST(RapidArtCompact, PackedProbesCheckEveryByte) {
+  ART tree;
+  Key asc = FramedPart("abcd"), desc = asc;
+  for (char &c : desc) c = ~c;
+  for (const auto &key : {Key("abcd"), asc, desc}) {
+    tree.ART_tree_init();
+    RowId id = (1ULL << 30) - 1, out = 0;
+    tree.ART_insert(Bytes(key), KeyLen(key), &id, sizeof(id));
+    EXPECT_EQ(1u, tree.ART_search_rowids(Bytes(key), KeyLen(key), &out, 1));
+    EXPECT_EQ(id, out);
+    for (size_t i = 0; i < key.size(); ++i) {
+      Key miss = key;
+      miss[i] ^= 1;
+      EXPECT_EQ(0u, tree.ART_search_rowids(Bytes(miss), KeyLen(miss), &out, 1));
+    }
+    EXPECT_EQ(0u, tree.ART_search_rowids(Bytes(key), KeyLen(key) - 1, &out, 1));
+    EXPECT_EQ(sizeof(void *) == 8, tree.tree()->root.inlined());
+  }
+}
+
+TEST(RapidArtCompact, BatchHandlesMixedLeavesMissesAndCapacity) {
+  ART tree;
+  Key a = FramedPart("abcd"), b = FramedPart("bcde"), c = FramedPart("cdef");
+  RowId ids[3]{}, small = 7, large = 1ULL << 30;
+  ART::RowidProbe probes[]{{Bytes(a), KeyLen(a), ids, 1, 1},
+                           {Bytes(b), KeyLen(b), ids + 1, 1, 1},
+                           {Bytes(c), KeyLen(c), ids + 2, 1, 1},
+                           {nullptr, 0, ids, 1, 1}};
+  tree.ART_search_batch(probes);
+  for (auto &probe : probes) EXPECT_EQ(0u, probe.count);
+  tree.ART_tree_init();
+  tree.ART_insert(Bytes(b), KeyLen(b), &large, sizeof(large));
+  EXPECT_FALSE(tree.tree()->root.inlined());
+  tree.ART_insert(Bytes(b), KeyLen(b), &small, sizeof(small));
+  tree.ART_insert(Bytes(a), KeyLen(a), &small, sizeof(small));
+  tree.ART_search_batch(probes);
+  EXPECT_EQ(1u, probes[0].count);
+  EXPECT_EQ(1u, probes[1].count);
+  EXPECT_EQ(0u, probes[2].count);
+  EXPECT_EQ(0u, probes[3].count);
+  EXPECT_EQ(small, ids[0]);
+  EXPECT_EQ(large, ids[1]);
+  EXPECT_EQ(0u, ids[2]);
+}
+
+TEST(RapidArtCompact, CursorReseeksAcrossPoolReuse) {
+  ART tree;
+  tree.ART_tree_init();
+  auto key = [](RowId i) { return FramedPart(Key(4, static_cast<char>(i))); };
+  for (RowId i = 0; i < 256; ++i) tree.ART_insert(Bytes(key(i)), 10, &i, sizeof(i));
+  ShannonBase::Imcs::Index::Art_Iterator cursor(&tree);
+  cursor.init_scan(nullptr, 0, false, nullptr, 0, false);
+  RowId ids[256];
+  ASSERT_EQ(3u, cursor.read_rowids(ids, 3, false));
+  EXPECT_EQ(2u, ids[2]);
+  for (RowId i = 0; i < 255; ++i) tree.ART_delete(Bytes(key(i)), 10);
+  for (RowId i = 0; i < 255; ++i) tree.ART_insert(Bytes(key(i)), 10, &i, sizeof(i));
+  ASSERT_EQ(253u, cursor.read_rowids(ids, 256, false));
+  for (RowId i = 0; i < 253; ++i) EXPECT_EQ(i + 3, ids[i]);
+  cursor.init_reverse_scan(nullptr, 0, false, nullptr, 0, false);
+  ASSERT_EQ(256u, cursor.read_rowids(ids, 256, true));
+  for (RowId i = 0; i < 256; ++i) EXPECT_EQ(255 - i, ids[i]);
+}
+
+TEST(RapidArtBigint, BlockReferencesSurviveRelocation) {
+  // Two sparse keys, each with two dense siblings. Move the inner
+  // nodes to independent backing storage without rewriting any edges.
+  ART tree;
+  tree.ART_tree_init();
+  Oracle oracle;
+  for (RowId id : {0, 1, 256, 257}) Insert(&tree, &oracle, FramedPart(BeKey(id)), id);
+  auto &pool = tree.tree()->pool;
+  for (auto &block : pool.blocks) {
+    if (block.kind != ART::NODE4) continue;
+    // Only three Node4 slots have been constructed, all in the first slab.
+    const auto &bin = pool.bins[ART::NODE4];
+    auto moved = std::make_unique<std::byte[]>(bin.end);
+    static_assert(std::is_trivially_copyable_v<ART::Art_node4>);
+    std::memcpy(moved.get(), block.bytes.get(), bin.next);
+    block.bytes.swap(moved);
+  }
+  EXPECT_EQ(Flatten(oracle), WalkTree(&tree));
+  EXPECT_EQ(Flatten(oracle), LockedCursor(&tree).Forward(nullptr, false, nullptr, false));
+}
+
+TEST(RapidArtBigint, DenseAndSparsePathsRoundTripInBothDirections) {
+  for (bool desc : {false, true}) {
+    ART tree;
+    tree.ART_tree_init();
+    Oracle oracle;
+    auto key = [desc](RowId i) {
+      Key k = FramedPart(BeKey(i));
+      if (desc)
+        for (char &c : k) c = ~c;
+      return k;
+    };
+    const RowId max_id = (1ULL << 56) - 1;
+    Insert(&tree, &oracle, key(0), max_id);
+    auto &pool = tree.tree()->pool;
+    if (sizeof(void *) == 8) EXPECT_EQ(ART::PREFIX, tree.tree()->root.get(pool)->type());
+    for (RowId i = 1; i < 256; ++i) Insert(&tree, &oracle, key(i), i);
+    auto *root = tree.tree()->root.get(pool);
+    ASSERT_EQ(ART::NODE256, root->type());
+    if (sizeof(void *) == 8) {
+      for (auto child : static_cast<ART::Art_node256 *>(root)->children) ASSERT_TRUE(child.terminal());
+    }
+    Insert(&tree, &oracle, key(1ULL << 57), 0);
+    Insert(&tree, &oracle, key(256), max_id + 1);
+    Insert(&tree, &oracle, key(257), 301);
+    auto expected = Flatten(oracle);
+    EXPECT_EQ(expected, WalkTree(&tree));
+    LockedCursor cursor(&tree);
+    EXPECT_EQ(expected, cursor.Forward(nullptr, false, nullptr, false));
+    std::reverse(expected.begin(), expected.end());
+    EXPECT_EQ(expected, cursor.Backward(nullptr, false, nullptr, false));
+    for (const auto &[k, values] : oracle) {
+      RowId id;
+      ASSERT_EQ(1u, tree.ART_search_rowids(Bytes(k), KeyLen(k), &id, 1));
+      EXPECT_EQ(values.front(), id);
+    }
+    for (size_t i = 0; i < 18; ++i) {
+      Key miss = key(12);
+      miss[i] ^= 0x40;
+      if (oracle.count(miss)) continue;
+      RowId id = 0;
+      EXPECT_EQ(0u, tree.ART_search_rowids(Bytes(miss), KeyLen(miss), &id, 1));
+      EXPECT_EQ(nullptr, tree.ART_delete(Bytes(miss), KeyLen(miss)));
+    }
+    const Key k = key(12);
+    for (int len = 1; len < KeyLen(k); ++len) {
+      RowId id = 0;
+      EXPECT_EQ(0u, tree.ART_search_rowids(Bytes(k), len, &id, 1));
+    }
+    auto *lo = tree.ART_minimum();
+    auto *hi = tree.ART_maximum();
+    ASSERT_NE(nullptr, lo);
+    ASSERT_NE(nullptr, hi);
+    EXPECT_EQ(oracle.begin()->first, Key(reinterpret_cast<const char *>(lo->key()), lo->key_length()));
+    EXPECT_EQ(oracle.rbegin()->first, Key(reinterpret_cast<const char *>(hi->key()), hi->key_length()));
+  }
+}
+
+TEST(RapidArtBigint, EqualRowIdsDeleteByEdgeAndCollapseToPrefix) {
+  ART tree;
+  tree.ART_tree_init();
+  Oracle oracle;
+  RowId id = 1234;
+  for (RowId i = 0; i < 12; ++i) Insert(&tree, &oracle, FramedPart(BeKey(i)), id);
+  for (RowId i = 11; i > 0; --i) {
+    const Key k = FramedPart(BeKey(i));
+    ASSERT_NE(nullptr, tree.ART_delete(Bytes(k), KeyLen(k)));
+    oracle.erase(k);
+    EXPECT_EQ(Flatten(oracle), WalkTree(&tree));
+  }
+  Key last = FramedPart(BeKey(0)), next = FramedPart(BeKey(1));
+  EXPECT_EQ(ART::InsertResult::INSERTED,
+            tree.ART_move_value(Bytes(last), KeyLen(last), Bytes(next), KeyLen(next), &id, sizeof(id)));
+  EXPECT_TRUE(SearchAll(&tree, last).empty());
+  EXPECT_EQ(std::vector<RowId>{id}, SearchAll(&tree, next));
+  ASSERT_NE(nullptr, tree.ART_delete_value(Bytes(next), KeyLen(next), &id, sizeof(id)));
+  EXPECT_FALSE(tree.tree()->root);
+}
+
+TEST(RapidArtBigint, MixedTerminatorAndOverflowKeepCompleteKeys) {
+  ART tree;
+  tree.ART_tree_init();
+  Oracle oracle;
+  Key a = FramedPart(BeKey(100)), b = a, c = FramedPart(BeKey(101));
+  b.back() = 7;
+  Insert(&tree, &oracle, a, 1);
+  Insert(&tree, &oracle, b, 2);
+  Insert(&tree, &oracle, c, 3);
+  EXPECT_EQ(Flatten(oracle), WalkTree(&tree));
+  EXPECT_EQ(Flatten(oracle), LockedCursor(&tree).Forward(nullptr, false, nullptr, false));
+  ASSERT_NE(nullptr, tree.ART_delete(Bytes(c), KeyLen(c)));
+  oracle.erase(c);
+  EXPECT_EQ(Flatten(oracle), WalkTree(&tree));
+  ASSERT_NE(nullptr, tree.ART_delete(Bytes(b), KeyLen(b)));
+  EXPECT_EQ(std::vector<RowId>{1}, SearchAll(&tree, a));
+}
+
+TEST(RapidArtBigint, BatchedDuplicatesRespectCapacityAndReseekAfterDemotion) {
+  ART tree;
+  tree.ART_tree_init();
+  const Key k = FramedPart(BeKey(1)), next = FramedPart(BeKey(2));
+  RowId id = 300;
+  tree.ART_insert(Bytes(next), KeyLen(next), &id, sizeof(id));
+  for (RowId i = 0; i < 150; ++i) {
+    id = 2 * i;
+    ASSERT_EQ(ART::InsertResult::INSERTED, tree.ART_try_insert(Bytes(k), KeyLen(k), &id, sizeof(id)));
+  }
+  id = 5;
+  ASSERT_EQ(ART::InsertResult::INSERTED, tree.ART_try_insert(Bytes(k), KeyLen(k), &id, sizeof(id)));
+  for (RowId repeated : {5, 298, 128})
+    EXPECT_EQ(ART::InsertResult::DUPLICATE, tree.ART_try_insert(Bytes(k), KeyLen(k), &repeated, sizeof(repeated)));
+  RowId ids[160]{};
+  ART::RowidProbe probes[]{
+      {Bytes(k), KeyLen(k), ids, 1, 0}, {Bytes(k), KeyLen(k), ids + 1, 152, 0}, {Bytes(k), KeyLen(k), ids + 153, 2, 0}};
+  tree.ART_search_batch(probes);
+  EXPECT_EQ(1u, probes[0].count);
+  EXPECT_EQ(151u, probes[1].count);
+  EXPECT_EQ(2u, probes[2].count);
+  EXPECT_EQ(5u, ids[151]);
+  EXPECT_EQ(2u, ids[154]);
+  ShannonBase::Imcs::Index::Art_Iterator it(&tree);
+  ASSERT_EQ(2u, it.init_scan_rowids(nullptr, 0, false, nullptr, 0, false, ids, 2, false));
+  for (RowId i = 0; i < 150; ++i) {
+    id = 2 * i;
+    ASSERT_NE(nullptr, tree.ART_delete_value(Bytes(k), KeyLen(k), &id, sizeof(id)));
+  }
+  ASSERT_EQ(2u, it.read_rowids(ids, 4, false));
+  EXPECT_EQ(5u, ids[0]);
+  EXPECT_EQ(300u, ids[1]);
 }
 
 }  // namespace shannon_rapid_art_unittest

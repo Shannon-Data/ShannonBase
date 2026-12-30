@@ -701,6 +701,13 @@ Parallel::ParallelResultType LookupSource::Local::GetData(Parallel::ExecutionCon
   const uint width = window.keys->width();
   chunk.Reset();
 
+  // ParallelProbeField admits only fixed-width 4/8 byte integers. Keep
+  // encoded keys alive across a single shared lock for this entire claim.
+  constexpr size_t max_length = 2 + 2 * sizeof(uint64_t);
+  std::array<std::array<uchar, max_length>, LookupSource::kKeys> keys;
+  std::array<Imcs::Index::ART::RowidProbe, LookupSource::kKeys> probes{};
+  const bool exact = m_source.m_descriptor.parts.size() == 1;
+
   for (size_t i = begin; i < end; ++i) {
     if (ctx.Cancelled()) return Result::kFinished;
 
@@ -715,8 +722,24 @@ Parallel::ParallelResultType LookupSource::Local::GetData(Parallel::ExecutionCon
       return Result::kFinished;
     }
 
-    range.count =
-        LookupRowIds(m_source.m_index, m_source.m_descriptor, m_cursor, m_key, range.ids, std::size(range.ids));
+    if (exact) {
+      if (m_key.size() > max_length) {
+        ctx.RequestSerialRetry();
+        return Result::kFinished;
+      }
+      auto &key = keys[i - begin];
+      std::memcpy(key.data(), m_key.data(), m_key.size());
+      probes[i - begin] = {key.data(), static_cast<int>(m_key.size()), range.ids, std::size(range.ids), 0};
+    } else {
+      range.count =
+          LookupRowIds(m_source.m_index, m_source.m_descriptor, m_cursor, m_key, range.ids, std::size(range.ids));
+    }
+  }
+
+  if (exact) m_source.m_index->ART_search_batch(std::span(probes).first(end - begin));
+  for (size_t i = begin; i < end; ++i) {
+    auto &range = m_source.m_ranges[i];
+    if (exact) range.count = probes[i - begin].count;
     if (range.count == std::size(range.ids)) {
       // The range might continue. Replay the unpublished window with
       // the ordinary resumable cursor rather than truncating a key.

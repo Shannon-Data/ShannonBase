@@ -38,8 +38,11 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
+#include <span>
 #include <vector>
 
 #include "include/my_inttypes.h"
@@ -54,25 +57,6 @@ class ART;
 
 class ART {
  public:
-  /**
-   * Node allocator.
-   *
-   * This used to be able to allocate out of a MemoryPool, switched on by
-   * ART_bulk_insert(). That path never had a working implementation and no
-   * callers, and the pool it switched to was a default-constructed MemoryPool
-   * member -- which reserves rapid_memory_size_max's 2GB default and starts a
-   * monitor thread, per index. Both are gone; nodes come from the heap.
-   */
-  class ArtNodeAllocator {
-   public:
-    ArtNodeAllocator() = default;
-
-    template <typename T, typename... Args>
-    std::shared_ptr<T> make(Args &&...args) {
-      return std::make_shared<T>(std::forward<Args>(args)...);
-    }
-  };
-
   ART() : m_tree(nullptr), m_inited(false) {}
 
   ~ART() {
@@ -82,8 +66,7 @@ class ART {
   ART(const ART &) = delete;
   ART &operator=(const ART &) = delete;
 
-  ART(ART &&other) noexcept
-      : m_tree(std::move(other.m_tree)), m_inited(other.m_inited.load()), m_allocator(std::move(other.m_allocator)) {
+  ART(ART &&other) noexcept : m_tree(std::move(other.m_tree)), m_inited(other.m_inited.load()) {
     other.m_inited = false;
   }
 
@@ -92,13 +75,12 @@ class ART {
       if (m_inited.load()) ART_tree_destroy();
       m_tree = std::move(other.m_tree);
       m_inited = other.m_inited.load();
-      m_allocator = std::move(other.m_allocator);
       other.m_inited = false;
     }
     return *this;
   }
 
-  enum NodeType { UNKNOWN = 0, NODE4 = 1, NODE16, NODE48, NODE256, LEAF };
+  enum NodeType { UNKNOWN = 0, NODE4 = 1, NODE16, NODE48, NODE256, LEAF, PREFIX };
 
   // Inlined prefix bytes per inner node. Path compression stays correct beyond
   // this bound -- partial_len keeps the true length and the search paths fall
@@ -110,16 +92,7 @@ class ART {
   using ART_Func =
       std::function<int(void *data, const void *key, uint32_t key_len, const void *value, uint32_t value_len)>;
 
-  /**
-   * Common base of every node: the type tag, and nothing else.
-   *
-   * There are no virtual functions here on purpose.  shared_ptr records the
-   * concrete deleter in its control block, so a shared_ptr<Art_node> built
-   * from make_shared<Art_node4>() destroys an Art_node4 correctly without a
-   * vtable.  Dropping the vptr takes 8 bytes off every node -- paid once per
-   * indexed row for leaves -- and turns type(), which runs on every step of
-   * every descent, from an indirect call into a byte load.
-   */
+  // The tree uses this tag to destroy the concrete type in its pool.
   struct Art_node {
     explicit Art_node(NodeType t) : node_type(static_cast<uint8_t>(t)) {}
 
@@ -159,11 +132,9 @@ class ART {
    *
    *     buffer: [ key_len bytes of key ][ value_count * value_len bytes ]
    *
-   * The buffer is m_inline while it fits and one heap block afterwards.  A
-   * 12-byte composite key plus one 8-byte row id therefore costs a single
-   * 64-byte heap chunk (40-byte node + make_shared's 16-byte control block,
-   * rounded up by the allocator).  The previous vector-of-vectors leaf cost
-   * four allocations totalling roughly 330 bytes for the same row.
+   * A framed BIGINT and its row ID fit in the pooled leaf, as do a framed
+   * INT and two row IDs.
+   * Larger payloads spill into a single heap block.
    *
    * All values under one key share a width: they are row ids.  The width is
    * taken from the first value stored and a later value of a different width
@@ -177,9 +148,7 @@ class ART {
    */
   struct Art_leaf : public Art_node {
     // Bytes of the node reserved for key + values before spilling to the heap.
-    // 24 is the largest value that keeps sizeof(Art_leaf) at 40, which is what
-    // make_shared turns into a single 64-byte allocation.
-    static constexpr uint32_t INLINE_CAPACITY{24};
+    static constexpr uint32_t INLINE_CAPACITY{32};
 
     Art_leaf() : Art_node(LEAF) { m_inline[0] = 0; }
 
@@ -194,15 +163,15 @@ class ART {
       if (vlen) {
         std::memcpy(Buffer() + klen, value_data, vlen);
         m_value_len = static_cast<uint16_t>(vlen);
-        m_value_count = 1;
+        Set_count(1);
       }
     }
 
     ~Art_leaf() {
-      if (!Is_inline()) ::operator delete(m_heap);
+      if (!Is_inline()) ::operator delete(m_heap.data);
     }
 
-    // A leaf owns a heap buffer and is only ever reached through shared_ptr.
+    // A leaf owns its overflow buffer.
     Art_leaf(const Art_leaf &) = delete;
     Art_leaf &operator=(const Art_leaf &) = delete;
 
@@ -210,16 +179,17 @@ class ART {
 
     uint32_t key_length() const { return m_key_len; }
 
-    uint32_t value_count() const { return m_value_count; }
+    uint32_t value_count() const { return Is_inline() ? m_inline_count : m_heap.count; }
 
     uint32_t value_length() const { return m_value_len; }
 
     const unsigned char *value_at(uint32_t index) const {
-      return (index < m_value_count) ? Buffer() + m_key_len + index * m_value_len : nullptr;
+      return (index < value_count()) ? Buffer() + m_key_len + index * m_value_len : nullptr;
     }
 
     unsigned char *mutable_value_at(uint32_t index) {
-      return (index < m_value_count) ? Buffer() + m_key_len + index * m_value_len : nullptr;
+      if (!Is_inline()) m_heap.sorted_ids = false;
+      return (index < value_count()) ? Buffer() + m_key_len + index * m_value_len : nullptr;
     }
 
     /**
@@ -229,26 +199,48 @@ class ART {
      */
     bool add_value(const void *value, uint32_t value_len) {
       if (!value || value_len == 0 || value_len > UINT16_MAX) return false;
-      if (m_value_count == 0) m_value_len = static_cast<uint16_t>(value_len);
+
+      const uint32_t count = value_count();
+      if (count == 0) m_value_len = static_cast<uint16_t>(value_len);
       if (value_len != m_value_len) return false;
 
-      const uint64_t need = uint64_t(m_key_len) + uint64_t(m_value_count + 1) * m_value_len;
-      if (need > m_capacity) {
-        // Double the value slots so appending N duplicates costs O(log N)
-        // reallocations instead of N.
-        const uint64_t slots = std::max<uint64_t>(uint64_t(m_value_count) * 2, 1);
+      const uint64_t need = uint64_t(m_key_len) + (uint64_t(count) + 1) * m_value_len;
+      if (need > Capacity()) {
+        // Grow large posting lists by 50% to limit unused capacity.
+        const uint64_t slots = uint64_t(count) + std::max(1u, count < 32 ? count : count / 2);
         if (!Grow_to(uint64_t(m_key_len) + slots * m_value_len)) return false;
       }
-      std::memcpy(Buffer() + m_key_len + m_value_count * m_value_len, value, m_value_len);
-      ++m_value_count;
+
+      if (!Is_inline() && m_heap.sorted_ids && count && m_value_len == sizeof(row_id_t))
+        m_heap.sorted_ids = Row_id(value_at(count - 1)) <= Row_id(value);
+      std::memcpy(Buffer() + m_key_len + count * m_value_len, value, m_value_len);
+      Set_count(count + 1);
       return true;
     }
 
     /** True when `value` is already stored under this key. */
     bool has_value(const void *value, uint32_t value_len) const {
-      if (!value || m_value_count == 0 || value_len != m_value_len) return false;
+      if (!value || value_count() == 0 || value_len != m_value_len) return false;
+
+      // Bulk loads usually append increasing IDs. Reject an absent ID
+      // beyond the tail in O(1), without sorting or changing scan order.
+      if (!Is_inline() && m_heap.sorted_ids && value_len == sizeof(row_id_t)) {
+        const auto target = Row_id(value);
+        if (target > Row_id(value_at(value_count() - 1))) return false;
+        uint32_t lo = 0, hi = value_count();
+        while (lo < hi) {
+          const uint32_t mid = lo + (hi - lo) / 2;
+          const auto id = Row_id(value_at(mid));
+          if (id == target) return true;
+          if (id < target)
+            lo = mid + 1;
+          else
+            hi = mid;
+        }
+        return false;
+      }
       const unsigned char *base = Buffer() + m_key_len;
-      for (uint32_t i = 0; i < m_value_count; ++i) {
+      for (uint32_t i = 0; i < value_count(); ++i) {
         if (std::memcmp(base + i * m_value_len, value, m_value_len) == 0) return true;
       }
       return false;
@@ -256,13 +248,25 @@ class ART {
 
     /** Remove the first value equal to `value`. False when there is no match. */
     bool remove_value(const void *value, uint32_t value_len) {
-      if (!value || m_value_count == 0 || value_len != m_value_len) return false;
+      if (!value || value_count() == 0 || value_len != m_value_len) return false;
+
       unsigned char *base = Buffer() + m_key_len;
-      for (uint32_t i = 0; i < m_value_count; ++i) {
+      for (uint32_t i = 0; i < value_count(); ++i) {
         if (std::memcmp(base + i * m_value_len, value, m_value_len) != 0) continue;
-        const uint32_t tail = (m_value_count - i - 1) * m_value_len;
+
+        const uint32_t tail = (value_count() - i - 1) * m_value_len;
         if (tail) std::memmove(base + i * m_value_len, base + (i + 1) * m_value_len, tail);
-        if (--m_value_count == 0) m_value_len = 0;
+
+        const auto left = value_count() - 1;
+        Set_count(left);
+        if (left == 0) m_value_len = 0;
+        if (!Is_inline() && m_key_len + left * m_value_len <= INLINE_CAPACITY) {
+          auto *old = m_heap.data;
+          m_inline[0] = 0;
+          std::memcpy(m_inline, old, m_key_len + left * m_value_len);
+          m_inline_count = static_cast<uint8_t>(left);
+          ::operator delete(old);
+        }
         return true;
       }
       return false;
@@ -270,63 +274,139 @@ class ART {
 
     /** Overwrite the first value in place (the `replace` insert mode). */
     bool replace_first_value(const void *value, uint32_t value_len) {
-      if (!value || m_value_count == 0 || value_len != m_value_len) return false;
+      if (!value || value_count() == 0 || value_len != m_value_len) return false;
+
+      if (!Is_inline()) m_heap.sorted_ids = false;
       std::memcpy(Buffer() + m_key_len, value, m_value_len);
       return true;
     }
 
-    /**
-     * Drop the key and every value, releasing the heap buffer.
-     *
-     * The node itself stays alive while any shared_ptr still points at it --
-     * an in-flight ARTIterator, say -- and reads as an empty leaf: key() is
-     * null and value_count() is zero.
-     */
+    // Release any overflow storage.
     void clear() {
-      if (!Is_inline()) ::operator delete(m_heap);
+      if (!Is_inline()) ::operator delete(m_heap.data);
+
       m_key_len = 0;
-      m_value_count = 0;
+      m_inline_count = 0;
       m_value_len = 0;
-      m_capacity = INLINE_CAPACITY;
-      m_inline[0] = 0;  // makes m_inline the active union member again
+      m_inline[0] = 0;
     }
 
    private:
-    bool Is_inline() const { return m_capacity <= INLINE_CAPACITY; }
+    static row_id_t Row_id(const void *bytes) {
+      row_id_t id;
+      std::memcpy(&id, bytes, sizeof(id));
+      return id;
+    }
 
-    unsigned char *Buffer() { return Is_inline() ? m_inline : m_heap; }
+    bool Is_inline() const { return m_inline_count != EXTERNAL; }
+    uint32_t Capacity() const { return Is_inline() ? INLINE_CAPACITY : m_heap.capacity; }
 
-    const unsigned char *Buffer() const { return Is_inline() ? m_inline : m_heap; }
+    void Set_count(uint32_t count) {
+      if (Is_inline()) {
+        assert(count <= INLINE_CAPACITY);
+        m_inline_count = static_cast<uint8_t>(count);
+      } else {
+        m_heap.count = count;
+      }
+    }
 
-    /**
-     * Move to a buffer of at least `need` bytes, keeping the live prefix.
-     * False only when `need` does not fit m_capacity's 32 bits; allocation
-     * failure throws std::bad_alloc rather than leaving a half-built leaf.
-     */
+    unsigned char *Buffer() { return Is_inline() ? m_inline : m_heap.data; }
+    const unsigned char *Buffer() const { return Is_inline() ? m_inline : m_heap.data; }
+
     bool Grow_to(uint64_t need) {
-      if (need <= m_capacity) return true;
+      if (need <= Capacity()) return true;
       if (need > UINT32_MAX) return false;
+
       auto *fresh = static_cast<unsigned char *>(::operator new(static_cast<size_t>(need)));
-      const uint32_t keep = m_key_len + m_value_count * m_value_len;
+      const uint32_t count = value_count();
+      const uint32_t keep = m_key_len + count * m_value_len;
       if (keep) std::memcpy(fresh, Buffer(), keep);
-      unsigned char *stale = Is_inline() ? nullptr : m_heap;  // read before m_capacity moves
-      m_heap = fresh;                                         // makes m_heap the active union member
-      m_capacity = static_cast<uint32_t>(need);
-      ::operator delete(stale);
+      bool sorted = true;
+      if (!Is_inline()) {
+        sorted = m_heap.sorted_ids;
+        ::operator delete(m_heap.data);
+      } else if (m_value_len == sizeof(row_id_t)) {
+        for (uint32_t i = 1; i < count; ++i)
+          if (Row_id(value_at(i - 1)) > Row_id(value_at(i))) sorted = false;
+      }
+
+      m_heap = Overflow{fresh, count, static_cast<uint32_t>(need), sorted};
+      m_inline_count = EXTERNAL;
       return true;
     }
 
+    // A resident payload needs at most one count byte. Keep the wider
+    // count and capacity with the overflow pointer to preserve the 40-byte leaf.
+    static constexpr uint8_t EXTERNAL = UINT8_MAX;
+    static_assert(INLINE_CAPACITY < EXTERNAL);
+    uint8_t m_inline_count{0};
     uint16_t m_value_len{0};
     uint32_t m_key_len{0};
-    uint32_t m_value_count{0};
-    uint32_t m_capacity{INLINE_CAPACITY};
-
-    // Exactly one member is ever live, selected by Is_inline(): m_inline until
-    // key + values outgrow it, m_heap from then on. Nothing reads the other.
+    struct Overflow {
+      unsigned char *data;
+      uint32_t count;
+      uint32_t capacity;
+      bool sorted_ids;
+    };
     union {
-      unsigned char *m_heap;
+      Overflow m_heap;
       unsigned char m_inline[INLINE_CAPACITY];
     };
+  };
+
+  struct NodePool;
+  // Low bits 01/10/11 carry the original INT encodings. 100 carries a
+  // 56-bit row ID and BIGINT framing metadata. 000 addresses a pool block.
+  class ArtNodePtr {
+   public:
+    ArtNodePtr() = default;
+    ArtNodePtr(std::nullptr_t) {}
+    bool operator==(const ArtNodePtr &) const = default;
+    explicit operator bool() const { return m_bits != 0; }
+    bool inlined() const { return (m_bits & 7) != 0; }
+    bool terminal() const { return (m_bits & 7) == 4; }
+    bool leaf(const NodePool &pool) const;
+    Art_node *get(const NodePool &pool) const;
+    static ArtNodePtr Pack(const uchar *key, int len, const void *value, uint32_t width);
+    static ArtNodePtr Bigint(const uchar *key, int len, const void *value, uint32_t width);
+    row_id_t inline_row_id() const {
+      assert(inlined());
+      return terminal() ? m_bits >> 8 : static_cast<uint32_t>(m_bits) >> 2;
+    }
+    // The final frame terminator is implicit in the tag.
+    int path_length() const { return (m_bits & 8) ? 17 : 8; }
+    uchar terminator() const { return (m_bits & 16) ? 255 : 0; }
+    Art_leaf *read(const NodePool &pool, std::optional<Art_leaf> &scratch, const uchar *path) const;
+
+   private:
+    friend struct NodePool;
+    uintptr_t m_bits{0};
+  };
+  static_assert(sizeof(ArtNodePtr) == sizeof(void *));
+
+  // Sparse BIGINT keys terminate before all eight bytes appear on edges.
+  // Store their compressed prefix without the codec's repeated markers.
+  // Keeping all eight bytes makes this node independent of ancestor splits.
+  struct Art_prefix : Art_node {
+    Art_prefix(const uchar *key, ArtNodePtr id) : Art_node(PREFIX), terminal(id) {
+      for (int i = 0; i < 8; ++i) bytes[i] = key[id.path_length() == 8 ? i : 2 + 2 * i];
+    }
+    uchar bytes[8];
+    ArtNodePtr terminal;
+  };
+
+  // Accumulate the first 17 path bytes for callbacks, boundaries and scans.
+  // A terminal is never below a truncated inner prefix.
+  struct KeyPath {
+    uchar bytes[18]{};
+    unsigned length{0};
+    void append(const Art_inner_node *inner, uchar edge) {
+      const unsigned n = inner->partial_len;
+      if (n > MAX_PREFIX_LEN || length + n >= sizeof(bytes)) return;
+      std::memcpy(bytes + length, inner->partial, n);
+      length += n;
+      bytes[length++] = edge;
+    }
   };
 
   struct Art_node4 : public Art_inner_node {
@@ -336,7 +416,7 @@ class ART {
     }
 
     unsigned char keys[4];
-    std::array<std::shared_ptr<Art_node>, 4> children;
+    std::array<ArtNodePtr, 4> children;
   };
 
   struct Art_node16 : public Art_inner_node {
@@ -346,7 +426,7 @@ class ART {
     }
 
     unsigned char keys[16];
-    std::array<std::shared_ptr<Art_node>, 16> children;
+    std::array<ArtNodePtr, 16> children;
   };
 
   struct Art_node48 : public Art_inner_node {
@@ -356,30 +436,41 @@ class ART {
     }
 
     unsigned char keys[256];
-    std::array<std::shared_ptr<Art_node>, 48> children;
+    std::array<ArtNodePtr, 48> children;
   };
 
   struct Art_node256 : public Art_inner_node {
     Art_node256() : Art_inner_node(NODE256) { children.fill(nullptr); }
 
-    std::array<std::shared_ptr<Art_node>, 256> children;
+    std::array<ArtNodePtr, 256> children;
   };
 
-  using ArtNodePtr = std::shared_ptr<Art_node>;
-  using ArtNode4Ptr = std::shared_ptr<Art_node4>;
-  using ArtNode16Ptr = std::shared_ptr<Art_node16>;
-  using ArtNode48Ptr = std::shared_ptr<Art_node48>;
-  using ArtNode256Ptr = std::shared_ptr<Art_node256>;
-  using ArtLeafPtr = std::shared_ptr<Art_leaf>;
+  // References contain a one-based block number and a byte offset. A
+  // block directory can move without rebasing any edges. Only tree writers
+  // change it. The free list uses the storage of destroyed nodes.
+  struct NodePool {
+    struct Block {
+      std::unique_ptr<std::byte[]> bytes;
+      NodeType kind;
+    };
+    struct Bin {
+      ArtNodePtr free;
+      unsigned next{0}, end{0};
+      uintptr_t block{0};
+    };
+    std::vector<Block> blocks;
+    std::array<Bin, PREFIX + 1> bins{};
 
-  // Updated make_art_node to use the allocator
-  template <typename T, typename... Args>
-  std::shared_ptr<T> make_art_node(Args &&...args) {
-    static_assert(std::is_base_of_v<Art_node, T>, "T must derive from Art_node");
-    return m_allocator.make<T>(std::forward<Args>(args)...);
-  }
+    ArtNodePtr allocate(NodeType kind, size_t size);
+    void recycle(ArtNodePtr ref);
+    void release() {
+      std::vector<Block>().swap(blocks);
+      bins = {};
+    }
+  };
 
   struct Art_tree {
+    NodePool pool;
     ArtNodePtr root;
     std::atomic<size_t> size{0};  // number of (key, value) entries
     // Bumped (under the exclusive lock) by every mutation.  A cursor that
@@ -417,7 +508,9 @@ class ART {
       m_tree = std::make_unique<Art_tree>();
     } else {
       std::unique_lock tree_lock(m_tree->tree_mutex);
+      Destroy_subtree(m_tree->root);
       m_tree->root = nullptr;
+      m_tree->pool.release();
       m_tree->version.fetch_add(1, std::memory_order_release);
     }
     m_tree->size.store(0, std::memory_order_release);
@@ -440,12 +533,13 @@ class ART {
       if (m_tree) {
         {
           std::unique_lock tree_lock(m_tree->tree_mutex);
+          Destroy_subtree(m_tree->root);
           m_tree->root = nullptr;
         }
         doomed = std::move(m_tree);
       }
     }
-    // Freeing the nodes can be slow; it does not need either lock.
+    // Release the pool chunks outside both locks.
     doomed.reset();
     return 0;
   }
@@ -460,10 +554,7 @@ class ART {
     return m_tree.get();
   }
 
-  inline Art_node *root() const {
-    std::shared_lock lk(m_node_mutex);
-    return (m_inited && m_tree) ? m_tree->root.get() : nullptr;
-  }
+  Art_node *root() const;
 
   /** Outcome of an insert; REJECTED is the only failure. */
   enum class InsertResult : uint8_t {
@@ -522,12 +613,17 @@ class ART {
   size_t ART_search_rowids(const unsigned char *key, int key_len, row_id_t *out, size_t capacity) {
     if (!key || key_len <= 0 || !out || !capacity || !m_inited.load(std::memory_order_acquire)) return 0;
     std::shared_lock lock(m_tree->tree_mutex);
-    const Art_leaf *leaf = Find_leaf(key, key_len);
-    if (!leaf || !leaf->value_count() || leaf->value_length() != sizeof(row_id_t)) return 0;
-    const size_t count = std::min<size_t>(capacity, leaf->value_count());
-    std::memcpy(out, leaf->value_at(0), count * sizeof(row_id_t));
-    return count;
+    return Search_rowids_locked(key, key_len, out, capacity);
   }
+
+  struct RowidProbe {
+    const uchar *key;
+    int length;
+    row_id_t *out;
+    size_t capacity;
+    size_t count;
+  };
+  void ART_search_batch(std::span<RowidProbe> probes);
 
   std::vector<std::vector<uint8_t>> ART_search_all(const unsigned char *key, int key_len);
   int ART_iter(ART_Func cb, void *data);
@@ -563,18 +659,37 @@ class ART {
   InsertResult Insert_locked(const unsigned char *key, int key_len, void *value, uint32_t value_len, void **old_out);
   bool Delete_value_locked(const unsigned char *key, int key_len, const void *value, uint32_t value_len);
 
-  ArtLeafPtr Make_leaf(const unsigned char *key, int key_len, const void *value, uint32_t value_len) {
-    if (!key || key_len <= 0 || !value || value_len == 0) return nullptr;
-    // Use allocator instead of direct make_shared
-    auto leaf = m_allocator.make<Art_leaf>(key, key_len, value, value_len);
-    return leaf;
+  template <class T, class... Args>
+  std::pair<ArtNodePtr, T *> make_art_node(NodeType kind, Args &&...args) const {
+    static_assert(sizeof(T) >= sizeof(ArtNodePtr));
+    auto &pool = m_tree->pool;
+    auto ref = pool.allocate(kind, sizeof(T));
+    try {
+      auto *node = std::construct_at(reinterpret_cast<T *>(ref.get(pool)), std::forward<Args>(args)...);
+      assert(node->type() == kind);
+      return {ref, node};
+    } catch (...) {
+      pool.recycle(ref);
+      throw;
+    }
   }
 
-  /** Leaf holding exactly `key`, or nullptr. Caller must hold tree_mutex. */
-  Art_leaf *Find_leaf(const unsigned char *key, int key_len);
+  template <class T>
+  std::pair<ArtNodePtr, T *> Try_shrink(NodeType kind) {
+    try {
+      return make_art_node<T>(kind);
+    } catch (const std::bad_alloc &) {
+      return {};
+    }
+  }
 
-  /** Raw child lookup for read paths: no shared_ptr copy, so no refcount traffic. */
-  Art_node *Find_child_raw(const Art_node *n, unsigned char c) const;
+  void Release_node(ArtNodePtr node);
+  void Destroy_subtree(ArtNodePtr node);
+  ArtNodePtr Make_leaf(const uchar *key, int len, const void *value, uint32_t width, int depth);
+  ArtNodePtr *Find_slot(const uchar *key, int len, int *depth_out = nullptr);
+  const Art_leaf *Find_leaf(const uchar *key, int len, std::optional<Art_leaf> &scratch);
+  Art_node *Materialize(ArtNodePtr &slot, const uchar *path) const;
+  size_t Search_rowids_locked(const uchar *key, int len, row_id_t *out, size_t capacity);
 
   /**
    * Address of the slot inside `n` that holds the child labelled `c`, so a
@@ -587,8 +702,8 @@ class ART {
 
   inline uint64_t art_size() const { return m_tree ? m_tree->size.load(std::memory_order_acquire) : 0; }
 
-  Art_leaf *Minimum(const Art_node *n);
-  Art_leaf *Maximum(const Art_node *n);
+  ArtNodePtr *Boundary(ArtNodePtr *slot, bool maximum, KeyPath *path = nullptr);
+  const Art_leaf *Minimum(ArtNodePtr root);
   void Copy_header(Art_inner_node *dest, const Art_inner_node *src);
 
   void Add_child(ArtNodePtr &new_node, ArtNodePtr &old_node, unsigned char c, const ArtNodePtr &child);
@@ -597,24 +712,35 @@ class ART {
   ArtNodePtr Add_child16(ArtNodePtr old_node, unsigned char c, const ArtNodePtr &child);
   ArtNodePtr Add_child4(ArtNodePtr old_node, unsigned char c, const ArtNodePtr &child);
 
-  void Remove_child(ArtNodePtr &node, unsigned char c, const ArtNodePtr &child);
+  void Remove_child(ArtNodePtr &node, unsigned char c, const uchar *key);
   void Remove_child256(ArtNodePtr &node, unsigned char c);
   void Remove_child48(ArtNodePtr &node, unsigned char c);
-  void Remove_child16(ArtNodePtr &node, const ArtNodePtr &child);
-  void Remove_child4(ArtNodePtr &node, const ArtNodePtr &child);
+  void Remove_child16(ArtNodePtr &node, uchar c);
+  void Remove_child4(ArtNodePtr &node, uchar c, const uchar *key);
 
-  int Recursive_iter(Art_node *node, ART_Func &cb, void *data);
+  int Recursive_iter(ArtNodePtr slot, ART_Func &cb, void *data, KeyPath &path);
   int Check_prefix(const Art_inner_node *n, const unsigned char *key, int key_len, int depth);
-  int Prefix_mismatch(const Art_inner_node *n, const unsigned char *key, int key_len, int depth);
-  int Longest_common_prefix(const Art_leaf *l1, const Art_leaf *l2, int depth);
+  int Prefix_mismatch(ArtNodePtr ref, const unsigned char *key, int key_len, int depth);
   int Leaf_compare(const Art_leaf *n, const unsigned char *key, int key_len, int depth);
   int Leaf_partial_matches(const Art_leaf *n, const unsigned char *key, int key_len, int depth);
 
   mutable std::shared_mutex m_node_mutex;
   std::unique_ptr<Art_tree> m_tree{nullptr};
   std::atomic<bool> m_inited{false};
-  ArtNodeAllocator m_allocator;
 };
+inline ART::Art_node *ART::ArtNodePtr::get(const NodePool &pool) const {
+  assert(!inlined());
+  if (!m_bits) return nullptr;
+  auto *base = pool.blocks[(m_bits >> 16) - 1].bytes.get();
+  return reinterpret_cast<Art_node *>(base + (m_bits & 0xffff));
+}
+
+inline bool ART::ArtNodePtr::leaf(const NodePool &pool) const {
+  if (inlined()) return true;
+  auto *node = get(pool);
+  return node && (node->type() == LEAF || node->type() == PREFIX);
+}
+
 }  // namespace Index
 }  // namespace Imcs
 }  // namespace ShannonBase
