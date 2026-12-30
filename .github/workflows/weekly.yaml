@@ -344,7 +344,8 @@ jobs:
         if: always()
         run: sudo rm -rf "${SHANNON_PREFIX}"
 
-  # ARM, Debug
+  # ARM, optimized Debug: preserve debug hooks/assertions with -O2 and symbols.
+  # MYSQL_MAINTAINER_MODE=OFF keeps -Werror out of this job (Debug implies it on GCC).
   build_arm_debug:
     needs: lint
     runs-on: ubuntu-24.04-arm
@@ -377,6 +378,11 @@ jobs:
           git fetch --tags -f
           cmake ../ \
           -DCMAKE_BUILD_TYPE=Debug \
+          -DWITH_DEBUG=ON \
+          -DOPTIMIZE_DEBUG_BUILDS=OFF \
+          -DENABLE_LTO=OFF \
+          -DCMAKE_C_FLAGS_DEBUG="-O2 -g -fPIC" \
+          -DCMAKE_CXX_FLAGS_DEBUG="-O2 -g -fPIC" \
           -DMYSQL_MAINTAINER_MODE=OFF \
           -DCMAKE_INSTALL_PREFIX=${SHANNON_PREFIX}/ \
           -DMYSQL_DATADIR=${SHANNON_PREFIX}/data \
@@ -394,7 +400,7 @@ jobs:
           -DCMAKE_CXX_FLAGS="-march=armv8-a" \
           -DCOMPILATION_COMMENT="MySQL Community Server, and Shannon Data AI Alpha V."
           make -j"$(nproc)" && sudo make install
-          # No strip here: the debug info and the unoptimized frames are the point.
+          # Keep symbols for failure diagnosis; debug hooks/assertions remain enabled.
       - name: Run Rapid unit tests (ARM, Debug)
         run: |
           cd ${{ github.workspace }}/cmake_build
