@@ -53,6 +53,7 @@
 #include "storage/rapid_engine/include/rapid_context.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
@@ -1325,7 +1326,8 @@ bool VectorizedHashJoinIterator::SupportsDirectBatchInput(const pack_rows::Table
       if (Utils::Util::is_string(field->type()) && field->real_type() != MYSQL_TYPE_ENUM &&
           field->real_type() != MYSQL_TYPE_SET) {
         if (!source->Dictionary(field)) return false;
-      } else if (Utils::Util::normalized_length(field) != field->pack_length())
+      } else if (Utils::Util::normalized_length(field) != field->pack_length() &&
+                 Utils::Decimal::WidthForField(field) == 0)
         return false;
     }
   }
@@ -1391,7 +1393,16 @@ bool VectorizedHashJoinIterator::RestoreColumn(const ColumnChunk &chunk, size_t 
 
     m_stats.bytes_copied += decoded.size();
   } else if (row_image) {
-    std::memcpy(field->field_ptr(), chunk.data_fast(row), chunk.width());
+    if (chunk.holds_native_slots() && Utils::Decimal::WidthForField(field) != 0) {
+      if (!Utils::Decimal::StoreSlotToField(field, chunk.data_fast(row), chunk.width()))
+        return AllocationError("Rapid hash join could not decode a DECIMAL value");
+    } else {
+      std::memcpy(field->field_ptr(), chunk.data_fast(row), chunk.width());
+    }
+    m_stats.bytes_copied += chunk.width();
+  } else if (chunk.holds_native_slots() && Utils::Decimal::WidthForField(field) != 0) {
+    if (!Utils::Decimal::StoreSlotToField(field, chunk.data_fast(row), chunk.width()))
+      return AllocationError("Rapid hash join could not decode a DECIMAL value");
     m_stats.bytes_copied += chunk.width();
   } else {
     field->pack(field->field_ptr(), chunk.data_fast(row), chunk.width());
@@ -1665,7 +1676,9 @@ bool VectorizedHashJoinIterator::ResolveDirectKey() {
       return false;
     }
 
-    if (part.build_chunk->width() != part.width || part.probe_chunk->width() != part.width) return false;
+    if (!DirectJoinKeyChunkCompatible(*part.build_chunk, part) ||
+        !DirectJoinKeyChunkCompatible(*part.probe_chunk, part))
+      return false;
     if (total_bits + part.width * 8 > 64) return false;
 
     total_bits += static_cast<uint8_t>(part.width * 8);
@@ -1707,7 +1720,7 @@ VectorizedHashJoinIterator::DirectKeyResult VectorizedHashJoinIterator::ReadDire
   if (m_direct_key_parts_count == 1) {
     const DirectKeyPart &part = m_direct_key_parts[0];
     const ColumnChunk *chunk = build ? part.build_chunk : part.probe_chunk;
-    if (chunk == nullptr || !chunk->valid() || row >= chunk->size() || chunk->width() != part.width)
+    if (chunk == nullptr || row >= chunk->size() || !DirectJoinKeyChunkCompatible(*chunk, part))
       return DirectKeyResult::ERROR;
     uint64_t value{0};
     const DirectJoinKeyStatus status = DecodeJoinSlot(*chunk, row, part, &value);
@@ -1850,7 +1863,9 @@ bool VectorizedHashJoinIterator::ResolveBufferedKey() {
     if (DirectJoinKeyFieldsCompatible(left_field, right_field) && BuildDirectJoinKeyPart(left_field, &direct)) {
       direct.build_chunk = left_is_build ? left_build : right_build;
       direct.probe_chunk = left_is_build ? right_probe : left_probe;
-      if (direct.build_chunk->width() != direct.width || direct.probe_chunk->width() != direct.width) return false;
+      if (!DirectJoinKeyChunkCompatible(*direct.build_chunk, direct) ||
+          !DirectJoinKeyChunkCompatible(*direct.probe_chunk, direct))
+        return false;
 
       buffered.is_string = false;
       buffered.direct = direct;
@@ -2143,6 +2158,7 @@ bool VectorizedHashJoinIterator::ProcessParallelBuildBatch(void *context, const 
       auto &column =
           local_batch.columns.emplace_back(m_build_columns[col].source_field(), count, width, &local_batch.storage);
       if (!column.valid() || chunk.varlen_capable()) return request_retry();
+      column.set_holds_native_slots(chunk.holds_native_slots());
       auto *out = column.mutable_null_mask_data();
       auto *values = column.mutable_data_base();
       if (selection.empty()) {
@@ -3967,7 +3983,7 @@ bool VectorizedHashJoinIterator::HashDirectKey(const std::pmr::vector<ColumnChun
       const Field *field = part.probe_chunk ? part.probe_chunk->source_field() : nullptr;
       for (const ColumnChunk &candidate : columns) {
         if (field != nullptr && candidate.valid() && candidate.table() == field->table &&
-            candidate.field_index() == field->field_index() && candidate.width() == part.width) {
+            candidate.field_index() == field->field_index() && DirectJoinKeyChunkCompatible(candidate, part)) {
           m_filter_direct_chunks[i] = &candidate;
           break;
         }
@@ -5134,7 +5150,7 @@ void VectorizedHashJoinIterator::PrepareProbeDirectKeys() {
   const size_t rows = m_curr_probe_size;
   for (size_t i = 0; i < m_direct_key_parts_count; ++i) {
     const DirectKeyPart &part = m_direct_key_parts[i];
-    if (part.probe_chunk == nullptr || !part.probe_chunk->valid() || part.probe_chunk->width() != part.width ||
+    if (part.probe_chunk == nullptr || !DirectJoinKeyChunkCompatible(*part.probe_chunk, part) ||
         part.probe_chunk->size() < rows)
       return;
   }
@@ -5476,7 +5492,7 @@ bool VectorizedHashJoinIterator::BuildDirectJoinKey(const std::pmr::vector<Colum
     if ((left_chunk == nullptr) == (right_chunk == nullptr)) return false;
 
     const ColumnChunk *chunk = left_chunk != nullptr ? left_chunk : right_chunk;
-    if (chunk == nullptr || chunk->width() != part.width) return false;
+    if (chunk == nullptr || !DirectJoinKeyChunkCompatible(*chunk, part)) return false;
 
     uint64_t value{0};
     const DirectJoinKeyStatus status = DecodeDirectJoinKeyValue(*chunk, row_idx, part, &value);
@@ -6174,7 +6190,7 @@ class VectorizedHashJoinIterator::HashJoinProbeSource::LocalState final : public
     if (m_direct_slot_key && m_key_columns.size() == 1) {
       const auto &chunk = m_probe.columns[m_key_columns.front()];
       const auto &part = m_source->key_parts.front();
-      if (!chunk.valid() || chunk.width() != part.width) return false;
+      if (!DirectJoinKeyChunkCompatible(chunk, part)) return false;
       const bool emit_unmatched = m_join.m_join_type == JoinType::OUTER || m_join.m_join_type == JoinType::ANTI;
       // Skip definite misses in the input batch before initializing the
       // resumable match cursor. Overflow chains still need an exact check.
@@ -6258,7 +6274,7 @@ class VectorizedHashJoinIterator::HashJoinProbeSource::LocalState final : public
         const auto &chunk = chunks[m_key_columns[k]];
         uint64_t value{0};
         const auto &part = m_source->key_parts[k];
-        if (!chunk.valid() || row >= chunk.size() || chunk.width() != part.width) return false;
+        if (row >= chunk.size() || !DirectJoinKeyChunkCompatible(chunk, part)) return false;
         const DirectJoinKeyStatus status = DecodeJoinSlot(chunk, row, part, &value);
         if (status == DirectJoinKeyStatus::ERROR) return false;
         if (status == DirectJoinKeyStatus::NULL_KEY) {

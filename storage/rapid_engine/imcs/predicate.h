@@ -627,6 +627,8 @@ class Simple_Predicate : public Predicate {
   void evaluate_int64_vectorized(const std::vector<const uchar *> &col_data, size_t num_rows, bit_array_t &result);
   void evaluate_double_vectorized(const std::vector<const uchar *> &col_data, size_t num_rows, bit_array_t &result);
   void evaluate_decimal_vectorized(const std::vector<const uchar *> &col_data, size_t num_rows, bit_array_t &result);
+  void evaluate_decimal_native(const std::vector<const uchar *> &col_data, size_t num_rows, bit_array_t &result,
+                               const Field *field);
 
   /**
    * Batch evaluator for the fixed-width storage layouts (DATE, DATETIME, YEAR

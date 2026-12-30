@@ -50,6 +50,7 @@
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 #include "storage/rapid_engine/optimizer/utils.h"
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
@@ -316,7 +317,8 @@ bool VectorizedSortIterator::CanVectorizeBatches(const Filesort *filesort) {
         auto *source = Optimizer::Utils::rpd_lookup_func()(table);
         if (source == nullptr || i >= source->meta().fields.size() || !source->meta().fields[i].dictionary)
           return false;
-      } else if (Utils::Util::normalized_length(field) != field->pack_length()) {
+      } else if (Utils::Decimal::WidthForField(field) != 0 ||
+                 Utils::Util::normalized_length(field) != field->pack_length()) {
         return false;
       }
     }
@@ -357,7 +359,7 @@ bool VectorizedSortIterator::SetupBatch() {
 
         m_batch_dictionaries[index + field->field_index()] = std::move(dictionary);
         image_width = sizeof(uint32_t);
-      } else if (image_width != Utils::Util::normalized_length(field)) {
+      } else if (Utils::Decimal::WidthForField(field) != 0 || image_width != Utils::Util::normalized_length(field)) {
         return false;
       }
 

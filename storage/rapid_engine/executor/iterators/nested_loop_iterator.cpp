@@ -38,6 +38,7 @@
 #include "storage/rapid_engine/executor/iterators/materialize_iterator.h"
 #include "storage/rapid_engine/imcs/table.h"
 #include "storage/rapid_engine/optimizer/utils.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
@@ -65,7 +66,8 @@ bool VectorizedNestedLoopIterator::CanVectorize(AccessPath *path) {
 
           Field *field = table->field[i];
           if (!field || Utils::Util::is_off_page(field) ||
-              (Utils::Util::normalized_length(field) != field->pack_length() && !RecordDictionary(field)))
+              (Utils::Util::normalized_length(field) != field->pack_length() && !RecordDictionary(field) &&
+               Utils::Decimal::WidthForField(field) == 0))
             supported = false;
           // A four-byte CHAR/VARCHAR still holds SQL bytes, not a dictionary ID.
           if (field && Utils::Util::is_string(field->type()) && field->real_type() != MYSQL_TYPE_ENUM &&
@@ -641,6 +643,11 @@ int BatchNestedLoop::FetchInnerRows() {
 
         const uint32 code = static_cast<uint32>(id);
         if (!chunk.add(reinterpret_cast<const uchar *>(&code), sizeof(code), false)) return 1;
+      } else if (Utils::Decimal::WidthForField(field) != 0) {
+        uchar slot[16];
+        if (!Utils::Decimal::EncodeFieldImageToSlot(field, field->field_ptr(), field->pack_length(), slot) ||
+            !chunk.add(slot, Utils::Decimal::WidthForField(field), false))
+          return 1;
       } else if (!chunk.add(field->field_ptr(), field->pack_length(), false))
         return 1;
     }
@@ -699,6 +706,8 @@ bool BatchNestedLoop::BindOuter() {
 
       Utils::ColumnMapGuard write_guard(field->table, Utils::ColumnMapGuard::TYPE::WRITE);
       if (field->store(decoded.data(), decoded.size(), field->charset()) != TYPE_OK) return true;
+    } else if (chunk.holds_native_slots() && Utils::Decimal::WidthForField(field) != 0) {
+      if (!Utils::Decimal::StoreSlotToField(field, chunk.data_fast(row), chunk.width())) return true;
     } else
       std::memcpy(field->field_ptr(), chunk.data_fast(row), field->pack_length());
   }

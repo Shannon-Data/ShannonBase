@@ -35,6 +35,7 @@
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
@@ -65,7 +66,7 @@ bool VectorizedMaterializeIterator::CanVectorize(const AccessPath *path) {
     const Field *field = table->field[i];
     // Temp-table strings have no immutable IMCS dictionary, so they stay on the SQL path.
     if (Utils::Util::is_off_page(field) || Utils::Util::is_string(field->type()) ||
-        Utils::Util::normalized_length(field) != field->pack_length())
+        Utils::Decimal::WidthForField(field) != 0 || Utils::Util::normalized_length(field) != field->pack_length())
       return false;
   }
 

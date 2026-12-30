@@ -38,6 +38,7 @@
 #include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/include/rapid_table_info.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/memory_pool.h"
 #include "unittest/gunit/fake_table.h"
 #include "unittest/gunit/temptable/mock_field_varstring.h"
@@ -1026,8 +1027,17 @@ TEST_F(RapidBatchPipeline, DecimalExpressionMatchesMysqlWithoutWritingSourceFiel
     ASSERT_EQ(TYPE_OK, discount.store(discounts[row], strlen(discounts[row]), &my_charset_latin1));
     if (row == 5) price.set_null();
     if (row == 6) discount.set_null();
-    ASSERT_TRUE(chunks[0].add(price.field_ptr(), price.pack_length(), price.is_null()));
-    ASSERT_TRUE(chunks[1].add(discount.field_ptr(), discount.pack_length(), discount.is_null()));
+    uchar slot[16];
+    ASSERT_TRUE(ShannonBase::Utils::Decimal::EncodeFieldImageToSlot(
+        &price, price.field_ptr(), price.pack_length(), slot));
+    ASSERT_TRUE(chunks[0].add(price.is_null() ? nullptr : slot,
+                              price.is_null() ? 0 : ShannonBase::Utils::Decimal::WidthForField(&price),
+                              price.is_null()));
+    ASSERT_TRUE(ShannonBase::Utils::Decimal::EncodeFieldImageToSlot(
+        &discount, discount.field_ptr(), discount.pack_length(), slot));
+    ASSERT_TRUE(chunks[1].add(discount.is_null() ? nullptr : slot,
+                              discount.is_null() ? 0 : ShannonBase::Utils::Decimal::WidthForField(&discount),
+                              discount.is_null()));
     my_decimal buffer;
     my_decimal *value = expression->val_decimal(&buffer);
     expected.emplace_back();
@@ -1043,7 +1053,9 @@ TEST_F(RapidBatchPipeline, DecimalExpressionMatchesMysqlWithoutWritingSourceFiel
   for (size_t row = 0; row < 8; ++row) {
     EXPECT_EQ(expected[row].empty(), target.nullable_fast(row));
     if (!expected[row].empty()) {
-      EXPECT_EQ(0, memcmp(expected[row].data(), target.data_fast(row), output.pack_length()));
+      output.set_notnull();
+      ASSERT_TRUE(ShannonBase::Utils::Decimal::StoreSlotToField(&output, target.data_fast(row), target.width()));
+      EXPECT_EQ(0, memcmp(expected[row].data(), output.field_ptr(), output.pack_length()));
     }
   }
   EXPECT_DOUBLE_EQ(123.45, price.val_real());
@@ -1083,14 +1095,25 @@ TEST_F(RapidBatchPipeline, PackedExpressionOutputMatchesMysqlAtDecimalGroupBound
         if (sign == -1) value.insert(0, 1, '-');
         ASSERT_EQ(TYPE_OK, field.store(value.data(), value.size(), &my_charset_latin1));
         expected.emplace_back(field.field_ptr(), field.field_ptr() + field.pack_length());
-        ASSERT_TRUE(chunks[0].add(field.field_ptr(), field.pack_length(), false));
+        if (ShannonBase::Utils::Decimal::WidthForField(&field) != 0) {
+          uchar slot[16];
+          ASSERT_TRUE(ShannonBase::Utils::Decimal::EncodeFieldImageToSlot(&field, field.field_ptr(),
+                                                                                field.pack_length(), slot));
+          ASSERT_TRUE(chunks[0].add(slot, ShannonBase::Utils::Decimal::WidthForField(&field), false));
+        } else {
+          ASSERT_TRUE(chunks[0].add(field.field_ptr(), field.pack_length(), false));
+        }
       }
       ASSERT_TRUE(program.Evaluate(chunks, 3));
       ColumnChunk output(&field, 3);
       ASSERT_TRUE(program.Store(&output, 3));
-      for (size_t row = 0; row < 3; ++row)
-        EXPECT_EQ(0, memcmp(expected[row].data(), output.data_fast(row), field.pack_length()))
+      for (size_t row = 0; row < 3; ++row) {
+        field.set_notnull();
+        ASSERT_TRUE(ShannonBase::Utils::Decimal::StoreSlotToField(&field, output.data_fast(row),
+                                                                        output.width()));
+        EXPECT_EQ(0, memcmp(expected[row].data(), field.field_ptr(), field.pack_length()))
             << "DECIMAL(" << precision << ',' << scale << ')';
+      }
     }
   }
 }

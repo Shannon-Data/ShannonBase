@@ -347,6 +347,11 @@ class ColumnChunk {
 
   inline size_t width() const { return m_field_width; }
 
+  // True when slots use the CU normalized encoding (native scaled DECIMAL)
+  // rather than a raw MySQL record/key image supplied with an explicit width.
+  inline bool holds_native_slots() const noexcept { return m_native_slots; }
+  inline void set_holds_native_slots(bool native) noexcept { m_native_slots = native; }
+
   // Bytes needed by a chunk of `capacity` rows: data, null bitmap, descriptor.
   size_t storage_bytes_for(size_t capacity) const noexcept;
 
@@ -572,6 +577,8 @@ class ColumnChunk {
 
   bool m_varlen_capable{false};
   bool m_varlen_payloads{false};
+  // Slots follow Util::normalized_length() encoding (native DECIMAL integers).
+  bool m_native_slots{true};
 
   // Per-chunk arena holding materialized off-page payloads for this batch.
   struct PayloadDeleter {

@@ -59,6 +59,7 @@
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 #include "storage/rapid_engine/optimizer/optimizer.h"
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
@@ -144,6 +145,14 @@ inline bool AppendGroupKeySortKey(std::pmr::string *key, Field *field) {
 bool AppendGroupKeyValue(std::pmr::string *key, Field *field) {
   const enum_field_types type = field->type();
   if (IsRawBytesGroupKeyType(type)) {
+    if (type == MYSQL_TYPE_NEWDECIMAL && Utils::Decimal::WidthForField(field) != 0) {
+      uchar slot[16];
+      if (!Utils::Decimal::EncodeFieldImageToSlot(field, field->data_ptr(), field->pack_length(), slot)) return true;
+
+      AppendGroupKeyRawBytes(key, type, slot, Utils::Decimal::WidthForField(field));
+      return false;
+    }
+
     AppendGroupKeyRawBytes(key, type, field->data_ptr(), field->pack_length());
     return false;
   }
@@ -188,8 +197,7 @@ bool VectorizedAggregateIterator::PartialValue::Add(int128_t value, unsigned val
 }
 
 bool VectorizedAggregateIterator::PartialValue::Get(my_decimal *value) const {
-  Utils::DecimalSum sum;
-  return sum.AddScaled(total, scale) || sum.Get(value);
+  return !Utils::Decimal::ScaledToMyDecimal(total, scale, value);
 }
 
 void *VectorizedAggregateIterator::ParallelOutput::SharedGrowthMemory::try_allocate(
@@ -251,7 +259,7 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
   const auto &info = m_vectorizer.aggregate_infos.front();
   Field *value = info.source_field;
   if (!info.vectorizable || info.value_expr || info.item != m_join->sum_funcs[0] || !value ||
-      value->type() != MYSQL_TYPE_NEWDECIMAL || value->is_nullable() || !info.decimal_layout.valid ||
+      value->type() != MYSQL_TYPE_NEWDECIMAL || value->is_nullable() || info.decimal_width == 0 ||
       value->pack_length() > sizeof(OrderedGroups::Partial::first) || value->table->file->inited != handler::INDEX)
     return -1;
 
@@ -340,7 +348,7 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
           const auto &keys = batch.columns[0];
           const auto &values = batch.columns[1];
           if (!batch.selection.empty() || batch.ordinals.size() != batch.rows || keys.width() != sizeof(int32_t) ||
-              values.width() != info.decimal_layout.total_bytes) {
+              values.width() != info.decimal_width) {
             retry.store(true);
             return false;
           }
@@ -350,7 +358,7 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
             int32_t group;
             int64_t amount;
             if (keys.nullable_fast(row) || values.nullable_fast(row) ||
-                !Utils::DecodePackedDecimal64(values.data_fast(row), info.decimal_layout, &amount)) {
+                !Utils::Decimal::Load64(values.data_fast(row), info.decimal_width, &amount)) {
               retry.store(true);
               return false;
             }
@@ -489,7 +497,7 @@ int VectorizedAggregateIterator::ReadOrderedGroup() {
     if (output.exclusive_lower_bound && total <= *output.exclusive_lower_bound) continue;
 
     std::memcpy(key->field_ptr(), &first.key, sizeof(first.key));
-    std::memcpy(value->field_ptr(), first.first, value->pack_length());
+    if (!Utils::Decimal::StoreSlotToField(value, first.first, info.decimal_width)) return kFatalError;
     break;
   }
 
@@ -1002,7 +1010,7 @@ int VectorizedAggregateIterator::ReadImpl() {
         const auto &info = m_vectorizer.aggregate_infos.front();
         if (info.vectorizable && !info.value_expr && info.source_field && info.item == m_join->sum_funcs[0] &&
             !m_join->sum_funcs[1] &&
-            (info.type == Item_sum::COUNT_FUNC || (info.type == Item_sum::SUM_FUNC && info.decimal_layout.valid))) {
+            (info.type == Item_sum::COUNT_FUNC || (info.type == Item_sum::SUM_FUNC && info.decimal_width != 0))) {
           info.item->aggregator_clear();
           const int result = ProcessGroupVectorized(/*include_first=*/true);
           if (!result && m_output_slice != -1) m_join->set_ref_item_slice(m_output_slice);
@@ -1424,7 +1432,7 @@ bool VectorizedAggregateIterator::WriteHashSpillState(HashSpillFile *file, const
 
   for (const HashAggregateState &state : group.aggregates) {
     my_decimal total;
-    if (state.decimal_value && state.decimal_sum.Get(&total)) return true;
+    if (state.decimal_value && state.GetDecimalValue(&total)) return true;
 
     const uint8_t has_value = state.has_value ? 1 : 0;
     const uint8_t decimal_value = state.decimal_value ? 1 : 0;
@@ -1674,7 +1682,7 @@ int VectorizedAggregateIterator::MergeSpillStateInto(GroupState *group, const Sp
     target.count += source.count;
     target.has_value |= source.has_value;
 
-    if (source.decimal_value && target.decimal_sum.Add(source.decimal_sum)) return kFatalError;
+    if (source.decimal_value && target.AddDecimalValue(source.decimal_sum)) return kFatalError;
   }
 
   return SHANNON_SUCCESS;
@@ -1703,7 +1711,7 @@ int VectorizedAggregateIterator::InsertSpillState(const SpillGroupState &state, 
     target.has_value = source.has_value;
     target.decimal_value = source.decimal_value;
     target.real_sum = source.real_sum;
-    target.decimal_sum.Set(source.decimal_sum);
+    target.SetDecimalValue(source.decimal_sum);
     target.extremum_scaled_valid = false;
 
     if (!ShannonBase::Utils::Reserve(target.extremum, source.extremum.size())) {
@@ -2133,18 +2141,18 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
   bool fast_single_decimal{false};
   size_t fast_chunk_idx{kInvalidChunkIndex};
   unsigned fast_scale{0};
-  Utils::Decimal64Layout fast_layout;
+  uint8_t fast_decimal_slot_width{0};
   if (!dense_groups.empty() && m_scaled_aggregate && m_vectorizer.aggregate_infos.size() == 1) {
     const auto &info = m_vectorizer.aggregate_infos.front();
     if ((info.type == Item_sum::SUM_FUNC || info.type == Item_sum::AVG_FUNC) && info.value_expr == nullptr &&
-        info.source_field != nullptr && info.source_field->type() == MYSQL_TYPE_NEWDECIMAL &&
-        info.decimal_layout.valid && info.batch_chunk_idx != kInvalidChunkIndex &&
-        info.batch_chunk_idx < m_batch_col_chunks.size() && m_batch_col_chunks[info.batch_chunk_idx].valid() &&
-        m_batch_col_chunks[info.batch_chunk_idx].width() == info.decimal_layout.total_bytes) {
+        info.source_field != nullptr && info.source_field->type() == MYSQL_TYPE_NEWDECIMAL && info.decimal_width != 0 &&
+        info.batch_chunk_idx != kInvalidChunkIndex && info.batch_chunk_idx < m_batch_col_chunks.size() &&
+        m_batch_col_chunks[info.batch_chunk_idx].valid() &&
+        m_batch_col_chunks[info.batch_chunk_idx].width() == info.decimal_width) {
       fast_single_decimal = true;
       fast_chunk_idx = info.batch_chunk_idx;
       fast_scale = info.source_field->decimals();
-      fast_layout = info.decimal_layout;
+      fast_decimal_slot_width = info.decimal_width;
     }
   }
 
@@ -2161,11 +2169,11 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
 
       const DenseDecimalAccum &accum = dense_accum[key];
       HashAggregateState &state = *m_hash_arena->AggregateStates(group);
-      state.decimal_sum = Utils::DecimalSum();
+      state.ClearDecimal();
       state.count = accum.count;
       state.has_value = accum.count != 0;
       state.decimal_value = accum.count != 0;
-      if (accum.count != 0 && state.decimal_sum.AddScaled(accum.sum, fast_scale)) return kFatalError;
+      if (accum.count != 0 && state.AddDecimalScaled(accum.sum, fast_scale)) return kFatalError;
     }
 
     dense_compact = false;
@@ -2247,7 +2255,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
       struct FastDenseAgg {
         uint8_t kind{0};
         size_t chunk_idx{kInvalidChunkIndex};
-        Utils::Decimal64Layout layout;
+        uint8_t decimal_width{0};
         unsigned scale{0};
         const int128_t *values{nullptr};
         const uint8_t *nulls{nullptr};
@@ -2286,15 +2294,15 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
         }
 
         if (info.source_field == nullptr || info.source_field->type() != MYSQL_TYPE_NEWDECIMAL ||
-            !info.decimal_layout.valid || info.batch_chunk_idx == kInvalidChunkIndex ||
+            info.decimal_width == 0 || info.batch_chunk_idx == kInvalidChunkIndex ||
             info.batch_chunk_idx >= m_batch_col_chunks.size() || !m_batch_col_chunks[info.batch_chunk_idx].valid() ||
-            m_batch_col_chunks[info.batch_chunk_idx].width() != info.decimal_layout.total_bytes) {
+            m_batch_col_chunks[info.batch_chunk_idx].width() != info.decimal_width) {
           supported = false;
           break;
         }
         agg.kind = 2;
         agg.chunk_idx = info.batch_chunk_idx;
-        agg.layout = info.decimal_layout;
+        agg.decimal_width = info.decimal_width;
         agg.scale = info.source_field->decimals();
       }
 
@@ -2376,7 +2384,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
                 HashAggregateState &state = states_of(group_ids[logical])[j];
                 state.has_value = true;
                 ++state.count;
-                if (state.decimal_sum.AddScaled(values[row], scale)) return kFatalError;
+                if (state.AddDecimalScaled(values[row], scale)) return kFatalError;
 
                 state.decimal_value = true;
                 ++scaled_rows;
@@ -2389,8 +2397,8 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
             const uchar *column_data = chunk.data_fast(0);
             const uint8_t *nulls = chunk.null_mask_data();
             const size_t width = chunk.width();
-            const bool packed_15_2 = agg.layout.kind == 1;
-            // A packed 64-bit value summed over a batch fits in 128 bits.
+            const uint8_t decimal_width = agg.decimal_width;
+            // A scaled 64-bit value summed over a batch fits in 128 bits.
             // Reduce once per input column, including SUM and AVG pairs.
             constexpr size_t kSmallGroups{32};
             const size_t groups = m_hash_arena->groups.size();
@@ -2403,9 +2411,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
 
               int64_t value{0};
               const uchar *data = column_data + row * width;
-              if (packed_15_2 ? !Utils::DecodePackedDecimal64_15_2(data, &value)
-                              : !Utils::DecodePackedDecimal64(data, agg.layout, &value))
-                return kFatalError;
+              if (!Utils::Decimal::Load64(data, decimal_width, &value)) return kFatalError;
 
               if (small) {
                 const auto group = group_ids[logical];
@@ -2417,7 +2423,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
               HashAggregateState &state = states_of(group_ids[logical])[j];
               state.has_value = true;
               ++state.count;
-              if (state.decimal_sum.AddScaled(value, agg.scale)) return kFatalError;
+              if (state.AddDecimalScaled(value, agg.scale)) return kFatalError;
 
               state.decimal_value = true;
               ++scaled_rows;
@@ -2432,7 +2438,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
                   if (!counts[group]) continue;
 
                   auto &state = states_of(group)[k];
-                  if (state.decimal_sum.AddScaled(totals[group], agg.scale)) return kFatalError;
+                  if (state.AddDecimalScaled(totals[group], agg.scale)) return kFatalError;
 
                   state.has_value = state.decimal_value = true;
                   state.count += counts[group];
@@ -2481,7 +2487,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
     const uint8_t *fast_decimal_nulls =
         fast_decimal_column != nullptr ? fast_decimal_column->null_mask_data() : nullptr;
     const size_t fast_decimal_width = fast_decimal_column != nullptr ? fast_decimal_column->width() : 0;
-    const bool fast_decimal_15_2 = fast_layout.kind == 1;
+    const uint8_t fast_decimal_native_width = fast_decimal_slot_width;
 
     for (size_t logical = 0; logical < rows; ++logical) {
       const size_t row = m_hash_batch_selection.empty() ? logical : m_hash_batch_selection[logical];
@@ -2540,9 +2546,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
           if (!((fast_decimal_nulls[row >> 3] >> (row & 7)) & 1)) {
             int64_t value;
             const uchar *data = fast_decimal_data + row * fast_decimal_width;
-            if (fast_decimal_15_2 ? !Utils::DecodePackedDecimal64_15_2(data, &value)
-                                  : !Utils::DecodePackedDecimal64(data, fast_layout, &value))
-              return kFatalError;
+            if (!Utils::Decimal::Load64(data, fast_decimal_native_width, &value)) return kFatalError;
 
             const size_t slot = static_cast<size_t>(entry - dense_groups.data());
             dense_accum[slot].sum += value;
@@ -2555,12 +2559,10 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
           if (!((fast_decimal_nulls[row >> 3] >> (row & 7)) & 1)) {
             int64_t value;
             const uchar *data = fast_decimal_data + row * fast_decimal_width;
-            if (fast_decimal_15_2 ? !Utils::DecodePackedDecimal64_15_2(data, &value)
-                                  : !Utils::DecodePackedDecimal64(data, fast_layout, &value))
-              return kFatalError;
+            if (!Utils::Decimal::Load64(data, fast_decimal_native_width, &value)) return kFatalError;
 
             HashAggregateState &state = *m_hash_arena->AggregateStates(*entry);
-            if (state.decimal_sum.AddScaled(value, fast_scale)) return kFatalError;
+            if (state.AddDecimalScaled(value, fast_scale)) return kFatalError;
 
             state.decimal_value = true;
             state.has_value = true;
@@ -2592,9 +2594,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
           if (dense_compact && !((fast_decimal_nulls[row >> 3] >> (row & 7)) & 1)) {
             int64_t value;
             const uchar *data = fast_decimal_data + row * fast_decimal_width;
-            if (fast_decimal_15_2 ? !Utils::DecodePackedDecimal64_15_2(data, &value)
-                                  : !Utils::DecodePackedDecimal64(data, fast_layout, &value))
-              return kFatalError;
+            if (!Utils::Decimal::Load64(data, fast_decimal_native_width, &value)) return kFatalError;
 
             const size_t slot = static_cast<size_t>(entry - dense_groups.data());
             dense_accum[slot].sum = value;
@@ -3212,7 +3212,7 @@ bool VectorizedAggregateIterator::RestoreFieldFromChunk(Field *field, const Colu
     return false;
   }
 
-  field->pack(const_cast<uchar *>(field->data_ptr()), chunk.data_fast(row_idx), chunk.width());
+  if (!Utils::Decimal::StoreSlotToField(field, chunk.data_fast(row_idx), chunk.width())) return true;
   m_stats.bytes_copied += chunk.width();
   return false;
 }
@@ -3588,7 +3588,7 @@ int VectorizedAggregateIterator::UpdateHashGroup(GroupState *group) {
       case MYSQL_TYPE_NEWDECIMAL: {
         my_decimal value;
         field->val_decimal(&value);
-        if (state.decimal_sum.Add(value)) return kFatalError;
+        if (state.AddDecimalValue(value)) return kFatalError;
 
         state.decimal_value = true;
         ++m_stats.hash_scalar_decimal_values;
@@ -3653,7 +3653,7 @@ int VectorizedAggregateIterator::UpdateHashGroupFromBatch(HashAggregateState *ag
   auto add_decimal = [&](HashAggregateState *state, const my_decimal &value) -> bool {
     ++m_stats.hash_scalar_decimal_values;
     state->decimal_value = true;
-    return state->decimal_sum.Add(value);
+    return state->AddDecimalValue(value);
   };
 
   for (size_t index = 0; index < aggregate_count; ++index) {
@@ -3713,15 +3713,21 @@ int VectorizedAggregateIterator::UpdateHashGroupFromBatch(HashAggregateState *ag
 
       int64_t scaled_value{0};
       bool fast_decimal{false};
-      if (!use_expression && field->type() == MYSQL_TYPE_NEWDECIMAL && info.decimal_layout.valid &&
-          chunk.width() == info.decimal_layout.total_bytes) {
-        fast_decimal = Utils::DecodePackedDecimal64(chunk.data_fast(row_idx), info.decimal_layout, &scaled_value);
+      if (!use_expression && field->type() == MYSQL_TYPE_NEWDECIMAL && info.decimal_width != 0 &&
+          chunk.width() == info.decimal_width) {
+        fast_decimal = Utils::Decimal::Load64(chunk.data_fast(row_idx), info.decimal_width, &scaled_value);
       }
       if (fast_decimal) {
-        if (state.has_value && !state.extremum_scaled_valid &&
-            state.extremum.size() == info.decimal_layout.total_bytes &&
-            Utils::DecodePackedDecimal64(state.extremum.data(), info.decimal_layout, &state.extremum_scaled)) {
-          state.extremum_scaled_valid = true;
+        if (state.has_value && !state.extremum_scaled_valid) {
+          const auto *decimal_field = down_cast<const Field_new_decimal *>(field);
+          int128_t cached{0};
+          if (state.extremum.size() == field->pack_length() &&
+              Utils::Decimal::DecodePackedToScaled(state.extremum.data(), state.extremum.size(),
+                                                   decimal_field->precision, decimal_field->decimals(), &cached) &&
+              cached >= std::numeric_limits<int64_t>::min() && cached <= std::numeric_limits<int64_t>::max()) {
+            state.extremum_scaled = static_cast<int64_t>(cached);
+            state.extremum_scaled_valid = true;
+          }
         }
         if (!state.has_value || state.extremum_scaled_valid) {
           if (state.has_value) {
@@ -3785,7 +3791,7 @@ int VectorizedAggregateIterator::UpdateHashGroupFromBatch(HashAggregateState *ag
     if (use_expression) {
       if (!m_scaled_aggregate) return kFatalError;
 
-      if (state.decimal_sum.AddScaled(expression_value, expression_scale)) return kFatalError;
+      if (state.AddDecimalScaled(expression_value, expression_scale)) return kFatalError;
 
       state.decimal_value = true;
       ++m_stats.hash_scaled_values;
@@ -3801,7 +3807,7 @@ int VectorizedAggregateIterator::UpdateHashGroupFromBatch(HashAggregateState *ag
         std::memcpy(&value, chunk.data_fast(row_idx), sizeof(value));
 
         if (m_scaled_aggregate) {
-          if (state.decimal_sum.AddScaled(value, 0)) return kFatalError;
+          if (state.AddDecimalScaled(value, 0)) return kFatalError;
 
           state.decimal_value = true;
           ++m_stats.hash_scaled_values;
@@ -3819,7 +3825,7 @@ int VectorizedAggregateIterator::UpdateHashGroupFromBatch(HashAggregateState *ag
         std::memcpy(&value, chunk.data_fast(row_idx), sizeof(value));
 
         if (m_scaled_aggregate) {
-          if (state.decimal_sum.AddScaled(value, 0)) return kFatalError;
+          if (state.AddDecimalScaled(value, 0)) return kFatalError;
 
           state.decimal_value = true;
           ++m_stats.hash_scaled_values;
@@ -3831,26 +3837,15 @@ int VectorizedAggregateIterator::UpdateHashGroupFromBatch(HashAggregateState *ag
         if (add_decimal(&state, decimal)) return kFatalError;
       } break;
       case MYSQL_TYPE_NEWDECIMAL: {
-        int64_t scaled64{0};
-        if (m_scaled_aggregate && info.decimal_layout.valid && chunk.width() == info.decimal_layout.total_bytes &&
-            Utils::DecodePackedDecimal64(chunk.data_fast(row_idx), info.decimal_layout, &scaled64)) {
-          if (state.decimal_sum.AddScaled(scaled64, field->decimals())) return kFatalError;
+        int128_t scaled{0};
+        if (m_scaled_aggregate && Utils::Decimal::DecodeSlot(field, chunk.data_fast(row_idx), chunk.width(), &scaled)) {
+          if (state.AddDecimalScaled(scaled, field->decimals())) return kFatalError;
 
           state.decimal_value = true;
           ++m_stats.hash_scaled_values;
           break;
         }
-
-        const auto *decimal_field = static_cast<const Field_new_decimal *>(field);
-        int128_t scaled;
-        if (m_scaled_aggregate && Utils::DecodePackedDecimal128(chunk.data_fast(row_idx), chunk.width(),
-                                                                decimal_field->precision, field->decimals(), &scaled)) {
-          if (state.decimal_sum.AddScaled(scaled, field->decimals())) return kFatalError;
-
-          state.decimal_value = true;
-          ++m_stats.hash_scaled_values;
-          break;
-        }
+        // Precision > 38 keeps the packed MySQL image; DecodeSlot above handles it.
 
         // Synthetic expression fields are not in the table field map, but their
         // chunk is already resolved, so decode this one field directly.
@@ -3899,7 +3894,7 @@ int VectorizedAggregateIterator::MaterializeHashGroup(const GroupState &group) {
     const HashAggregateState &state = group.aggregates[index];
 
     my_decimal total;
-    if (state.decimal_value && state.decimal_sum.Get(&total)) return kFatalError;
+    if (state.decimal_value && state.GetDecimalValue(&total)) return kFatalError;
 
     AccumulatedAggregate accumulated;
     accumulated.count = state.count;
@@ -4036,9 +4031,10 @@ int VectorizedAggregateIterator::ProcessGroupRows(bool use_batch, size_t boundar
       }
 
       for (const auto &chunk : m_batch_col_chunks)
+        // Copies normalized source slots, so keep the default normalized width
+        // and native-slot encoding instead of taking the explicit-width path.
         m_streaming_group_chunks.emplace_back(chunk.valid() ? chunk.source_field() : nullptr,
-                                              chunk.valid() ? boundary : 0, chunk.valid() ? chunk.width() : 0,
-                                              &m_aux_memory);
+                                              chunk.valid() ? boundary : 0, &m_aux_memory);
     }
 
     for (size_t col = 0; col < m_batch_col_chunks.size(); ++col) {
@@ -4330,8 +4326,13 @@ int VectorizedAggregateIterator::ProcessVectorizedAggregates(const std::pmr::vec
               info.source_field->set_null();
             } else {
               info.source_field->set_notnull();
-              info.source_field->pack(const_cast<uchar *>(info.source_field->data_ptr()), chunk.data_fast(row),
-                                      chunk.width());
+              if (chunk.holds_native_slots() && Utils::Decimal::WidthForField(info.source_field) != 0) {
+                if (!Utils::Decimal::StoreSlotToField(info.source_field, chunk.data_fast(row), chunk.width()))
+                  return kFatalError;
+              } else {
+                info.source_field->pack(const_cast<uchar *>(info.source_field->data_ptr()), chunk.data_fast(row),
+                                        chunk.width());
+              }
               m_stats.bytes_copied += chunk.width();
             }
 
@@ -4515,7 +4516,13 @@ int VectorizedAggregateIterator::ProcessVectorizedAggregates(const std::pmr::vec
             info.source_field->set_null();
           } else {
             info.source_field->set_notnull();
-            info.source_field->pack(const_cast<uchar *>(info.source_field->data_ptr()), chunk.data(row), chunk.width());
+            if (chunk.holds_native_slots() && Utils::Decimal::WidthForField(info.source_field) != 0) {
+              if (!Utils::Decimal::StoreSlotToField(info.source_field, chunk.data(row), chunk.width()))
+                return kFatalError;
+            } else {
+              info.source_field->pack(const_cast<uchar *>(info.source_field->data_ptr()), chunk.data(row),
+                                      chunk.width());
+            }
             m_stats.bytes_copied += chunk.width();
           }
 
@@ -4536,8 +4543,13 @@ int VectorizedAggregateIterator::ProcessVectorizedAggregates(const std::pmr::vec
               info.source_field->set_null();
             } else {
               info.source_field->set_notnull();
-              info.source_field->pack(const_cast<uchar *>(info.source_field->data_ptr()), chunk.data_fast(row),
-                                      chunk.width());
+              if (chunk.holds_native_slots() && Utils::Decimal::WidthForField(info.source_field) != 0) {
+                if (!Utils::Decimal::StoreSlotToField(info.source_field, chunk.data_fast(row), chunk.width()))
+                  return kFatalError;
+              } else {
+                info.source_field->pack(const_cast<uchar *>(info.source_field->data_ptr()), chunk.data_fast(row),
+                                        chunk.width());
+              }
               m_stats.bytes_copied += chunk.width();
             }
 
@@ -4582,8 +4594,13 @@ int VectorizedAggregateIterator::ProcessVectorizedAggregates(const std::pmr::vec
             info.source_field->set_null();
           } else {
             info.source_field->set_notnull();
-            info.source_field->pack(const_cast<uchar *>(info.source_field->data_ptr()), chunk.data_fast(row),
-                                    chunk.width());
+            if (chunk.holds_native_slots() && Utils::Decimal::WidthForField(info.source_field) != 0) {
+              if (!Utils::Decimal::StoreSlotToField(info.source_field, chunk.data_fast(row), chunk.width()))
+                return kFatalError;
+            } else {
+              info.source_field->pack(const_cast<uchar *>(info.source_field->data_ptr()), chunk.data_fast(row),
+                                      chunk.width());
+            }
             m_stats.bytes_copied += chunk.width();
           }
 
@@ -4633,8 +4650,8 @@ int VectorizedAggregateIterator::ReduceSingleAggregateRange(const std::pmr::vect
   }
 
   if ((info.type == Item_sum::SUM_FUNC || info.type == Item_sum::AVG_FUNC) &&
-      info.source_field->type() == MYSQL_TYPE_NEWDECIMAL && info.decimal_layout.valid &&
-      chunk.width() == info.decimal_layout.total_bytes) {
+      info.source_field->type() == MYSQL_TYPE_NEWDECIMAL && info.decimal_width != 0 &&
+      chunk.width() == info.decimal_width) {
     int128_t total{0};
     size_t non_null{0};
     for (size_t i = 0; i < row_count; ++i) {
@@ -4642,7 +4659,7 @@ int VectorizedAggregateIterator::ReduceSingleAggregateRange(const std::pmr::vect
       if (chunk.nullable_fast(row)) continue;
 
       int64_t value{0};
-      if (!Utils::DecodePackedDecimal64(chunk.data_fast(row), info.decimal_layout, &value)) return -1;
+      if (!Utils::Decimal::Load64(chunk.data_fast(row), info.decimal_width, &value)) return -1;
 
       total += value;
       ++non_null;
@@ -5226,6 +5243,9 @@ void VectorizedAggregateIterator::RequestPackedReductions() {
     }
     // Only the fixed-width integer shapes BITPACK stores can be reduced.
     if (bits != 0 && Utils::Util::is_string(info.source_field->type())) bits = 0;
+    // A packed native DECIMAL code is a scaled integer; the reduction reports
+    // it without the column scale, so take the value path instead.
+    if (bits != 0 && Utils::Decimal::WidthForField(info.source_field) != 0) bits = 0;
 
     Want &want = want_for(info.batch_chunk_idx);
     if (bits == 0)
@@ -5341,7 +5361,10 @@ void VectorizedAggregateIterator::ResolveGroupKeyFields() {
       gk.encoding = GroupKeyField::Encoding::kInt32;
     else if (!field->is_unsigned() && gk.type == MYSQL_TYPE_LONGLONG && width == sizeof(int64_t))
       gk.encoding = GroupKeyField::Encoding::kInt64;
-    else if (IsRawBytesGroupKeyType(gk.type) && width == field->pack_length())
+    else if (IsRawBytesGroupKeyType(gk.type) &&
+             width == (Utils::Decimal::WidthForField(field) != 0
+                           ? static_cast<size_t>(Utils::Decimal::WidthForField(field))
+                           : field->pack_length()))
       gk.encoding = GroupKeyField::Encoding::kRawBytes;
     else
       gk.encoding = GroupKeyField::Encoding::kGeneric;
@@ -5467,15 +5490,11 @@ bool VectorizedAggregateIterator::AnalyzeAggregatesForVectorization() {
 
     info.source_field_table_index = info.source_field ? static_cast<uint16_t>(info.source_field->field_index()) : 0;
     info.field_index = m_vectorizer.aggregate_infos.size();
-    info.decimal_layout = Utils::Decimal64Layout{};
+    info.decimal_width = 0;
     if (info.source_field != nullptr && info.source_field->type() == MYSQL_TYPE_NEWDECIMAL) {
       const auto *decimal_field = down_cast<Field_new_decimal *>(info.source_field);
-      if (decimal_field->precision <= 18 &&
-          Utils::BuildDecimal64Layout(decimal_field->precision, decimal_field->decimals(), &info.decimal_layout) &&
-          info.decimal_layout.total_bytes == info.source_field->pack_length()) {
-      } else {
-        info.decimal_layout = Utils::Decimal64Layout{};
-      }
+      const uint8_t native_width = Utils::Decimal::WidthForPrecision(decimal_field->precision);
+      if (native_width != 0 && native_width <= sizeof(int64_t)) info.decimal_width = native_width;
     }
 
     if (!ShannonBase::Utils::Grow(m_vectorizer.aggregate_infos, m_vectorizer.aggregate_infos.size() + 1)) {
@@ -5750,7 +5769,8 @@ bool VectorizedAggregateIterator::CanEvaluateExpressionsFromBatch() const {
       auto it = field != nullptr ? m_field_to_batch_chunk_idx.find(field) : m_field_to_batch_chunk_idx.end();
       if (it == m_field_to_batch_chunk_idx.end() || it->second >= m_batch_col_chunks.size() ||
           !m_batch_col_chunks[it->second].valid() || Utils::Util::is_string(field->type()) ||
-          Utils::Util::is_off_page(field) || m_batch_col_chunks[it->second].width() != field->pack_length())
+          Utils::Util::is_off_page(field) ||
+          m_batch_col_chunks[it->second].width() != Utils::Util::normalized_length(field))
         return false;
     }
   }

@@ -42,6 +42,7 @@
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
 #include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/include/rapid_types.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 
 namespace ShannonBase {
 namespace Imcs {
@@ -272,6 +273,12 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
 
   // Fixed-width values go through the MySQL Field adapter.
   inline void ProcessNumericField(Field *field, const ShannonBase::Executor::ColumnChunk &col_chunk, size_t rowid) {
+    if (col_chunk.holds_native_slots() && Utils::Decimal::WidthForField(field) != 0) {
+      if (!Utils::Decimal::StoreSlotToField(field, col_chunk.data_fast(rowid), col_chunk.width()))
+        my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid could not decode a DECIMAL value");
+      return;
+    }
+
     ut_a(col_chunk.width() == field->pack_length());
     field->pack(field->field_ptr(), col_chunk.data_fast(rowid), col_chunk.width());
   }

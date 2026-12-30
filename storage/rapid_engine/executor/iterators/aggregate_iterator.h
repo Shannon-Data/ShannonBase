@@ -62,7 +62,7 @@
 #include "storage/rapid_engine/include/rapid_types.h"
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
-#include "storage/rapid_engine/utils/decimal_sum.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 
 // Callers drive this like any other RowIterator: Init(), then Read() until
 // HA_ERR_END_OF_FILE. BatchRead is used when the source is a BatchReadable.
@@ -384,7 +384,8 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
       // vectorized route feeds Item_sum::add_value() directly.
       Item *value_expr{nullptr};
       std::shared_ptr<const Compress::Dictionary::OrderRanks> dictionary_order;
-      Utils::Decimal64Layout decimal_layout;
+      // Native scaled-decimal slot width (2/4/8); 0 when not an int64-scale fast path.
+      uint8_t decimal_width{0};
       const int128_t *expression_values{nullptr};
       const uint8_t *expression_nulls{nullptr};
       unsigned expression_scale{0};
@@ -498,7 +499,11 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     std::pmr::memory_resource *m_upstream{nullptr};
   };
 
+ public:
+  // Exposed for unit tests of the native scaled-decimal accumulator.
   struct HashAggregateState {
+    static constexpr unsigned kUnsetDecimalScale{DECIMAL_MAX_SCALE + 1};
+
     explicit HashAggregateState(std::pmr::memory_resource *resource) : extremum(resource) {}
     HashAggregateState(HashAggregateState &&) noexcept = default;
     HashAggregateState &operator=(HashAggregateState &&) noexcept = default;
@@ -508,7 +513,65 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     bool decimal_value{false};
     double real_sum{0.0};
 
-    Utils::DecimalSum decimal_sum;
+    // Native scaled-integer accumulator: value = scaled_sum / 10^decimal_scale.
+    // Promotes to my_decimal only when a scale mismatch or int128 overflow
+    // requires it; the wide value is then authoritative.
+    int128_t decimal_scaled_sum{0};
+    unsigned decimal_scale{kUnsetDecimalScale};
+    std::unique_ptr<my_decimal> decimal_wide_sum{};
+
+    void ClearDecimal() {
+      decimal_scaled_sum = 0;
+      decimal_scale = kUnsetDecimalScale;
+      decimal_wide_sum.reset();
+    }
+
+    bool AddDecimalScaled(int128_t value, unsigned scale) {
+      if (scale > DECIMAL_MAX_SCALE) return true;
+      if (decimal_scale == kUnsetDecimalScale) decimal_scale = scale;
+      int128_t result{0};
+      if (!decimal_wide_sum && decimal_scale == scale && !SHANNON_ADD_OVERFLOW(decimal_scaled_sum, value, &result)) {
+        decimal_scaled_sum = result;
+        return false;
+      }
+
+      my_decimal decimal;
+      if (!Utils::Decimal::ScaledToMyDecimal(value, scale, &decimal)) return true;
+      return AddDecimalValue(decimal);
+    }
+
+    bool AddDecimalValue(const my_decimal &value) {
+      if (!decimal_wide_sum && decimal_scale == kUnsetDecimalScale) return SetDecimalValue(value);
+      if (!decimal_wide_sum) {
+        my_decimal initial;
+        if (GetDecimalValue(&initial)) return true;
+        decimal_wide_sum = std::make_unique<my_decimal>(initial);
+      }
+
+      my_decimal result;
+      if (my_decimal_add(E_DEC_FATAL_ERROR, &result, decimal_wide_sum.get(), &value) > 1) return true;
+      *decimal_wide_sum = result;
+      return false;
+    }
+
+    bool SetDecimalValue(const my_decimal &value) {
+      if (decimal_wide_sum)
+        *decimal_wide_sum = value;
+      else
+        decimal_wide_sum = std::make_unique<my_decimal>(value);
+      return false;
+    }
+
+    bool GetDecimalValue(my_decimal *result) const {
+      if (decimal_wide_sum) {
+        *result = *decimal_wide_sum;
+        return false;
+      }
+
+      return !Utils::Decimal::ScaledToMyDecimal(decimal_scaled_sum,
+                                                decimal_scale == kUnsetDecimalScale ? 0 : decimal_scale, result);
+    }
+
     std::pmr::vector<uchar> extremum;
     int64_t extremum_scaled{0};
     // Optional acceleration only. The canonical row image remains authoritative
@@ -517,6 +580,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     bool extremum_scaled_valid{false};
   };
 
+ private:
   // Canonical fixed-width keys (including NULL tags) live in the group slot.
   // Larger collation keys refer to stable storage owned by the arena.
   struct GroupKey {

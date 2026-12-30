@@ -27,10 +27,11 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <limits>
+#include <memory_resource>
 #include <string>
+#include <utility>
 #include "sql-common/my_decimal.h"
-#include "storage/rapid_engine/utils/decimal64.h"
-#include "storage/rapid_engine/utils/decimal_sum.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 
 #include "sql/join_optimizer/access_path.h"
 #include "sql/join_optimizer/cost_model.h"
@@ -41,11 +42,12 @@
 #include "storage/rapid_engine/optimizer/optimizer.h"
 #include "storage/rapid_engine/optimizer/rules/cost_refinement.h"
 using AggregateOrderEstimator = ShannonBase::Optimizer::RpdCostEstimator::AggregateOrderEstimator;
+using ShannonBase::Executor::VectorizedAggregateIterator;
 
 TEST(RapidPackedDecimal, WideDeclaredPrecisionsPreserveExactScaledSums) {
   for (unsigned precision = 1; precision <= DECIMAL_MAX_PRECISION; ++precision) {
     for (unsigned scale = 0; scale <= precision && scale <= DECIMAL_MAX_SCALE; ++scale) {
-      ShannonBase::Utils::DecimalSum sum;
+      VectorizedAggregateIterator::HashAggregateState sum(std::pmr::get_default_resource());
       my_decimal expected;
       for (int n = 0; n < 32; ++n) {
         std::string text = std::to_string((n * 1777 + 1) % 100000);
@@ -58,17 +60,17 @@ TEST(RapidPackedDecimal, WideDeclaredPrecisionsPreserveExactScaledSums) {
         std::array<uchar, 64> packed{};
         ASSERT_EQ(E_DEC_OK, my_decimal2binary(E_DEC_FATAL_ERROR, &value, packed.data(), precision, scale));
         __int128 scaled;
-        ASSERT_TRUE(ShannonBase::Utils::DecodePackedDecimal128(packed.data(), decimal_bin_size(precision, scale),
+        ASSERT_TRUE(ShannonBase::Utils::Decimal::DecodePackedToScaled(packed.data(), decimal_bin_size(precision, scale),
                                                                precision, scale, &scaled));
-        ASSERT_FALSE(sum.AddScaled(scaled, scale));
+        ASSERT_FALSE(sum.AddDecimalScaled(scaled, scale));
         ASSERT_EQ(E_DEC_OK, my_decimal_add(E_DEC_FATAL_ERROR, &next, &expected, &value));
         expected = next;
-        ASSERT_FALSE(sum.Get(&actual));
+        ASSERT_FALSE(sum.GetDecimalValue(&actual));
         EXPECT_EQ(0, my_decimal_cmp(&actual, &expected)) << text << " DECIMAL(" << precision << ',' << scale << ')';
       }
-      ShannonBase::Utils::DecimalSum copy = sum;
+      VectorizedAggregateIterator::HashAggregateState copy(std::move(sum));
       my_decimal actual;
-      ASSERT_FALSE(copy.Get(&actual));
+      ASSERT_FALSE(copy.GetDecimalValue(&actual));
       EXPECT_EQ(0, my_decimal_cmp(&actual, &expected));
     }
   }
@@ -76,17 +78,17 @@ TEST(RapidPackedDecimal, WideDeclaredPrecisionsPreserveExactScaledSums) {
 
 TEST(RapidPackedDecimal, ScaledOverflowPromotesWithoutWrappingOrLosingCancellation) {
   const auto maximum = static_cast<__int128>((static_cast<unsigned __int128>(1) << 127) - 1);
-  ShannonBase::Utils::DecimalSum sum;
-  ASSERT_FALSE(sum.AddScaled(maximum, 0));
-  ASSERT_FALSE(sum.AddScaled(1, 0));
-  EXPECT_FALSE(sum.scaled());
+  VectorizedAggregateIterator::HashAggregateState sum(std::pmr::get_default_resource());
+  ASSERT_FALSE(sum.AddDecimalScaled(maximum, 0));
+  ASSERT_FALSE(sum.AddDecimalScaled(1, 0));
+  EXPECT_NE(nullptr, sum.decimal_wide_sum.get());
   const std::string text = "170141183460469231731687303715884105728";
   my_decimal expected, actual;
   ASSERT_EQ(E_DEC_OK, str2my_decimal(E_DEC_FATAL_ERROR, text.data(), text.size(), &my_charset_latin1, &expected));
-  ASSERT_FALSE(sum.Get(&actual));
+  ASSERT_FALSE(sum.GetDecimalValue(&actual));
   EXPECT_EQ(0, my_decimal_cmp(&actual, &expected));
-  ASSERT_FALSE(sum.AddScaled(-maximum, 0));
-  ASSERT_FALSE(sum.Get(&actual));
+  ASSERT_FALSE(sum.AddDecimalScaled(-maximum, 0));
+  ASSERT_FALSE(sum.GetDecimalValue(&actual));
   longlong value{0};
   ASSERT_EQ(E_DEC_OK, my_decimal2int(E_DEC_FATAL_ERROR, &actual, false, &value));
   EXPECT_EQ(1, value);
@@ -99,18 +101,18 @@ TEST(RapidPackedDecimal, SpillRestoreAndWideFallbackRetainMysqlDecimalRange) {
   std::array<uchar, 64> packed{};
   ASSERT_EQ(E_DEC_OK, my_decimal2binary(E_DEC_FATAL_ERROR, &expected, packed.data(), 65, 0));
   __int128 scaled{0};
-  EXPECT_FALSE(ShannonBase::Utils::DecodePackedDecimal128(packed.data(), decimal_bin_size(65, 0), 65, 0, &scaled));
-  ShannonBase::Utils::DecimalSum wide;
-  ASSERT_FALSE(wide.Add(expected));
-  EXPECT_FALSE(wide.scaled());
-  ShannonBase::Utils::DecimalSum restored;
-  ASSERT_FALSE(wide.Get(&actual));
-  restored.Set(actual);
-  EXPECT_FALSE(restored.scaled());
-  ASSERT_FALSE(restored.Get(&actual));
+  EXPECT_FALSE(ShannonBase::Utils::Decimal::DecodePackedToScaled(packed.data(), decimal_bin_size(65, 0), 65, 0, &scaled));
+  VectorizedAggregateIterator::HashAggregateState wide(std::pmr::get_default_resource());
+  ASSERT_FALSE(wide.AddDecimalValue(expected));
+  EXPECT_NE(nullptr, wide.decimal_wide_sum.get());
+  VectorizedAggregateIterator::HashAggregateState restored(std::pmr::get_default_resource());
+  ASSERT_FALSE(wide.GetDecimalValue(&actual));
+  restored.SetDecimalValue(actual);
+  EXPECT_NE(nullptr, restored.decimal_wide_sum.get());
+  ASSERT_FALSE(restored.GetDecimalValue(&actual));
   EXPECT_EQ(0, my_decimal_cmp(&actual, &expected));
-  restored = wide;
-  ASSERT_FALSE(restored.Get(&actual));
+  restored = std::move(wide);
+  ASSERT_FALSE(restored.GetDecimalValue(&actual));
   EXPECT_EQ(0, my_decimal_cmp(&actual, &expected));
 }
 
@@ -124,18 +126,18 @@ TEST(RapidPackedDecimal, MinimumScaledIntegerAndNegativeOverflowAreExact) {
   std::array<uchar, 64> packed{};
   ASSERT_EQ(E_DEC_OK, my_decimal2binary(E_DEC_FATAL_ERROR, &expected, packed.data(), 39, 0));
   __int128 decoded{0};
-  ASSERT_TRUE(ShannonBase::Utils::DecodePackedDecimal128(packed.data(), decimal_bin_size(39, 0), 39, 0, &decoded));
+  ASSERT_TRUE(ShannonBase::Utils::Decimal::DecodePackedToScaled(packed.data(), decimal_bin_size(39, 0), 39, 0, &decoded));
   EXPECT_EQ(minimum, decoded);
-  ShannonBase::Utils::DecimalSum sum;
-  ASSERT_FALSE(sum.AddScaled(minimum, 0));
-  ASSERT_FALSE(sum.Get(&actual));
+  VectorizedAggregateIterator::HashAggregateState sum(std::pmr::get_default_resource());
+  ASSERT_FALSE(sum.AddDecimalScaled(minimum, 0));
+  ASSERT_FALSE(sum.GetDecimalValue(&actual));
   EXPECT_EQ(0, my_decimal_cmp(&actual, &expected));
-  ASSERT_FALSE(sum.AddScaled(-1, 0));
-  EXPECT_FALSE(sum.scaled());
+  ASSERT_FALSE(sum.AddDecimalScaled(-1, 0));
+  EXPECT_NE(nullptr, sum.decimal_wide_sum.get());
   const std::string below_minimum = "-170141183460469231731687303715884105729";
   ASSERT_EQ(E_DEC_OK, str2my_decimal(E_DEC_FATAL_ERROR, below_minimum.data(), below_minimum.size(), &my_charset_latin1,
                                      &expected));
-  ASSERT_FALSE(sum.Get(&actual));
+  ASSERT_FALSE(sum.GetDecimalValue(&actual));
   EXPECT_EQ(0, my_decimal_cmp(&actual, &expected));
 }
 
@@ -155,7 +157,7 @@ TEST(RapidPackedDecimal, MatchesMysqlEncodingAtEverySupportedPrecisionAndScale) 
         ASSERT_EQ(E_DEC_OK, my_decimal2binary(E_DEC_FATAL_ERROR, &value, packed.data(), precision, scale));
         const auto original = packed;
         int64_t actual = 0;
-        ASSERT_TRUE(ShannonBase::Utils::DecodePackedDecimal64(packed.data(), decimal_bin_size(precision, scale),
+        ASSERT_TRUE(ShannonBase::Utils::Decimal::DecodePackedDecimal64(packed.data(), decimal_bin_size(precision, scale),
                                                               precision, scale, &actual));
         EXPECT_EQ(expected, actual) << text << " DECIMAL(" << precision << ',' << scale << ')';
         EXPECT_EQ(original, packed);
@@ -167,13 +169,13 @@ TEST(RapidPackedDecimal, MatchesMysqlEncodingAtEverySupportedPrecisionAndScale) 
 TEST(RapidPackedDecimal, RejectsUnsupportedOrInvalidLayouts) {
   std::array<uint8_t, 16> bytes{};
   int64_t out = 123;
-  EXPECT_FALSE(ShannonBase::Utils::DecodePackedDecimal64(nullptr, 1, 1, 0, &out));
-  EXPECT_FALSE(ShannonBase::Utils::DecodePackedDecimal64(bytes.data(), 0, 1, 0, &out));
-  EXPECT_FALSE(ShannonBase::Utils::DecodePackedDecimal64(bytes.data(), 1, 0, 0, &out));
-  EXPECT_FALSE(ShannonBase::Utils::DecodePackedDecimal64(bytes.data(), 9, 19, 0, &out));
-  EXPECT_FALSE(ShannonBase::Utils::DecodePackedDecimal64(bytes.data(), 1, 1, 2, &out));
+  EXPECT_FALSE(ShannonBase::Utils::Decimal::DecodePackedDecimal64(nullptr, 1, 1, 0, &out));
+  EXPECT_FALSE(ShannonBase::Utils::Decimal::DecodePackedDecimal64(bytes.data(), 0, 1, 0, &out));
+  EXPECT_FALSE(ShannonBase::Utils::Decimal::DecodePackedDecimal64(bytes.data(), 1, 0, 0, &out));
+  EXPECT_FALSE(ShannonBase::Utils::Decimal::DecodePackedDecimal64(bytes.data(), 9, 19, 0, &out));
+  EXPECT_FALSE(ShannonBase::Utils::Decimal::DecodePackedDecimal64(bytes.data(), 1, 1, 2, &out));
   bytes[0] = 0xff;  // Positive single-digit group 127 is not a decimal digit.
-  EXPECT_FALSE(ShannonBase::Utils::DecodePackedDecimal64(bytes.data(), 1, 1, 0, &out));
+  EXPECT_FALSE(ShannonBase::Utils::Decimal::DecodePackedDecimal64(bytes.data(), 1, 1, 0, &out));
   EXPECT_EQ(123, out);
 }
 

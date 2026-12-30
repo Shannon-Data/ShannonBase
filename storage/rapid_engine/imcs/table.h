@@ -44,6 +44,7 @@
 #include "storage/rapid_engine/imcs/index/key_codec.h"
 #include "storage/rapid_engine/imcs/table0meta.h"
 #include "storage/rapid_engine/trx/transaction.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 
 class TABLE;
 class Field;
@@ -724,6 +725,13 @@ class Table : public RpdTable {
         // Non-dictionary-encoded string: stored inline at full width.
         fld->store(reinterpret_cast<const char *>(cell), width, fld->charset());
       }
+      return ShannonBase::SHANNON_SUCCESS;
+    }
+
+    // Native DECIMAL slots hold a scaled integer and must be re-encoded into
+    // MySQL's packed record image before copying into the Field.
+    if (Utils::Decimal::WidthForField(fld) != 0) {
+      if (!Utils::Decimal::StoreSlotToField(fld, cell, width)) return HA_ERR_GENERIC;
       return ShannonBase::SHANNON_SUCCESS;
     }
 

@@ -33,6 +33,7 @@ static_assert(sizeof(::shannonbase_utils_tpp_scope_probe) > 0,
               "utils.tpp must be included at global scope, not inside a namespace");
 
 #include "storage/rapid_engine/utils/utils.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 
 namespace ShannonBase {
 namespace Utils {
@@ -243,8 +244,19 @@ T Util::get_field_numeric_typed(Field *field, enum_field_types field_type, bool 
     } break;
     case MYSQL_TYPE_NEWDECIMAL: {
       auto new_field = down_cast<Field_new_decimal *>(field);
-      int prec = new_field->precision;
-      int scale = new_field->decimals();
+      const int prec = new_field->precision;
+      const int scale = new_field->decimals();
+      const uint8_t native_width = Decimal::WidthForPrecision(static_cast<unsigned>(prec));
+      if (native_width != 0) {
+        int128_t scaled{0};
+        if (Decimal::Load(data_ptr, native_width, &scaled)) {
+          data_val = safe_cast(Decimal::ScaledToDouble(scaled, static_cast<unsigned>(scale)));
+        } else {
+          data_val = safe_cast(0);
+        }
+        break;
+      }
+
       my_decimal dv;
       double tmp_val;
       auto ret = binary2my_decimal(E_DEC_FATAL_ERROR & ~E_DEC_OVERFLOW, data_ptr, &dv, prec, scale, true);

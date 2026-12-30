@@ -25,6 +25,7 @@
 */
 #include "storage/rapid_engine/executor/iterators/limit_iterator.h"
 
+#include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace ShannonBase {
@@ -160,7 +161,8 @@ bool VectorizedLimitIterator::CanVectorize(const Prealloced_array<TABLE *, 4> &t
       Field *field = table->field[i];
       if (Utils::Util::is_off_page(field)) return false;
 
-      if (!Utils::Util::is_string(field->type()) && Utils::Util::normalized_length(field) != field->pack_length())
+      if (!Utils::Util::is_string(field->type()) &&
+          (Utils::Decimal::WidthForField(field) != 0 || Utils::Util::normalized_length(field) != field->pack_length()))
         return false;
     }
   }

@@ -48,7 +48,7 @@
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
 #include "storage/rapid_engine/monitor/rapid_monitor.h"
 #include "storage/rapid_engine/optimizer/optimizer.h"
-#include "storage/rapid_engine/utils/decimal64.h"
+#include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/utils.h"
 
 namespace {
@@ -114,7 +114,7 @@ void CardinalityObservation::Finish(THD *thd, const char *operator_name, size_t 
 }
 
 ColumnChunk::ColumnChunk(Field *mysql_fld, size_t chunk_size, ResMgmt::BoundedMemoryResource *memory)
-    : m_memory(memory), m_source_fld(mysql_fld), m_current_size(0), m_chunk_size(chunk_size) {
+    : m_memory(memory), m_source_fld(mysql_fld), m_current_size(0), m_chunk_size(chunk_size), m_native_slots(true) {
   if (mysql_fld) {
     m_type = mysql_fld->type();
     m_field_width = Utils::Util::normalized_length(mysql_fld);
@@ -132,7 +132,8 @@ ColumnChunk::ColumnChunk(Field *mysql_fld, size_t chunk_size, size_t field_width
       m_source_fld(mysql_fld),
       m_field_width(field_width),
       m_current_size(0),
-      m_chunk_size(chunk_size) {
+      m_chunk_size(chunk_size),
+      m_native_slots(false) {
   if (mysql_fld) {
     m_type = mysql_fld->type();
     m_field_index = static_cast<uint16_t>(mysql_fld->field_index());
@@ -318,6 +319,7 @@ ColumnChunk::ColumnChunk(ColumnChunk &&other) noexcept
       m_deferred(other.m_deferred),
       m_varlen_capable(other.m_varlen_capable),
       m_varlen_payloads(other.m_varlen_payloads),
+      m_native_slots(other.m_native_slots),
       m_payload(std::move(other.m_payload)),
       m_payload_size(other.m_payload_size),
       m_payload_capacity(other.m_payload_capacity) {
@@ -335,6 +337,7 @@ ColumnChunk::ColumnChunk(ColumnChunk &&other) noexcept
   other.m_deferred = false;
   other.m_varlen_capable = false;
   other.m_varlen_payloads = false;
+  other.m_native_slots = true;
   other.m_payload_size = 0;
   other.m_payload_capacity = 0;
 }
@@ -366,6 +369,7 @@ void ColumnChunk::swap(ColumnChunk &other) {
   std::swap(m_deferred, other.m_deferred);
   std::swap(m_varlen_capable, other.m_varlen_capable);
   std::swap(m_varlen_payloads, other.m_varlen_payloads);
+  std::swap(m_native_slots, other.m_native_slots);
   std::swap(m_payload, other.m_payload);
   std::swap(m_payload_size, other.m_payload_size);
   std::swap(m_payload_capacity, other.m_payload_capacity);
@@ -433,6 +437,7 @@ void ColumnChunk::copy_from(const ColumnChunk &other) {
   m_deferred = other.m_deferred;
   m_varlen_capable = other.m_varlen_capable;
   m_varlen_payloads = other.m_varlen_payloads;
+  m_native_slots = other.m_native_slots;
 
   // A failed allocation leaves this copy invalid; checked by valid().
   if (!initialize_buffers()) return;
@@ -470,6 +475,7 @@ bool ColumnChunk::reset(Field *mysql_fld, size_t chunk_size) {
 
   m_source_fld = mysql_fld;
   m_chunk_size = chunk_size;
+  m_native_slots = true;
 
   if (mysql_fld) {
     m_type = mysql_fld->type();
@@ -866,27 +872,6 @@ static inline uint get_decimal_scale(Field *field) {
 }
 
 /**
- * @brief Precision (total digits) of a DECIMAL field, 0 otherwise.
- */
-static uint get_decimal_precision(Field *field) {
-  if (field && field->type() == MYSQL_TYPE_NEWDECIMAL) {
-    Field_new_decimal *dec_field = static_cast<Field_new_decimal *>(field);
-    return dec_field->precision;
-  }
-
-  return 0;
-}
-
-/**
- * @brief True when the DECIMAL fits int64_t exactly (precision <= 18).
- */
-static bool can_use_int64_for_decimal(Field *field) {
-  if (!field || field->type() != MYSQL_TYPE_NEWDECIMAL) return false;
-
-  return get_decimal_precision(field) <= 18;
-}
-
-/**
  * @brief Convert a scaled int64_t back to my_decimal.
  */
 static void int64_to_my_decimal(int64_t val, uint scale, my_decimal *dec) {
@@ -905,8 +890,8 @@ static void int64_to_my_decimal(int64_t val, uint scale, my_decimal *dec) {
   my_decimal scale_factor_dec;
   int64_t scale_factor = get_scale_factor(scale);
   if (scale_factor == 0) {
-    // Unreachable while callers stay behind can_use_int64_for_decimal(); guard
-    // anyway so an unrepresentable scale cannot become a division by zero.
+    // Unreachable while callers keep scale within int64; guard anyway so an
+    // unrepresentable scale cannot become a division by zero.
     *dec = val_dec;
     return;
   }
@@ -937,33 +922,20 @@ inline void add_decimal(my_decimal *total, const my_decimal &delta) {
 }
 
 my_decimal decimal_from_scaled_int128(int128_t value, unsigned scale) {
-  char text[DECIMAL_MAX_PRECISION + 4];
-  char *end = text + sizeof(text), *cursor = end;
-  const bool negative = value < 0;
-  uint128_t magnitude = negative ? static_cast<uint128_t>(-(value + 1)) + 1 : static_cast<uint128_t>(value);
-  unsigned digits{0};
-  do {
-    if (scale != 0 && digits == scale) *--cursor = '.';
-    *--cursor = static_cast<char>('0' + static_cast<int>(magnitude % 10));
-    magnitude /= 10;
-    ++digits;
-  } while (magnitude != 0 || digits <= scale);
-  if (negative) *--cursor = '-';
-
   my_decimal result;
-  if (str2my_decimal(E_DEC_FATAL_ERROR, cursor, end - cursor, &my_charset_bin, &result) > 1)
-    int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
+  if (!Utils::Decimal::ScaledToMyDecimal(value, scale, &result)) int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
   return result;
 }
 
-bool fast_decimal_layout(const ColumnChunk &chunk, Utils::Decimal64Layout *layout) {
-  Field *source_field = chunk.source_field();
-  if (!can_use_int64_for_decimal(source_field)) return false;
+// True when the chunk carries native scaled-decimal slots matching its field.
+bool native_decimal_width(const ColumnChunk &chunk, uint8_t *width) {
+  if (!chunk.holds_native_slots()) return false;
 
-  if (!Utils::BuildDecimal64Layout(get_decimal_precision(source_field), get_decimal_scale(source_field), layout))
-    return false;
+  const uint8_t native_width = Utils::Decimal::WidthForField(chunk.source_field());
+  if (native_width == 0 || chunk.width() != native_width) return false;
 
-  return chunk.width() == layout->total_bytes;
+  *width = native_width;
+  return true;
 }
 
 }  // namespace
@@ -979,7 +951,11 @@ static my_decimal scalar_sum_as_decimal(const ColumnChunk &chunk, size_t row_cou
     if (chunk.nullable(row)) continue;
 
     source_field->set_notnull();
-    source_field->pack(const_cast<uchar *>(source_field->data_ptr()), chunk.data(row), chunk.width());
+    if (chunk.holds_native_slots() && Utils::Decimal::WidthForField(source_field) != 0) {
+      if (!Utils::Decimal::StoreSlotToField(source_field, chunk.data(row), chunk.width())) continue;
+    } else {
+      source_field->pack(const_cast<uchar *>(source_field->data_ptr()), chunk.data(row), chunk.width());
+    }
     my_decimal value;
     source_field->val_decimal(&value);
     add_decimal(&total, value);
@@ -1078,7 +1054,11 @@ static my_decimal sum_integer_chunk_as_decimal(const ColumnChunk &chunk, size_t 
       if (chunk.nullable(row)) continue;
 
       source_field->set_notnull();
-      source_field->pack(const_cast<uchar *>(source_field->data_ptr()), chunk.data(row), width);
+      if (chunk.holds_native_slots() && Utils::Decimal::WidthForField(source_field) != 0) {
+        if (!Utils::Decimal::StoreSlotToField(source_field, chunk.data(row), width)) continue;
+      } else {
+        source_field->pack(const_cast<uchar *>(source_field->data_ptr()), chunk.data(row), width);
+      }
       my_decimal value;
       source_field->val_decimal(&value);
       add_decimal(&total, value);
@@ -1106,7 +1086,11 @@ my_decimal ColumnChunk::genericMin<my_decimal>(size_t row_count) const {
       source_field->set_notnull();
       const uchar *row_data = data(i);
       size_t data_len = width();
-      source_field->pack(const_cast<uchar *>(source_field->data_ptr()), row_data, data_len);
+      if (holds_native_slots() && Utils::Decimal::WidthForField(source_field) != 0) {
+        if (!Utils::Decimal::StoreSlotToField(source_field, row_data, data_len)) continue;
+      } else {
+        source_field->pack(const_cast<uchar *>(source_field->data_ptr()), row_data, data_len);
+      }
 
       my_decimal val;
       source_field->val_decimal(&val);
@@ -1138,7 +1122,11 @@ my_decimal ColumnChunk::genericMax<my_decimal>(size_t row_count) const {
       source_field->set_notnull();
       const uchar *row_data = data(i);
       size_t data_len = width();
-      source_field->pack(const_cast<uchar *>(source_field->data_ptr()), row_data, data_len);
+      if (holds_native_slots() && Utils::Decimal::WidthForField(source_field) != 0) {
+        if (!Utils::Decimal::StoreSlotToField(source_field, row_data, data_len)) continue;
+      } else {
+        source_field->pack(const_cast<uchar *>(source_field->data_ptr()), row_data, data_len);
+      }
       my_decimal val;
       source_field->val_decimal(&val);
       if (!found || decimal_cmp(&val, &max_val) > 0) {
@@ -1169,14 +1157,14 @@ my_decimal ColumnChunk::Sum<my_decimal>(size_t row_count) const {
     return result;
   }
 
-  Utils::Decimal64Layout layout;
-  if (fast_decimal_layout(*this, &layout)) {
+  uint8_t native_width{0};
+  if (native_decimal_width(*this, &native_width)) {
     int128_t sum{0};
     for (size_t i = 0; i < row_count; ++i) {
       if (nullable_fast(i)) continue;
 
-      int64_t value;
-      if (!Utils::DecodePackedDecimal64(data_fast(i), layout, &value)) return genericSum<my_decimal>(row_count);
+      int128_t value{0};
+      if (!Utils::Decimal::Load(data_fast(i), native_width, &value)) return genericSum<my_decimal>(row_count);
 
       sum += value;
     }
@@ -1197,15 +1185,15 @@ my_decimal ColumnChunk::Min<my_decimal>(size_t row_count) const {
     return result;
   }
 
-  Utils::Decimal64Layout layout;
-  if (fast_decimal_layout(*this, &layout)) {
+  uint8_t native_width{0};
+  if (native_decimal_width(*this, &native_width)) {
     bool found{false};
-    int64_t best{0};
+    int128_t best{0};
     for (size_t i = 0; i < row_count; ++i) {
       if (nullable_fast(i)) continue;
 
-      int64_t value;
-      if (!Utils::DecodePackedDecimal64(data_fast(i), layout, &value)) return genericMin<my_decimal>(row_count);
+      int128_t value{0};
+      if (!Utils::Decimal::Load(data_fast(i), native_width, &value)) return genericMin<my_decimal>(row_count);
 
       if (!found || value < best) {
         best = value;
@@ -1233,15 +1221,15 @@ my_decimal ColumnChunk::Max<my_decimal>(size_t row_count) const {
     return result;
   }
 
-  Utils::Decimal64Layout layout;
-  if (fast_decimal_layout(*this, &layout)) {
+  uint8_t native_width{0};
+  if (native_decimal_width(*this, &native_width)) {
     bool found{false};
-    int64_t best{0};
+    int128_t best{0};
     for (size_t i = 0; i < row_count; ++i) {
       if (nullable_fast(i)) continue;
 
-      int64_t value;
-      if (!Utils::DecodePackedDecimal64(data_fast(i), layout, &value)) return genericMax<my_decimal>(row_count);
+      int128_t value{0};
+      if (!Utils::Decimal::Load(data_fast(i), native_width, &value)) return genericMax<my_decimal>(row_count);
 
       if (!found || value > best) {
         best = value;
@@ -1868,6 +1856,9 @@ bool VectorizedFilterIterator::StoreChunkValue(Field *field, const ColumnChunk &
     return field->store(decoded.data(), decoded.size(), field->charset()) == TYPE_OK;
   }
 
+  if (chunk.holds_native_slots() && Utils::Decimal::WidthForField(field) != 0)
+    return Utils::Decimal::StoreSlotToField(field, chunk.data_fast(row), chunk.width());
+
   if (pack_image) {
     field->pack(const_cast<uchar *>(field->data_ptr()), chunk.data_fast(row), chunk.width());
   } else {
@@ -1983,7 +1974,7 @@ bool VectorizedFilterIterator::BuildConditionChunkMap(const std::pmr::vector<Col
       }
 
       if (m_condition_decode.size() < field->pack_length()) m_condition_decode.resize(field->pack_length());
-    } else if (chunks[found].width() != field->pack_length())
+    } else if (chunks[found].width() != Utils::Util::normalized_length(field))
       return false;
 
     m_condition_chunk_map.push_back({found, std::move(dictionary)});
@@ -2079,9 +2070,17 @@ int VectorizedFilterIterator::ReadBatchViaRows(std::pmr::vector<ColumnChunk> &co
       if (field == nullptr) return 1;
 
       const bool is_null = field->is_null();
-      if (!chunk.add(is_null ? nullptr : field->field_ptr(), is_null ? 0 : field->pack_length(), is_null)) return 1;
+      if (is_null) {
+        if (!chunk.add(nullptr, 0, true)) return 1;
+      } else if (chunk.holds_native_slots() && Utils::Decimal::WidthForField(field) != 0) {
+        uchar slot[16];
+        if (!Utils::Decimal::EncodeFieldImageToSlot(field, field->field_ptr(), field->pack_length(), slot) ||
+            !chunk.add(slot, Utils::Decimal::WidthForField(field), false))
+          return 1;
+      } else if (!chunk.add(field->field_ptr(), field->pack_length(), false))
+        return 1;
 
-      if (!is_null) m_stats.bytes_copied += field->pack_length();
+      if (!is_null) m_stats.bytes_copied += chunk.width();
     }
 
     uint64_t flags{0};
