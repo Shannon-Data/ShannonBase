@@ -174,6 +174,7 @@ ENDIF()
 SET(SHANNON_ITERATOR_SOURCES
     executor/executor.cpp
     executor/iterators/iterator.cpp
+    executor/iterators/filter_iterator.cpp
     executor/iterators/aggregate_iterator.cpp
     executor/iterators/expression_iterator.cpp
     executor/iterators/hash_join_iterator.cpp
@@ -194,6 +195,7 @@ SET(SHANNON_OPTIMIZE
     optimizer/utils.cpp
     optimizer/path/access_path.cpp
     optimizer/rules/condition_pushdown.cpp
+    optimizer/rules/join_access_selection.cpp
     optimizer/rules/join_reorder.cpp
     optimizer/rules/prune.cpp
     optimizer/rules/cost_refinement.cpp

@@ -31,6 +31,7 @@
 
 #include "my_time.h"
 #include "sql/item_cmpfunc.h"
+#include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/utils/decimal_native.h"
 #include "storage/rapid_engine/utils/utils.h"
@@ -41,7 +42,6 @@ namespace {
 // int128 holds 38 decimal digits exactly. Wider DECIMAL columns are accepted and
 // the batches whose values do not fit are refused by DecodePackedToScaled().
 constexpr unsigned kMaxExactPrecision{38};
-
 bool Rescale(int128_t value, unsigned scale, int128_t *result) {
   while (scale--) {
     if (SHANNON_MUL_OVERFLOW(value, int128_t{10}, &value)) return false;
@@ -50,12 +50,128 @@ bool Rescale(int128_t value, unsigned scale, int128_t *result) {
   *result = value;
   return true;
 }
+
+constexpr uint8_t kUnknownCode = 2;
+constexpr size_t kMaxCaseCodes = 1u << 16;
+
+// Admit a single searched WHEN with literal signed integer results. Neither
+// branch can throw or produce warnings when evaluated for an unselected row.
+// logic is UNKNOWN_FUNC at the top level, or the enclosing condition's
+// COND_AND_FUNC/COND_OR_FUNC for a term of that condition.
+bool CaseCondition(Item *condition, Field **column, Item_func::Functype logic = Item_func::UNKNOWN_FUNC,
+                   std::pmr::vector<uint8_t> *mask = nullptr, const Compress::Dictionary *dictionary = nullptr) {
+  if (condition->type() == Item::COND_ITEM) {
+    auto *logical = down_cast<Item_cond *>(condition);
+    const auto type = logical->functype();
+    if (logic != Item_func::UNKNOWN_FUNC || (type != Item_func::COND_AND_FUNC && type != Item_func::COND_OR_FUNC))
+      return false;
+
+    const bool conjunction = type == Item_func::COND_AND_FUNC;
+    if (mask) std::fill(mask->begin(), mask->end(), conjunction);
+
+    for (Item &term : *logical->argument_list()) {
+      if (!CaseCondition(&term, column, type, mask, dictionary)) return false;
+    }
+    return true;
+  }
+  if (condition->type() != Item::FUNC_ITEM) return false;
+
+  auto *cmp = dynamic_cast<Item_bool_func2 *>(condition);
+  if (!cmp || cmp->argument_count() != 2) return false;
+  switch (cmp->functype()) {
+    case Item_func::EQ_FUNC:
+    case Item_func::NE_FUNC:
+    case Item_func::LT_FUNC:
+    case Item_func::LE_FUNC:
+    case Item_func::GT_FUNC:
+    case Item_func::GE_FUNC:
+      break;
+    default:
+      return false;
+  }
+
+  Item *lhs = cmp->arguments()[0]->real_item();
+  Item *rhs = cmp->arguments()[1]->real_item();
+  if (lhs->type() != Item::FIELD_ITEM) return false;
+
+  Field *field = down_cast<Item_field *>(lhs)->field;
+  if (!field || (*column && *column != field)) return false;
+  *column = field;
+  if (cmp->compare_type() != STRING_RESULT)
+    return !mask && (cmp->compare_type() == INT_RESULT || cmp->compare_type() == DECIMAL_RESULT) &&
+           (rhs->type() == Item::INT_ITEM || rhs->type() == Item::DECIMAL_ITEM) &&
+           (lhs->result_type() == INT_RESULT || lhs->result_type() == DECIMAL_RESULT) && !lhs->unsigned_flag &&
+           !rhs->unsigned_flag;
+
+  const auto *cs = field->charset();
+  if ((field->type() != MYSQL_TYPE_STRING && field->type() != MYSQL_TYPE_VARCHAR) || rhs->type() != Item::STRING_ITEM ||
+      cmp->compare_collation() != cs || rhs->collation.collation != cs ||
+      (cmp->functype() != Item_func::EQ_FUNC && cmp->functype() != Item_func::NE_FUNC))
+    return false;
+  if (!mask) return true;
+
+  String scratch;
+  String *literal = rhs->val_str(&scratch);
+  if (!literal) return false;
+  for (size_t id = 1; id < mask->size(); ++id) {
+    auto value = dictionary->get_view(id);
+    if (!value.data()) {
+      (*mask)[id] = kUnknownCode;
+      continue;
+    }
+
+    if (field->type() == MYSQL_TYPE_STRING) value = value.substr(0, cs->cset->lengthsp(cs, value.data(), value.size()));
+
+    const bool equal = cs->coll->strnncollsp(cs, reinterpret_cast<const uchar *>(value.data()), value.size(),
+                                             reinterpret_cast<const uchar *>(literal->ptr()), literal->length()) == 0;
+    const bool match = equal == (cmp->functype() == Item_func::EQ_FUNC);
+    if (logic == Item_func::COND_AND_FUNC)
+      (*mask)[id] &= match;
+    else
+      (*mask)[id] |= match;
+  }
+  return true;
+}
 }  // namespace
+
+bool VectorizedExpression::SupportsCase(Item *expression) {
+  auto *item = dynamic_cast<Item_func_case *>(expression);
+  if (!item || item->get_first_expr_num() != -1 || item->get_else_expr_num() != 2 || item->argument_count() != 3 ||
+      item->result_type() != INT_RESULT || item->unsigned_flag)
+    return false;
+
+  for (size_t i = 1; i <= 2; ++i) {
+    Item *arm = item->arguments()[i];
+    if ((arm->type() != Item::INT_ITEM && arm->type() != Item::NULL_ITEM) || arm->unsigned_flag) return false;
+  }
+  Field *column = nullptr;
+  return CaseCondition(item->arguments()[0], &column) && column;
+}
+
+bool VectorizedExpression::CompileDictionaryCase(Item *expression, const Compress::Dictionary &dictionary) {
+  if (m_nodes.empty() || m_nodes.front().op != Op::DICTIONARY_TEST || !SupportsCase(expression)) return false;
+
+  const size_t size = dictionary.publish_next_id();
+  if (!size || size > kMaxCaseCodes || !Utils::Reserve(m_case_mask, size)) return false;
+
+  m_case_mask.assign(size, 0);
+
+  Field *field = nullptr;
+  auto *item = down_cast<Item_func_case *>(expression);
+  if (!CaseCondition(item->arguments()[0], &field, Item_func::UNKNOWN_FUNC, &m_case_mask, &dictionary) ||
+      field != m_nodes.front().field) {
+    m_case_mask.clear();
+    return false;
+  }
+  m_case_mask[0] = kUnknownCode;
+  return true;
+}
 
 // NOTE: unlike the MySQL convention used elsewhere in the executor
 // (true == error), these helpers return true on SUCCESS.
 bool VectorizedExpression::Compile(Item *expression) {
   m_nodes.clear();
+  m_case_mask.clear();
   m_numbers.clear();
   m_nulls.clear();
   m_rows = 0;
@@ -182,7 +298,29 @@ bool VectorizedExpression::Compile(Item *expression) {
   }
 
   size_t root{0};
-  if (CompileNode(expression, &root, 0)) return true;
+  if (SupportsCase(expression)) {
+    auto **args = down_cast<Item_func_case *>(expression)->arguments();
+    Node result;
+    result.op = Op::CASE_WHEN;
+    result.integer = true;
+    Node test;
+    if (!CaseCondition(args[0], &test.field)) return false;
+
+    if (test.field->type() == MYSQL_TYPE_STRING || test.field->type() == MYSQL_TYPE_VARCHAR) {
+      test.op = Op::DICTIONARY_TEST;
+      if (!Utils::Reserve(m_nodes, 4)) return false;
+      m_nodes.push_back(test);
+    } else if (!CompileNode(args[0], &result.left, 0)) {
+      m_nodes.clear();
+      return false;
+    }
+    if (CompileNode(args[1], &result.right, 0) && CompileNode(args[2], &root, 0) &&
+        Utils::Grow(m_nodes, m_nodes.size() + 1)) {
+      m_nodes.push_back(result);
+      return true;
+    }
+  } else if (CompileNode(expression, &root, 0))
+    return true;
 
   m_nodes.clear();
   return false;
@@ -488,10 +626,12 @@ bool VectorizedExpression::SelectDateRange(const VectorizedExpression &other,
   };
   if (!bound(m_nodes, Op::GE) || !bound(other.m_nodes, Op::LT) || m_nodes[0].field != other.m_nodes[0].field)
     return false;
+
   const auto lower = m_nodes[1].constant.number;
   const auto upper = other.m_nodes[1].constant.number;
   for (const auto &chunk : chunks) {
     if (!chunk.valid() || chunk.source_field() != m_nodes[0].field || chunk.width() != 3) continue;
+
     for (size_t i = 0; i < rows; ++i) {
       const size_t row = selection.empty() ? i : selection[i];
       if (row >= chunk.size()) return false;
@@ -507,8 +647,10 @@ bool VectorizedExpression::SelectDateRange(const VectorizedExpression &other,
 // Programs are emitted in postorder. A matching complete program at the
 // start of another is a subtree whose root is the only live result.
 size_t VectorizedExpression::PrefixLength(const VectorizedExpression &prior) const {
-  if (prior.m_nodes.empty() || prior.m_nodes.size() >= m_nodes.size() || prior.m_nodes.back().op == Op::CONSTANT)
+  if ((!m_nodes.empty() && m_nodes.back().op == Op::CASE_WHEN) || prior.m_nodes.empty() ||
+      prior.m_nodes.size() >= m_nodes.size() || prior.m_nodes.back().op == Op::CONSTANT)
     return 0;
+
   for (size_t i = 0; i < prior.m_nodes.size(); ++i) {
     const auto &a = m_nodes[i], &b = prior.m_nodes[i];
     if (a.op != b.op || a.field != b.field || a.left != b.left || a.right != b.right || a.integer != b.integer ||
@@ -547,6 +689,7 @@ bool VectorizedExpression::EvaluateWithPrefix(const std::pmr::vector<ColumnChunk
     std::copy_n(prior->m_numbers.data() + base, rows, m_numbers.data() + base);
     std::copy_n(prior->m_nulls.data() + base, rows, m_nulls.data() + base);
   }
+
   for (size_t instruction = start; instruction < m_nodes.size(); ++instruction) {
     const Node &node = m_nodes[instruction];
     int128_t *out = m_numbers.data() + instruction * rows;
@@ -560,7 +703,18 @@ bool VectorizedExpression::EvaluateWithPrefix(const std::pmr::vector<ColumnChunk
       continue;
     }
 
-    if (node.op == Op::FIELD) {
+    if (node.op == Op::CASE_WHEN) {
+      const auto &yes = m_nodes[node.right].constant;
+      const auto &no = m_nodes[node.right + 1].constant;
+      for (size_t row = 0; row < rows; ++row) {
+        const size_t pos = node.left * rows + row;
+        const auto &arm = !m_nulls[pos] && m_numbers[pos] ? yes : no;
+        out[row] = arm.number;
+        out_null[row] = arm.is_null;
+      }
+      continue;
+    }
+    if (node.op == Op::FIELD || node.op == Op::DICTIONARY_TEST) {
       const ColumnChunk *input{nullptr};
       for (const auto &chunk : chunks) {
         if (chunk.valid() && chunk.source_field() == node.field) {
@@ -569,6 +723,24 @@ bool VectorizedExpression::EvaluateWithPrefix(const std::pmr::vector<ColumnChunk
         }
       }
 
+      if (node.op == Op::DICTIONARY_TEST) {
+        if (m_case_mask.empty() || !input || input->width() != sizeof(uint32_t)) return false;
+
+        for (size_t row = 0; row < rows; ++row) {
+          const size_t pos = selection && !selection->empty() ? (*selection)[row] : row;
+          if (pos >= input->size()) return false;
+
+          out_null[row] = input->nullable_fast(pos);
+          out[row] = 0;
+          if (out_null[row]) continue;
+
+          uint32_t id;
+          std::memcpy(&id, input->data_fast(pos), sizeof(id));
+          if (id >= m_case_mask.size() || m_case_mask[id] > 1) return false;
+          out[row] = m_case_mask[id];
+        }
+        continue;
+      }
       const Field *field = node.field;
       const uint8_t decimal_width =
           field->real_type() == MYSQL_TYPE_NEWDECIMAL ? Utils::Decimal::WidthForField(field) : 0;
@@ -876,7 +1048,9 @@ bool VectorizedExpression::Matches(size_t row) const {
 }
 
 bool VectorizedExpression::CopyProgram(const VectorizedExpression &source) {
-  if (!ShannonBase::Utils::Reserve(m_nodes, source.m_nodes.size())) return false;
+  if (!Utils::Reserve(m_case_mask, source.m_case_mask.size()) || !Utils::Reserve(m_nodes, source.m_nodes.size()))
+    return false;
+  m_case_mask = source.m_case_mask;
 
   m_nodes.assign(source.m_nodes.begin(), source.m_nodes.end());
   return !m_nodes.empty();
@@ -886,7 +1060,7 @@ bool VectorizedExpression::FieldList(std::vector<Field *> *fields) const {
   if (fields == nullptr) return false;
 
   for (const Node &node : m_nodes) {
-    if (node.op != Op::FIELD || node.field == nullptr) continue;
+    if ((node.op != Op::FIELD && node.op != Op::DICTIONARY_TEST) || node.field == nullptr) continue;
 
     if (std::find(fields->begin(), fields->end(), node.field) == fields->end()) fields->push_back(node.field);
   }

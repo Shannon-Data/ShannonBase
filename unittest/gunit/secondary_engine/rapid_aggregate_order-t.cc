@@ -190,6 +190,15 @@ TEST(RapidAggregateOrder, ScaleAndBudgetChangeTheChoice) {
   EXPECT_FALSE(granted.prefer_ordered(.003, .003, 2.0 / 16384));
 }
 
+TEST(RapidAggregateOrder, MergePreservesLiveWorkerGrant) {
+  using Aggregate = ShannonBase::Executor::VectorizedAggregateIterator;
+  // The worker phase grew the arena to 96 of 100 bytes. Reapplying the
+  // initial split would leave only 75 bytes for 90 bytes of live maps.
+  EXPECT_EQ(96U, Aggregate::MergeArenaBudget(96, 100, 100));
+  EXPECT_EQ(99U, Aggregate::MergeArenaBudget(96, 100, 104));
+  EXPECT_EQ(126U, Aggregate::MergeArenaBudget(96, 100, 140));
+}
+
 TEST(RapidAggregateOrder, PriceSpillAgainstTheExecutorArena) {
   constexpr size_t grant = 48 * 1024 * 1024;
   const size_t arena = ShannonBase::Executor::VectorizedAggregateIterator::HashArenaBudget(grant);

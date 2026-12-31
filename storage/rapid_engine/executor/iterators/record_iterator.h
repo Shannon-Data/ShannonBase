@@ -338,6 +338,10 @@ class BorrowedRows final : public RowIterator {
   bool *m_skip_init;
 };
 
+// Shared by physical selection and executor admission. Cursor state and
+// storage visibility are checked separately when the iterator is live.
+Field *ParallelLookupKey(const TABLE *table, const Index_lookup *ref);
+
 // Owns lookup state, not TABLE record images. The native iterator initializes
 // the handler and supplies the fallback for unsupported handler capabilities.
 class VectorizedLookup final : public RowIterator, public BatchReadable {
@@ -391,6 +395,7 @@ class VectorizedLookup final : public RowIterator, public BatchReadable {
 
  private:
   ProbeWindow *m_window{nullptr};
+  bool m_traced_window_fallback{false};
   int ReadWindow(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows);
   int Start();
   int Error(int error);

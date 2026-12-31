@@ -42,7 +42,7 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   BatchNestedLoop(THD *thd, unique_ptr_destroy_only<RowIterator> outer, unique_ptr_destroy_only<RowIterator> inner,
                   JoinType type, bool pfs, const Prealloced_array<TABLE *, 4> &tables,
                   const Prealloced_array<TABLE *, 4> &outer_tables, const Prealloced_array<TABLE *, 4> &inner_tables,
-                  size_t budget, bool inner_single_row = false)
+                  size_t budget, bool inner_single_row = false, bool serial_lookup = false)
       : RowIterator(thd),
         m_outer(std::move(outer)),
         m_inner(std::move(inner)),
@@ -50,6 +50,7 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
                  NewIterator<BorrowedRows>(thd, thd->mem_root, m_inner.get()), type, pfs),
         m_type(type),
         m_pfs(pfs),
+        m_serial_lookup(serial_lookup),
         m_tables(tables, false, 0, ~table_map{0}),
         m_outer_tables(outer_tables, false, 0, ~table_map{0}),
         m_inner_tables(inner_tables, false, 0, ~table_map{0}),
@@ -113,6 +114,7 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   NestedLoopIterator m_native;
   JoinType m_type;
   bool m_pfs{false};
+  const bool m_serial_lookup;
 
   pack_rows::TableCollection m_tables, m_outer_tables, m_inner_tables;
   ResMgmt::MemoryBudget::Reservation m_reservation;
@@ -213,11 +215,11 @@ class VectorizedNestedLoopIterator final : public VectorizedRecordIterator {
                                const Prealloced_array<TABLE *, 4> &tables,
                                const Prealloced_array<TABLE *, 4> &outer_tables,
                                const Prealloced_array<TABLE *, 4> &inner_tables, size_t budget, double estimate,
-                               bool inner_single_row = false)
+                               bool inner_single_row = false, bool serial_lookup = false)
       : VectorizedRecordIterator(thd,
                                  NewIterator<detail::BatchNestedLoop>(
                                      thd, thd->mem_root, std::move(outer), std::move(inner), type, pfs_batch_mode,
-                                     tables, outer_tables, inner_tables, budget / 2, inner_single_row),
+                                     tables, outer_tables, inner_tables, budget / 2, inner_single_row, serial_lookup),
                                  tables, budget / 2, estimate, "nested_loop_join",
                                  ResMgmt::QueryMemoryOperator::kNestedLoop) {}
 

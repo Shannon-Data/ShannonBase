@@ -47,6 +47,36 @@ SELECT REGEXP_LIKE(TRACE,'rapid_join_key_set_pushdown') AS pushed,
        REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_join_key_set_filter"[^}]*"rows_after":[[:space:]]*4[[:space:],}]') AS filtered
 FROM information_schema.OPTIMIZER_TRACE;
 SET optimizer_trace='enabled=off',use_secondary_engine=OFF;
+# Probe domains differ by two orders of magnitude. Neither grouping column
+# is indexed, so both equality orders reach the hash aggregate.
+CREATE TABLE pair_probe (id INT PRIMARY KEY,g INT,h INT) SECONDARY_ENGINE=rapid;
+INSERT INTO pair_probe SELECT id,g,id%5 FROM derived_ndv;
+ALTER TABLE pair_probe SECONDARY_LOAD;
+CREATE TABLE pair_keys (k INT PRIMARY KEY, v INT) SECONDARY_ENGINE=rapid;
+INSERT INTO pair_keys VALUES (42,2),(43,3);
+ALTER TABLE pair_keys SECONDARY_LOAD;
+SET use_secondary_engine=FORCED,optimizer_trace='enabled=on';
+SELECT d.g,d.h FROM (SELECT g,h,COUNT(*) AS n FROM pair_probe GROUP BY g,h) d
+  JOIN pair_keys b ON d.h=b.v AND d.g=b.k ORDER BY d.g;
+SELECT REGEXP_LIKE(TRACE,'"group_field":[[:space:]]*"g"') AS selective_key
+FROM information_schema.OPTIMIZER_TRACE;
+SELECT d.g,d.h FROM (SELECT g,h,COUNT(*) AS n FROM pair_probe GROUP BY g,h) d
+  JOIN pair_keys b ON d.g=b.k AND d.h=b.v ORDER BY d.g;
+SELECT REGEXP_LIKE(TRACE,'"group_field":[[:space:]]*"g"') AS selective_key
+FROM information_schema.OPTIMIZER_TRACE;
+# A full primary key also determines a dependent grouping field. The
+# unordered derived block can hash on a scan and accept the runtime key set.
+SELECT d.id,d.h,d.n FROM
+  (SELECT id,h,COUNT(*) AS n FROM pair_probe GROUP BY id,h) d
+  JOIN pair_keys b ON d.h=b.v AND d.id=b.k ORDER BY d.id;
+SELECT REGEXP_LIKE(TRACE,'"group_columns":[[:space:]]*2[^}]*"unique_prefix":[[:space:]]*true[^}]*"choose_ordered_art_scan":[[:space:]]*false') AS costed_hash,
+       REGEXP_LIKE(TRACE,'rapid_join_key_set_pushdown') AS pushed
+FROM information_schema.OPTIMIZER_TRACE;
+# ORDER BY and LIMIT must still choose the right end of the index.
+SELECT id,g,COUNT(*) AS n FROM derived_ndv GROUP BY id,g ORDER BY id DESC LIMIT 2;
+SET optimizer_trace='enabled=off',use_secondary_engine=OFF;
+DROP TABLE pair_probe;
+DROP TABLE pair_keys;
 DROP TABLE domain_keys;
 DROP TABLE indexed_ndv;
 DROP TABLE derived_ndv;

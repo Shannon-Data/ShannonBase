@@ -24,6 +24,7 @@
    The fundmental code for imcs.
 */
 #include "storage/rapid_engine/executor/iterators/nested_loop_iterator.h"
+#include "storage/rapid_engine/executor/iterators/filter_iterator.h"
 
 #include <cmath>
 #include <utility>
@@ -157,23 +158,34 @@ bool BatchNestedLoop::Init() {
   m_outer_batch = dynamic_cast<BatchReadable *>(m_outer->real_iterator());
   m_inner_batch = dynamic_cast<BatchReadable *>(m_inner->real_iterator());
 
+  const auto trace_mode = [&](const char *mode, const char *reason) {
+    if (!thd()->opt_trace.is_started()) return;
+    Opt_trace_object wrapper(&thd()->opt_trace);
+    Opt_trace_object trace(&thd()->opt_trace, "rapid_nested_loop_init");
+    trace.add_alnum("mode", mode).add_alnum("reason", reason).add("serial_lookup", m_serial_lookup);
+  };
+  const auto fallback = [&](const char *reason) {
+    trace_mode("native", reason);
+    return m_native.Init();
+  };
+
   // The inner side is initialized per outer row; its SupportsBatchRead() is
   // checked then, so nothing may consume input before that.
   if (m_outer_tables.tables().empty() || m_inner_tables.tables().empty() || !m_outer_batch || !m_inner_batch)
-    return m_native.Init();
+    return fallback("non_batch_input");
 
   if (m_outer->Init()) return true;
 
   // A native fallback must reuse this execution, including its Init() side effects.
   m_skip_outer_init = true;
-  if (!m_outer_batch->SupportsBatchRead()) return m_native.Init();
+  if (!m_outer_batch->SupportsBatchRead()) return fallback("outer_batch_unavailable");
 
   for (const auto &entry : m_outer_tables.tables()) {
-    if (entry.table->is_nullable() && !m_outer_batch->PreservesBatchNullRows()) return m_native.Init();
+    if (entry.table->is_nullable() && !m_outer_batch->PreservesBatchNullRows()) return fallback("outer_null_rows");
   }
 
   for (const auto &entry : m_inner_tables.tables()) {
-    if (entry.table->is_nullable() && !m_inner_batch->PreservesBatchNullRows()) return m_native.Init();
+    if (entry.table->is_nullable() && !m_inner_batch->PreservesBatchNullRows()) return fallback("inner_null_rows");
   }
 
   if (!m_reservation) return AllocationError("Rapid batch nested loop workspace allocation failed");
@@ -221,6 +233,7 @@ bool BatchNestedLoop::Init() {
     return AllocationError("Rapid batch nested loop buffers allocation failed");
 
   m_decode.resize(decode);
+  trace_mode("batch", "eligible");
   m_enabled = true;
   return false;
 }
@@ -483,7 +496,7 @@ void BatchNestedLoop::StartLookupWindow() {
     // Preserve headroom for output selection and lookahead.
     if (m_outer_rows <= m_lookup_ranges.capacity() ||
         m_outer_rows <= (m_memory.limit() - m_memory.used()) / (2 * sizeof(IndexProbeWindow::Range))) {
-      if (lookup->PrefetchWindow(m_lookup_ranges, m_lookup_values, m_memory)) return;
+      if (!m_serial_lookup && lookup->PrefetchWindow(m_lookup_ranges, m_lookup_values, m_memory)) return;
     }
 
     if (thd()->opt_trace.is_started()) {
@@ -893,6 +906,7 @@ std::unique_ptr<Parallel::LocalSourceState> NestedLoopSource::CreateLocalState(P
 
 std::unique_ptr<Parallel::ParallelSource> BatchNestedLoop::CreateParallelSource(
     ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields) {
+  if (m_serial_lookup) return {};
   const auto isolation = ResMgmt::work_governor().mode();
   if (isolation == ResMgmt::IsolationMode::AUTO || isolation == ResMgmt::IsolationMode::STRICT_CPU || !m_enabled ||
       m_probe || m_outer_pos != 0 || m_outer_rows != 0 || m_outer_eof || m_outer_tables.tables().empty() ||

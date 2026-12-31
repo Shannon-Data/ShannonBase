@@ -26,6 +26,7 @@
    Copyright (c) 2023, Shannon Data AI and/or its affiliates.
 */
 #include "storage/rapid_engine/executor/iterators/stream_iterator.h"
+#include "storage/rapid_engine/executor/iterators/filter_iterator.h"
 
 #include <algorithm>
 #include <cassert>

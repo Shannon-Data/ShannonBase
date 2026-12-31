@@ -14,6 +14,10 @@ direct_sum
 18
 propagated	missing
 1	0
+hash_sum
+6
+hash_propagated	missing
+1	0
 sort_estimate	sort_rows
 30	10
 sorted_id

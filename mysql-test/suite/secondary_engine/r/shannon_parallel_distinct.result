@@ -1,0 +1,19 @@
+g	n
+1	11
+2	11
+0	0
+parallel_distinct
+1
+g	n
+1	1
+2	1
+0	0
+parallel_distinct
+1
+k	g
+-5	1
+-5	2
+4	1
+4	2
+adaptive_groups
+1

@@ -42,6 +42,7 @@
 #include <optional>
 #include <type_traits>
 
+#include "scope_guard.h"
 #include "sql/current_thd.h"
 #include "sql/debug_sync.h"
 #include "sql/item_cmpfunc.h"  //Item_eq_base
@@ -239,9 +240,17 @@ struct VectorizedHashJoinIterator::ParallelBuildState {
     std::pmr::vector<ColumnChunk> columns;
   };
 
+  // Unique fixed-width batches retain their original layout. Store the location
+  // directly in HashSlot::build_row_idx, leaving slot order independent.
+  static constexpr size_t kBatchRows = Parallel::ParallelSource::kBatchRows;
   struct Location {
     uint32_t batch, row;
   };
+
+  static uint32_t PackedLocation(uint32_t batch, size_t row) {
+    assert(row < kBatchRows);
+    return static_cast<uint32_t>(batch * kBatchRows + row);
+  }
 
   ParallelBuildState(ResMgmt::BoundedMemoryResource *memory, size_t limit)
       : charge(memory, sizeof(ParallelBuildState)),
@@ -271,6 +280,11 @@ const std::pmr::vector<ColumnChunk> &VectorizedHashJoinIterator::BuildColumns(si
     const auto &location = m_parallel_build->locations[*row];
     *row = location.row;
     return m_parallel_build->blocks[location.batch]->columns;
+  }
+  if (!m_parallel_build->blocks.empty()) {
+    const size_t batch = *row / ParallelBuildState::kBatchRows;
+    *row %= ParallelBuildState::kBatchRows;
+    return m_parallel_build->blocks[batch]->columns;
   }
   const auto &parts = m_parallel_build->partitions;
   // Finalize assigns slot i to build row i, using the same bucket range as scatter.
@@ -871,6 +885,11 @@ bool VectorizedHashJoinIterator::EnsureBuildCapacity(size_t required_rows) {
   };
 
   size_t new_capacity = GrowthCapacity(current_capacity, required_rows);
+  // Once slots have been reserved for the resident build, grow the columns
+  // directly to that size while the old buffers are still batch-sized.
+  if (m_direct_key && current_capacity == m_batch_size && m_hash_slots.capacity() >= required_rows &&
+      growth_fits(m_hash_slots.capacity()))
+    new_capacity = m_hash_slots.capacity();
   // Spare capacity is only a performance optimization. If doubling would cross
   // the boundary, retry with exactly the rows needed by this batch.
   if (!growth_fits(new_capacity) && new_capacity != required_rows) new_capacity = required_rows;
@@ -1515,6 +1534,14 @@ int VectorizedHashJoinIterator::ReadImpl() {
 // factor is whatever the build grant can pay for rather than a fixed constant.
 // A wider grant buys one row per bucket; a tight one degrades to denser
 // buckets instead of spilling.
+size_t VectorizedHashJoinIterator::PreferredBucketBytes(size_t rows) {
+  if (!rows) return 0;
+  size_t buckets = kMinHashBuckets;
+  const size_t wanted = std::min(CeilDivide(rows, kPreferredLoadFactor), kMaxHashBuckets);
+  while (buckets < wanted) buckets <<= 1;
+  return buckets * sizeof(Bucket);
+}
+
 size_t VectorizedHashJoinIterator::BucketCountFor(size_t rows) const {
   if (rows == 0) return kMinHashBuckets;
 
@@ -1536,7 +1563,7 @@ size_t VectorizedHashJoinIterator::BucketCountFor(size_t rows) const {
 }
 
 void VectorizedHashJoinIterator::LinkSlot(Bucket *buckets, HashSlot *slots, size_t bucket_idx, size_t slot_idx,
-                                          uint64_t hash) {
+                                          uint64_t hash, bool unique) {
   Bucket &bucket = buckets[bucket_idx];
   const uint16_t tag = BucketTag(hash);
   constexpr uint16_t kFullMask = static_cast<uint16_t>((1u << kBucketSlots) - 1);
@@ -1549,14 +1576,22 @@ void VectorizedHashJoinIterator::LinkSlot(Bucket *buckets, HashSlot *slots, size
     return;
   }
 
+  if (unique) {
+    bucket.split = true;
+    uint32_t &head = (hash >> 63) ? bucket.overflow_tail : bucket.overflow;
+    slots[slot_idx].next = head ? head - 1 : UINT32_MAX;
+    head = static_cast<uint32_t>(slot_idx + 1);
+    return;
+  }
+
   // Overflow keeps insertion order, which is the order the probe side expects.
   if (bucket.overflow == 0) {
     bucket.overflow = static_cast<uint32_t>(slot_idx + 1);
   } else {
-    slots[bucket.overflow_tail - 1].next = slot_idx;
+    slots[bucket.overflow_tail - 1].next = static_cast<uint32_t>(slot_idx);
   }
   bucket.overflow_tail = static_cast<uint32_t>(slot_idx + 1);
-  slots[slot_idx].next = kInvalidHashSlot;
+  slots[slot_idx].next = UINT32_MAX;
 }
 
 bool VectorizedHashJoinIterator::ResetHashTable(double expected_rows) {
@@ -1622,7 +1657,7 @@ void VectorizedHashJoinIterator::GrowHashTableIfNeeded() {
   // HashSlot carries its hash, so re-linking never re-reads the key arena.
   // Slot order keeps every bucket in insertion order, as the probe side expects.
   for (size_t i = 0; i < m_hash_slots.size(); ++i) {
-    m_hash_slots[i].next = kInvalidHashSlot;
+    m_hash_slots[i].next = UINT32_MAX;
     LinkSlot(m_hash_buckets.data(), m_hash_slots.data(), m_hash_slots[i].hash & (m_hash_table_size - 1), i,
              m_hash_slots[i].hash);
   }
@@ -1973,6 +2008,13 @@ VectorizedHashJoinIterator::JoinKeyResult VectorizedHashJoinIterator::BuildBuffe
   return JoinKeyResult::OK;
 }
 
+bool VectorizedHashJoinIterator::BufferedKeyEquals(const HashSlot &slot, const void *key, size_t length) const {
+  const uchar *data = m_hash_key_arena.data() + slot.key_offset;
+  uint32_t stored_length;
+  std::memcpy(&stored_length, data, sizeof(stored_length));
+  return stored_length == length && (!length || std::memcmp(data + sizeof(stored_length), key, length) == 0);
+}
+
 // Indexes one resident build row; *overflowed means "does not fit", not an error.
 bool VectorizedHashJoinIterator::IndexBuildRow(size_t row_idx, bool *overflowed, uint64_t *out_hash) {
   if (overflowed != nullptr) *overflowed = false;
@@ -1989,7 +2031,7 @@ bool VectorizedHashJoinIterator::IndexBuildRow(size_t row_idx, bool *overflowed,
     GrowHashTableIfNeeded();
     const size_t bucket_idx = hash & (m_hash_table_size - 1);
     const size_t slot_idx = m_hash_slots.size();
-    if (slot_idx >= UINT32_MAX) {
+    if (slot_idx >= UINT32_MAX || row_idx > UINT32_MAX) {
       if (overflowed != nullptr) {
         *overflowed = true;
         return false;
@@ -1998,7 +2040,7 @@ bool VectorizedHashJoinIterator::IndexBuildRow(size_t row_idx, bool *overflowed,
       return true;
     }
 
-    m_hash_slots.push_back({hash, static_cast<size_t>(key_value), 0, row_idx, kInvalidHashSlot});
+    m_hash_slots.push_back({hash, key_value, static_cast<uint32_t>(row_idx)});
     LinkSlot(m_hash_buckets.data(), m_hash_slots.data(), bucket_idx, slot_idx, hash);
     ++m_stats.direct_join_key_rows;
     return false;
@@ -2013,19 +2055,21 @@ bool VectorizedHashJoinIterator::IndexBuildRow(size_t row_idx, bool *overflowed,
 
   const size_t key_offset = m_hash_key_arena.size();
   const size_t key_length = m_join_key_buffer.length();
-  if (key_length > std::numeric_limits<size_t>::max() - key_offset) return true;
+  if (key_length > UINT32_MAX || key_offset > SIZE_MAX - sizeof(uint32_t) ||
+      key_length > SIZE_MAX - key_offset - sizeof(uint32_t))
+    return ReportBuildMemoryLimit();
+  const size_t end = key_offset + sizeof(uint32_t) + key_length;
 
   // Debug-only baseline for paired spill measurements of the former check.
   DBUG_EXECUTE_IF("rapid_hash_join_legacy_capacity_check", {
     const size_t slot_bytes = (m_hash_slots.size() + 1) * sizeof(HashSlot);
-    if (overflowed != nullptr &&
-        (BuildMemoryWouldExceed(slot_bytes) || BuildMemoryWouldExceed(key_offset + key_length))) {
+    if (overflowed != nullptr && (BuildMemoryWouldExceed(slot_bytes) || BuildMemoryWouldExceed(end))) {
       *overflowed = true;
       return false;
     }
   });
 
-  if (EnsureHashCapacity(m_hash_slots.size() + 1, key_offset + key_length, overflowed)) return true;
+  if (EnsureHashCapacity(m_hash_slots.size() + 1, end, overflowed)) return true;
   if (overflowed != nullptr && *overflowed) return false;
 
   // Reserve essential row/key storage before considering optional rehashing.
@@ -2033,6 +2077,9 @@ bool VectorizedHashJoinIterator::IndexBuildRow(size_t row_idx, bool *overflowed,
   GrowHashTableIfNeeded();
   const size_t bucket_idx = hash & (m_hash_table_size - 1);
 
+  const auto length = static_cast<uint32_t>(key_length);
+  const auto *prefix = pointer_cast<const uchar *>(&length);
+  m_hash_key_arena.insert(m_hash_key_arena.end(), prefix, prefix + sizeof(length));
   if (key_length != 0) {
     const auto *begin = pointer_cast<const uchar *>(m_join_key_buffer.ptr());
     m_hash_key_arena.insert(m_hash_key_arena.end(), begin, begin + key_length);
@@ -2040,7 +2087,7 @@ bool VectorizedHashJoinIterator::IndexBuildRow(size_t row_idx, bool *overflowed,
 
   const size_t slot_idx = m_hash_slots.size();
   // Inline slots and the overflow chain are addressed by 32-bit indices.
-  if (slot_idx >= UINT32_MAX) {
+  if (slot_idx >= UINT32_MAX || row_idx > UINT32_MAX) {
     if (overflowed != nullptr) {
       *overflowed = true;
       return false;
@@ -2049,7 +2096,7 @@ bool VectorizedHashJoinIterator::IndexBuildRow(size_t row_idx, bool *overflowed,
     return true;
   }
 
-  m_hash_slots.push_back({hash, key_offset, key_length, row_idx, kInvalidHashSlot});
+  m_hash_slots.push_back({hash, key_offset, static_cast<uint32_t>(row_idx)});
   m_stats.key_bytes += key_length;
   LinkSlot(m_hash_buckets.data(), m_hash_slots.data(), bucket_idx, slot_idx, hash);
   return false;
@@ -2062,6 +2109,38 @@ struct ParallelKeyPart {
   size_t column{0};
   size_t buffered_index{0};
 };
+
+// Fixed columns already contain the canonical input for every key part.
+// A unique build can revisit them during count and scatter without retaining
+// a LocalRow for every input row. Both passes must skip exactly the same NULLs.
+template <class Visit>
+bool VisitFixedKeys(const LocalBatch &batch, const std::pmr::vector<ParallelKeyPart> &key_parts, Visit visit) {
+  if (batch.columns.empty()) return true;
+  const size_t count = batch.columns.front().size();
+  for (size_t row = 0; row < count; ++row) {
+    uint64_t hash = kDirectJoinHashSeed, packed = 0;
+    bool null = false;
+    for (size_t k = 0; k < key_parts.size(); ++k) {
+      const auto &spec = key_parts[k];
+      const auto &chunk = batch.columns[spec.column];
+      if (row >= chunk.size()) return false;
+      uint64_t value{0};
+      const auto status = DecodeJoinSlot(chunk, row, spec.direct, &value);
+      if (status == DirectJoinKeyStatus::ERROR) return false;
+      if (status == DirectJoinKeyStatus::NULL_KEY) {
+        null = true;
+        break;
+      }
+      const uint64_t bits = DirectJoinKeyBits(spec.direct, value);
+      packed = k == 0 ? bits : (packed << (spec.direct.width * 8)) | bits;
+      hash = MixDirectJoinKeyPart(hash, spec.direct.type, value);
+    }
+    if (null) continue;
+
+    visit(row, hash, packed);
+  }
+  return true;
+}
 
 struct LocalBuild {
   explicit LocalBuild(BatchMemory *memory) : batches(memory) {}
@@ -2076,6 +2155,13 @@ struct RowRef {
 };
 }  // namespace
 
+// Minimum staging cost. Duplicate keys can additionally require RowRefs
+// to restore build order, and variable payloads may need a second copy.
+size_t VectorizedHashJoinIterator::ParallelRowOverhead(bool direct_key, bool unique_build) {
+  if (direct_key && unique_build) return 0;
+  return sizeof(LocalRow) + (direct_key ? sizeof(ParallelBuildState::Location) : sizeof(RowRef));
+}
+
 namespace {
 struct ParallelBuildContext {
   LocalBuild *local{nullptr};
@@ -2086,6 +2172,7 @@ struct ParallelBuildContext {
   const std::pmr::vector<ParallelKeyPart> *key_parts{nullptr};
   bool direct_key{false};
   bool fixed_direct{false};
+  bool scatter_slots{false};
   size_t row_bytes{0};
   size_t stored_key_bytes{0};
   bool local_retry{false};
@@ -2119,7 +2206,9 @@ bool VectorizedHashJoinIterator::ProcessParallelBuildBatch(void *context, const 
   local.input_rows += count;
   const bool single_direct = direct_key && key_parts.size() == 1;
   const bool fixed_direct = ctx.fixed_direct;
-  if (chunks.size() != m_build_columns.size() || count > UINT32_MAX) return request_retry();
+  if (chunks.size() != m_build_columns.size() || count > UINT32_MAX ||
+      (ctx.scatter_slots && count > ParallelBuildState::kBatchRows))
+    return request_retry();
   // Include an alignment allowance for each column's bitmap descriptor.
   const size_t column_bytes =
       fixed_direct ? count * (row_bytes - chunks.size()) + chunks.size() * (sizeof(ColumnChunk) + sizeof(bit_array_t) +
@@ -2128,7 +2217,7 @@ bool VectorizedHashJoinIterator::ProcessParallelBuildBatch(void *context, const 
   if (!ShannonBase::Utils::Allocation([&] {
         local.batches.emplace_back(&batches_memory, column_bytes);
         auto &fresh = local.batches.back();
-        fresh.rows.reserve(count);
+        if (!ctx.scatter_slots) fresh.rows.reserve(count);
         if (!direct_key) fresh.key_lengths.reserve(count);
         if (fixed_direct)
           fresh.columns.reserve(chunks.size());
@@ -2177,33 +2266,11 @@ bool VectorizedHashJoinIterator::ProcessParallelBuildBatch(void *context, const 
       }
       column.resize(count);
     }
-    for (size_t pos = 0; pos < count; ++pos) {
-      if (cancelled.load(std::memory_order_relaxed)) return false;
-      if (retry.load(std::memory_order_relaxed)) return request_retry();
-
+    if (ctx.scatter_slots) return false;
+    return !VisitFixedKeys(local_batch, key_parts, [&](size_t pos, uint64_t hash, uint64_t packed) {
       const size_t row = selection.empty() ? pos : selection[pos];
-      uint64_t hash = kDirectJoinHashSeed, packed = 0;
-      bool null = false;
-      for (size_t k = 0; k < key_parts.size(); ++k) {
-        const auto &spec = key_parts[k];
-        const auto &chunk = chunks[spec.column];
-        if (row >= chunk.size()) return request_retry();
-        uint64_t value{0};
-        const auto status = DecodeJoinSlot(chunk, row, spec.direct, &value);
-        if (status == DirectJoinKeyStatus::ERROR) return request_retry();
-        if (status == DirectJoinKeyStatus::NULL_KEY) {
-          null = true;
-          break;
-        }
-        const uint64_t bits = DirectJoinKeyBits(spec.direct, value);
-        packed = k == 0 ? bits : (packed << (spec.direct.width * 8)) | bits;
-        hash = MixDirectJoinKeyPart(hash, spec.direct.type, value);
-      }
-      if (null) continue;
-
       local_batch.rows.push_back({ordinals[row], hash, pos, static_cast<size_t>(packed)});
-    }
-    return false;
+    }) && request_retry();
   }
 
   for (size_t pos = 0; pos < count; ++pos) {
@@ -2380,10 +2447,10 @@ const char *VectorizedHashJoinIterator::FinalizePhase(THD *, void *context, size
         if (!unique_build) {
           const auto &ref = refs[i];
           candidate.locations[i] = {ref.batch->index, static_cast<uint32_t>(ref.row->offset)};
-          slots[i] = {ref.row->hash, ref.row->key_offset, 0, i, kInvalidHashSlot};
+          slots[i] = {ref.row->hash, ref.row->key_offset, static_cast<uint32_t>(i)};
         }
         const uint64_t hash = slots[i].hash;
-        LinkSlot(buckets.data(), slots.data(), hash & (bucket_count - 1), i, hash);
+        LinkSlot(buckets.data(), slots.data(), hash & (bucket_count - 1), i, hash, unique_build);
       }
       continue;
     }
@@ -2416,10 +2483,13 @@ const char *VectorizedHashJoinIterator::FinalizePhase(THD *, void *context, size
         data += column.width();
       }
 
-      const uint32_t key_length =
-          (direct_key ? 0 : ref.batch->key_lengths[static_cast<size_t>(ref.row - ref.batch->rows.data())]);
-      if (key_length) std::memcpy(keys.data() + ref.row->key_offset, data, key_length);
-      slots[i] = {ref.row->hash, ref.row->key_offset, key_length, i, kInvalidHashSlot};
+      if (!direct_key) {
+        const uint32_t length = ref.batch->key_lengths[static_cast<size_t>(ref.row - ref.batch->rows.data())];
+        auto *target = keys.data() + ref.row->key_offset;
+        std::memcpy(target, &length, sizeof(length));
+        if (length) std::memcpy(target + sizeof(length), data, length);
+      }
+      slots[i] = {ref.row->hash, ref.row->key_offset, static_cast<uint32_t>(i)};
       LinkSlot(buckets.data(), slots.data(), ref.row->hash & (bucket_count - 1), i, ref.row->hash);
     }
   }
@@ -2434,6 +2504,7 @@ struct BuildScanContext {
   std::atomic<bool> *retry{nullptr};
   bool direct_key{false};
   bool fixed_direct{false};
+  bool scatter_slots{false};
   bool fail_build{false};
   bool skew_build{false};
   size_t scratch_bytes{0};
@@ -2467,6 +2538,7 @@ const char *VectorizedHashJoinIterator::BuildScanPhase(THD *thd, void *context, 
   batch_context.key_parts = ctx.key_parts;
   batch_context.direct_key = ctx.direct_key;
   batch_context.fixed_direct = ctx.fixed_direct;
+  batch_context.scatter_slots = ctx.scatter_slots;
   batch_context.row_bytes = ctx.row_bytes;
   batch_context.stored_key_bytes = ctx.stored_key_bytes;
   const Parallel::ParallelResult scan = ctx.source->Execute(
@@ -2483,6 +2555,7 @@ const char *VectorizedHashJoinIterator::BuildScanPhase(THD *thd, void *context, 
 
 namespace {
 struct CountContext {
+  const std::pmr::vector<ParallelKeyPart> *retained_keys{nullptr};
   std::pmr::vector<std::optional<LocalBuild>> *locals{nullptr};
   void *candidate{nullptr};
   std::pmr::vector<size_t> *next{nullptr};
@@ -2508,10 +2581,18 @@ const char *VectorizedHashJoinIterator::CountPhase(THD *, void *context, size_t 
   size_t key_size{0};
   for (const auto &batch : locals[worker]->batches) {
     if (cancelled.load(std::memory_order_relaxed)) return nullptr;
+    if (ctx.retained_keys) {
+      if (!VisitFixedKeys(batch, *ctx.retained_keys, [&](size_t, uint64_t hash, uint64_t) {
+            ++next[worker * partitions + candidate.PartitionFor(hash)];
+          }))
+        return "Rapid parallel count failed to decode a retained key";
+      continue;
+    }
     for (const auto &row : batch.rows) {
       const size_t cell = worker * partitions + candidate.PartitionFor(row.hash);
       ++next[cell];
-      key_size += (direct_key ? 0 : batch.key_lengths[static_cast<size_t>(&row - batch.rows.data())]);
+      key_size +=
+          (direct_key ? 0 : sizeof(uint32_t) + batch.key_lengths[static_cast<size_t>(&row - batch.rows.data())]);
       if (!varlen) continue;
 
       const uchar *data = batch.bytes.data() + row.offset;
@@ -2538,6 +2619,7 @@ const char *VectorizedHashJoinIterator::CountPhase(THD *, void *context, size_t 
 
 namespace {
 struct ScatterContext {
+  const std::pmr::vector<ParallelKeyPart> *retained_keys{nullptr};
   std::pmr::vector<std::optional<LocalBuild>> *locals{nullptr};
   void *candidate{nullptr};
   std::pmr::vector<size_t> *key_offsets{nullptr};
@@ -2563,19 +2645,20 @@ const char *VectorizedHashJoinIterator::ScatterPhase(THD *, void *context, size_
   size_t offset = key_offsets[worker];
   for (auto &batch : locals[worker]->batches) {
     if (cancelled.load(std::memory_order_relaxed)) return nullptr;
+    if (ctx.retained_keys) {
+      if (!VisitFixedKeys(batch, *ctx.retained_keys, [&](size_t row, uint64_t hash, uint64_t packed) {
+            const size_t i = next[worker * partitions + candidate.PartitionFor(hash)]++;
+            unique_slots[i] = {hash, packed, ParallelBuildState::PackedLocation(batch.index, row)};
+          }))
+        return "Rapid parallel scatter failed to decode a retained key";
+      continue;
+    }
     for (auto &row : batch.rows) {
       if (!direct_key) row.key_offset = offset;
-      offset += (direct_key ? 0 : batch.key_lengths[static_cast<size_t>(&row - batch.rows.data())]);
+      offset += (direct_key ? 0 : sizeof(uint32_t) + batch.key_lengths[static_cast<size_t>(&row - batch.rows.data())]);
       const size_t cell = worker * partitions + candidate.PartitionFor(row.hash);
       const size_t i = next[cell]++;
-      if (unique_slots) {
-        // No equal-key ordering to restore. Write directly into each
-        // worker's disjoint slot range and link it after the barrier.
-        candidate.locations[i] = {batch.index, static_cast<uint32_t>(row.offset)};
-        unique_slots[i] = {row.hash, row.key_offset, 0, i, kInvalidHashSlot};
-      } else {
-        refs[i] = {&row, &batch};
-      }
+      refs[i] = {&row, &batch};
     }
   }
   return nullptr;
@@ -2727,8 +2810,12 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   // Canonical bytes are still needed for hashing, only in worker scratch.
   const size_t stored_key_bytes = direct_key ? 0 : key_bytes;
   const size_t key_length_bytes = direct_key ? 0 : sizeof(uint32_t);
-  const size_t local_row_bytes =
-      row_bytes + stored_key_bytes + key_length_bytes + sizeof(LocalRow) + CeilDivide(batch_metadata, batch_rows);
+  const bool scatter_slots = fixed_layout && unique_build;
+  const size_t payload_bytes =
+      scatter_slots ? row_bytes - fields.size() + CeilDivide(fields.size(), CHAR_BIT) : row_bytes;
+  const size_t staged_bytes =
+      payload_bytes + stored_key_bytes + key_length_bytes + (scatter_slots ? 0 : sizeof(LocalRow));
+  const size_t local_row_bytes = staged_bytes + CeilDivide(batch_metadata, batch_rows);
   const uint64_t input_bound = source->MaxOrdinal();
   // A filtered/estimated source can be smaller than its ordinal bound. Use the
   // better of the two so a filter does not force an unnecessarily huge layout.
@@ -2740,22 +2827,54 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   layout_rows = std::max<uint64_t>(1, layout_rows);
   // Size the bucket estimate the same way BucketCountFor() sizes the final
   // power-of-two table instead of charging two full tables per row.
-  size_t estimated_buckets{kMinHashBuckets};
-  const size_t wanted_buckets =
-      static_cast<size_t>(std::min<uint64_t>(CeilDivide(layout_rows, kPreferredLoadFactor), kMaxHashBuckets));
-  while (estimated_buckets < wanted_buckets && estimated_buckets < kMaxHashBuckets) estimated_buckets <<= 1;
-  const size_t bucket_bytes_per_row =
-      CeilDivide(SaturatingMultiply(estimated_buckets, sizeof(Bucket)), static_cast<size_t>(layout_rows));
-  const bool scatter_slots = fixed_layout && unique_build;
-  const size_t final_row_bytes = (fixed_layout ? sizeof(ParallelBuildState::Location) : row_bytes) + stored_key_bytes +
-                                 sizeof(HashSlot) + (scatter_slots ? 0 : sizeof(RowRef)) + bucket_bytes_per_row;
-  const size_t per_row = local_row_bytes + final_row_bytes;
-  size_t desired = SaturatingMultiply(static_cast<size_t>(layout_rows), per_row);
-
-  DBUG_EXECUTE_IF("rapid_parallel_join_test_headroom",
-                  { desired = SaturatingMultiply(desired, Parallel::MaxThreads(thd())); });
+  const size_t location_bytes = scatter_slots ? 0 : sizeof(ParallelBuildState::Location);
+  const size_t fixed_bytes = (fixed_layout ? location_bytes : row_bytes) + stored_key_bytes + key_length_bytes +
+                             sizeof(HashSlot) + (scatter_slots ? 0 : sizeof(RowRef));
+  const auto layout_bytes = [&](size_t bytes_per_row) {
+    size_t bytes = SaturatingMultiply(static_cast<size_t>(layout_rows), bytes_per_row);
+    DBUG_EXECUTE_IF("rapid_parallel_join_test_headroom",
+                    { bytes = SaturatingMultiply(bytes, Parallel::MaxThreads(thd())); });
+    return bytes;
+  };
+  size_t bucket_bytes_per_row = CeilDivide(PreferredBucketBytes(layout_rows), layout_rows);
+  size_t per_row = local_row_bytes + fixed_bytes + bucket_bytes_per_row;
+  size_t desired = layout_bytes(per_row);
 
   while (m_max_memory_available < desired && GrowBuildBudget()) {
+  }
+  // Under pressure, cap the unique build's bucket array at the size already
+  // admitted for serial execution. A larger resident array would take memory
+  // from sibling builds. Bound the increase in chain length for underestimated
+  // inputs by limiting the shrink factor to the number of slots per bucket.
+  const size_t prior_limit = m_build_memory.limit();
+  const size_t spill_limit = m_spill_memory.limit();
+  bool borrowed = false;
+  auto restore_spill = create_scope_guard([&] {
+    if (!borrowed || m_parallel_build) return;
+    m_build_memory.set_limit(prior_limit);
+    m_max_memory_available = prior_limit;
+    m_spill_memory.set_limits(spill_limit, m_memory_reservation.bytes());
+  });
+  const bool force_dense = DBUG_EVALUATE_IF("rapid_parallel_join_dense", true, false);
+  const size_t available_build = prior_limit - m_build_memory.used();
+  const bool dense = scatter_slots && (desired > available_build || force_dense);
+  const size_t dense_limit =
+      std::max(m_hash_table_size, PreferredBucketBytes(layout_rows) / sizeof(Bucket) / kBucketSlots);
+  if (dense) {
+    // ResetHashTable has already charged an empty array. When it covers
+    // this layout the workers can link into it after all reservations succeed.
+    bucket_bytes_per_row =
+        dense_limit == m_hash_buckets.size() ? 0 : CeilDivide(dense_limit * sizeof(Bucket), layout_rows);
+    per_row = local_row_bytes + fixed_bytes + bucket_bytes_per_row;
+    desired = layout_bytes(per_row);
+    // Parallel construction never opens spill files. Transfer unused workspace
+    // within the same grant and restore it before any serial replay.
+    if ((desired > available_build || force_dense) && spill_limit && desired <= available_build + spill_limit &&
+        m_spill_memory.set_limits(0, m_memory_reservation.bytes())) {
+      borrowed = true;
+      m_max_memory_available = prior_limit + spill_limit;
+      m_build_memory.set_limit(m_max_memory_available);
+    }
   }
   // The local batches reserve their full share up front; if the grant cannot
   // cover the final+local layout, the scan would allocate rows only to retry.
@@ -2772,8 +2891,7 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   // Split according to the actual local/final row layouts instead of a fixed
   // 40% quota. Real reservations still enforce the construction peak.
   const size_t local_budget = (available / per_row) * local_row_bytes;
-  const size_t minimum_local_bytes =
-      batch_metadata + batch_rows * (row_bytes + stored_key_bytes + key_length_bytes + sizeof(LocalRow));
+  const size_t minimum_local_bytes = batch_metadata + batch_rows * staged_bytes;
   size_t workers = Parallel::WorkersForSource(
       *source,
       std::min({size_t(Parallel::MaxThreads(thd())), ResMgmt::work_governor().parallel_limit(),
@@ -2844,6 +2962,7 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   build_context.retry = &retry;
   build_context.direct_key = direct_key;
   build_context.fixed_direct = fixed_layout;
+  build_context.scatter_slots = scatter_slots;
   build_context.fail_build = fail_build;
   build_context.skew_build = skew_build;
   build_context.scratch_bytes = scratch_bytes;
@@ -2864,6 +2983,7 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
     for (const auto &batch : local.batches) rows += batch.rows.size();
   }
 
+  if (scatter_slots) rows = input_rows;  // Upper bound until the count pass excludes NULL keys.
   local_charge.reset();
   local_charge = ResMgmt::BoundedMemoryResource::Reservation(&m_build_memory, batches_memory.budget.used());
 
@@ -2876,7 +2996,7 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   // With a unique key there is no sort. Only the buckets need random
   // access during finalize. Larger partitions keep the scatter from
   // writing hundreds of independent streams for the sequential columns.
-  const size_t cache_row_bytes = unique_build ? bucket_bytes_per_row : final_row_bytes;
+  const size_t cache_row_bytes = unique_build ? bucket_bytes_per_row : fixed_bytes + bucket_bytes_per_row;
   const size_t cache_partitions = CeilDivide(SaturatingMultiply(rows, cache_row_bytes), cache_bytes);
 
   // Enough parallel work, without shrinking partitions below one input batch.
@@ -2894,7 +3014,8 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   // Give each worker a contiguous range of buckets. Partitioning on
   // the lowest hash bits instead strides across the entire bucket array.
   size_t bucket_count = std::max(kMinHashBuckets, partitions);
-  while (bucket_count < rows / kPreferredLoadFactor && bucket_count < kMaxHashBuckets) bucket_count <<= 1;
+  const size_t bucket_limit = dense ? dense_limit : kMaxHashBuckets;
+  while (bucket_count < rows / kPreferredLoadFactor && bucket_count < bucket_limit) bucket_count <<= 1;
 
   candidate->bucket_shift = std::countr_zero(bucket_count / partitions);
 
@@ -2915,6 +3036,7 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
 
   CountContext count_context;
   count_context.locals = &locals;
+  count_context.retained_keys = scatter_slots ? &key_parts : nullptr;
   count_context.candidate = candidate.get();
   count_context.partitions = partitions;
   count_context.varlen = varlen;
@@ -2924,11 +3046,16 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   count_context.direct_key = direct_key;
   const auto counted = execute(&VectorizedHashJoinIterator::CountPhase, count_context);
   if (counted == Parallel::ScheduleResult::kError) return 1;
+  if (scatter_slots) {
+    rows = 0;
+    for (size_t count : next) rows += count;
+  }
 
   if (fixed_layout) {
-    if (batches > UINT32_MAX) return fallback("too_many_build_batches");
+    if (batches > (scatter_slots ? UINT32_MAX / ParallelBuildState::kBatchRows : UINT32_MAX))
+      return fallback("too_many_build_batches");
     if (!ShannonBase::Utils::Reserve(candidate->blocks, batches) ||
-        !ShannonBase::Utils::Allocation([&] { candidate->locations.resize(rows); }))
+        (!scatter_slots && !ShannonBase::Utils::Allocation([&] { candidate->locations.resize(rows); })))
       return allocation_failure();
     for (auto &local : locals) {
       for (auto &batch : local->batches) {
@@ -2969,8 +3096,9 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   std::pmr::vector<Bucket> buckets(&m_build_memory);
   std::pmr::vector<HashSlot> slots(&m_build_memory);
   std::pmr::vector<uchar> keys(&m_build_memory);
+  const bool reuse_buckets = dense && bucket_count == m_hash_buckets.size();
   const bool finalize_ready = ShannonBase::Utils::Allocation([&] {
-    buckets.assign(bucket_count, Bucket{});
+    if (!reuse_buckets) buckets.assign(bucket_count, Bucket{});
     slots.resize(rows);
     keys.resize(total_key_bytes);
   });
@@ -2978,6 +3106,7 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
 
   ScatterContext scatter_context;
   scatter_context.locals = &locals;
+  scatter_context.retained_keys = scatter_slots ? &key_parts : nullptr;
   scatter_context.candidate = candidate.get();
   scatter_context.key_offsets = &key_offsets;
   scatter_context.next = &next;
@@ -2995,7 +3124,9 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   FinalizeContext finalize_context;
   finalize_context.candidate = candidate.get();
   finalize_context.refs = &refs;
-  finalize_context.buckets = &buckets;
+  // All serial replay exits precede this phase. A worker error aborts
+  // the query, and no probe runs until the entire team finishes.
+  finalize_context.buckets = reuse_buckets ? &m_hash_buckets : &buckets;
   finalize_context.slots = &slots;
   finalize_context.keys = &keys;
   finalize_context.next_partition = &next_partition;
@@ -3011,7 +3142,7 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
 
   // Publication is allocation-free. No probe can observe partially finalized
   // buckets, and the foreground build cursor has never been advanced.
-  m_hash_buckets.swap(buckets);
+  if (!reuse_buckets) m_hash_buckets.swap(buckets);
   m_hash_slots.swap(slots);
   m_hash_key_arena.swap(keys);
   m_hash_table_size = bucket_count;
@@ -3024,7 +3155,7 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   else
     m_stats.buffered_join_key_rows += input_rows;
 
-  m_stats.key_bytes += total_key_bytes;
+  m_stats.key_bytes += total_key_bytes - rows * key_length_bytes;
   m_stats.bytes_copied += rows * row_bytes;
   m_stats.build_memory_limit_bytes = m_max_memory_available;
 
@@ -3063,6 +3194,10 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
         .add("partitions", static_cast<ulonglong>(partitions))
         .add("unique_build", unique_build)
         .add("retained_columns", fixed_layout)
+        .add("bucket_count", static_cast<ulonglong>(bucket_count))
+        .add("reused_buckets", reuse_buckets)
+        .add("borrowed_spill_workspace", borrowed)
+        .add("staged_row_bytes", static_cast<ulonglong>(scatter_slots ? 0 : sizeof(LocalRow)))
         .add("rows", static_cast<ulonglong>(input_rows));
   }
   return 0;
@@ -3573,6 +3708,18 @@ int VectorizedHashJoinIterator::BuildAntiSummary() {
 }
 
 bool VectorizedHashJoinIterator::BuildHashTable() {
+  auto trace_build = create_scope_guard([&] {
+    if (!thd()->opt_trace.is_started()) return;
+    Opt_trace_object trace(&thd()->opt_trace);
+    trace.add_alnum("decision", "rapid_hash_build")
+        .add("estimated_rows", m_estimated_build_rows)
+        .add("direct_key", m_direct_key)
+        .add("slot_bytes", static_cast<ulonglong>(sizeof(HashSlot)))
+        .add("peak_bytes", static_cast<ulonglong>(m_stats.build_memory_peak_bytes))
+        .add("spilled", m_spilled)
+        .add("spill_rows", static_cast<ulonglong>(m_spill_rows))
+        .add("spill_bytes", static_cast<ulonglong>(m_spill_bytes));
+  });
   const int anti = BuildAntiSummary();
   if (anti >= 0) return anti != 0;
   // A rebuild must not inherit capacity from the previous execution; retained
@@ -3591,7 +3738,12 @@ bool VectorizedHashJoinIterator::BuildHashTable() {
   if (m_direct_key && m_build_batch_input && m_estimated_build_rows > m_batch_size &&
       m_estimated_build_rows < UINT32_MAX && !m_evict_requested) {
     const size_t rows = static_cast<size_t>(m_estimated_build_rows);
-    const size_t bytes = SaturatingMultiply(rows, m_build_row_footprint);
+    // ResetHashTable already charged the buckets. Count each projected
+    // column once, including its bitmap, before reserving the slot array.
+    size_t bytes = SaturatingMultiply(rows, sizeof(HashSlot));
+    for (const auto &column : m_build_columns) {
+      bytes += std::min(SIZE_MAX - bytes, ColumnChunkStorageBytes(column, rows));
+    }
     if (bytes <= ResMgmt::system_memory_limits().query) {
       while (bytes > m_build_memory.limit() - m_build_memory.used() && GrowBuildBudget()) {
       }
@@ -3781,10 +3933,12 @@ void VectorizedHashJoinIterator::CaptureJoinBuildKeySet(size_t build_rows) {
     return true;
   };
 
-  if (m_parallel_build && !m_parallel_build->locations.empty()) {
+  if (m_parallel_build && !m_parallel_build->blocks.empty()) {
     // Index only matching rows. A retained batch can also hold NULL join keys.
-    for (const auto &location : m_parallel_build->locations) {
-      if (!capture_columns(m_parallel_build->blocks[location.batch]->columns, 1, location.row)) {
+    for (const auto &slot : m_hash_slots) {
+      size_t row = slot.build_row_idx;
+      const auto &columns = BuildColumns(&row);
+      if (!capture_columns(columns, 1, row)) {
         note(failure != nullptr ? failure : "capture_failed", 0);
         return;
       }
@@ -5045,15 +5199,17 @@ int VectorizedHashJoinIterator::ProbeDirectBatch() {
   // lookup below this join must be able to claim the next window's lanes.
   auto lease = ResMgmt::work_governor().try_acquire_parallel_workers(lanes, 2);
   if (!lease) return 0;
+
   lanes = lease.size();
   auto *context = thd()->opt_trace.is_started() && thd()->lex
                       ? dynamic_cast<Rapid_execution_context *>(thd()->lex->secondary_engine_execution_context())
                       : nullptr;
   std::weak_ptr<Parallel::PipelineWorkers> previous;
   if (context) previous = context->m_pipeline_workers;
+
   m_probe_matches.resize(m_curr_probe_size);
   m_probe_selection.resize(m_curr_probe_size);
-  struct alignas(64) Counts {
+  struct SHANNON_ALIGNAS Counts {
     size_t visited{0}, mismatches{0}, outputs{0};
     bool multiple{false};
   } counts[SHANNON_HARDWARE_WORKERS];
@@ -5075,17 +5231,17 @@ int VectorizedHashJoinIterator::ProbeDirectBatch() {
           const uint64_t hash = m_probe_direct_hashes[row];
           const Bucket &bucket = m_hash_buckets[hash & (m_hash_table_size - 1)];
           uint64_t mask = BucketTagMask(bucket, BucketTag(hash));
-          size_t next = bucket.overflow ? bucket.overflow - 1 : kInvalidHashSlot;
+          size_t next = bucket.Overflow(hash);
           while (mask || next != kInvalidHashSlot) {
             const size_t index = mask ? bucket.slot[std::countr_zero(mask)] - 1 : next;
             const HashSlot &slot = m_hash_slots[index];
             if (mask)
               mask &= mask - 1;
             else
-              next = slot.next;
+              next = slot.Next();
+
             ++stats.visited;
-            if (slot.hash != hash || slot.key_length ||
-                slot.key_offset != static_cast<size_t>(m_probe_direct_keys[row])) {
+            if (slot.hash != hash || slot.key_offset != m_probe_direct_keys[row]) {
               ++stats.mismatches;
               continue;
             }
@@ -5103,6 +5259,7 @@ int VectorizedHashJoinIterator::ProbeDirectBatch() {
           if (!summary && m_probe_direct_states[row] == 2) return "Rapid direct probe key decoding failed";
           auto &match = m_probe_matches[row];
           if ((match.global_row == kInvalidHashSlot) != (m_join_type == JoinType::ANTI)) continue;
+
           if (m_parallel_build && !existence) {
             match.local_row = match.global_row;
             match.columns = &BuildColumns(&match.local_row);
@@ -5118,6 +5275,7 @@ int VectorizedHashJoinIterator::ProbeDirectBatch() {
     m_probe_fanout = true;
     return 0;
   }
+
   size_t outputs = 0;
   for (size_t lane = 0; lane < lanes; ++lane) {
     const auto &stats = counts[lane];
@@ -5129,6 +5287,7 @@ int VectorizedHashJoinIterator::ProbeDirectBatch() {
     m_stats.hash_slots_visited += stats.visited;
     m_stats.hash_key_mismatches += stats.mismatches;
   }
+
   m_probe_selection.resize(outputs);
   m_probe_output_pos = 0;
   if (++m_stats.parallel_probe_batches == 1 && thd()->opt_trace.is_started()) {
@@ -5170,6 +5329,7 @@ void VectorizedHashJoinIterator::PrepareProbeDirectKeys() {
         m_probe_direct_states[row] = 1;
         continue;
       }
+
       int64_t value{0};
       if (first.field_type == MYSQL_TYPE_LONG) {
         int32_t narrow{0};
@@ -5300,7 +5460,7 @@ int VectorizedHashJoinIterator::NextProbeOutput(OutputRow *out) {
           const Bucket &bucket = m_hash_buckets[bucket_idx];
           m_probe_cursor_bucket = bucket_idx;
           m_probe_cursor_mask = BucketTagMask(bucket, BucketTag(m_probe_cursor_hash));
-          m_probe_cursor_slot = bucket.overflow != 0 ? bucket.overflow - 1 : kInvalidHashSlot;
+          m_probe_cursor_slot = bucket.Overflow(m_probe_cursor_hash);
         }
       }
     }
@@ -5317,19 +5477,17 @@ int VectorizedHashJoinIterator::NextProbeOutput(OutputRow *out) {
       } else {
         slot_idx = m_probe_cursor_slot;
         // Advance before any return so the next call resumes at the next slot.
-        m_probe_cursor_slot = m_hash_slots[slot_idx].next;
+        m_probe_cursor_slot = m_hash_slots[slot_idx].Next();
       }
 
       const HashSlot &slot = m_hash_slots[slot_idx];
 
       bool same_key{false};
       if (m_direct_key) {
-        same_key = slot.hash == m_probe_cursor_hash && slot.key_length == 0 &&
-                   slot.key_offset == static_cast<size_t>(m_probe_cursor_direct_key);
+        same_key = slot.hash == m_probe_cursor_hash && slot.key_offset == m_probe_cursor_direct_key;
       } else {
-        same_key = slot.hash == m_probe_cursor_hash && slot.key_length == m_join_key_buffer.length() &&
-                   (slot.key_length == 0 || std::memcmp(m_hash_key_arena.data() + slot.key_offset,
-                                                        m_join_key_buffer.ptr(), slot.key_length) == 0);
+        same_key = slot.hash == m_probe_cursor_hash &&
+                   BufferedKeyEquals(slot, m_join_key_buffer.ptr(), m_join_key_buffer.length());
       }
       ++m_stats.hash_slots_visited;
       if (!same_key) {
@@ -6210,7 +6368,7 @@ class VectorizedHashJoinIterator::HashJoinProbeSource::LocalState final : public
             m_bucket_index = m_hash & (m_join.m_hash_table_size - 1);
             const Bucket &bucket = m_join.m_hash_buckets[m_bucket_index];
             m_mask = BucketTagMask(bucket, BucketTag(m_hash));
-            if (bucket.overflow) m_overflow = bucket.overflow - 1;
+            m_overflow = bucket.Overflow(m_hash);
           }
         }
         if (!emit_unmatched && !m_mask && m_overflow == kInvalidHashSlot) continue;
@@ -6304,7 +6462,7 @@ class VectorizedHashJoinIterator::HashJoinProbeSource::LocalState final : public
     m_bucket_index = m_hash & (m_join.m_hash_table_size - 1);
     const Bucket &bucket = m_join.m_hash_buckets[m_bucket_index];
     m_mask = BucketTagMask(bucket, BucketTag(m_hash));
-    m_overflow = bucket.overflow != 0 ? bucket.overflow - 1 : kInvalidHashSlot;
+    m_overflow = bucket.Overflow(m_hash);
     return true;
   }
 
@@ -6431,15 +6589,13 @@ class VectorizedHashJoinIterator::HashJoinProbeSource::LocalState final : public
           slot_idx = m_join.m_hash_buckets[m_bucket_index].slot[bit] - 1;
         } else {
           slot_idx = m_overflow;
-          m_overflow = m_join.m_hash_slots[slot_idx].next;
+          m_overflow = m_join.m_hash_slots[slot_idx].Next();
         }
         const auto &slot = m_join.m_hash_slots[slot_idx];
         ++m_local_stats.hash_slots_visited;
         const bool same_key =
-            m_direct_slot_key
-                ? slot.hash == m_hash && slot.key_length == 0 && slot.key_offset == static_cast<size_t>(m_direct_key)
-                : slot.hash == m_hash && slot.key_length == m_key.size() &&
-                      std::memcmp(m_join.m_hash_key_arena.data() + slot.key_offset, m_key.data(), m_key.size()) == 0;
+            slot.hash == m_hash && (m_direct_slot_key ? slot.key_offset == m_direct_key
+                                                      : m_join.BufferedKeyEquals(slot, m_key.data(), m_key.size()));
         if (!same_key) {
           ++m_local_stats.hash_key_mismatches;
           continue;
@@ -6450,7 +6606,7 @@ class VectorizedHashJoinIterator::HashJoinProbeSource::LocalState final : public
           m_overflow = kInvalidHashSlot;
           break;
         }
-        if (gather && slot.build_row_idx <= UINT32_MAX && m_row <= UINT32_MAX) {
+        if (gather && m_row <= UINT32_MAX) {
           probe_rows[pending] = static_cast<uint32_t>(m_row);
           size_t local = slot.build_row_idx;
           if (m_join.m_parallel_build) blocks[pending] = &m_join.BuildColumns(&local);
@@ -6471,7 +6627,8 @@ class VectorizedHashJoinIterator::HashJoinProbeSource::LocalState final : public
         }
         // Preserve probe-major, then build insertion order, including nested
         // joins. CreateParallelSource checked overflow.
-        chunk.ordinals.push_back(m_base_id + (m_source->ordinal_stride == 1 ? 0 : slot.build_row_idx));
+        const size_t ordinal = m_join.m_parallel_build ? slot_idx : slot.build_row_idx;
+        chunk.ordinals.push_back(m_base_id + (m_source->ordinal_stride == 1 ? 0 : ordinal));
         ++m_local_stats.output_rows;
         if (join_type == JoinType::SEMI) {
           m_mask = 0;

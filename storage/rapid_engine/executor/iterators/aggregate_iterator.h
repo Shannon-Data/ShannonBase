@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -43,6 +44,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "sql/filesort.h"
@@ -210,11 +212,18 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // The remaining quarter funds auxiliary buffers outside the hash arena.
   static constexpr size_t HashArenaBudget(size_t grant) { return grant - grant / 4; }
 
+  // Worker maps are still live at handoff. Only the increase in the
+  // reservation can be split again between hash and auxiliary buffers.
+  static constexpr size_t MergeArenaBudget(size_t arena, size_t before, size_t after) {
+    return arena + HashArenaBudget(after - before);
+  }
+
   VectorizedAggregateIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, JOIN *join,
                               pack_rows::TableCollection tables, bool rollup, AggregateStrategy strategy,
                               ORDER *hash_output_order = nullptr, double expected_rows = 0.0,
                               size_t hash_memory_limit = kDefaultHashMemoryLimit, RuntimeJoinKeySet *key_set = nullptr,
-                              Field *key_set_field = nullptr, Item *having = nullptr);
+                              Field *key_set_field = nullptr, Item *having = nullptr, size_t scalar_cache_rows = 0,
+                              RowIterator *distinct_input = nullptr);
 
   ~VectorizedAggregateIterator() override;
 
@@ -291,6 +300,9 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   pack_rows::TableCollection m_tables;
   AggregateStrategy m_strategy;
   ORDER *m_hash_output_order{nullptr};
+  size_t m_scalar_cache_rows{0};
+  RowIterator *m_distinct_input{nullptr};  // Owned by the replay sort.
+  bool m_try_distinct{false};
   // Non-null when the ordered tuple contains a non-Field key (expression,
   // function, collated value). Adopts the removed Filesort's descriptor:
   // make_sortkey() builds the hash key and the descriptor's comparators decide
@@ -956,6 +968,18 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
       // pool chunk replaces dozens of contended global-pool allocations.
       std::pmr::unsynchronized_pool_resource group_pool;
       std::optional<PartialMap> groups;
+      // Map nodes have stable addresses until the entire partition is discarded.
+      struct DistinctValue {
+        const PartialGroup *group;
+        uint64_t value;
+        bool operator==(const DistinctValue &) const = default;
+      };
+      struct DistinctHash {
+        size_t operator()(const DistinctValue &key) const noexcept {
+          return std::hash<const PartialGroup *>{}(key.group) ^ std::rotl(std::hash<uint64_t>{}(key.value), 13);
+        }
+      };
+      std::pmr::unordered_set<DistinctValue, DistinctHash> distinct{&group_pool};
       // One partial per input row when the grouping key is unique; written by
       // one worker and referenced by the resident output after workers join.
       std::pmr::vector<PartialGroup> unique;
@@ -1036,7 +1060,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // as its representative, so a collation-equal group returns the same value no
   // matter which order the rows reach the hash table in.
   int ConsumeHashRow(size_t packed_row_capacity, uint64_t input_ordinal = UINT64_MAX);
-  int ConsumeHashBatchRow(size_t row_idx, size_t packed_row_capacity, uint64_t input_ordinal = UINT64_MAX);
+  int ConsumeHashBatchRow(size_t row_idx, size_t packed_row_capacity, uint64_t input_ordinal, uint32_t *cache_entry);
   // 0 with *group_index set, or kInvalidGroupIndex when the key has no group.
   int FindHashGroup(uint64_t hash, std::string_view key, size_t *group_index);
   // Inserts a group for `key`; the table buffers must already hold its row.

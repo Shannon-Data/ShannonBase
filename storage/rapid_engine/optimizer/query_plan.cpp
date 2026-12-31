@@ -352,6 +352,7 @@ AccessPath *NestLoopJoin::ToAccessPath(THD *thd) {
   if (path->vectorized) {
     auto *params = new (thd->mem_root) RapidNestedLoopParameters;
     params->memory_budget = std::min<size_t>(Utils::hash_join_memory_budget(thd), 2 * SHANNON_MB);
+    params->serial_lookup = serial_lookup;
     params->inner_single_row =
         path->nested_loop_join().inner != nullptr && path->nested_loop_join().inner->type == AccessPath::EQ_REF;
     params->sizing_rows = JoinSizingRows(thd, path, params->inner_single_row);
@@ -489,7 +490,7 @@ std::string HashJoin::ToString(int indent) const {
   return pad + (preserves_probe_order ? "→ Sorted Hash Join (vectorized)" : "→ Hash Join (vectorized)");
 }
 
-AccessPath *LocalAgg::ToAccessPath(THD *thd) {
+bool Utils::AnalyzePipelineCapabilities(THD *thd, const PlanNode *input) {
   // Predict batch transport before recursively building the child AccessPath.
   const auto can_batches = [thd](const auto &self, const PlanNode *node) -> bool {
     if (node == nullptr || !node->vectorized || node->row_mode) return false;
@@ -563,16 +564,42 @@ AccessPath *LocalAgg::ToAccessPath(THD *thd) {
         return false;
     }
   };
+  return can_batches(can_batches, input);
+}
+
+namespace {
+// The scalar hash plan already requires deterministic, encodable expressions.
+// Memoize input tuples only when grouping is expected to eliminate rows.
+// The executor further limits the directory by actual projected widths.
+size_t ScalarGroupCacheRows(THD *thd, const LocalAgg &agg, const AccessPath *child) {
+  if (agg.strategy != AggregateStrategy::HASH || !agg.hash_output_order || !agg.join || agg.temptable_src ||
+      agg.join->rollup_state != JOIN::RollupState::NONE || !thd->lex || !thd->lex->safe_to_cache_query)
+    return 0;
+  const double rows = ExecutionSizingRows(child);
+  if (!std::isfinite(rows) || !agg.estimated_rows || rows <= agg.estimated_rows) return 0;
+
+  bool expression = false;
+  for (ORDER *part = agg.hash_output_order; part; part = part->next) {
+    if (!part->item || !*part->item) return 0;
+    Item *item = (*part->item)->real_item();
+    if (item->is_non_deterministic() || item->is_outer_reference() || item->has_subquery()) return 0;
+    expression |= item->type() != Item::FIELD_ITEM;
+  }
+  return expression ? static_cast<size_t>(std::min<double>(rows, UINT32_MAX)) : 0;
+}
+}  // namespace
+
+AccessPath *LocalAgg::ToAccessPath(THD *thd) {
   // A legacy temp-table aggregate always stays vectorized: MySQL's counterpart groups
   // from metadata this conversion rewrites, so handed the Rapid child it returns the
   // ungrouped input rows.
   const bool temptable = temptable_src != nullptr;
   // A dropped grouping sort leaves no order for MySQL's aggregate to stream over: it
   // would start a new group on every row, so those plans can never hand back either.
-  const bool native_fallback_safe = hash_output_order == nullptr;
+  const bool native_fallback_safe = hash_output_order == nullptr && !requires_hash_grouping;
   // Decide the transport before building the child: a native aggregate needs record
   // images, so the child must not install a batch iterator for it.
-  const bool plan_batches = !children.empty() && children[0] != nullptr && can_batches(can_batches, children[0].get());
+  const bool plan_batches = !children.empty() && Utils::AnalyzePipelineCapabilities(thd, children[0].get());
   // A hash aggregate that cannot keep its groups resident writes and re-reads every
   // row it spills, which costs more than MySQL's sorted-stream aggregate. Hand those
   // back: the child then builds in row mode, so no conversion is paid either side.
@@ -687,6 +714,14 @@ AccessPath *LocalAgg::ToAccessPath(THD *thd) {
   auto *params = new (thd->mem_root) RapidAggregateParameters{};
   params->strategy = strategy;
   params->hash_output_order = hash_output_order;
+  params->try_parallel_distinct = try_parallel_distinct && count_distinct_streaming && consumes_batches;
+  if (vectorize && consumes_batches) params->scalar_cache_rows = ScalarGroupCacheRows(thd, *this, child_path);
+  if (params->scalar_cache_rows && thd->opt_trace.is_started()) {
+    Opt_trace_object trace(&thd->opt_trace);
+    trace.add_alnum("decision", "rapid_scalar_group_cache")
+        .add("input_rows", static_cast<ulonglong>(params->scalar_cache_rows))
+        .add("estimated_groups", static_cast<ulonglong>(estimated_rows));
+  }
   params->key_set = key_set;
   params->key_set_group_field = key_set_group_field;
 

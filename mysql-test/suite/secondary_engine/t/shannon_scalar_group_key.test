@@ -77,5 +77,72 @@ SELECT EXISTS(SELECT 1 FROM JSON_TABLE(TRACE,'$.steps[*]'
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 SET use_secondary_engine=OFF;
 DROP TABLE scalar_keys;
+# Exercise reuse with repeating physical inputs, including values that
+# round or collate alike, NULLs, and multiple expressions on one field.
+CREATE TABLE repeat_keys(id INT PRIMARY KEY,n INT,big_n BIGINT,amount DECIMAL(20,4),
+ ratio DOUBLE,s VARCHAR(12) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci,
+ d DATE) SECONDARY_ENGINE=rapid;
+INSERT INTO repeat_keys WITH RECURSIVE seq(i) AS
+ (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<512)
+ SELECT i,IF(i%17=0,NULL,i%4-2),5000000000*(i%5-2),
+ IF(i%19=0,NULL,123456789.0110+(i%7)*0.003),0.03125*(i%5),
+ CASE i%4 WHEN 0 THEN 'a' WHEN 1 THEN 'A' WHEN 2 THEN 'b' ELSE NULL END,
+ IF(i%13=0,NULL,DATE_ADD('1999-01-01',INTERVAL (i%9)*90 DAY)) FROM seq;
+ALTER TABLE repeat_keys SECONDARY_LOAD;
+SET secondary_engine_cost_threshold=0;
+--let $case_id = 8
+while ($case_id)
+{
+  if ($case_id == 8)
+  {
+    --let $keys = n * 3 - 1
+  }
+  if ($case_id == 7)
+  {
+    --let $keys = ABS(big_n)
+  }
+  if ($case_id == 6)
+  {
+    --let $keys = ROUND(amount,1)
+  }
+  if ($case_id == 5)
+  {
+    --let $keys = ROUND(ratio,2)
+  }
+  if ($case_id == 4)
+  {
+    --let $keys = LOWER(s)
+  }
+  if ($case_id == 3)
+  {
+    --let $keys = EXTRACT(YEAR FROM d)
+  }
+  if ($case_id == 2)
+  {
+    --let $keys = YEAR(d),MONTH(d)
+  }
+  if ($case_id == 1)
+  {
+    --let $keys = LOWER(s),ROUND(amount,1),n * 2
+  }
+  --let $query = SELECT $keys,COUNT(*),SUM(id) FROM repeat_keys GROUP BY $keys ORDER BY $keys
+  SET use_secondary_engine=OFF;
+  --output $MYSQLTEST_VARDIR/tmp/scalar_ref
+  --eval $query
+  SET use_secondary_engine=FORCED,optimizer_trace='enabled=on';
+  --output $MYSQLTEST_VARDIR/tmp/scalar_rapid
+  --eval $query
+  SET optimizer_trace='enabled=off';
+  --diff_files $MYSQLTEST_VARDIR/tmp/scalar_ref $MYSQLTEST_VARDIR/tmp/scalar_rapid
+  --remove_file $MYSQLTEST_VARDIR/tmp/scalar_ref
+  --remove_file $MYSQLTEST_VARDIR/tmp/scalar_rapid
+  --echo $keys
+  SELECT JSON_VALID(TRACE) AND MISSING_BYTES_BEYOND_MAX_MEM_SIZE=0 AS complete_trace,
+         JSON_VALUE(TRACE,'$**.cache_hits' RETURNING UNSIGNED)>0 AS reused
+    FROM information_schema.optimizer_trace;
+  --dec $case_id
+}
+SET use_secondary_engine=OFF;
+DROP TABLE repeat_keys;
 --enable_warnings
 --enable_query_log

@@ -53,6 +53,18 @@ SELECT EXISTS(SELECT 1 FROM JSON_TABLE(TRACE,'$**.decisions[*]'
 --let $assert_warnings_off = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 SET use_secondary_engine=OFF;
+# Short homogeneous lists may use scan equalities. Keep SQL semantics
+# for mixed comparison domains, negation, NULL members and row expressions.
+SET use_secondary_engine=FORCED,optimizer_trace='enabled=on';
+SELECT SUM(id) AS memberships FROM comparison_scan WHERE s IN ('A','b','a') AND a IN (3,4);
+SELECT REGEXP_LIKE(TRACE,'"pushed_predicates":[[:space:]]*2') AS both_pushed
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off';
+SELECT id FROM comparison_scan WHERE s IN ('a',NULL) ORDER BY id;
+SELECT COUNT(*) AS unknowns FROM comparison_scan WHERE a NOT IN (3,NULL);
+SELECT id FROM comparison_scan WHERE s IN (1,2) ORDER BY id;
+SELECT id FROM comparison_scan WHERE a IN (b,4) ORDER BY id;
+SET use_secondary_engine=OFF;
 DROP TABLE comparison_scan;
 --enable_warnings
 --enable_query_log

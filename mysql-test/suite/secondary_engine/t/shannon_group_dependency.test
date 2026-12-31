@@ -1,0 +1,64 @@
+# Complete unique keys determine the payload and the region reached by
+# an inner equality. A prefix of a composite key does not.
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_result_log
+CREATE DATABASE rapid_group_proof;
+USE rapid_group_proof;
+SET use_secondary_engine=OFF, cte_max_recursion_depth=5000;
+CREATE TABLE regions(r VARCHAR(10) PRIMARY KEY, label VARCHAR(20) NOT NULL) SECONDARY_ENGINE=rapid;
+CREATE TABLE customers(
+  c INT PRIMARY KEY, region VARCHAR(10) NOT NULL, code VARCHAR(12) NOT NULL,
+  rate DECIMAL(9,2) NOT NULL, note VARCHAR(20), tenant VARCHAR(8) NOT NULL,
+  branch DECIMAL(8,2) NOT NULL, UNIQUE(code), UNIQUE(rate), UNIQUE(tenant,branch)
+) SECONDARY_ENGINE=rapid;
+CREATE TABLE orders(o INT PRIMARY KEY, cust INT NOT NULL, d INT NOT NULL, priority INT NOT NULL) SECONDARY_ENGINE=rapid;
+INSERT INTO regions VALUES (0,'north'),(1,'south'),(2,'north'),(3,'east'),(4,'west');
+INSERT INTO customers WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i<500)
+  SELECT i,MOD(i,5),CONCAT('item',i),i/100,IF(MOD(i,3),CONCAT('note',MOD(i,9)),NULL),
+         CONCAT('t',i DIV 10),MOD(i,10)/100 FROM n;
+INSERT INTO orders WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i<5000)
+  SELECT i,1+MOD(i,500),MOD(i*17,97),MOD(i,7) FROM n;
+ALTER TABLE regions SECONDARY_LOAD;
+ALTER TABLE customers SECONDARY_LOAD;
+ALTER TABLE orders SECONDARY_LOAD;
+ANALYZE TABLE regions,customers,orders;
+SET optimizer_switch='hypergraph_optimizer=on', secondary_engine_cost_threshold=0;
+SET optimizer_trace_max_mem_size=16777216, rapid_parallel_workers=4;
+--enable_result_log
+--let $case_id = 4
+while ($case_id)
+{
+  --let $keys = code
+  if ($case_id == 3)
+  {
+    --let $keys = rate
+  }
+  if ($case_id == 2)
+  {
+    --let $keys = tenant,branch
+  }
+  if ($case_id == 1)
+  {
+    --let $keys = tenant
+  }
+  --let $query = SELECT $keys,note,label,SUM(priority) total FROM customers,regions,orders WHERE cust=c AND region=r GROUP BY $keys,note,label ORDER BY total DESC,$keys,label,note LIMIT 20
+  SET use_secondary_engine=OFF;
+  --output $MYSQLTEST_VARDIR/tmp/group_proof_ref
+  --eval $query
+  SET use_secondary_engine=FORCED, optimizer_trace='enabled=on';
+  --output $MYSQLTEST_VARDIR/tmp/group_proof_rapid
+  --eval $query
+  SET optimizer_trace='enabled=off';
+  --diff_files $MYSQLTEST_VARDIR/tmp/group_proof_ref $MYSQLTEST_VARDIR/tmp/group_proof_rapid
+  --remove_file $MYSQLTEST_VARDIR/tmp/group_proof_ref
+  --remove_file $MYSQLTEST_VARDIR/tmp/group_proof_rapid
+  --echo $keys
+  SELECT JSON_VALID(TRACE) AND MISSING_BYTES_BEYOND_MAX_MEM_SIZE=0 AS complete_trace,
+         COALESCE(JSON_VALUE(TRACE,'$**.reduced_group_keys'), 'unchanged') AS retained_keys
+    FROM information_schema.optimizer_trace;
+  --dec $case_id
+}
+SET use_secondary_engine=OFF;
+DROP DATABASE rapid_group_proof;
+--enable_query_log

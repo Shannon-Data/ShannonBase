@@ -251,6 +251,8 @@ class NestLoopJoin : public PlanNode {
 
   bool batch_output_requested{false};
 
+  // A small lookup can avoid dispatching workers for each window.
+  bool serial_lookup{false};
   // the source join conditions in `Item` format from mysql `JOIN`.
   const JoinPredicate *source_join_predicate{nullptr};
   OverflowBitset equijoin_predicates;
@@ -280,7 +282,12 @@ class LocalAgg : public PlanNode {
   // If a full-row grouping sort was removed in favor of hash aggregation,
   // order the much smaller set of hash groups before returning them.
   ORDER *hash_output_order{nullptr};
+  // Native streaming aggregation cannot consume an input whose grouping sort was removed.
+  bool requires_hash_grouping{false};
+  bool try_parallel_distinct{false};
   bool streaming_over_sorted_hash{false};
+  // A proven outer order favored streaming, but a hash alternative is legal.
+  bool can_hash_sorted_loop{false};
 
   // Probe aggregate filters input rows to keys produced by the join build side.
   Executor::RuntimeJoinKeySet *key_set{nullptr};

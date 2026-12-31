@@ -47,6 +47,13 @@ class Predicate;
 
 namespace Optimizer {
 namespace Utils {
+// Plan-time checks only. The executor still validates the live cursor and worker grant.
+bool AnalyzePipelineCapabilities(THD *thd, const PlanNode *node);
+// A caller that can restore the complete sort on hash output may also
+// consider a consumed grouping order. Other callers must retain that sort.
+bool CanDiscardGroupingOrder(const LocalAgg &aggregate, const Sort &sort, bool *restore_order = nullptr);
+bool PreferOuterLookupBuild(const AccessPath *outer, const TABLE *table, double outer_rows);
+
 using RpdTableLookup = std::function<Imcs::RpdTable *(TABLE *)>;
 RpdTableLookup rpd_lookup_func();
 

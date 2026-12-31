@@ -69,32 +69,77 @@ bool safe_scan_comparisons(const Imcs::Predicate &predicate, const TABLE *table)
   });
 }
 
+// Lower short, homogeneous literal lists to the existing storage equality
+// kernels. Leave coercions, NULLs and negation to the original SQL expression.
+std::unique_ptr<Imcs::Predicate> scan_membership(const Item_func_in *in) {
+  constexpr uint kMaxEqualities = 8;  // Bound the number of passes over each scan batch.
+  if (in->negated || in->argument_count() < 2 || in->argument_count() - 1 > kMaxEqualities) return nullptr;
+  Item *lhs = in->arguments()[0];
+  if (lhs->type() != Item::FIELD_ITEM) return nullptr;
+  Field *field = down_cast<Item_field *>(lhs)->field;
+  if (!field) return nullptr;
+  const auto type = field->type();
+  const bool strings = type == MYSQL_TYPE_STRING || type == MYSQL_TYPE_VARCHAR || type == MYSQL_TYPE_VAR_STRING;
+  if (strings) {
+    if (field->real_type() == MYSQL_TYPE_ENUM || field->real_type() == MYSQL_TYPE_SET) return nullptr;
+    if (in->compare_collation() != field->charset() ||
+        (type == MYSQL_TYPE_STRING && (current_thd->variables.sql_mode & MODE_PAD_CHAR_TO_FULL_LENGTH)))
+      return nullptr;
+  } else if (field->result_type() != INT_RESULT || field->is_unsigned() || type == MYSQL_TYPE_YEAR) {
+    return nullptr;
+  }
+
+  auto choices = std::make_unique<Imcs::Compound_Predicate>(Imcs::PredicateOperator::OR);
+  for (uint i = 1; i < in->argument_count(); ++i) {
+    Item *arg = in->arguments()[i];
+    if (strings ? arg->type() != Item::STRING_ITEM : (arg->type() != Item::INT_ITEM || arg->unsigned_flag))
+      return nullptr;
+    const auto value = Imcs::PredicateValue::build_from_item(current_thd, arg, type, field);
+    if (value.is_null()) return nullptr;
+    choices->add_child(Imcs::make_predicate(field, field->field_index(), Imcs::PredicateOperator::EQUAL, value, type));
+  }
+  return choices;
+}
+
+/** A simple `col BETWEEN lo AND hi` predicate, or false for any other shape. */
+bool is_between(const Imcs::Predicate &pred) {
+  const auto *between = as_simple(&pred);
+  return between && between->m_oper == Imcs::PredicateOperator::BETWEEN;
+}
+
+/** The `col >= lo AND col <= hi` bounds of a range predicate, in either order. */
+bool is_range(const Imcs::Predicate &pred) {
+  if (!pred.is_compound() || pred.m_oper != Imcs::PredicateOperator::AND) return false;
+
+  const auto &bounds = static_cast<const Imcs::Compound_Predicate &>(pred).children;
+  if (bounds.size() != 2) return false;
+
+  const auto *lower = as_simple(bounds[0].get());
+  const auto *upper = as_simple(bounds[1].get());
+  if (!lower || !upper) return false;
+
+  return (lower->m_oper == Imcs::PredicateOperator::GREATER_EQUAL &&
+          upper->m_oper == Imcs::PredicateOperator::LESS_EQUAL) ||
+         (lower->m_oper == Imcs::PredicateOperator::LESS_EQUAL &&
+          upper->m_oper == Imcs::PredicateOperator::GREATER_EQUAL);
+}
+
 /**
  * `col BETWEEN lo AND hi` and the `col >= lo AND col <= hi` pair that an
  * INDEX_RANGE_SCAN translation leaves in prune_predicate select the same rows,
  * but they are not structurally identical, so Predicate::equals cannot see it.
  */
 bool is_between_range_pair(const Imcs::Predicate &between_pred, const Imcs::Predicate &range_pred) {
+  if (!is_between(between_pred) || !is_range(range_pred)) return false;
+
   const auto *between = as_simple(&between_pred);
-  if (!between || between->m_oper != Imcs::PredicateOperator::BETWEEN) return false;
-  if (!range_pred.is_compound() || range_pred.m_oper != Imcs::PredicateOperator::AND) return false;
-
   const auto &bounds = static_cast<const Imcs::Compound_Predicate &>(range_pred).children;
-  if (bounds.size() != 2) return false;
-
   const auto *lower = as_simple(bounds[0].get());
   const auto *upper = as_simple(bounds[1].get());
-  if (!lower || !upper) return false;
   if (lower->m_oper == Imcs::PredicateOperator::LESS_EQUAL) std::swap(lower, upper);
 
-  return lower->m_oper == Imcs::PredicateOperator::GREATER_EQUAL &&
-         upper->m_oper == Imcs::PredicateOperator::LESS_EQUAL && lower->column_id == between->column_id &&
-         upper->column_id == between->column_id && lower->value == between->value && upper->value == between->value2;
-}
-
-/** Two predicates that qualify the same rows, however they were spelled. */
-bool same_condition(const Imcs::Predicate &lhs, const Imcs::Predicate &rhs) {
-  return lhs.equals(rhs) || is_between_range_pair(lhs, rhs) || is_between_range_pair(rhs, lhs);
+  return lower->column_id == between->column_id && upper->column_id == between->column_id &&
+         lower->value == between->value && upper->value == between->value2;
 }
 
 /**
@@ -108,36 +153,6 @@ ha_rows apply_selectivity(ha_rows rows, double selectivity) {
   return (rows > 0) ? std::max<ha_rows>(1, scaled) : scaled;
 }
 }  // namespace
-
-// Fuse a complete HAVING predicate into the aggregate that owns the SUM.
-// The comparison stays above grouping, including in materialized operands.
-// Native aggregates and partial predicates keep their original filter.
-bool PredicatePushDown::push_into_ordered_aggregate(const Filter &filter, AccessPath *child) {
-  if (!child || !child->vectorized || child->type != AccessPath::AGGREGATE || !child->secondary_engine_data ||
-      child->aggregate().olap == ROLLUP_TYPE || child->aggregate().child->type != AccessPath::INDEX_SCAN ||
-      filter.children.size() != 1 || filter.children[0]->type() != PlanNode::Type::LOCAL_AGGREGATE)
-    return false;
-
-  const auto &agg = *static_cast<const LocalAgg *>(filter.children[0].get());
-  auto *params = static_cast<RapidAggregateParameters *>(child->secondary_engine_data);
-  if (params->having || params->strategy != AggregateStrategy::STREAMING || agg.group_by.size() != 1 ||
-      agg.aggregates.size() != 1)
-    return false;
-
-  auto *gt = dynamic_cast<Item_func_gt *>(filter.condition);
-  auto *sum = dynamic_cast<Item_sum *>(agg.aggregates.front());
-  if (!gt || !sum || sum->sum_func() != Item_sum::SUM_FUNC || sum->result_type() != DECIMAL_RESULT ||
-      gt->arguments()[0]->real_item() != sum)
-    return false;
-
-  Item *rhs = gt->arguments()[1];
-  if (rhs->type() != Item::INT_ITEM || rhs->result_type() != INT_RESULT || rhs->is_nullable() ||
-      !rhs->basic_const_item())
-    return false;
-
-  params->having = gt;
-  return true;
-}
 
 void PredicatePushDown::apply(Plan &root) {
   if (!root) return;
@@ -186,11 +201,13 @@ Plan PredicatePushDown::push_down_recursive(Plan &node, std::vector<Item *> &pen
       agg->children[0] = wrap_if_pending(std::move(agg->children[0]), child_filters);
       return wrap_if_pending(std::move(node), pending_filters);
     } break;
+    case PlanNode::Type::STREAM:
     case PlanNode::Type::LIMIT: {
-      auto *limit = static_cast<Limit *>(node.get());
+      // Optimize predicates inside an independent streamed block without
+      // moving parent predicates across its projection or a row limit.
       std::vector<Item *> child_filters;
-      limit->children[0] = push_down_recursive(limit->children[0], child_filters);
-      limit->children[0] = wrap_if_pending(std::move(limit->children[0]), child_filters);
+      node->children[0] = push_down_recursive(node->children[0], child_filters);
+      node->children[0] = wrap_if_pending(std::move(node->children[0]), child_filters);
       return wrap_if_pending(std::move(node), pending_filters);
     } break;
     case PlanNode::Type::SORT: {
@@ -211,6 +228,36 @@ Plan PredicatePushDown::push_down_recursive(Plan &node, std::vector<Item *> &pen
   }
 }
 
+// Fuse a complete HAVING predicate into the aggregate that owns the SUM.
+// The comparison stays above grouping, including in materialized operands.
+// Native aggregates and partial predicates keep their original filter.
+bool PredicatePushDown::push_into_ordered_aggregate(const Filter &filter, AccessPath *child) {
+  if (!child || !child->vectorized || child->type != AccessPath::AGGREGATE || !child->secondary_engine_data ||
+      child->aggregate().olap == ROLLUP_TYPE || child->aggregate().child->type != AccessPath::INDEX_SCAN ||
+      filter.children.size() != 1 || filter.children[0]->type() != PlanNode::Type::LOCAL_AGGREGATE)
+    return false;
+
+  const auto &agg = *static_cast<const LocalAgg *>(filter.children[0].get());
+  auto *params = static_cast<RapidAggregateParameters *>(child->secondary_engine_data);
+  if (params->having || params->strategy != AggregateStrategy::STREAMING || agg.group_by.size() != 1 ||
+      agg.aggregates.size() != 1)
+    return false;
+
+  auto *gt = dynamic_cast<Item_func_gt *>(filter.condition);
+  auto *sum = dynamic_cast<Item_sum *>(agg.aggregates.front());
+  if (!gt || !sum || sum->sum_func() != Item_sum::SUM_FUNC || sum->result_type() != DECIMAL_RESULT ||
+      gt->arguments()[0]->real_item() != sum)
+    return false;
+
+  Item *rhs = gt->arguments()[1];
+  if (rhs->type() != Item::INT_ITEM || rhs->result_type() != INT_RESULT || rhs->is_nullable() ||
+      !rhs->basic_const_item())
+    return false;
+
+  params->having = gt;
+  return true;
+}
+
 namespace {
 // Prove NULL propagation, rather than merely rejection: NOT(FALSE) is TRUE,
 // whereas NOT(NULL) remains NULL. In particular NOT(AND(...)) cannot use the
@@ -222,9 +269,11 @@ bool returns_null_on_complement(Item *item, const std::unordered_set<TABLE *> &t
     const auto *field = static_cast<Item_field *>(item)->field;
     return field && tables.count(field->table) != 0;
   }
+
   if (item->type() == Item::COND_ITEM) {
     auto *cond = static_cast<Item_cond *>(item);
     if (cond->functype() != Item_func::COND_AND_FUNC && cond->functype() != Item_func::COND_OR_FUNC) return false;
+
     List_iterator<Item> args(*cond->argument_list());
     Item *arg;
     while ((arg = args++)) {
@@ -232,7 +281,9 @@ bool returns_null_on_complement(Item *item, const std::unordered_set<TABLE *> &t
     }
     return !cond->argument_list()->is_empty();
   }
+
   if (item->type() != Item::FUNC_ITEM) return false;
+
   const auto *func = static_cast<Item_func *>(item);
   if (!func->is_null_on_null()) return false;  // IS NULL, COALESCE, <=>, CASE, etc.
   // BETWEEN and IN keep null_on_null set, but a NULL bound/list member
@@ -273,6 +324,7 @@ bool returns_null_on_complement(Item *item, const std::unordered_set<TABLE *> &t
     default:
       return false;
   }
+
   for (uint i = 0; i < func->argument_count(); ++i) {
     if (returns_null_on_complement(func->arguments()[i], tables)) return true;
   }
@@ -288,10 +340,12 @@ JoinPushKind classify_join_push(const PlanNode *join, bool *preserved_is_left) {
   if (join == nullptr ||
       (join->type() != PlanNode::Type::HASH_JOIN && join->type() != PlanNode::Type::NESTED_LOOP_JOIN))
     return JoinPushKind::kNone;
+
   const AccessPath *path = join->type() == PlanNode::Type::HASH_JOIN
                                ? static_cast<const HashJoin *>(join)->original_path
                                : static_cast<const NestLoopJoin *>(join)->original_path;
   if (path == nullptr) return JoinPushKind::kNone;
+
   const JoinPredicate *predicate{nullptr};
   if (path->type == AccessPath::HASH_JOIN)
     predicate = path->hash_join().join_predicate;
@@ -324,6 +378,7 @@ bool PredicatePushDown::is_null_rejecting(Item *item, const std::unordered_set<T
     auto *cond = static_cast<Item_cond *>(item);
     const bool is_and = cond->functype() == Item_func::COND_AND_FUNC;
     if (!is_and && cond->functype() != Item_func::COND_OR_FUNC) return false;
+
     List_iterator<Item> args(*cond->argument_list());
     Item *arg;
     while ((arg = args++)) {
@@ -354,7 +409,9 @@ Plan PredicatePushDown::push_below_join(Plan &join, std::vector<Item *> &pending
         if (std::none_of(referenced.begin(), referenced.end(),
                          [&](TABLE *table) { return null_tables.count(table) != 0; }))
           continue;
+
         ++referencing;
+
         if (is_null_rejecting(filter, null_tables)) ++rejecting;
       }
       // pending_filters contains the conjuncts of one WHERE condition.
@@ -367,7 +424,9 @@ Plan PredicatePushDown::push_below_join(Plan &join, std::vector<Item *> &pending
         copy->expr = new (current_thd->mem_root) RelationalExpression(current_thd);
         for (auto *condition : predicate->expr->equijoin_conditions)
           copy->expr->equijoin_conditions.push_back(condition);
+
         for (auto *condition : predicate->expr->join_conditions) copy->expr->join_conditions.push_back(condition);
+
         copy->expr->companion_set = predicate->expr->companion_set;
         copy->expr->conditions_used_tables = predicate->expr->conditions_used_tables;
         copy->expr->join_conditions_reject_all_rows = predicate->expr->join_conditions_reject_all_rows;
@@ -378,6 +437,7 @@ Plan PredicatePushDown::push_below_join(Plan &join, std::vector<Item *> &pending
           path->nested_loop_join().join_predicate = copy;
           path->nested_loop_join().join_type = JoinType::INNER;
         }
+
         join->original_path = path;
         if (join->type() == PlanNode::Type::HASH_JOIN)
           static_cast<HashJoin *>(join.get())->join_type = JoinType::INNER;
@@ -408,6 +468,7 @@ Plan PredicatePushDown::push_below_join(Plan &join, std::vector<Item *> &pending
       Opt_trace_object trace(&current_thd->opt_trace);
       trace.add_alnum("decision", "rapid_predicate_pushdown");
       trace.add_alnum("cause", "non_inner_join").add("retained_predicates", pending_filters.size());
+
       std::vector<Item *> left_pending;
       std::vector<Item *> right_pending;
       join->children[0] = push_down_recursive(join->children[0], left_pending);
@@ -427,16 +488,19 @@ Plan PredicatePushDown::push_below_join(Plan &join, std::vector<Item *> &pending
         retained.push_back(filter);  // constant or correlated expression
         continue;
       }
+
       bool all_in_left{true}, all_in_right{true}, external{false};
       for (TABLE *table : referenced) {
         if (left_tables.count(table) == 0) all_in_left = false;
         if (right_tables.count(table) == 0) all_in_right = false;
         if (left_tables.count(table) == 0 && right_tables.count(table) == 0) external = true;
       }
+
       if (external) {
         retained.push_back(filter);
         continue;
       }
+
       const bool preserved = preserved_is_left ? all_in_left : all_in_right;
       if (preserved || inner_side_pushable)
         (all_in_left ? left_filters : right_filters).push_back(filter);
@@ -450,6 +514,7 @@ Plan PredicatePushDown::push_below_join(Plan &join, std::vector<Item *> &pending
           .add("pushed_predicates", static_cast<ulonglong>(left_filters.size() + right_filters.size()))
           .add("retained_predicates", static_cast<ulonglong>(retained.size()));
     }
+
     join->children[0] = push_down_recursive(join->children[0], left_filters);
     join->children[0] = wrap_if_pending(std::move(join->children[0]), left_filters);
     join->children[1] = push_down_recursive(join->children[1], right_filters);
@@ -461,7 +526,6 @@ Plan PredicatePushDown::push_below_join(Plan &join, std::vector<Item *> &pending
   // Get references to children (don't move them yet)
   auto &left_child = join->children[0];
   auto &right_child = join->children[1];
-
   // Get available tables in each subtree
   auto left_tables = get_available_tables(left_child);
   auto right_tables = get_available_tables(right_child);
@@ -521,7 +585,8 @@ Plan PredicatePushDown::push_below_join(Plan &join, std::vector<Item *> &pending
 Plan PredicatePushDown::push_into_scan(Plan &scan, std::vector<Item *> &pending_filters) {
   auto *scan_node = static_cast<ScanTable *>(scan.get());
   if (pending_filters.empty()) return std::move(scan);
-  assert(scan_node->source_table);
+
+  ut_a(scan_node->source_table);
   TABLE *scan_table = scan_node->source_table;
   const auto input_rows = scan_node->estimated_rows;
   const auto predicate_count = pending_filters.size();
@@ -540,7 +605,6 @@ Plan PredicatePushDown::push_into_scan(Plan &scan, std::vector<Item *> &pending_
     Filter node in that case.
   */
   const bool scan_can_enforce_predicates = scan_node->vectorized;
-
   for (const auto &filter : pending_filters) {
     auto referenced = get_referenced_tables(filter);
     bool belongs_here = referenced.empty() || (referenced.size() == 1 && referenced.count(scan_table) > 0);
@@ -569,10 +633,13 @@ Plan PredicatePushDown::push_into_scan(Plan &scan, std::vector<Item *> &pending_
     if (scan_node->prune_predicate) predicates->add_child(std::move(scan_node->prune_predicate));
 
     for (const auto &f : to_storage_engine) {
-      auto child_pre = Optimizer::convert_item_to_predicate(current_thd, f);
-      const bool safe =
-          child_pre && (f->type() == Item::COND_ITEM ? safe_scan_comparisons(*child_pre, scan_table)
-                                                     : Utils::is_storage_index_predicate_safe(child_pre.get()));
+      const bool membership =
+          f->type() == Item::FUNC_ITEM && down_cast<Item_func *>(f)->functype() == Item_func::IN_FUNC;
+      auto child_pre = membership ? scan_membership(down_cast<Item_func_in *>(f))
+                                  : Optimizer::convert_item_to_predicate(current_thd, f);
+      const bool safe = child_pre && (membership || f->type() == Item::COND_ITEM
+                                          ? safe_scan_comparisons(*child_pre, scan_table)
+                                          : Utils::is_storage_index_predicate_safe(child_pre.get()));
       if (!safe) {
         // Conversion success is not enough: pushed predicates participate in
         // final row qualification. Preserve any unproven semantics as a MySQL
@@ -587,9 +654,12 @@ Plan PredicatePushDown::push_into_scan(Plan &scan, std::vector<Item *> &pending_
           continue;
         }
       });
-      const bool already_pushed = std::any_of(
-          predicates->children.begin(), predicates->children.end(),
-          [&](const std::unique_ptr<Imcs::Predicate> &pushed) { return same_condition(*pushed, *child_pre); });
+      const bool already_pushed =
+          std::any_of(predicates->children.begin(), predicates->children.end(),
+                      [&](const std::unique_ptr<Imcs::Predicate> &pushed) {  // is same condition or not.
+                        return pushed->equals(*child_pre) || is_between_range_pair(*pushed, *child_pre) ||
+                               is_between_range_pair(*child_pre, *pushed);
+                      });
       // The condition is already enforced by a pushed predicate; dropping this
       // copy keeps both EXPLAIN and the row estimate honest.
       if (already_pushed) {
@@ -636,6 +706,7 @@ Plan PredicatePushDown::push_into_scan(Plan &scan, std::vector<Item *> &pending_
         .add("input_rows", input_rows)
         .add("scan_rows", scan_node->estimated_rows);
   }
+
   if (!to_filter_node.empty()) {
     Item *combined_cond = ShannonBase::Optimizer::Utils::combine_with_and(to_filter_node);
     double filter_selectivity{1.0};
@@ -709,7 +780,6 @@ std::unordered_set<TABLE *> PredicatePushDown::get_referenced_tables(Item *item)
 
 bool PredicatePushDown::can_push_to_subtree(Item *predicate, const std::unordered_set<TABLE *> &available_tables) {
   auto referenced = get_referenced_tables(predicate);
-
   // Check if all referenced tables are available
   for (TABLE *table : referenced) {
     if (available_tables.count(table) == 0) return false;
@@ -723,7 +793,7 @@ std::unordered_set<TABLE *> PredicatePushDown::get_available_tables(const Plan &
 
   if (node->type() == PlanNode::Type::SCAN) {
     auto *scan = static_cast<ScanTable *>(node.get());
-    assert(scan->source_table);
+    ut_a(scan->source_table);
     tables.insert(scan->source_table);
   } else {
     // Recursively collect from children
@@ -757,6 +827,7 @@ bool PredicatePushDown::is_scan_predicate(Item *item, bool nested) {
   if (!item) return false;
   if (item->type() == Item::COND_ITEM) {
     if (item->has_subquery() || (item->used_tables() & (RAND_TABLE_BIT | OUTER_REF_TABLE_BIT))) return false;
+
     auto *cond = down_cast<Item_cond *>(item);
     if (cond->functype() != Item_func::COND_AND_FUNC && cond->functype() != Item_func::COND_OR_FUNC) return false;
     List_iterator<Item> args(*cond->argument_list());
@@ -776,6 +847,7 @@ bool PredicatePushDown::is_scan_predicate(Item *item, bool nested) {
       case Item_func::GT_FUNC:
       case Item_func::GE_FUNC:
         return true;
+      case Item_func::IN_FUNC:
       case Item_func::BETWEEN:
       case Item_func::LIKE_FUNC:
         return !nested;

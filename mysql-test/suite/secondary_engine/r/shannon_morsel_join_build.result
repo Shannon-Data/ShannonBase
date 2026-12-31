@@ -17,6 +17,16 @@ ALTER TABLE p SECONDARY_LOAD;
 SET use_secondary_engine=FORCED;
 SET optimizer_switch='hypergraph_optimizer=on';
 SET secondary_engine_cost_threshold=0;
+matched
+63019
+staged_row_bytes	missing
+0	0
+dense_matches
+63019
+borrowed	reused
+1	1
+replay_matches
+63019
 # Both build and finalize must execute, with composite keys, NULLs and encoded payloads.
 SET rapid_parallel_workers=1;
 SET rapid_parallel_workers=2;

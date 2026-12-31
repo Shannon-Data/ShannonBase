@@ -1046,7 +1046,9 @@ TEST(RapidArtCursor, MultipleDuplicateDeletesBetweenWindows) {
     const auto count = it.read_rowids(ids, 5, reverse);
     ASSERT_EQ(reverse ? 1u : 2u, count);
     EXPECT_EQ(reverse ? 31u : 12u, ids[0]);
-    if (!reverse) EXPECT_EQ(5u, ids[1]);
+    if (!reverse) {
+      EXPECT_EQ(5u, ids[1]);
+    }
   }
 }
 
@@ -1415,7 +1417,9 @@ TEST(RapidArtBigint, DenseAndSparsePathsRoundTripInBothDirections) {
     const RowId max_id = (1ULL << 56) - 1;
     Insert(&tree, &oracle, key(0), max_id);
     auto &pool = tree.tree()->pool;
-    if (sizeof(void *) == 8) EXPECT_EQ(ART::PREFIX, tree.tree()->root.get(pool)->type());
+    if (sizeof(void *) == 8) {
+      EXPECT_EQ(ART::PREFIX, tree.tree()->root.get(pool)->type());
+    }
     for (RowId i = 1; i < 256; ++i) Insert(&tree, &oracle, key(i), i);
     auto *root = tree.tree()->root.get(pool);
     ASSERT_EQ(ART::NODE256, root->type());

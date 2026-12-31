@@ -33,6 +33,8 @@ JSON_SEARCH(TRACE,'one','StorageIndexPrune') IS NOT NULL AND
 JSON_SEARCH(TRACE,'one','ProjectionPruning') IS NOT NULL AND
 JSON_SEARCH(TRACE,'one','TopNPushDown') IS NOT NULL AND
 JSON_SEARCH(TRACE,'one','AggregationPushDown') IS NOT NULL AND
+JSON_SEARCH(TRACE,'one','JoinReOrder') IS NOT NULL AND
+JSON_SEARCH(TRACE,'one','JoinAccessSelection') IS NOT NULL AND
 JSON_SEARCH(TRACE,'one','CostRefinement') IS NOT NULL AS all_active_rules
 FROM information_schema.optimizer_trace;
 --disable_query_log
