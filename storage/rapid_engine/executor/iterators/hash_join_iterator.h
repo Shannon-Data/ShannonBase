@@ -228,6 +228,11 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
                              Field *key_set_capture_field = nullptr);
 
   ~VectorizedHashJoinIterator() override;
+
+  // Shared with the planner. A tight execution grant may reduce the bucket count.
+  static constexpr size_t SlotBytes() { return sizeof(HashSlot); }
+  static size_t PreferredBucketBytes(size_t rows);
+  static size_t ParallelRowOverhead(bool direct_key, bool unique_build = false);
   bool Init() override;
   int Read() override;
   void SetNullRowFlag(bool is_null_row) override;
@@ -690,33 +695,45 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   // hash tags, the slot each tag refers to, and an overflow chain for the rare
   // bucket that outgrows its inline slots. Keys live in one byte arena.
   static constexpr size_t kInvalidHashSlot = std::numeric_limits<size_t>::max();
-  static constexpr size_t kCacheLineBytes{CACHE_LINE_SIZE};
 
 #if defined(SHANNON_VECTORIZE_SUPPORT) && defined(SHANNON_VECTOR_WIDTH)
   // One 16-bit tag per vector lane, so probing compares the whole bucket once.
   static constexpr size_t kBucketSlots = SHANNON_VECTOR_WIDTH / (8 * sizeof(uint16_t));
 #else
   // No vector to compare with: fill one cache line with 8-byte alignment units.
-  static constexpr size_t kBucketSlots = kCacheLineBytes / sizeof(uint64_t);
+  static constexpr size_t kBucketSlots = CACHE_LINE_SIZE / sizeof(uint64_t);
 #endif
   static_assert(kBucketSlots >= 4 && (kBucketSlots & (kBucketSlots - 1)) == 0,
                 "Rapid join bucket tags must fill whole vectors");
 
-  struct alignas(kCacheLineBytes) Bucket {
+  struct SHANNON_ALIGNAS Bucket {
     uint16_t tag[kBucketSlots]{};
     uint32_t slot[kBucketSlots]{};
     uint32_t overflow{0};
     uint32_t overflow_tail{0};
     uint16_t used_mask{0};  // bits set for occupied inline slots
+    bool split{false};
+
+    // Unique builds can use the tail word as a second chain head.
+    size_t Overflow(uint64_t hash) const {
+      const uint32_t head = split && (hash >> 63) ? overflow_tail : overflow;
+      return head ? head - 1 : kInvalidHashSlot;
+    }
   };
 
+  // Direct keys occupy the offset word. Only buffered keys need a length,
+  // stored immediately before the bytes in the in-memory key arena.
   struct HashSlot {
     uint64_t hash{0};
-    size_t key_offset{0};
-    size_t key_length{0};
-    size_t build_row_idx{0};
-    size_t next{kInvalidHashSlot};
+    uint64_t key_offset{0};
+    uint32_t build_row_idx{0};
+    uint32_t next{UINT32_MAX};
+
+    size_t Next() const { return next == UINT32_MAX ? kInvalidHashSlot : next; }
   };
+  static_assert(sizeof(HashSlot) == 24);
+
+  bool BufferedKeyEquals(const HashSlot &slot, const void *key, size_t length) const;
 
   std::pmr::vector<Bucket> m_hash_buckets{&m_build_memory};
   std::pmr::vector<HashSlot> m_hash_slots{&m_build_memory};
@@ -762,7 +779,8 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   }
 
   // Links one indexed slot into its bucket, inline while a slot is free.
-  static void LinkSlot(Bucket *buckets, HashSlot *slots, size_t bucket_idx, size_t slot_idx, uint64_t hash);
+  static void LinkSlot(Bucket *buckets, HashSlot *slots, size_t bucket_idx, size_t slot_idx, uint64_t hash,
+                       bool unique = false);
 
   // Resumable probe cursor.  Retained state is O(1) regardless of join
   // fanout; m_join_key_buffer remains stable until the current probe row is

@@ -23,6 +23,26 @@ SET secondary_engine_cost_threshold=0;
 # private headroom to reach finalize even when one worker reads the whole build.
 --disable_query_log
 SET debug='+d,rapid_parallel_join_test_headroom';
+# Count and scatter must both skip NULLs in an extra key part on a unique build.
+SET rapid_parallel_workers=4,optimizer_trace='enabled=on',optimizer_trace_max_mem_size=4194304;
+SELECT STRAIGHT_JOIN COUNT(*) AS matched FROM p JOIN b IGNORE INDEX(PRIMARY)
+ ON p.id=b.id AND p.k=b.k;
+SELECT JSON_VALUE(TRACE,'$**.staged_row_bytes') AS staged_row_bytes,
+       MISSING_BYTES_BEYOND_MAX_MEM_SIZE AS missing
+FROM information_schema.OPTIMIZER_TRACE;
+# Reuse idle spill workspace for a dense unique build. A failed finalize
+# must release the private state and restore the grant for serial replay.
+SET debug='+d,rapid_parallel_join_dense';
+SELECT STRAIGHT_JOIN COUNT(*) AS dense_matches FROM p JOIN b IGNORE INDEX(PRIMARY)
+ ON p.id=b.id AND p.k=b.k;
+SELECT REGEXP_LIKE(TRACE,'"borrowed_spill_workspace":[[:space:]]*true') AS borrowed,
+       REGEXP_LIKE(TRACE,'"reused_buckets":[[:space:]]*true') AS reused
+FROM information_schema.OPTIMIZER_TRACE;
+SET debug='+d,rapid_parallel_join_finalize_budget';
+SELECT STRAIGHT_JOIN COUNT(*) AS replay_matches FROM p JOIN b IGNORE INDEX(PRIMARY)
+ ON p.id=b.id AND p.k=b.k;
+SET debug='-d,rapid_parallel_join_dense,rapid_parallel_join_finalize_budget';
+SET optimizer_trace='enabled=off';
 --enable_query_log
 --echo # Both build and finalize must execute, with composite keys, NULLs and encoded payloads.
 --let $workers = 2

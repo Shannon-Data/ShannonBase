@@ -19,6 +19,20 @@ SET optimizer_switch='hypergraph_optimizer=on';
 --enable_warnings
 SET SESSION debug='+d,rapid_require_batch_expression';
 
+--let $rapid_stats_action = begin
+--source suite/secondary_engine/include/rapid_stats_check.inc
+# Searched CASE over dictionary codes and numeric values. An unknown
+# condition selects ELSE, and a NULL result contributes nothing to SUM.
+--let $assert_query = SELECT g,SUM(CASE WHEN s='v1' OR s='v2' THEN 7 ELSE 0 END),SUM(CASE WHEN s<>'v1' AND s<>'v2' THEN 3 ELSE NULL END) FROM fact GROUP BY g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT g,SUM(CASE WHEN n<10 THEN 5 ELSE 2 END),SUM(CASE WHEN d>=1.25 THEN 6 ELSE 1 END) FROM fact GROUP BY g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT fact.g,SUM(CASE WHEN dim.s='d1' OR dim.s='d2' THEN 1 ELSE 0 END) FROM fact JOIN dim ON fact.g=dim.id GROUP BY fact.g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+--let $rapid_stats_action = end
+--let $rapid_stats_field = expression_rows
+--source suite/secondary_engine/include/rapid_stats_check.inc
 --echo # Global arithmetic aggregation uses kernels after its first row.
 --let $assert_query = SELECT SUM(d*(1-d)),AVG(d*2),COUNT(n*2),SUM(-n) FROM fact
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc

@@ -11,6 +11,9 @@ INSERT INTO fact_key WITH RECURSIVE seq(n) AS
 INSERT INTO pairs SELECT a,b FROM fact_key;
 CREATE TABLE small_pairs(a INT NOT NULL,b INT NOT NULL,PRIMARY KEY(a,b)) SECONDARY_ENGINE=rapid;
 INSERT INTO small_pairs SELECT a,b FROM fact_key WHERE id<=10;
+CREATE TABLE dim_key(a INT PRIMARY KEY) SECONDARY_ENGINE=rapid;
+INSERT INTO dim_key VALUES (1),(2),(3);
+ALTER TABLE dim_key SECONDARY_LOAD;
 ALTER TABLE small_pairs SECONDARY_LOAD;
 ALTER TABLE fact_key SECONDARY_LOAD;
 ALTER TABLE pairs SECONDARY_LOAD;
@@ -45,6 +48,13 @@ SELECT STRAIGHT_JOIN SUM(d.a) AS direct_sum FROM fact_key f
 SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_join_sizing"[^}]*"operator":[[:space:]]*"eq_ref"[^}]*"sizing_rows":[[:space:]]*30[[:space:],}]') AS propagated,
        MISSING_BYTES_BEYOND_MAX_MEM_SIZE AS missing
 FROM information_schema.OPTIMIZER_TRACE;
+# The same correction must price a subsequent hash probe on a primary key.
+SELECT STRAIGHT_JOIN SUM(d.a) AS hash_sum FROM fact_key f
+ JOIN small_pairs p IGNORE INDEX(PRIMARY) ON p.a=f.a AND p.b=f.b
+ JOIN dim_key d IGNORE INDEX(PRIMARY) ON d.a=f.id WHERE f.id<=100;
+SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_hash_probe_correction"[^}]*"costed_probe":[[:space:]]*30[[:space:],}]') AS hash_propagated,
+       MISSING_BYTES_BEYOND_MAX_MEM_SIZE AS missing
+FROM information_schema.OPTIMIZER_TRACE;
 # Force the MySQL filesort fallback for an expression sort; it must receive
 # the physical estimate.
 SET SESSION debug = '+d,rapid_disable_vectorized_sort';
@@ -77,6 +87,6 @@ SELECT JSON_VALUE(TRACE,'$**.rapid_vectorized_sort.top_n') AS top_n,
        JSON_EXTRACT(TRACE,'$**.filesort_summary') IS NULL AS no_mysql_filesort
 FROM information_schema.OPTIMIZER_TRACE;
 SET optimizer_trace='enabled=off',use_secondary_engine=OFF;
-DROP TABLE fact_key,pairs,small_pairs;
+DROP TABLE fact_key,pairs,small_pairs,dim_key;
 --enable_warnings
 --enable_query_log

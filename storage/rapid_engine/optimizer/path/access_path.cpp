@@ -67,6 +67,7 @@
 #include "sql/range_optimizer/rowid_ordered_retrieval.h"
 
 #include "storage/rapid_engine/executor/iterators/aggregate_iterator.h"
+#include "storage/rapid_engine/executor/iterators/filter_iterator.h"
 #include "storage/rapid_engine/executor/iterators/hash_join_iterator.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/executor/iterators/limit_iterator.h"
@@ -890,7 +891,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
               thd, mem_root, std::move(job.children[0]), std::move(job.children[1]), param.join_type,
               param.pfs_batch_mode, GetUsedTables(path, true), GetUsedTables(param.outer, true),
               GetUsedTables(param.inner, true), shared_budget(params->memory_budget), path->num_output_rows(),
-              params->inner_single_row);
+              params->inner_single_row, params->serial_lookup);
           path->secondary_engine_data = nullptr;
         } else {
           iterator = NewIterator<NestedLoopIterator>(thd, mem_root, std::move(job.children[0]),
@@ -1138,6 +1139,13 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
            * VectorizedAggregateIterator itself without changing the requested
            * physical aggregation strategy.
            */
+          RowIterator *distinct_input = nullptr;
+          if (params->try_parallel_distinct && param.child->type == AccessPath::SORT) {
+            const auto &sort = param.child->sort();
+            if (!sort.remove_duplicates && sort.limit == HA_POS_ERROR && sort.child->vectorized &&
+                (sort.child->type == AccessPath::TABLE_SCAN || sort.child->type == AccessPath::HASH_JOIN))
+              distinct_input = sort.child->iterator;
+          }
           iterator = NewIterator<ShannonBase::Executor::VectorizedAggregateIterator>(
               thd, mem_root, std::move(job.children[0]), join,
               TableCollection(tables, /*store_rowids=*/false,
@@ -1145,7 +1153,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
               param.olap == ROLLUP_TYPE, params->strategy, params->hash_output_order, path->num_output_rows(),
               Utils::hash_aggregate_memory_budget(
                   thd, ShannonBase::Executor::VectorizedAggregateIterator::kDefaultHashMemoryLimit),
-              params->key_set, params->key_set_group_field, params->having);
+              params->key_set, params->key_set_group_field, params->having, params->scalar_cache_rows, distinct_input);
 
           // RapidAggregateParameters is a destructor-free MEM_ROOT object owned by the transient
           // Plan IR (see TABLE_SCAN above for the same pattern). Consumed above; leave the

@@ -60,6 +60,8 @@ struct RapidAggregateParameters {
   Item *having{nullptr};
   AggregateStrategy strategy{AggregateStrategy::STREAMING};
   ORDER *hash_output_order{nullptr};
+  size_t scalar_cache_rows{0};
+  bool try_parallel_distinct{false};
   Executor::RuntimeJoinKeySet *key_set{nullptr};
   Field *key_set_group_field{nullptr};
 };
@@ -67,6 +69,7 @@ struct RapidAggregateParameters {
 struct RapidNestedLoopParameters {
   double sizing_rows{-1.0};
   size_t memory_budget{0};
+  bool serial_lookup{false};
   bool inner_single_row{false};
 };
 

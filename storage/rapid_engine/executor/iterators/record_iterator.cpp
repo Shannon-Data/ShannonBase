@@ -661,24 +661,29 @@ bool VectorizedLookup::PushbackBatchTail(const std::pmr::vector<ColumnChunk> &, 
   return BatchError();  // The owning record adapter handles lookahead.
 }
 
-Field *VectorizedLookup::ParallelProbeField() const {
-  if (m_or_null || m_reverse || m_ref == nullptr || m_table == nullptr || m_ref->key < 0 ||
-      m_ref->key >= static_cast<int>(m_table->s->keys) || m_ref->key_parts != 1 || !m_ref->items || !m_ref->items[0] ||
-      (m_ref->cond_guards && m_ref->cond_guards[0]) || !SupportsBatchRead())
+Field *ParallelLookupKey(const TABLE *table, const Index_lookup *ref) {
+  if (ref == nullptr || table == nullptr || ref->key < 0 || ref->key >= static_cast<int>(table->s->keys) ||
+      ref->key_parts != 1 || !ref->items || !ref->items[0] || (ref->cond_guards && ref->cond_guards[0]))
     return nullptr;
 
-  Item *item = m_ref->items[0]->real_item();
+  Item *item = ref->items[0]->real_item();
   if (item->type() != Item::FIELD_ITEM) return nullptr;
 
   Field *field = down_cast<Item_field *>(item)->field;
-  const auto &part = m_table->key_info[m_ref->key].key_part[0];
-  if (!field || field->is_nullable() || field->table->is_nullable() || part.null_bit ||
+  const auto &part = table->key_info[ref->key].key_part[0];
+  if (!field || !field->table || field->is_nullable() || field->table->is_nullable() || part.null_bit ||
       (field->type() != MYSQL_TYPE_LONG && field->type() != MYSQL_TYPE_LONGLONG) || !field->eq_def(part.field) ||
-      field->is_unsigned() != part.field->is_unsigned() || field->pack_length() != m_ref->key_length ||
-      part.store_length != m_ref->key_length)
+      field->is_unsigned() != part.field->is_unsigned() || field->pack_length() != ref->key_length ||
+      part.store_length != ref->key_length)
     return nullptr;
 
   return field;
+}
+
+Field *VectorizedLookup::ParallelProbeField() const {
+  if (m_or_null || m_reverse) return nullptr;
+  Field *field = ParallelLookupKey(m_table, m_ref);
+  return field && SupportsBatchRead() ? field : nullptr;
 }
 
 // Parallel probes bind one fixed-width integer. A composite index can
@@ -816,13 +821,34 @@ bool LookupBatch::GatherVisibleRows(Imcs::Imcu &imcu, Rapid_scan_context &scan, 
     const auto *base = bases[col];
     const auto *nulls = masks[col] ? masks[col]->data : nullptr;
     const size_t width = widths[col];
-    for (size_t i = 0; i < count; ++i) {
-      const auto [row, slot] = rows[i];
-      uchar *dst = values + slot * stride;
-      if (nulls && Utils::Util::bit_array_get_fast(nulls, row))
-        dst[(col + 1) / 8] |= 1u << ((col + 1) % 8);
-      else
-        CopyLookupCell(dst + offset, base + row * width, width);
+    // Dispatch once per projected column so fixed-size copies inline even
+    // for odd packed widths. Never read past the last cell of the page.
+    const auto gather = [&](size_t bytes) {
+      for (size_t i = 0; i < count; ++i) {
+        const auto [row, slot] = rows[i];
+        uchar *dst = values + slot * stride;
+        if (nulls && Utils::Util::bit_array_get_fast(nulls, row))
+          dst[(col + 1) / 8] |= 1u << ((col + 1) % 8);
+        else
+          std::memcpy(dst + offset, base + row * bytes, bytes);
+      }
+    };
+    switch (width) {
+      case 3:
+        gather(3);
+        break;
+      case 4:
+        gather(4);
+        break;
+      case 7:
+        gather(7);
+        break;
+      case 8:
+        gather(8);
+        break;
+      default:
+        gather(width);
+        break;
     }
     offset += width;
   }
@@ -1780,28 +1806,39 @@ std::unique_ptr<Parallel::ParallelSource> VectorizedLookup::CreateParallelJoin(
 int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &ranges, std::pmr::vector<uchar> &values,
                                      ResMgmt::BoundedMemoryResource &budget) {
   auto &window = *m_window;
-  if (window.count < 2 * LookupSource::kKeys || m_table->part_info || !m_handler->m_rpd_table) return 0;
+  const auto decline = [&](const char *reason) {
+    if (!m_traced_window_fallback && thd()->opt_trace.is_started()) {
+      Opt_trace_object wrapper(&thd()->opt_trace);
+      Opt_trace_object trace(&thd()->opt_trace, "rapid_lookup_fallback");
+      trace.add_utf8("table", m_table->alias).add_alnum("reason", reason).add("keys", window.count);
+      m_traced_window_fallback = true;
+    }
+    return 0;
+  };
+  if (window.count < 2 * LookupSource::kKeys) return decline("short_window");
+  if (m_table->part_info || !m_handler->m_rpd_table) return decline("table_metadata");
 
   // Target several claims per worker. A worker per claim makes short
   // probes contend on the ART shared lock and the launch barrier.
   const size_t lanes = std::max<size_t>(2, window.count / (4 * LookupSource::kKeys));
   size_t workers = std::min<size_t>(Parallel::MaxThreads(thd()), lanes);
-  if (workers < 2) return 0;
+  if (workers < 2) return decline("worker_limit");
 
   const auto mode = ResMgmt::work_governor().mode();
-  if (!Parallel::WorkersAllowed(mode)) return 0;
+  if (!Parallel::WorkersAllowed(mode)) return decline("isolation");
 
   auto *table = m_handler->m_rpd_table;
   auto *index = table->get_index(m_ref->key);
   const auto *desc = table->get_art_index_descriptor(m_ref->key);
-  if (!desc || !index || !index->initialized() || !index->impl() || index->has_versioned_keys()) return 0;
-  if (!Utils::Reserve(ranges, window.count)) return 0;
+  if (!desc || !index || !index->initialized() || !index->impl() || index->has_versioned_keys())
+    return decline("index_metadata");
+  if (!Utils::Reserve(ranges, window.count)) return decline("range_budget");
 
   ranges.resize(window.count);
   LookupSource source(window, index->impl(), *desc, ranges);
   auto *cursor = m_handler->m_cursor.get();
   const size_t span = table->meta().rows_per_imcu;
-  if (!cursor || !span) return 0;
+  if (!cursor || !span) return decline("cursor");
 
   const auto &projection = cursor->projection_columns();
   const auto &imcus = cursor->m_scan_imcus;
@@ -1843,7 +1880,7 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
   const bool local_gather = gather && m_unique && window.count < Parallel::ParallelSource::kBatchRows / 2;
   auto admission = local_gather ? ResMgmt::WorkGovernor::WorkerLease{}
                                 : ResMgmt::work_governor().try_acquire_parallel_workers(workers, 2);
-  if (!local_gather && !admission) return 0;
+  if (!local_gather && !admission) return decline("admission");
 
   workers = local_gather ? 1 : admission.size();
   if (gather) {
@@ -1903,9 +1940,9 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
   } else {
     const auto result = Parallel::WorkerScheduler::ScheduleParallel(thd(), admission, probe);
     if (result == Parallel::ScheduleResult::kError) return 1;
-    if (result == Parallel::ScheduleResult::kRetry) return 0;
+    if (result == Parallel::ScheduleResult::kRetry) return decline("scheduler_retry");
   }
-  if (source.retry || index->has_versioned_keys()) return 0;
+  if (source.retry || index->has_versioned_keys()) return decline("version_or_retry");
 
   if (gather && !fallback && used.load(std::memory_order_relaxed)) {
     window.values = values.data();

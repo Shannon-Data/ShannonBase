@@ -1,0 +1,51 @@
+--source include/have_debug.inc
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF;
+SET cte_max_recursion_depth=100000;
+CREATE TABLE distinct_rows (
+ id INT PRIMARY KEY, g INT, k BIGINT, s VARCHAR(16) COLLATE utf8mb4_general_ci
+) SECONDARY_ENGINE=rapid;
+INSERT INTO distinct_rows WITH RECURSIVE seq AS
+ (SELECT 1 n UNION ALL SELECT n+1 FROM seq WHERE n<90000)
+ SELECT n,MOD(n,3),IF(MOD(n,3)=0 OR MOD(n,7)=0,NULL,MOD(n,11)-5),
+ IF(MOD(n,3)=0,NULL,IF(MOD(n,2)=0,'Alpha','alpha ')) FROM seq;
+ALTER TABLE distinct_rows SECONDARY_LOAD;
+CREATE TABLE captured_keys (k BIGINT PRIMARY KEY) SECONDARY_ENGINE=rapid;
+INSERT INTO captured_keys VALUES (-5),(4);
+ALTER TABLE captured_keys SECONDARY_LOAD;
+SET optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED,secondary_engine_cost_threshold=0;
+SET rapid_parallel_workers=4,optimizer_trace='enabled=on',optimizer_trace_max_mem_size=4194304;
+# Duplicate signed values across scan claims, and a group with only NULLs.
+SELECT g,COUNT(DISTINCT k) AS n FROM distinct_rows GROUP BY g ORDER BY n DESC,g;
+SELECT REGEXP_LIKE(TRACE,'rapid_parallel_distinct') AS parallel_distinct FROM information_schema.OPTIMIZER_TRACE;
+# Different dictionary codes compare equal under a PAD SPACE collation.
+SELECT g,COUNT(DISTINCT s) AS n FROM distinct_rows GROUP BY g ORDER BY n DESC,g;
+SELECT REGEXP_LIKE(TRACE,'rapid_parallel_distinct') AS parallel_distinct FROM information_schema.OPTIMIZER_TRACE;
+# A captured subset of one grouping column should size the composite
+# partitions from the actual distinct key count, preserving both groups.
+SELECT d.k,d.g FROM (SELECT k,g,COUNT(*) AS n FROM distinct_rows GROUP BY k,g) d
+  JOIN captured_keys b ON d.k=b.k ORDER BY d.k,d.g;
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.expected_groups' RETURNING UNSIGNED) <
+       JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.plan_groups' RETURNING UNSIGNED) AS adaptive_groups
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off';
+# Exceed the resident budget during the scan. Replay cannot add partial counts.
+SET debug='+d,rapid_parallel_tiny_budget';
+--let $assert_query = SELECT g,COUNT(DISTINCT id) AS n FROM distinct_rows GROUP BY g ORDER BY n DESC,g
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET debug='-d,rapid_parallel_tiny_budget';
+--let $assert_query = SELECT s,g,COUNT(DISTINCT k) AS n FROM distinct_rows GROUP BY s,g ORDER BY n DESC,g,s
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT g,COUNT(DISTINCT k),COUNT(DISTINCT s),SUM(k) FROM distinct_rows GROUP BY g ORDER BY g DESC LIMIT 2
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET use_secondary_engine=OFF;
+DROP TABLE distinct_rows,captured_keys;
+--enable_warnings
+--enable_query_log

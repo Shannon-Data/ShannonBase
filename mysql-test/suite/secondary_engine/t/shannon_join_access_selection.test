@@ -1,0 +1,62 @@
+# A grouping sort between a dimension join and a composite REF lookup can
+# block batch transport. Check repeated matches, a residual and final Top-N.
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_result_log
+CREATE DATABASE rapid_join_access;
+USE rapid_join_access;
+SET use_secondary_engine=OFF, cte_max_recursion_depth=30000;
+CREATE TABLE customers(c INT PRIMARY KEY, region INT NOT NULL) SECONDARY_ENGINE=rapid;
+CREATE TABLE orders(o INT PRIMARY KEY, cust INT NOT NULL, d INT NOT NULL, priority INT NOT NULL) SECONDARY_ENGINE=rapid;
+CREATE TABLE details(oid INT NOT NULL, seq INT NOT NULL, v INT NOT NULL, PRIMARY KEY(oid,seq)) SECONDARY_ENGINE=rapid;
+INSERT INTO customers WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i<500)
+  SELECT i,MOD(i,5) FROM n;
+INSERT INTO orders WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i<5000)
+  SELECT i,1+MOD(i,500),MOD(i*17,97),MOD(i,7) FROM n;
+INSERT INTO details WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i<20000)
+  SELECT 1+(i-1) DIV 4,MOD(i,4),MOD(i,31) FROM n;
+ANALYZE TABLE customers,orders,details;
+ALTER TABLE customers SECONDARY_LOAD;
+ALTER TABLE orders SECONDARY_LOAD;
+ALTER TABLE details SECONDARY_LOAD;
+SET optimizer_switch='hypergraph_optimizer=on', secondary_engine_cost_threshold=0;
+SET optimizer_trace_max_mem_size=4194304;
+--let $query = SELECT oid,SUM(v) total,d,priority FROM customers,orders,details WHERE region=1 AND cust=c AND oid=o AND d BETWEEN 1 AND 3 AND v>4 GROUP BY oid,d,priority ORDER BY total DESC,d,oid LIMIT 10
+--enable_result_log
+--output $MYSQLTEST_VARDIR/tmp/join_access_ref
+--eval $query
+SET use_secondary_engine=FORCED, rapid_parallel_workers=1, optimizer_trace='enabled=on';
+--output $MYSQLTEST_VARDIR/tmp/join_access_serial
+--eval $query
+SET optimizer_trace='enabled=off';
+--diff_files $MYSQLTEST_VARDIR/tmp/join_access_ref $MYSQLTEST_VARDIR/tmp/join_access_serial
+SELECT JSON_VALID(TRACE) AND
+  JSON_CONTAINS(JSON_EXTRACT(TRACE,'$**.selected'),'"serial_lookup"') AND
+  JSON_CONTAINS(JSON_EXTRACT(TRACE,'$**.rapid_nested_loop_init.mode'),'"batch"') AS serial_plan
+  FROM information_schema.optimizer_trace;
+SET rapid_parallel_workers=4, optimizer_trace='enabled=on';
+--output $MYSQLTEST_VARDIR/tmp/join_access_parallel
+--eval $query
+SET optimizer_trace='enabled=off';
+--diff_files $MYSQLTEST_VARDIR/tmp/join_access_ref $MYSQLTEST_VARDIR/tmp/join_access_parallel
+SELECT JSON_VALID(TRACE) AND
+  JSON_CONTAINS(JSON_EXTRACT(TRACE,'$**.rapid_nested_loop_init.mode'),'"batch"') AND
+  JSON_CONTAINS(JSON_EXTRACT(TRACE,'$**.selected'),
+    IF(JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2,
+       '"serial_lookup"','"parallel_lookup"')) AS parallel_plan
+  FROM information_schema.optimizer_trace;
+# Moving the lookup input sort to the completed groups must preserve
+# descending order, mixed directions and the outer LIMIT.
+--let $assert_query = SELECT priority,SUM(CASE WHEN region=1 OR region=3 THEN 1 ELSE 0 END) FROM orders JOIN customers ON cust=c GROUP BY priority ORDER BY priority DESC LIMIT 4
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT priority,d,SUM(region) FROM orders JOIN customers ON cust=c GROUP BY priority,d ORDER BY priority DESC,d ASC
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+--remove_file $MYSQLTEST_VARDIR/tmp/join_access_ref
+--remove_file $MYSQLTEST_VARDIR/tmp/join_access_serial
+--remove_file $MYSQLTEST_VARDIR/tmp/join_access_parallel
+SET use_secondary_engine=OFF;
+DROP DATABASE rapid_join_access;
+--enable_query_log

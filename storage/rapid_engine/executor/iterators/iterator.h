@@ -23,11 +23,13 @@
 
    The fundmental code for imcs.
 */
-/** The basic iterator class for IMCS. All specific iterators are all inherited
- * from this. The iterator is used to iterate the rows of a table or the result of a query.
- * and it originally comes from mysql executor iterators. The iterator is used to iterate
- * the rows of a table or the result of a query. The iterator is used to iterate the rows
- * of a table or the result of a query.
+/**
+ * Shared iterator infrastructure for Rapid's executor: BatchReadable (the
+ * batch-emitting operator interface), batch sizing/statistics helpers, and
+ * PushbackBatchTailShared(). The columnar batch types live in
+ * iterators/column_chunk.h; each concrete iterator, including the
+ * batch-preserving FILTER adapter VectorizedFilterIterator, has its own
+ * header and source in this directory.
  */
 #ifndef __SHANNONBASE_ITERATOR_H__
 #define __SHANNONBASE_ITERATOR_H__
@@ -58,6 +60,7 @@
 #include "storage/innobase/include/ut0dbg.h"  // ut_a
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/executor/executor.h"
+#include "storage/rapid_engine/executor/iterators/column_chunk.h"
 #include "storage/rapid_engine/executor/iterators/expression_iterator.h"
 #include "storage/rapid_engine/imcs/predicate.h"
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
@@ -73,6 +76,7 @@ class Item;
 
 namespace ShannonBase {
 namespace Executor {
+
 // Physical row indexes shared by vector batches (empty means dense).
 using SelectionVector = std::pmr::vector<uint32_t>;
 
@@ -100,11 +104,19 @@ inline size_t SelectBatchRows(size_t row_bytes, size_t available_bytes, size_t l
   return rows;
 }
 
+// Reports an allocation failure through my_error() and returns true so callers
+// can propagate the executor's true-means-error convention directly.
 inline bool AllocationError(const char *buffer) {
   my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), buffer);
   return true;
 }
 
+// Per-row cost of the filter's second materialization pass, in bytes: the
+// two-phase read pays off only above width / (width + cost) survival.
+inline constexpr size_t kLateSecondPassCost{16};
+
+// Thin forwarding layer over the architecture-dispatched SIMD kernels; keeps
+// iterator call sites independent of the selected ISA implementation.
 namespace Kernels {
 inline Utils::SIMD::SIMDType RuntimeSimdType() { return Utils::SIMD::simd_support(); }
 
@@ -139,14 +151,18 @@ inline bool CompareUsesSimd(bool is_int32, Utils::SIMD::CompareOp op) {
 
 // Software counters for vectorized operators; hardware PMCs stay in the perf harness.
 struct VectorizedOperatorStats {
+  // Batch and row transport counters.
   size_t rows_in{0};
   size_t rows_out{0};
   size_t batches{0};
   size_t row_materializations{0};
   size_t bytes_copied{0};
+  // Evaluation paths: SIMD kernels, scalar fallbacks, and rows handled by a
+  // compiled VectorizedExpression batch.
   size_t simd_rows{0};
   size_t scalar_fallback_rows{0};
   size_t expression_batch_rows{0};
+  // Hash-table work and spill accounting where the operator uses them.
   size_t hash_probes{0};
   size_t hash_collisions{0};
   size_t spill_rows{0};
@@ -162,12 +178,14 @@ class CardinalityObservation {
  public:
   explicit CardinalityObservation(double estimate = -1.0) : m_estimate(estimate) {}
 
+  // Clears flags and any pending observation for a fresh execution.
   void Reset() {
     m_finished = false;
     m_invalid = false;
     m_deferred_recorded = false;
   }
 
+  // Marks this execution's observation unusable (do not record it).
   void Invalidate() { m_invalid = true; }
 
   // The optimizer's estimate for this operator's output, -1 when unknown.
@@ -209,6 +227,9 @@ inline std::string_view DecodeDictionaryValue(const Compress::Dictionary &dictio
   return {scratch.data(), *length};
 }
 
+// Points `value` at `buffer` after reserving room for `bytes` plus headroom.
+// Returns false on allocation failure or a size that could overflow String's
+// 32-bit length.
 inline bool PrepareBudgetedString(String *value, std::pmr::vector<char> *buffer, size_t bytes) {
   if (bytes > UINT32_MAX - 16) return false;
   if (!Utils::Reserve(*buffer, bytes + 16)) return false;
@@ -228,446 +249,6 @@ enum class ReduceBit : uint8_t {
 };
 
 constexpr uint8_t to_mask(ReduceBit bit) noexcept { return static_cast<uint8_t>(bit); }
-
-class ColumnChunk {
- public:
-  // Single-consumer by design: workers own disjoint chunks, so appends need no atomics.
-  ColumnChunk(Field *mysql_fld, size_t size, ResMgmt::BoundedMemoryResource *memory = nullptr);
-
-  // Explicit element width, for callers that retain full MySQL record images.
-  ColumnChunk(Field *mysql_fld, size_t size, size_t field_width, ResMgmt::BoundedMemoryResource *memory = nullptr);
-
-  // Destructor (default is fine since we use smart pointers)
-  virtual ~ColumnChunk() = default;
-
-  // Copy ctor operator
-  ColumnChunk(const ColumnChunk &other);
-
-  // Copy assignment operator
-  ColumnChunk &operator=(const ColumnChunk &other);
-
-  // Move constructor
-  ColumnChunk(ColumnChunk &&other) noexcept;
-
-  // Move assignment operator
-  ColumnChunk &operator=(ColumnChunk &&other) noexcept;
-
-  inline bool valid() const { return m_source_fld && (m_cols_buffer.get() != nullptr); }
-
-  // An empty chunk is valid input; a failed one must stop the operator.
-  inline bool failed() const { return m_source_fld != nullptr && m_cols_buffer.get() == nullptr; }
-
-  // A deferred chunk keeps its column identity but carries no values for this batch.
-  static ColumnChunk Deferred(Field *mysql_fld);
-
-  inline bool deferred() const noexcept { return m_deferred; }
-
-  void defer() noexcept;
-
-  inline void undefer() noexcept { m_deferred = false; }
-
-  // set the row-indexth is null.
-  inline void set_null(size_t index) {
-    ut_a(m_null_mask.get());
-    ut_a(index < m_chunk_size);
-    ShannonBase::Utils::Util::bit_array_set(m_null_mask.get(), index);
-  }
-
-  // to tell indexth is null or not.
-  inline bool nullable(size_t index) const {
-    ut_a(m_null_mask.get());
-    ut_a(index < m_chunk_size);
-    return ShannonBase::Utils::Util::bit_array_get(m_null_mask.get(), index);
-  }
-
-  // Hot-path version: uses cached raw pointer + bitwise ops, no bounds check.
-  // Caller guarantees index < m_chunk_size and m_null_mask_data is valid.
-  inline bool nullable_fast(size_t index) const {
-    return ShannonBase::Utils::Util::bit_array_get_fast(m_null_mask_data, index);
-  }
-
-  // Hot-path version: uses cached raw pointer, no atomic load for assert.
-  // Caller guarantees index < current batch size (stable during PopulateCurrentRow).
-  inline const uchar *data_fast(size_t index) const { return m_cols_buffer_data + (index * m_field_width); }
-
-  bool add(const uchar *data, size_t length, bool null);
-  // Append one row without repeated metadata lookups. Single-consumer only.
-  bool append_from(const ColumnChunk &source, size_t source_row);
-
-  // Append a dense range [source_row, source_row + count) in one memcpy.
-  // Same layout required (source field, width); returns false otherwise so the
-  // caller can fall back to append_from() per row.
-  bool append_range_from(const ColumnChunk &source, size_t source_row, size_t count);
-
-  // Append `count` rows taken from `source` at `rows[i]`, or densely when `rows`
-  // is null. Used by transports that copy between two different tables, where
-  // only the element width has to agree, so append_range_from() cannot be used.
-  bool append_rows_from(const ColumnChunk &source, const uint32_t *rows, size_t count);
-
-  // Off-page columns store their payload in the chunk arena and a slot descriptor in the data buffer.
-  bool has_varlen_payloads() const noexcept { return m_varlen_payloads; }
-  bool varlen_capable() const noexcept { return m_varlen_capable; }
-  bool ensure_payload(size_t additional);
-  bool add_varlen(const uchar *data, size_t length, bool null);
-  bool set_varlen(size_t index, const uchar *data, size_t length, bool null);
-  bool varlen_value(size_t row, const uchar **data, size_t *length) const noexcept;
-
-  // Non-NULL rows in [from, from + count). Null bits are not counted by width.
-  size_t count_non_null(size_t from, size_t count) const;
-
-  // Compact rows in-place according to a monotonically increasing selection.
-  // Used by batch-preserving filters; no temporary column buffers are needed.
-  template <typename Allocator>
-  bool gather_in_place(const std::vector<uint32_t, Allocator> &selection, size_t *bytes_moved = nullptr) {
-    return GatherRows(selection.data(), selection.size(), bytes_moved);
-  }
-
-  inline uchar *mutable_data_base() noexcept { return m_cols_buffer_data; }
-
-  inline uint8_t *mutable_null_mask_data() noexcept { return m_null_mask_data; }
-  inline const uint8_t *null_mask_data() const noexcept { return m_null_mask_data; }
-
-  inline const uchar *data(size_t index) const {
-    ut_a(index < m_current_size);
-    return m_cols_buffer.get() + (index * m_field_width);
-  }
-
-  inline uchar *mutable_data(size_t index) {
-    ut_a(index < m_current_size);
-    return m_cols_buffer.get() + (index * m_field_width);
-  }
-
-  inline bool empty() const { return m_current_size == 0; }
-
-  inline bool full() const { return m_current_size >= m_chunk_size; }
-
-  inline size_t size() const { return m_current_size; }
-
-  inline size_t capacity() const { return m_chunk_size; }
-
-  inline size_t width() const { return m_field_width; }
-
-  // True when slots use the CU normalized encoding (native scaled DECIMAL)
-  // rather than a raw MySQL record/key image supplied with an explicit width.
-  inline bool holds_native_slots() const noexcept { return m_native_slots; }
-  inline void set_holds_native_slots(bool native) noexcept { m_native_slots = native; }
-
-  // Bytes needed by a chunk of `capacity` rows: data, null bitmap, descriptor.
-  size_t storage_bytes_for(size_t capacity) const noexcept;
-
-  inline size_t remaining() const { return m_chunk_size - m_current_size; }
-
-  inline enum_field_types field_type() const { return m_type; }
-
-  inline Field *source_field() const { return m_source_fld; }
-
-  inline uint field_index() const { return m_field_index; }
-
-  inline TABLE *table() const { return m_table; }
-
-  // Logical reset only: every append rewrites the bytes and null bit it touches.
-  inline void clear() noexcept {
-    m_current_size = 0;
-    m_payload_size = 0;
-    m_varlen_payloads = false;
-    m_reduction.reset();
-    m_deferred = false;
-  }
-
-  // Ask the producer to reduce a bit-packed column in storage; a chunk that was
-  // not reduced still carries values, which the consumer accepts.
-  inline void set_reduce_mask(uint8_t mask) noexcept { m_reduce_mask = mask; }
-
-  inline uint8_t reduce_mask() const noexcept { return m_reduce_mask; }
-
-  inline bool has_reduction() const noexcept { return m_reduction.rows != 0; }
-
-  inline PackedReduction &mutable_reduction() noexcept { return m_reduction; }
-
-  inline const PackedReduction &reduction() const noexcept { return m_reduction; }
-
-  void resize(size_t new_size) {
-    ut_a(new_size <= m_chunk_size);
-    m_current_size = new_size;
-  }
-
-  bool reserve(size_t additional_space) { return (m_current_size + additional_space) <= m_chunk_size; }
-
-  // Grow the backing buffers while preserving existing rows. Capacity is an
-  // execution detail and must not be constrained by optimizer estimates.
-  bool grow(size_t new_capacity);
-
-  // Rebinds the chunk. Returns false when its backing buffers could not be allocated;
-  // the chunk is then invalid, not throwing.
-  bool reset(Field *mysql_fld, size_t chunk_size);
-
-  inline ShannonBase::bit_array_t *get_null_mask() const { return m_null_mask.get(); }
-
-  // Sum of the non-null values; T must be arithmetic or my_decimal.
-  template <typename T>
-  T Sum(size_t row_count) const {
-#if defined(SHANNON_VECTORIZE_SUPPORT)
-    if (row_count == 0 || !valid()) return T{};
-    return Utils::SIMD::sum<T>(reinterpret_cast<const T *>(data(0)), get_null_mask()->data, row_count);
-#else
-    return genericSum<T>(row_count);
-#endif
-  }
-
-  // Number of non-null rows in [0, row_count).
-  size_t CountNonNull(size_t row_count) const {
-    if (!get_null_mask()) {
-      return row_count;  // No null mask means all rows are non-null
-    }
-
-    // Use SIMD-optimized popcount if null mask is present
-    return Utils::SIMD::count_non_null(get_null_mask()->data, row_count);
-  }
-
-  // Minimum non-null value.
-  template <typename T>
-  T Min(size_t row_count) const {
-    static_assert(std::is_arithmetic_v<T> || std::is_same_v<std::decay_t<T>, my_decimal>,
-                  "T must be arithmetic or my_decimal type");
-
-#if defined(SHANNON_VECTORIZE_SUPPORT)
-    return Utils::SIMD::min((T *)data(0), get_null_mask()->data, row_count);
-#else
-    return genericMin<T>(row_count);
-#endif
-  }
-
-  // Maximum non-null value.
-  template <typename T>
-  T Max(size_t row_count) const {
-    static_assert(std::is_arithmetic_v<T> || std::is_same_v<std::decay_t<T>, my_decimal>, "T must be arithmetic type");
-
-#if defined(SHANNON_VECTORIZE_SUPPORT)
-    return Utils::SIMD::max((T *)data(0), get_null_mask()->data, row_count);
-#else
-    return genericMax<T>(row_count);
-#endif
-  }
-
- private:
-  // === Generic fallback implementations (scalar) ===
-  template <typename T>
-  T genericSum(size_t row_count) const {
-    T sum{0};
-    for (size_t i = 0; i < row_count; ++i) {
-      if (!nullable(i)) {
-        const uchar *row_data = data(i);
-        sum += *reinterpret_cast<const T *>(row_data);
-      }
-    }
-    return sum;
-  }
-
-  template <typename T>
-  T genericMin(size_t row_count) const {
-    T min_val = std::numeric_limits<T>::max();
-    bool found{false};
-
-    for (size_t i = 0; i < row_count; ++i) {
-      if (!nullable(i)) {
-        const uchar *row_data = data(i);
-        T val = *reinterpret_cast<const T *>(row_data);
-        if (val < min_val) {
-          min_val = val;
-          found = true;
-        }
-      }
-    }
-
-    return found ? min_val : static_cast<T>(0);
-  }
-
-  template <typename T>
-  T genericMax(size_t row_count) const {
-    T max_val = std::numeric_limits<T>::lowest();
-    bool found{false};
-
-    for (size_t i = 0; i < row_count; ++i) {
-      if (!nullable(i)) {
-        const uchar *row_data = data(i);
-        T val = *reinterpret_cast<const T *>(row_data);
-        if (val > max_val) {
-          max_val = val;
-          found = true;
-        }
-      }
-    }
-
-    return found ? max_val : static_cast<T>(0);
-  }
-
- private:
-  bool GatherRows(const uint32_t *selection, size_t count, size_t *bytes_moved);
-  bool initialize_buffers();
-
-  void copy_from(const ColumnChunk &other);
-
-  void swap(ColumnChunk &other);
-
- private:
-  // Owning memory resource; nullptr means the default pool.
-  ResMgmt::BoundedMemoryResource *m_memory{nullptr};
-
-  // Source Field; valid while the statement that opened its TABLE is alive.
-  Field *m_source_fld;
-
-  // Cached (field_index, table) so a column identity costs no pointer chase.
-  uint16_t m_field_index{0};
-  TABLE *m_table{nullptr};
-
-  // data type in mysql.
-  enum_field_types m_type{MYSQL_TYPE_NULL};
-
-  size_t m_field_width{0};
-
-  // current rows number of this chunk.
-  size_t m_current_size{0};
-
-  // VECTOR_WIDTH
-  size_t m_chunk_size{0};
-
-  // to keep the every column data in VECTOR_WIDTH count. the order is same with field order.
-  struct BufferDeleter {
-    ResMgmt::BoundedMemoryResource *memory{nullptr};
-    ResMgmt::PoolMemoryResource pool;
-    size_t bytes{0};
-
-    void operator()(uchar *pointer) const {
-      if (!pointer) return;
-      auto *base = pointer - sizeof(bit_array_t);
-      if (memory)
-        memory->deallocate(base, bytes, alignof(bit_array_t));
-      else
-        const_cast<ResMgmt::PoolMemoryResource &>(pool).deallocate(base, bytes, alignof(bit_array_t));
-    }
-  };
-
-  using Buffer = std::unique_ptr<uchar[], BufferDeleter>;
-  Buffer allocate_buffer(size_t capacity);
-  Buffer m_cols_buffer{nullptr, BufferDeleter{}};
-
-  // Cached raw pointer to m_cols_buffer data — avoids unique_ptr::get() on hot path.
-  uchar *m_cols_buffer_data{nullptr};
-
-  // null bitmap of all data in this Column Chunk.
-  struct NullMaskDeleter {
-    void operator()(bit_array_t *pointer) const {
-      if (pointer) pointer->~BitArray();
-    }
-  };
-
-  std::unique_ptr<bit_array_t, NullMaskDeleter> m_null_mask{nullptr};
-
-  // Cached raw pointer to m_null_mask->data — avoids unique_ptr::get() + ->data
-  // indirection on the nullable hot path.
-  uint8_t *m_null_mask_data{nullptr};
-
-  // COUNT/SUM/MIN/MAX bits this consumer wants from a packed column, and what
-  // the producer accumulated for the current batch.
-  uint8_t m_reduce_mask{0};
-  PackedReduction m_reduction;
-
-  // Set while the batch deliberately leaves this column to complete_projection().
-  bool m_deferred{false};
-
-  bool m_varlen_capable{false};
-  bool m_varlen_payloads{false};
-  // Slots follow Util::normalized_length() encoding (native DECIMAL integers).
-  bool m_native_slots{true};
-
-  // Per-chunk arena holding materialized off-page payloads for this batch.
-  struct PayloadDeleter {
-    ResMgmt::BoundedMemoryResource *memory{nullptr};
-    ResMgmt::PoolMemoryResource pool;
-    size_t bytes{0};
-
-    void operator()(uchar *pointer) const {
-      if (!pointer) return;
-      if (memory)
-        memory->deallocate(pointer, bytes, alignof(uchar));
-      else
-        const_cast<ResMgmt::PoolMemoryResource &>(pool).deallocate(pointer, bytes, alignof(uchar));
-    }
-  };
-
-  using PayloadBuffer = std::unique_ptr<uchar[], PayloadDeleter>;
-  PayloadBuffer allocate_payload(size_t capacity);
-  bool write_varlen_slot(size_t index, const uchar *data, size_t length, bool null);
-  PayloadBuffer m_payload{nullptr, PayloadDeleter{}};
-  size_t m_payload_size{0};
-  size_t m_payload_capacity{0};
-};
-
-// Transport batch produced by a parallel source, the analogue of DuckDB's
-// DataChunk. `rows` is the physical row extent in `columns`; `selection` holds
-// physical row indexes (empty means dense); `ordinals` is indexed by physical
-// row and encodes serial input order.
-struct DataChunk {
-  ResMgmt::BoundedMemoryResource *memory{nullptr};
-  std::pmr::vector<ColumnChunk> columns;
-  std::pmr::vector<uint32_t> selection;
-  std::pmr::vector<uint64_t> ordinals;
-  size_t rows{0};
-
-  explicit DataChunk(ResMgmt::BoundedMemoryResource *resource = nullptr)
-      : memory(resource), columns(resource), selection(resource), ordinals(resource) {}
-
-  void Reset() {
-    for (auto &column : columns) column.clear();
-    selection.clear();
-    ordinals.clear();
-    rows = 0;
-  }
-
-  // Binds this chunk to `fields` at `capacity` rows and clears it. Existing
-  // columns are reused when the layout already matches; returns false on
-  // allocation failure.
-  bool Prepare(const std::pmr::vector<Field *> &fields, size_t capacity) {
-    bool matches = columns.size() == fields.size();
-    if (matches) {
-      for (size_t i = 0; i < fields.size(); ++i) {
-        if (columns[i].source_field() != fields[i] || columns[i].capacity() < capacity) {
-          matches = false;
-          break;
-        }
-      }
-    }
-    if (!matches) {
-      columns.clear();
-      if (!ShannonBase::Utils::Reserve(columns, fields.size())) return false;
-      for (Field *field : fields) {
-        columns.emplace_back(field, capacity, memory);
-        if (columns.back().failed()) return false;
-      }
-    }
-    Reset();
-    return true;
-  }
-};
-
-// Explicit `my_decimal` specializations for ColumnChunk's reduction templates.
-template <>
-my_decimal ColumnChunk::genericSum<my_decimal>(size_t row_count) const;
-
-template <>
-my_decimal ColumnChunk::genericMin<my_decimal>(size_t row_count) const;
-
-template <>
-my_decimal ColumnChunk::genericMax<my_decimal>(size_t row_count) const;
-
-template <>
-my_decimal ColumnChunk::Sum<my_decimal>(size_t row_count) const;
-
-template <>
-my_decimal ColumnChunk::Min<my_decimal>(size_t row_count) const;
-
-template <>
-my_decimal ColumnChunk::Max<my_decimal>(size_t row_count) const;
 
 // Columnar batch interface; callers probe it with dynamic_cast once in Init().
 class BatchReadable {
@@ -713,8 +294,13 @@ class BatchReadable {
   }
 
   // Table-level NULL complements cannot be inferred from nullable column values.
+  // True when `row` is such a complement (an outer-join row with no match for
+  // `table`), which carries no column values for that table.
   virtual bool BatchNullRow(TABLE *, size_t) const { return false; }
 
+  // True when this operator records table-level NULL complements so they
+  // survive batching; consumers that require them must reject sources that
+  // answer false.
   virtual bool PreservesBatchNullRows() const { return false; }
 
   // Buffers rows [from_row, total_rows) so the next ReadBatch() re-delivers them
@@ -730,195 +316,6 @@ bool PushbackBatchTailShared(const std::pmr::vector<ColumnChunk> &chunks, size_t
                              size_t *lookahead_count, size_t *bytes_copied,
                              ResMgmt::BoundedMemoryResource *memory = nullptr);
 
-// Batch-preserving FILTER adapter: the fast path keeps a physical selection, and
-// ReadBatch() is the explicit dense boundary. Unsupported layouts fall back to the
-// ordinary row path but still return a batch.
-class VectorizedFilterIterator final : public RowIterator, public BatchReadable {
- public:
-  // Batch transport vocabulary shared with the executor namespace.
-  using SelectionVector = ::ShannonBase::Executor::SelectionVector;
-
-  VectorizedFilterIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, Item *condition,
-                           double estimated_rows = -1.0)
-      : RowIterator(thd),
-        m_reservation(ResMgmt::reserve_query_memory(
-            thd, ResMgmt::QueryMemoryOperator::kBatchTransport,
-            std::min<size_t>(Optimizer::Utils::hash_join_memory_budget(thd), 256 * SHANNON_KB))),
-        m_memory(m_reservation.bytes()),
-        m_source(std::move(source)),
-        m_condition(condition),
-        m_condition_fields(&m_memory),
-        m_condition_chunk_map(&m_memory),
-        m_condition_decode(&m_memory),
-        m_selection(&m_memory),
-        m_input_selection(&m_memory),
-        m_null_tables(&m_memory),
-        m_batch_nulls(&m_memory),
-        m_lookahead_nulls(&m_memory),
-        m_simd_selection(&m_memory),
-        m_lookahead_chunks(&m_memory),
-        m_cardinality(estimated_rows) {}
-
-  bool Init() override;
-  int Read() override;
-
-  void SetNullRowFlag(bool is_null_row) override;
-  void StartPSIBatchMode() override;
-  void EndPSIBatchModeIfStarted() override;
-  void UnlockRow() override;
-
-  int ReadBatch(std::pmr::vector<ColumnChunk> &col_chunks, size_t capacity, size_t &rows_read) override;
-
-  int ReadSelectedBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows_read,
-                        std::pmr::vector<uint32_t> &selection) override;
-
-  std::shared_ptr<Compress::Dictionary> Dictionary(const Field *field) const override {
-    return m_batch_source ? m_batch_source->Dictionary(field) : nullptr;
-  }
-
-  bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &chunks, size_t from_row, size_t total_rows) override;
-
-  bool BatchNullRow(TABLE *table, size_t row) const override;
-
-  bool PreservesBatchNullRows() const override {
-    auto *source = dynamic_cast<BatchReadable *>(m_source->real_iterator());
-    return source && source->PreservesBatchNullRows();
-  }
-
-  bool ParallelSource() const override { return true; }
-
-  std::unique_ptr<Parallel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
-                                                                 const std::pmr::vector<Field *> &fields) override;
-
-  // Local dictionary and date filters preserve physical row positions in
-  // ReadSelectedBatch. Correlated/residual filters must rebind each probe.
-  BatchReadable *LocalLookupInput(TABLE *table) const;
-
-  // Batch lookup joins compile the condition on the coordinator instead of
-  // re-binding TABLE buffers per probe.
-  Item *condition() const { return m_condition; }
-  BatchReadable *batch_input() const { return m_batch_source; }
-
-  const VectorizedOperatorStats &stats() const { return m_stats; }
-
-  size_t row_materializations() const { return m_stats.row_materializations; }
-
-  size_t vectorized_predicate_rows() const { return m_stats.simd_rows + m_stats.scalar_fallback_rows; }
-
- private:
-  enum class SimplePredicateOp : uint8_t { NONE = 0, EQ, NE, LT, LE, GT, GE, DATE_BETWEEN };
-
-  struct SimplePredicate {
-    SimplePredicateOp op{SimplePredicateOp::NONE};
-    uint32_t upper_date{0};
-    Field *field{nullptr};
-    longlong integer_constant{0};
-    size_t chunk_idx{static_cast<size_t>(-1)};
-    bool valid{false};
-  };
-
-  bool CollectConditionFields();
-  void CompileSimplePredicate();
-  void CompileDictionaryPredicate(Item *condition, bool like_only);
-  bool EvaluateDictionaryPredicateBatch(const std::pmr::vector<ColumnChunk> &chunks, size_t rows);
-  bool EvaluateSimplePredicateBatch(const std::pmr::vector<ColumnChunk> &chunks, size_t rows);
-  bool BuildConditionChunkMap(const std::pmr::vector<ColumnChunk> &chunks);
-  bool MaterializeConditionRow(const std::pmr::vector<ColumnChunk> &chunks, size_t row);
-  // Materializes one chunk value into its Field: dictionary code or packed image.
-  bool StoreChunkValue(Field *field, const ColumnChunk &chunk, size_t row, bool pack_image,
-                       Compress::Dictionary *dictionary);
-  // True when at least one projected column can be deferred; width only enters the
-  // break-even that ReadSelectedBatchImpl() measures.
-  bool HasDeferredColumn(const std::pmr::vector<ColumnChunk> &chunks) const;
-  // Bytes per row the first pass actually skips (a dictionary column counts its code).
-  size_t DeferredBytesPerRow(const std::pmr::vector<ColumnChunk> &chunks);
-  int ReadSelectedBatchImpl(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows_read,
-                            std::pmr::vector<uint32_t> &selection);
-  int ReadBatchViaRows(std::pmr::vector<ColumnChunk> &col_chunks, size_t capacity, size_t &rows_read);
-  bool DrainLookahead(std::pmr::vector<ColumnChunk> &col_chunks, size_t capacity, size_t *rows_read);
-
-  // Parallel source adapter that re-evaluates this filter's predicates per worker.
-  class FilterSource final : public Parallel::ParallelSource {
-   public:
-    explicit FilterSource(ResMgmt::BoundedMemoryResource *memory) : programs(memory), fields(memory) {}
-
-    // Compiles the condition into one program per AND conjunct.
-    bool Compile(Item *condition);
-
-    size_t MaxThreads() const override;
-    void CommitStats() override;
-
-    uint64_t MaxOrdinal() const override { return child->MaxOrdinal(); }
-
-    bool ProducesUniqueRows() const override { return child && child->ProducesUniqueRows(); }
-
-    size_t LocalStateBytes() const override;
-    std::unique_ptr<Parallel::LocalSourceState> CreateLocalState(Parallel::ExecutionContext &context) override;
-
-    std::unique_ptr<Parallel::ParallelSource> child;
-    std::pmr::vector<VectorizedExpression> programs;
-    std::pmr::vector<Field *> fields;
-
-   private:
-    class LocalState;
-  };
-
-  ResMgmt::MemoryBudget::Reservation m_reservation;
-  ResMgmt::BoundedMemoryResource m_memory;
-
-  unique_ptr_destroy_only<RowIterator> m_source{nullptr};
-  Item *m_condition{nullptr};
-  BatchReadable *m_batch_source{nullptr};
-
-  std::pmr::vector<Field *> m_condition_fields;
-  struct ConditionChunk {
-    size_t index;
-    std::shared_ptr<Compress::Dictionary> dictionary;
-  };
-  std::pmr::vector<ConditionChunk> m_condition_chunk_map;
-  std::pmr::vector<char> m_condition_decode;
-
-  SelectionVector m_selection;
-
-  std::pmr::vector<uint32_t> m_input_selection;
-  std::pmr::vector<TABLE *> m_null_tables;
-  std::pmr::vector<uint64_t> m_batch_nulls, m_lookahead_nulls;
-  std::pmr::vector<size_t> m_simd_selection;
-
-  SimplePredicate m_simple_predicate;
-  bool m_condition_compiled{false};
-  Item *m_compiled_condition{nullptr};
-  BatchReadable *m_compiled_source{nullptr};
-
-  std::unique_ptr<Imcs::Predicate> m_dictionary_predicate{nullptr};
-  Field *m_dictionary_field{nullptr};
-  std::shared_ptr<Compress::Dictionary> m_dictionary_cache;
-  std::shared_ptr<const std::vector<uint8_t>> m_dictionary_mask;
-  std::shared_ptr<Compress::Dictionary> m_dictionary_mask_source;
-  uint64_t m_dictionary_mask_generation{0};
-  uint8_t m_filter_invocations{0};
-  bool m_dictionary_residual{false};
-  VectorizedExpression m_expression{&m_memory};
-
-  std::pmr::vector<ColumnChunk> m_lookahead_chunks;
-
-  size_t m_lookahead_start{0};
-  size_t m_lookahead_count{0}, m_batch_capacity{0};
-  bool m_replayed_row{false};
-
-  // Two-phase read bookkeeping: measured on the first full batch, then held.
-  size_t m_late_input_rows{0};
-  size_t m_late_kept_rows{0};
-
-  // Bytes per row the first pass skips; break-even is width / (width + cost).
-  size_t m_late_width{0};
-  size_t m_late_dictionary_columns{0};
-  bool m_late_decided{false};
-  bool m_late_disabled{false};
-
-  VectorizedOperatorStats m_stats;
-  CardinalityObservation m_cardinality;
-};
 }  // namespace Executor
 }  // namespace ShannonBase
 #endif  //__SHANNONBASE_ITERATOR_H__

@@ -32,6 +32,7 @@
 #include "sql/partition_info.h"
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
 #include "storage/rapid_engine/cost/cost.h"
+#include "storage/rapid_engine/executor/iterators/filter_iterator.h"
 #include "storage/rapid_engine/executor/iterators/materialize_iterator.h"
 #include "storage/rapid_engine/executor/iterators/nested_loop_iterator.h"
 #include "storage/rapid_engine/executor/iterators/record_iterator.h"

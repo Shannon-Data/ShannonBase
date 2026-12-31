@@ -7,3 +7,27 @@ NULL	NULL	12
 6161	5	7
 scalar_hash
 1
+n * 3 - 1
+complete_trace	reused
+1	1
+ABS(big_n)
+complete_trace	reused
+1	1
+ROUND(amount,1)
+complete_trace	reused
+1	1
+ROUND(ratio,2)
+complete_trace	reused
+1	1
+LOWER(s)
+complete_trace	reused
+1	1
+EXTRACT(YEAR FROM d)
+complete_trace	reused
+1	1
+YEAR(d),MONTH(d)
+complete_trace	reused
+1	1
+LOWER(s),ROUND(amount,1),n * 2
+complete_trace	reused
+1	1

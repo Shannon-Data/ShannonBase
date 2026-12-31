@@ -117,21 +117,24 @@ struct RapidCostConstants {
   // LZ4/ZSTD/dictionary compression for moving fewer bytes.
   static constexpr double kCompressionBenefit{0.5};
 
-  // Selectivity assumed for a filter when not one of its tables produced a
-  // usable per-column estimate -- i.e. the value that stands in for "we have no
-  // statistics at all". Deliberately looser than kDefaultJoinSelectivity.
+  // Selectivity assumed for a filter when no table under it produced a
+  // selectivity below 1.0 -- including when the predicate fell back to
+  // kUnknownPredicateSelectivity -- i.e. the value that stands in for "we have
+  // no usable estimate at all". Deliberately looser than
+  // kDefaultJoinSelectivity.
   static constexpr double kUnestimatedFilterSelectivity{0.3};
 
-  // Discount for running a query across multiple cores. 1.0 -- none -- because
-  // the Rapid executor is single-threaded: ColumnChunk is deliberately
-  // single-consumer (executor/iterators/iterator.h) and no operator spawns a
-  // thread. This used to be scaled by sysconf(_SC_NPROCESSORS_ONLN), down to
-  // 0.5 on a 64-core box, which told the hypergraph optimizer that Rapid would
-  // run a plan ~2x faster than it can. That is not a conservative error: it
-  // makes the optimizer prefer offloading exactly the large scans and joins
-  // where the missing parallelism hurts most, and it grew worse the bigger the
-  // machine. Raise this again only together with real intra-query parallelism,
-  // and then to a factor measured on the operators that actually got it.
+  // Discount for whole-query parallelism applied to the base factor. 1.0 --
+  // none -- because parallelism is operator-specific and credited where it is
+  // modelled: ModifyHashJoinCost() discounts build and probe work for
+  // Executor::Parallel::MaxThreads() when the input is a batch-capable scan and
+  // the hash table fits without spilling. ColumnChunk remains single-consumer
+  // (executor/iterators/iterator.h), so workers own disjoint chunks and no
+  // other operator gets a blanket discount. This used to be scaled by
+  // sysconf(_SC_NPROCESSORS_ONLN), down to 0.5 on a 64-core box, which told the
+  // hypergraph optimizer that Rapid would run every plan ~2x faster than it
+  // can. Raise this only when an operator gains parallelism that is not
+  // already priced at its call site.
   static constexpr double kParallelismFactor{1.0};
 
   // Unit-of-work multipliers.
@@ -191,12 +194,16 @@ struct RapidCostConstants {
   static constexpr double kColumnCompressionRatio{0.3};
 
   // Selectivity used when a predicate cannot be analysed at all -- an unknown
-  // function, a non-field argument, or a column with no statistics. Distinct
-  // from kUnestimatedFilterSelectivity, which applies when the predicate *was*
-  // understood but no table under it produced a per-column estimate.
+  // function, a non-field argument, wrong arity, or an unrecognised node.
+  // A predicate the analyzer does understand but lacks statistics for uses its
+  // own fixed heuristics (PredicateAnalyzer::estimate_without_stats, and
+  // SelectivityEstimator::estimate_selectivity_fallback when no Rapid table is
+  // found) rather than this value. Distinct from kUnestimatedFilterSelectivity,
+  // which applies when the predicate *was* understood but no table under it
+  // produced a selectivity below 1.0.
   static constexpr double kUnknownPredicateSelectivity{0.5};
 
-  // Hash-join spill estimation (EstimateHashSpill, cost.cpp).
+  // Hash-join spill estimation (EstimateHashSpillBytes, cost.cpp).
   // Sizes and pass counts rather than fractions of the calibrated factors, so
   // they get their own section.
   // Bytes in one I/O block. MySQL's block-read costs are calibrated per block,
@@ -235,8 +242,9 @@ struct RapidCostConstants {
   // the whole node, i.e. "assume SI keeps 20% of the work".
   static constexpr double kPlanStorageIndexDiscount{0.2};
 
-  // ART index access. These are absolute costs in Rapid units, not fractions
-  // of a factor: the ART lives in memory and is priced directly.
+  // ART index access. The per-cost constants here are absolute costs in Rapid
+  // units, not fractions of a factor: the ART lives in memory and is priced
+  // directly. The factors and thresholds in the same block are relative.
   // Fixed setup for positioning an ART range cursor, before any row is read.
   static constexpr double kArtRangeSetupCost{0.01};
   // Per-probe cost of a nested-loop index lookup as executed: iterator restart,
@@ -253,10 +261,15 @@ struct RapidCostConstants {
   // Ceiling on the share of a table an equality lookup is assumed to return,
   // so a bad/absent NDV cannot make an index lookup look like a full scan.
   static constexpr double kIndexLookupMaxSelectivity{0.1};
-  // Above this many outer rows, a nested-loop index lookup is rejected in
-  // favour of a hash join: per-row ART probes and row materialization do not
-  // amortize once the loop runs into the thousands.
+  // Above this many outer rows, an INNER nested-loop index lookup is rejected
+  // once the hash-join comparison also favours widening: per-row ART probes and
+  // row materialization do not amortize once the loop runs into the thousands.
+  // Rejection applies only to a direct lookup whose inner table is small and
+  // when the query has no semi/anti join edge.
   static constexpr double kMaxNestedLoopIndexLookups{4096.0};
+  // Outer-row ceiling for rejecting an ANTI (or a SEMI over a hash-join outer)
+  // lookup, once hash-join widening wins or the inner table exceeds 16x the
+  // outer rows.
   static constexpr double kMaxAntiJoinIndexLookups{1024.0};
   // Below this selectivity an index scan is assumed to beat a column scan.
   static constexpr double kArtScanSelectivityThreshold{0.5};
@@ -383,17 +396,11 @@ class RpdCostEstimator : public CostEstimator {
     double key_bytes{0};
     double retained_bytes{0};
 
+    double bucket_bytes{0};
+    double parallel_build_bytes{0};
+
     static ColumnarJoinCostEstimator estimate(double build_rows, double probe_rows, double projected_width,
-                                              double key_width) {
-      if (!std::isfinite(build_rows) || !std::isfinite(probe_rows) || !std::isfinite(projected_width) ||
-          !std::isfinite(key_width) || build_rows < 0 || probe_rows < 0 || projected_width < 0 || key_width < 0)
-        return {};
-      // HashSlot (40 bytes on 64-bit), plus an approximate bucket allowance.
-      // Column null bitmaps are included in projected_width.
-      // Keys are retained separately from projected columns.
-      const double width = std::max(1.0, projected_width);
-      return {build_rows * width, (build_rows + probe_rows) * key_width, build_rows * (width + key_width + 64.0)};
-    }
+                                              double key_width, bool direct_key = false);
   };
 
   // Compare only transport/consumer work: scalar REF probing is common to both
@@ -514,18 +521,14 @@ class RpdCostEstimator : public CostEstimator {
   static constexpr double VECTOR_CPU_FACTOR{0.001};  // vectorized CPU factor
   static constexpr double HASH_BUILD_FACTOR{0.02};   // Hash building cost factor
   static constexpr double HASH_PROBE_FACTOR{0.01};   // Hash probing cost factor
-  // One index lookup into a Rapid index, relative to cpu_factor. Cheaper than
-  // InnoDB's eq_ref (no page fetch), but well above a single row evaluation.
+  // Cost per row fetched by an index lookup into a Rapid index, relative to
+  // cpu_factor. Cheaper than InnoDB's eq_ref (no page fetch), but well above a
+  // single row evaluation.
   static constexpr double INDEX_LOOKUP_FACTOR{1.0};
   // Per-row sort cost, relative to cpu_factor. The greedy optimizer charges a
   // flat one cost unit per sorted row (consider_plan(), sql/sql_planner.cc);
   // this is that same heuristic expressed in Rapid's CPU unit.
   static constexpr double SORT_FACTOR{1.0};
-
-  // Rapid efficiency multipliers
-  static constexpr double COLUMNAR_EFFICIENCY{0.7};    // Cache locality benefit
-  static constexpr double COMPRESSION_BENEFIT{0.5};    // I/O reduction from compression
-  static constexpr double STORAGE_INDEX_BENEFIT{0.2};  // Skip factor with storage indexes
 
   RpdCostEstimator(double cpu_factor, double mem_factor, double io_factor) {
     m_cost_estimator_type = CostEstimator::EngineType::RAPID;
@@ -757,8 +760,6 @@ class SelectivityEstimator : public MemoryObject {
 
   static std::vector<TABLE *> get_tables_from_tablemap(table_map tmap, const JoinHypergraph &graph);
 
-  // static double estimate_item_selectivity(Item *item, TABLE *table, const JoinHypergraph &graph);
-
   static uint64_t estimate_singlecolumnNDV(TABLE *table, Item *group_item, double input_rows);
   static uint64_t estimate_multicolumnNDV(const std::vector<uint64_t> &column_ndvs, double input_rows);
 
@@ -822,13 +823,20 @@ bool ModifyRemoveDuplicatesCost(THD *thd, const JoinHypergraph &graph, AccessPat
 bool ModifyLimitCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
 bool ModifyMaterializeCost(THD *thd, const JoinHypergraph &graph, AccessPath *path, Rapid_execution_context *rapid_ctx);
 
+struct LookupCosts {
+  double lookup{0};
+  double hash{0};
+  double spill{0};
+  double table_rows{0};
+};
+
 /**
  * Whether a nested loop's REF/EQ_REF inner is cheaper widened into a full scan
  * hash-joined against the outer than probed once per outer row, priced from the
  * current row estimates. The translator's call; the plan is charged the lookup loop.
  */
 bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer = false,
-                        AccessPath *outer = nullptr);
+                        AccessPath *outer = nullptr, LookupCosts *costs = nullptr);
 }  // namespace Optimizer
 
 // Process-wide Rapid cost-estimator singleton, configured by the handler.

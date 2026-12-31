@@ -18,3 +18,21 @@ matched_group
 43
 pushed	filtered
 1	1
+g	h
+42	2
+43	3
+selective_key
+1
+g	h
+42	2
+43	3
+selective_key
+1
+id	h	n
+42	2	1
+43	3	1
+costed_hash	pushed
+1	1
+id	g	n
+1000	NULL	1
+999	499	1

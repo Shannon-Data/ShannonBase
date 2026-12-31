@@ -44,7 +44,9 @@ TEST(RapidColumnarJoinWork, UsesFilteredRowsAndProjectedWidth) {
   const auto filtered = ColumnarJoinCostEstimator::estimate(100, 20000, 1024, 9);
   const auto projected = ColumnarJoinCostEstimator::estimate(10000, 20000, 8, 9);
   EXPECT_DOUBLE_EQ(full.build_copy_bytes / 100, filtered.build_copy_bytes);
-  EXPECT_DOUBLE_EQ(full.retained_bytes / 100, filtered.retained_bytes);
+  // The row storage scales linearly. Buckets have a power-of-two allocation.
+  EXPECT_DOUBLE_EQ((full.retained_bytes - full.bucket_bytes) / 100, filtered.retained_bytes - filtered.bucket_bytes);
+  EXPECT_GE(full.bucket_bytes, filtered.bucket_bytes);
   EXPECT_LT(projected.retained_bytes, full.retained_bytes);
 }
 
@@ -54,6 +56,16 @@ TEST(RapidColumnarJoinWork, CompositeKeysChargeBothInputsAndRetainedArena) {
   EXPECT_DOUBLE_EQ(single.key_bytes * 3, composite.key_bytes);
   EXPECT_DOUBLE_EQ(single.retained_bytes + 128 * 18, composite.retained_bytes);
   EXPECT_EQ(single.build_copy_bytes, composite.build_copy_bytes);
+}
+
+TEST(RapidColumnarJoinWork, DirectSlotsAndParallelStaging) {
+  const auto direct = ColumnarJoinCostEstimator::estimate(800000, 500000, 22, 18, true);
+  const auto buffered = ColumnarJoinCostEstimator::estimate(800000, 500000, 22, 18);
+  EXPECT_DOUBLE_EQ(800000 * (22 + 24) + direct.bucket_bytes, direct.retained_bytes);
+  EXPECT_DOUBLE_EQ(800000 * (18 + sizeof(uint32_t)), buffered.retained_bytes - direct.retained_bytes);
+  EXPECT_LT(direct.retained_bytes, direct.parallel_build_bytes);
+  EXPECT_LT(direct.parallel_build_bytes, buffered.parallel_build_bytes);
+  EXPECT_GT(direct.bucket_bytes, 0);
 }
 
 TEST(RapidColumnarJoinWork, EmptyAndUnknownEstimates) {
@@ -130,11 +142,29 @@ TEST(RapidAggregatePlacement, RequiresMeaningfulSavingsAtExtremeCardinalities) {
 #include "storage/rapid_engine/imcs/predicate.h"
 #include "storage/rapid_engine/optimizer/optimizer.h"
 #include "storage/rapid_engine/optimizer/rules/condition_pushdown.h"
+#include "storage/rapid_engine/optimizer/rules/join_access_selection.h"
 #include "storage/rapid_engine/optimizer/rules/join_reorder.h"
+#include "storage/rapid_engine/optimizer/utils.h"
 #include "unittest/gunit/fake_table.h"
+#include "unittest/gunit/temptable/mock_field_varstring.h"
 #include "unittest/gunit/test_utils.h"
 
 namespace ShannonBase::Optimizer {
+
+TEST(RapidJoinAccessSelection, CostsAndFallback) {
+  using Rule = JoinAccessSelection;
+  using Strategy = Rule::Strategy;
+  EXPECT_EQ(Strategy::Keep, Rule::Choose(10, 10, 0, 10));
+  EXPECT_EQ(Strategy::Keep, Rule::Choose(10, 12, 4, 0));
+  EXPECT_EQ(Strategy::Keep, Rule::Choose(10, std::numeric_limits<double>::quiet_NaN(), 3, 2));
+  EXPECT_EQ(Strategy::Keep, Rule::Choose(0, 2, 1, 1));
+  EXPECT_EQ(Strategy::Keep, Rule::Choose(15, 10, std::numeric_limits<double>::infinity(), 5));
+  EXPECT_EQ(Strategy::Keep, Rule::Choose(15, 10, 6, std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_EQ(Strategy::Keep, Rule::Choose(15, 10, -1, 5));
+  EXPECT_EQ(Strategy::SerialLookup, Rule::Choose(15, 10, 0, 12));
+  EXPECT_EQ(Strategy::ParallelLookup, Rule::Choose(15, 10, 6, 8));
+  EXPECT_EQ(Strategy::Hash, Rule::Choose(15, 10, 6, 5));
+}
 
 class RapidAggregatePlacementRule : public ::testing::Test {
  protected:
@@ -184,12 +214,80 @@ class RapidAggregatePlacementRule : public ::testing::Test {
   std::unique_ptr<Fake_TABLE> probe, build;
 };
 
+TEST_F(RapidAggregatePlacementRule, CompositeGroupingKeepsStringAndDecimalFields) {
+  Fake_TABLE_SHARE share(3);
+  Mock_field_varstring code(&share, "code", 12, false);
+  Field_new_decimal rate(my_decimal_precision_to_length(9, 2, false), false, "rate", 2, false);
+  Mock_field_long payload("payload", true, false);
+  Fake_TABLE table(&code, &rate, &payload);
+  table.create_index({&code, &rate}, HA_NOSAME);
+  ScanTable scan;
+  scan.source_table = &table;
+  LocalAgg agg;
+  auto *code_item = new Item_field(&code);
+  auto *rate_item = new Item_field(&rate);
+  agg.group_by = {new Item_field(&payload), rate_item};
+  EXPECT_TRUE(JoinAccessSelection::ReducedGroupKeys(agg, &scan).empty());
+  agg.group_by.push_back(code_item);
+  const auto keys = JoinAccessSelection::ReducedGroupKeys(agg, &scan);
+  ASSERT_EQ(2U, keys.size());
+  EXPECT_EQ(code_item, keys[0]);
+  EXPECT_EQ(rate_item, keys[1]);
+  EXPECT_EQ(3U, agg.group_by.size());
+  table.create_index(&payload, HA_NOSAME | HA_NULL_PART_KEY);
+  EXPECT_EQ(2U, JoinAccessSelection::ReducedGroupKeys(agg, &scan).size());
+  code_item->collation.collation = &my_charset_bin;
+  EXPECT_TRUE(JoinAccessSelection::ReducedGroupKeys(agg, &scan).empty());
+}
+
+TEST_F(RapidAggregatePlacementRule, GroupDependencyRequiresCompleteUniqueJoin) {
+  probe->create_index(probe->field[0], HA_NOSAME);
+  auto plan = make_plan(1000, 100);
+  auto &agg = *static_cast<LocalAgg *>(plan.get());
+  auto *join = static_cast<HashJoin *>(agg.children.front().get());
+  agg.group_by.push_back(new Item_field(build->field[0]));
+  ASSERT_FALSE(down_cast<Item_func_eq *>(join->join_conditions[0])->set_cmp_func());
+  EXPECT_TRUE(JoinAccessSelection::ReducedGroupKeys(agg, join).empty());
+  build->create_index(build->field[0], HA_NOSAME);
+  EXPECT_EQ(1U, JoinAccessSelection::ReducedGroupKeys(agg, join).size());
+  join->join_type = JoinType::OUTER;
+  EXPECT_TRUE(JoinAccessSelection::ReducedGroupKeys(agg, join).empty());
+}
+
 TEST_F(RapidAggregatePlacementRule, SelectiveJoinKeepsOriginalTree) {
   Plan plan = make_plan(1000, 100);
   auto *original = plan.get();
   TryPlacement(plan);
   EXPECT_EQ(original, plan.get());
   EXPECT_EQ(PlanNode::Type::HASH_JOIN, plan->children[0]->type());
+}
+
+TEST_F(RapidAggregatePlacementRule, PhysicalJoinSortRequiresUnorderedHashConsumer) {
+  Query_block block(server.thd()->mem_root, nullptr, nullptr);
+  JOIN join(server.thd(), &block);
+  LocalAgg aggregate;
+  aggregate.join = &join;
+  Item *key = new Item_field(probe->field[0]);
+  aggregate.group_by.push_back(key);
+  ORDER order{};
+  order.item = &key;
+  Sort sort;
+  sort.order = &order;
+  sort.unwrap_rollup = true;  // Also set for ordinary interesting orders.
+  EXPECT_FALSE(Utils::CanDiscardGroupingOrder(aggregate, sort));
+  aggregate.strategy = AggregateStrategy::HASH;
+  EXPECT_TRUE(Utils::CanDiscardGroupingOrder(aggregate, sort));
+  sort.limit = 1;
+  EXPECT_FALSE(Utils::CanDiscardGroupingOrder(aggregate, sort));
+  sort.limit = HA_POS_ERROR;
+  sort.remove_duplicates = true;
+  EXPECT_FALSE(Utils::CanDiscardGroupingOrder(aggregate, sort));
+  sort.remove_duplicates = false;
+  aggregate.hash_output_order = &order;
+  EXPECT_FALSE(Utils::CanDiscardGroupingOrder(aggregate, sort));
+  aggregate.hash_output_order = nullptr;
+  block.order_list.link_in_list(&order, &order.next);
+  EXPECT_FALSE(Utils::CanDiscardGroupingOrder(aggregate, sort));
 }
 
 TEST_F(RapidAggregatePlacementRule, NativeAggregatePreservesPhysicalGroupingCache) {

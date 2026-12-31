@@ -59,6 +59,10 @@ CREATE TABLE got_plain AS SELECT g, COUNT(*) AS c, SUM(v) AS sv, MIN(v) AS mn, M
 CREATE TABLE got_expr AS SELECT g, SUM(v * 2) AS s2, SUM(d) AS sd, COUNT(s) AS cs FROM t GROUP BY g;
 --echo # Dictionary string key spills with the same canonical key on replay.
 CREATE TABLE got_str AS SELECT COUNT(*) AS c, MIN(id) AS first_id, SUM(v) AS sv FROM t GROUP BY s;
+# The ordered spill merge must retain the first groups across partitions.
+--let $assert_query = SELECT g,SUM(v),COUNT(*) FROM t GROUP BY g ORDER BY g DESC LIMIT 150
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 SET SESSION debug = '-d,rapid_hash_aggregate_tiny_budget';
 
 --echo # ---- Compare (0 rows missing either way expected) ----

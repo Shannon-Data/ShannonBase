@@ -29,6 +29,7 @@
  */
 
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
+#include "storage/rapid_engine/executor/iterators/filter_iterator.h"
 
 #include <algorithm>
 #include <array>

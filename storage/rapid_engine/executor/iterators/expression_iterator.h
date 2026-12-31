@@ -36,6 +36,9 @@ class Field;
 class Item;
 
 namespace ShannonBase {
+namespace Compress {
+class Dictionary;
+}
 namespace Executor {
 class ColumnChunk;
 
@@ -47,9 +50,11 @@ class ColumnChunk;
 class VectorizedExpression {
  public:
   explicit VectorizedExpression(std::pmr::memory_resource *memory)
-      : m_nodes(memory), m_numbers(memory), m_nulls(memory) {}
+      : m_case_mask(memory), m_nodes(memory), m_numbers(memory), m_nulls(memory) {}
 
   bool Compile(Item *expression);
+  static bool SupportsCase(Item *expression);
+  bool CompileDictionaryCase(Item *expression, const Compress::Dictionary &dictionary);
   [[nodiscard]] bool Evaluate(const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
                               const std::pmr::vector<uint32_t> *selection = nullptr);
   // Only reuse results evaluated for the same batch and selection.
@@ -76,7 +81,24 @@ class VectorizedExpression {
   size_t row_bytes() const { return m_nodes.size() * (sizeof(int128_t) + sizeof(uint8_t)); }
 
  private:
-  enum class Op { FIELD, CONSTANT, ADD, SUBTRACT, MULTIPLY, NEGATE, EQ, NE, LT, LE, GT, GE, AND, OR };
+  enum class Op {
+    FIELD,
+    CONSTANT,
+    ADD,
+    SUBTRACT,
+    MULTIPLY,
+    NEGATE,
+    EQ,
+    NE,
+    LT,
+    LE,
+    GT,
+    GE,
+    AND,
+    OR,
+    CASE_WHEN,
+    DICTIONARY_TEST
+  };
 
   struct Value {
     int128_t number{0};
@@ -94,6 +116,7 @@ class VectorizedExpression {
 
   bool CompileNode(Item *expression, size_t *index, unsigned depth);
 
+  std::pmr::vector<uint8_t> m_case_mask;
   std::pmr::vector<Node> m_nodes;
   // Structure of arrays: values and null flags are separate columns, so a node
   // costs 17 bytes per row instead of 32 and the null test touches one byte.

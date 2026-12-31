@@ -65,6 +65,7 @@
 #include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/include/rapid_context.h"
 #include "storage/rapid_engine/optimizer/rules/condition_pushdown.h"
+#include "storage/rapid_engine/optimizer/rules/join_access_selection.h"
 #include "storage/rapid_engine/optimizer/rules/join_reorder.h"
 #include "storage/rapid_engine/optimizer/rules/prune.h"
 #include "storage/rapid_engine/utils/utils.h"
@@ -200,40 +201,52 @@ bool PreferOrderedAggregate(THD *thd, const JOIN *join, const AccessPath *input)
 
   ORDER *group = join->group_list.order;
   if (!group && join->query_block) group = join->query_block->group_list.first;
-  // A single-column NDV is directly observed. Do not extrapolate independent
-  // multi-column NDVs into a large memory estimate without correlation stats.
-  Item *key{nullptr};
+  const KEY &key = table->key_info[scan.idx];
+  std::vector<const Field *> fields;
+  size_t key_bytes = 0;
+  const auto collect = [&](Item *item) {
+    if (!item || item->real_item()->type() != Item::FIELD_ITEM) return false;
+    Field *field = down_cast<Item_field *>(item->real_item())->field;
+    if (!field || field->table != table) return false;
+    fields.push_back(field);
+    key_bytes += field->pack_length();
+    return true;
+  };
   if (group) {
-    size_t key_count{0};
-    for (ORDER *item = group; item != nullptr; item = item->next) {
-      if (item->item != nullptr && *item->item != nullptr) ++key_count;
+    for (; group; group = group->next) {
+      if (!group->item || !collect(*group->item)) return false;
     }
-    if (key_count != 1 || group->item == nullptr || *group->item == nullptr) return false;
-    key = *group->item;
   } else {
     for (const Cached_item &cached : join->group_fields) {
-      if (key) return false;
-      key = cached.get_item();
+      if (!collect(cached.get_item())) return false;
     }
   }
+  if (fields.empty()) return false;
 
-  if (!key) return false;
+  // A full non-null unique prefix makes every row a group, including when
+  // GROUP BY also lists dependent columns. Otherwise the entire grouping
+  // tuple must be a leading index prefix, in any permutation.
+  const bool unique =
+      (key.flags & HA_NOSAME) && !(key.flags & HA_NULL_PART_KEY) && fields.size() >= key.user_defined_key_parts;
+  const size_t parts = unique ? key.user_defined_key_parts : fields.size();
+  if (!parts || parts > key.user_defined_key_parts) return false;
+  for (size_t i = 0; i < parts; ++i) {
+    const auto &part = key.key_part[i];
+    if ((part.key_part_flag & HA_PART_KEY_SEG) || std::find(fields.begin(), fields.end(), part.field) == fields.end())
+      return false;
+  }
 
-  key = key->real_item();
-  if (key->type() != Item::FIELD_ITEM) return false;
-
-  Field *field = down_cast<Item_field *>(key)->field;
-  if (!field || field->table != table) return false;
-
-  const KEY &key_info = table->key_info[scan.idx];
-  if (key_info.actual_key_parts == 0 || key_info.key_part[0].field != field ||
-      (key_info.key_part[0].key_part_flag & HA_PART_KEY_SEG) != 0)
-    return false;
-
-  ColumnEstimate stats;
-  if (!PlanningStatistics::Column(thd, field, &stats)) return false;
-
-  const double groups = std::min(rows, stats.non_null_distinct_values + (stats.null_fraction > 0 ? 1.0 : 0.0));
+  double groups = rows;
+  if (!unique && fields.size() == 1) {
+    ColumnEstimate stats;
+    if (!PlanningStatistics::Column(thd, fields.front(), &stats)) return false;
+    groups = std::min(rows, stats.non_null_distinct_values + (stats.null_fraction > 0 ? 1.0 : 0.0));
+  } else if (!unique) {
+    // Use joint prefix statistics. Multiplying independent column NDVs
+    // overprices hash state for correlated keys.
+    if (!key.has_records_per_key(parts - 1) || !(key.records_per_key(parts - 1) > 0)) return false;
+    groups = std::min(rows, rows / key.records_per_key(parts - 1));
+  }
   if (groups <= 0) return false;
 
   size_t aggregates{0};
@@ -247,7 +260,7 @@ bool PreferOrderedAggregate(THD *thd, const JOIN *join, const AccessPath *input)
   }
 
   const double group_bytes =
-      row_bytes + field->pack_length() + Executor::VectorizedAggregateIterator::HashGroupFixedBytes(aggregates);
+      row_bytes + key_bytes + Executor::VectorizedAggregateIterator::HashGroupFixedBytes(aggregates);
   // Price the initial hash arena using the same split as the executor.
   // Adaptive growth is not guaranteed at planning time.
   const size_t grant =
@@ -258,8 +271,8 @@ bool PreferOrderedAggregate(THD *thd, const JOIN *join, const AccessPath *input)
   // price one write/read of rows not represented by resident groups. More
   // repartition passes can only make hashing dearer.
   // WriteHashSpillRow stores a tag, key/blob lengths, encoded key and row.
-  const double spill_row_bytes = row_bytes + kSpillRecordTagBytes + kSpillLengthFieldBytes +
-                                 std::max<size_t>(field->pack_length(), kSpillKeyFloorBytes);
+  const double spill_row_bytes =
+      row_bytes + kSpillRecordTagBytes + kSpillLengthFieldBytes + std::max<size_t>(key_bytes, kSpillKeyFloorBytes);
   const auto work =
       RpdCostEstimator::AggregateOrderEstimator::estimate(rows, groups, spill_row_bytes, group_bytes, budget);
   // io_factor() prices compressed IMCS memory reads (0.125 by default), not
@@ -276,6 +289,8 @@ bool PreferOrderedAggregate(THD *thd, const JOIN *join, const AccessPath *input)
   const bool ordered = work.prefer_ordered(group_cost, art_row_cost, spill_byte_cost);
   Opt_trace_object trace(&thd->opt_trace, "rapid_aggregate_order");
   trace.add("input_rows", rows)
+      .add("group_columns", fields.size())
+      .add("unique_prefix", unique)
       .add("groups", groups)
       .add("group_bytes", group_bytes)
       .add("hash_budget_bytes", budget)
@@ -707,29 +722,6 @@ bool OuterIsCheaperBuild(THD *thd, const AccessPath *outer, const AccessPath *in
   return outer_rows * outer_width * 2.0 <= inner_rows * inner_width;
 }
 
-double TableRowsForJoin(const TABLE *table) {
-  if (table == nullptr || table->s == nullptr) return 0.0;
-  auto share = ShannonBase::loaded_tables()->get(table->s->db.str, table->s->table_name.str);
-  if (share != nullptr) {
-    Imcs::RpdTable *rpd = Imcs::Imcs::instance()->get_rpd_table(share->m_tableid);
-    if (rpd != nullptr && rpd->count_total_rows() > 0) return static_cast<double>(rpd->count_total_rows());
-  }
-  if (table->file != nullptr && table->file->stats.records != HA_POS_ERROR && table->file->stats.records > 0)
-    return static_cast<double>(table->file->stats.records);
-  return 0.0;
-}
-
-bool OuterIsCheaperBuildThanTable(const AccessPath *outer, const TABLE *table, double outer_rows) {
-  if (outer == nullptr || table == nullptr) return false;
-  if (outer->type == AccessPath::STREAM || outer->parameter_tables != 0) return false;
-
-  const double inner_rows = TableRowsForJoin(table);
-  const double outer_width = Utils::projected_input_layout(outer).row_width;
-  const double inner_width = Utils::projected_column_layout(table).row_bytes;
-  if (!(outer_rows > 0.0) || !(inner_rows > 0.0) || !(outer_width > 0.0) || !(inner_width > 0.0)) return false;
-  return outer_rows * outer_width * 2.0 <= inner_rows * inner_width;
-}
-
 // Decomposes a field=field equality into its two Fields. Returns false for anything else.
 bool EquijoinFields(Item *item, Field **left, Field **right) {
   if (item == nullptr || !Utils::is_simple_equijoin(item)) return false;
@@ -947,6 +939,8 @@ bool AttachJoinKeySetPushdown(THD *thd, HashJoin *join) {
   }
   if (tmp_table == nullptr) return miss("no_tmp_table");
 
+  Field *best_group{nullptr}, *best_capture{nullptr};
+  double best_fraction{1.0};
   const char *unmapped_detail{nullptr};
   for (Item_eq_base *condition : expr->equijoin_conditions) {
     Field *left_field, *right_field;
@@ -976,48 +970,69 @@ bool AttachJoinKeySetPushdown(THD *thd, HashJoin *join) {
     };
     if (!supported(group_field) || !supported(derived_field) || !supported(capture_field)) continue;
 
-    auto *context = down_cast<Rapid_execution_context *>(thd->lex->secondary_engine_execution_context());
-    if (context == nullptr) return miss("no_rapid_context");
-    if (aggregate->strategy != AggregateStrategy::HASH) {
-      if (aggregate->strategy == AggregateStrategy::STREAMING && aggregate->children.size() == 1 &&
-          aggregate->children[0] != nullptr && aggregate->children[0]->type() == PlanNode::Type::SORT) {
-        auto *grouping_sort = static_cast<Sort *>(aggregate->children[0].get());
-        if (grouping_sort->remove_duplicates || grouping_sort->limit != HA_POS_ERROR ||
-            grouping_sort->order == nullptr || grouping_sort->children.empty() || !grouping_sort->children[0] ||
-            !SortCoversGroupBy(grouping_sort, aggregate)) {
-          return miss("aggregate_not_hash");
-        }
-        aggregate->hash_output_order = grouping_sort->order;
-        aggregate->children[0] = std::move(grouping_sort->children[0]);
-        aggregate->strategy = AggregateStrategy::HASH;
-        if (thd->opt_trace.is_started()) {
-          Opt_trace_object trace(&thd->opt_trace);
-          trace.add_alnum("decision", "rapid_join_key_set_force_hash");
-        }
-      } else {
+    // The captured set cannot contain more distinct keys than build rows
+    // or the build column's domain. Estimate coverage of the probe domain
+    // under uniformity. Keep the original choice for ties or missing stats.
+    double fraction = 1.0;
+    ColumnEstimate probe, build;
+    const double rows = join->children[1]->estimated_rows;
+    if (rows > 0 && PlanningStatistics::Column(thd, group_field, &probe) && probe.non_null_distinct_values > 0) {
+      const double keys = PlanningStatistics::Column(thd, capture_field, &build)
+                              ? std::min(rows, build.non_null_distinct_values)
+                              : rows;
+      fraction = std::min(1.0, keys / probe.non_null_distinct_values);
+    }
+    if (!best_group || fraction < best_fraction) {
+      best_group = group_field;
+      best_capture = capture_field;
+      best_fraction = fraction;
+    }
+  }
+  if (!best_group) {
+    if (unmapped_detail != nullptr) return miss("group_field_unmapped", unmapped_detail);
+    return miss("no_equijoin_key");
+  }
+
+  auto *context = down_cast<Rapid_execution_context *>(thd->lex->secondary_engine_execution_context());
+  if (context == nullptr) return miss("no_rapid_context");
+  if (aggregate->strategy != AggregateStrategy::HASH) {
+    if (aggregate->strategy == AggregateStrategy::STREAMING && aggregate->children.size() == 1 &&
+        aggregate->children[0] != nullptr && aggregate->children[0]->type() == PlanNode::Type::SORT) {
+      auto *grouping_sort = static_cast<Sort *>(aggregate->children[0].get());
+      if (grouping_sort->remove_duplicates || grouping_sort->limit != HA_POS_ERROR || grouping_sort->order == nullptr ||
+          grouping_sort->children.empty() || !grouping_sort->children[0] ||
+          !SortCoversGroupBy(grouping_sort, aggregate)) {
         return miss("aggregate_not_hash");
       }
+      aggregate->hash_output_order = grouping_sort->order;
+      aggregate->children[0] = std::move(grouping_sort->children[0]);
+      aggregate->strategy = AggregateStrategy::HASH;
+      if (thd->opt_trace.is_started()) {
+        Opt_trace_object trace(&thd->opt_trace);
+        trace.add_alnum("decision", "rapid_join_key_set_force_hash");
+      }
+    } else {
+      return miss("aggregate_not_hash");
     }
-
-    auto key_set_holder = std::make_shared<Executor::RuntimeJoinKeySet>();
-    auto *key_set = key_set_holder.get();
-    context->RegisterRuntimeJoinKeySet(std::move(key_set_holder));
-
-    aggregate->key_set = key_set;
-    aggregate->key_set_group_field = group_field;
-    join->key_set = key_set;
-    join->key_set_capture_field = capture_field;
-
-    if (thd->opt_trace.is_started()) {
-      Opt_trace_object trace(&thd->opt_trace);
-      trace.add_alnum("decision", "rapid_join_key_set_pushdown")
-          .add_alnum("group_field", group_field->field_name)
-          .add_alnum("capture_field", capture_field->field_name);
-    }
-    return true;
   }
-  if (unmapped_detail != nullptr) return miss("group_field_unmapped", unmapped_detail);
-  return miss("no_equijoin_key");
+
+  auto key_set_holder = std::make_shared<Executor::RuntimeJoinKeySet>();
+  auto *key_set = key_set_holder.get();
+  context->RegisterRuntimeJoinKeySet(std::move(key_set_holder));
+
+  aggregate->key_set = key_set;
+  aggregate->key_set_group_field = best_group;
+  join->key_set = key_set;
+  join->key_set_capture_field = best_capture;
+
+  if (thd->opt_trace.is_started()) {
+    Opt_trace_object trace(&thd->opt_trace);
+    trace.add_alnum("decision", "rapid_join_key_set_pushdown")
+        .add_alnum("group_field", best_group->field_name)
+        .add_alnum("capture_field", best_capture->field_name)
+        .add("estimated_coverage", best_fraction);
+  }
+  return true;
 }
 
 JoinType ToJoinType(RelationalExpression::Type type) {
@@ -1062,6 +1077,32 @@ bool PathHasUnestimatedAggregateFilter(const AccessPath *path) {
 
 Timer::Timer() { m_begin = std::chrono::steady_clock::now(); }
 
+bool Utils::CanDiscardGroupingOrder(const LocalAgg &aggregate, const Sort &sort, bool *restore_order) {
+  if (restore_order) *restore_order = false;
+  // MySQL sets sort.unwrap_rollup for ordinary interesting orders too.
+  // Only the query's rollup state tells us whether it needs rollup rows.
+  if (!aggregate.join || !aggregate.join->query_block || aggregate.join->rollup_state != JOIN::RollupState::NONE ||
+      (aggregate.strategy != AggregateStrategy::HASH && !aggregate.can_hash_sorted_loop) ||
+      aggregate.group_by.empty() || aggregate.temptable_src || aggregate.key_set || aggregate.hash_output_order ||
+      sort.limit != HA_POS_ERROR || sort.remove_duplicates || sort.force_sort_rowids || !sort.order)
+    return false;
+
+  // A consumed order can move above the lookup only if the hash aggregate
+  // can reproduce the complete tuple, including its original directions.
+  if (QueryOrderMayDependOnGroupingSort(aggregate.join)) {
+    if (!restore_order || aggregate.strategy != AggregateStrategy::HASH || !SortCoversGroupBy(&sort, &aggregate) ||
+        !IsGroupingSortNode(&sort, aggregate.join))
+      return false;
+    *restore_order = true;
+    return true;
+  }
+
+  for (auto *key = sort.order; key; key = key->next) {
+    if (!key->item || !*key->item || (*key->item)->real_item()->type() != Item::FIELD_ITEM) return false;
+  }
+  return true;
+}
+
 std::chrono::nanoseconds Timer::lap() {
   const auto now = std::chrono::steady_clock::now();
   const auto lap_duration = std::chrono::nanoseconds{now - m_begin};
@@ -1090,10 +1131,11 @@ void Optimizer::AddDefaultRules() {
   // removed every Filter that the scan can evaluate itself. Sorts, joins and
   // aggregates remain barriers in the conservative implementation.
   m_optimize_rules.emplace_back(std::make_unique<TopNPushDown>());
-  // Last structural rule: relocates a LocalAgg below its HashJoin child only where HashJoin::join_type and
+  // Relocates a LocalAgg below its HashJoin child only where HashJoin::join_type and
   // HashJoin::child_multiplicity prove it changes nothing (see AggregationPushDown::apply).
   m_optimize_rules.emplace_back(std::make_unique<AggregationPushDown>());
   m_optimize_rules.emplace_back(std::make_unique<JoinReOrder>());
+  m_optimize_rules.emplace_back(std::make_unique<JoinAccessSelection>());
   // Re-estimate the final Rapid plan after all structural rewrites.
   m_optimize_rules.emplace_back(std::make_unique<CostRefinement>());
   m_registered.store(true, std::memory_order_relaxed);
@@ -1642,7 +1684,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
                                         ? std::max(1.0, raw_outer_rows * 0.01)
                                         : raw_outer_rows;
       const bool build_outer_lookup = nlj.join_type == JoinType::INNER && lookup_table != nullptr &&
-                                      OuterIsCheaperBuildThanTable(nlj.outer, lookup_table, raw_outer_rows);
+                                      Utils::PreferOuterLookupBuild(nlj.outer, lookup_table, raw_outer_rows);
       bool prefer_hash = thd->lex->using_hypergraph_optimizer() && lookup != nullptr &&
                          ref_keys_supplied_by_outer(lookup) &&
                          WideningLookupCost(thd, lookup_path, nlj_outer_rows, build_outer_lookup, nlj.outer);
@@ -2430,10 +2472,22 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       node->original_path = path;
       node->join = const_cast<JOIN *>(join);
       node->olap = agg_ap.olap;
+      node->can_hash_sorted_loop = sorted_loop && can_hash;
       node->is_global = !(has_grouping || is_rollup);
       node->strategy = use_hash_aggregate ? AggregateStrategy::HASH : AggregateStrategy::STREAMING;
       node->hash_output_order = use_hash_aggregate ? hash_output_order : nullptr;
       node->streaming_over_sorted_hash = !use_hash_aggregate && use_sorted_hash_join;
+      // Keep the grouping sort as a replay path. Only bypass it when no
+      // consumer can depend on its order and all keys are direct fields.
+      if (grouping_order && !is_rollup && !use_hash_aggregate && join->sum_funcs && join->sum_funcs[0] &&
+          !join->sum_funcs[1] && !join->query_block->has_windows() && !QueryOrderMayDependOnGroupingSort(join)) {
+        Item_sum *sum = join->sum_funcs[0];
+        node->try_parallel_distinct = sum->sum_func() == Item_sum::COUNT_DISTINCT_FUNC && sum->arg_count == 1 &&
+                                      sum->get_arg(0)->real_item()->type() == Item::FIELD_ITEM;
+        for (ORDER *key = grouping_order; key; key = key->next) {
+          if ((*key->item)->real_item()->type() != Item::FIELD_ITEM) node->try_parallel_distinct = false;
+        }
+      }
 
       ORDER *group_order = join ? join->group_list.order : nullptr;
       if (group_order == nullptr && join && join->query_block) group_order = join->query_block->group_list.first;
@@ -2466,8 +2520,19 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       // Hash output must retain a consumed index ordering just as it retains
       // a removed grouping Sort. Otherwise LIMIT above GROUP BY can return an
       // arbitrary subset, even though the scan itself still runs backwards.
-      if (use_hash_aggregate && node->hash_output_order == nullptr && aggregate_child->type == AccessPath::INDEX_SCAN &&
-          aggregate_child->index_scan().use_order) {
+      // A block without an order consumer can skip reconstruction even
+      // when the grouping includes fields beyond a unique index prefix.
+      const bool unordered_block = thd->lex->using_hypergraph_optimizer() && join && join->query_block &&
+                                   !join->query_block->order_list.elements && !join->query_block->select_limit &&
+                                   !join->query_block->has_windows();
+      const bool unordered_derived = unordered_block && join->query_expression()->derived_table;
+      // A rowid scan no longer delivers the grouping order required by
+      // native streaming fallback. Keep the spill-capable hash aggregate.
+      if (use_hash_aggregate && has_grouping && aggregate_child->type == AccessPath::INDEX_SCAN && child &&
+          child->type() == PlanNode::Type::SCAN && !static_cast<const ScanTable *>(child)->has_required_order)
+        node->requires_hash_grouping = true;
+      if (use_hash_aggregate && !unordered_block && node->hash_output_order == nullptr &&
+          aggregate_child->type == AccessPath::INDEX_SCAN && aggregate_child->index_scan().use_order) {
         const auto &scan = aggregate_child->index_scan();
         const KEY &key_info = scan.table->key_info[scan.idx];
         ORDER **tail = &node->hash_output_order;
@@ -2511,9 +2576,7 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       // row in key order. Sort only survivors, retaining an explicit order
       // even if the aggregate or its input falls back to row transport.
       bool sort_filtered_input{false};
-      if (filtered_order && group_order && thd->lex->using_hypergraph_optimizer() && can_hash &&
-          join->query_expression()->derived_table && !join->query_block->order_list.elements &&
-          !join->query_block->select_limit && !join->query_block->has_windows() &&
+      if (filtered_order && group_order && unordered_derived && can_hash &&
           !aggregate_child->filter().condition->is_non_deterministic()) {
         const auto *scan = aggregate_child->filter().child;
         const double selected = aggregate_child->num_output_rows();

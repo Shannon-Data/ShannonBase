@@ -30,9 +30,10 @@
 #include <mutex>
 #include <unordered_map>
 
-#include "sql/item.h"                                 //Item
-#include "sql/item_cmpfunc.h"                         //Item_cmpfunc
-#include "sql/item_func.h"                            //Item_func
+#include "sql/item.h"          //Item
+#include "sql/item_cmpfunc.h"  //Item_cmpfunc
+#include "sql/item_func.h"     //Item_func
+#include "sql/item_sum.h"
 #include "sql/join_optimizer/access_path.h"           //AccessPath
 #include "sql/join_optimizer/make_join_hypergraph.h"  //HyperGraph
 #include "sql/join_optimizer/walk_access_paths.h"
@@ -43,6 +44,9 @@
 
 #include "storage/rapid_engine/cost/planning_statistics.h"
 #include "storage/rapid_engine/executor/executor.h"
+#include "storage/rapid_engine/executor/iterators/aggregate_iterator.h"
+#include "storage/rapid_engine/executor/iterators/hash_join_iterator.h"
+#include "storage/rapid_engine/executor/iterators/record_iterator.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
 #include "storage/rapid_engine/imcs/col0stats.h"
 #include "storage/rapid_engine/imcs/imcs.h"
@@ -67,7 +71,6 @@ struct PathCostParts {
   double reusable{0};
 
   double streaming() const { return total - startup; }
-
   double rescan() const { return total - reusable; }
 };
 
@@ -78,10 +81,12 @@ bool ValidCostParts(double startup, double streaming, double reusable) {
 
 std::optional<PathCostParts> PathCost(const AccessPath *path) {
   if (!path) return std::nullopt;
+
   const double total = path->cost();
   const double startup = path->init_cost();
   const double reusable = path->init_once_cost();
   if (!ValidCostParts(startup, total - startup, reusable)) return std::nullopt;
+
   return PathCostParts{total, startup, reusable};
 }
 
@@ -578,7 +583,7 @@ double RpdCostEstimator::calculate_imcu_io_cost(size_t num_imcus, double selecti
     double imcu_scan_cost = imcus_to_scan * m_io_factor * RapidCostConstants::kPrunedImcuScanPerImcu;
     cost = metadata_read_cost + imcu_scan_cost;
   } else {
-    // Without pruning: must scan all IMCUs， Each IMCU read has I/O overhead
+    // Without pruning: must scan all IMCUs; each IMCU read has I/O overhead.
     cost = num_imcus * m_io_factor * RapidCostConstants::kFullImcuScanPerImcu;
   }
   return cost;
@@ -1590,9 +1595,10 @@ CostEstimator *CostModelServer::Instance(CostEstimator::EngineType type) {
         io_factor{MySQLCostConstants::IO_BLOCK_READ};
     const double columnar_efficiency{RapidCostConstants::kColumnarEfficiency};
     const double compression_benefit{RapidCostConstants::kCompressionBenefit};
-    // No intra-query parallelism discount: see kParallelismFactor. This used to
-    // scale the CPU factor down by core count (0.5 at 64 cores), promising the
-    // hypergraph optimizer a speedup the executor cannot deliver.
+    // No whole-query parallelism discount: see kParallelismFactor. Operator
+    // parallelism is credited in ModifyHashJoinCost(). This used to scale the
+    // CPU factor down by core count (0.5 at 64 cores), promising the hypergraph
+    // optimizer a speedup the executor could not deliver across the board.
     const double parallelism_factor{RapidCostConstants::kParallelismFactor};
     // CPU factor: MySQL baseline * columnar * vectorization * parallelism
     cpu_factor =
@@ -1846,6 +1852,37 @@ double SelectivityEstimator::estimate_unique_lookup_rows(THD *thd, const AccessP
   return CorrectUniqueKeySelectivity(thd, fields, current_rows, input_rows, 1.0, nullptr, eq.table);
 }
 
+namespace {
+// Only a base scan can prove uniqueness from its primary key. A join below
+// the build side could already have duplicated that key.
+bool BindsBuildPrimaryKey(const AccessPath *path) {
+  const auto &join = path->hash_join();
+  const auto *expr = join.join_predicate ? join.join_predicate->expr : nullptr;
+  if (!expr ||
+      (expr->type != RelationalExpression::INNER_JOIN && expr->type != RelationalExpression::STRAIGHT_INNER_JOIN &&
+       expr->type != RelationalExpression::MULTI_INNER_JOIN) ||
+      !join.inner || join.inner->type != AccessPath::TABLE_SCAN || !join.outer)
+    return false;
+  const TABLE *table = join.inner->table_scan().table;
+  if (!table || !table->s || table->s->primary_key >= table->s->keys) return false;
+  const KEY &pk = table->key_info[table->s->primary_key];
+  for (uint i = 0; i < pk.user_defined_key_parts; ++i) {
+    const auto &part = pk.key_part[i];
+    if (!part.field || part.key_part_flag & HA_PART_KEY_SEG) return false;
+    const auto bound = [&](Item_eq_base *eq) {
+      if (!Utils::is_simple_equijoin(eq)) return false;
+      Field *a = down_cast<Item_field *>(eq->get_arg(0)->real_item())->field;
+      Field *b = down_cast<Item_field *>(eq->get_arg(1)->real_item())->field;
+      if (b == part.field) std::swap(a, b);
+      return a == part.field && b && b->table != table && a->eq_def(b) && a->result_type() == eq->compare_type() &&
+             (eq->compare_type() != STRING_RESULT || eq->compare_collation() == a->charset());
+    };
+    if (std::none_of(expr->equijoin_conditions.begin(), expr->equijoin_conditions.end(), bound)) return false;
+  }
+  return pk.user_defined_key_parts != 0;
+}
+}  // namespace
+
 double SelectivityEstimator::estimate_output_rows(THD *thd, const AccessPath *input) {
   const double rows = input->num_output_rows();
   if (!(rows > 0.0)) return rows;
@@ -1854,7 +1891,16 @@ double SelectivityEstimator::estimate_output_rows(THD *thd, const AccessPath *in
   // Carry the correction through subsequent unique lookups only. A filter,
   // fan-out or outer join breaks that relationship.
   const AccessPath *path = input;
-  while (path->type == AccessPath::NESTED_LOOP_JOIN) {
+  while (path->type == AccessPath::NESTED_LOOP_JOIN || path->type == AccessPath::HASH_JOIN) {
+    if (path->type == AccessPath::HASH_JOIN) {
+      const double before = path->num_output_rows();
+      if (!(before > 0.0)) break;
+      const double corrected = estimate_hash_join_rows(thd, path);
+      if (corrected > before) return rows * (corrected / before);
+      if (!BindsBuildPrimaryKey(path) || before > path->hash_join().outer->num_output_rows()) break;
+      path = path->hash_join().outer;
+      continue;
+    }
     const auto &edge = path->nested_loop_join();
     if (edge.join_type != JoinType::INNER || !edge.inner || !edge.outer || edge.inner->type != AccessPath::EQ_REF ||
         !edge.inner->eq_ref().ref)
@@ -1871,15 +1917,6 @@ double SelectivityEstimator::estimate_output_rows(THD *thd, const AccessPath *in
     }
     path = edge.outer;
   }
-  // A hash join can bind the same composite unique key as EQ_REF. Its
-  // corrected estimate was local to costing, so recover it for downstream
-  // lookups without changing the hypergraph's stored cardinality.
-  if (path->type == AccessPath::HASH_JOIN && path->num_output_rows() > 0) {
-    const double before = path->num_output_rows();
-    const double corrected = SelectivityEstimator::estimate_hash_join_rows(thd, path);
-    if (corrected > before) return rows * (corrected / before);
-  }
-
   return rows;
 }
 
@@ -2415,10 +2452,51 @@ bool ModifyFilterCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
   return false;
 }
 
+RpdCostEstimator::ColumnarJoinCostEstimator RpdCostEstimator::ColumnarJoinCostEstimator::estimate(
+    double build_rows, double probe_rows, double projected_width, double key_width, bool direct_key) {
+  if (!std::isfinite(build_rows) || !std::isfinite(probe_rows) || !std::isfinite(projected_width) ||
+      !std::isfinite(key_width) || build_rows < 0 || probe_rows < 0 || projected_width < 0 || key_width < 0)
+    return {};
+
+  using Join = Executor::VectorizedHashJoinIterator;
+  const double width = std::max(1.0, projected_width);
+  const double arena = direct_key ? 0 : key_width + sizeof(uint32_t);
+  const double buckets =
+      Join::PreferredBucketBytes(static_cast<size_t>(std::min<double>(UINT32_MAX, std::ceil(build_rows))));
+  const double resident = build_rows * (width + Join::SlotBytes() + arena) + buckets;
+  const double staging = Join::ParallelRowOverhead(direct_key) + (direct_key ? 0 : width + arena);
+  return {build_rows * width, (build_rows + probe_rows) * key_width, resident, buckets,
+          resident + build_rows * staging};
+}
+
 namespace {
+bool DirectJoinKeys(const RelationalExpression *expr) {
+  if (!expr || expr->equijoin_conditions.empty() || expr->equijoin_conditions.size() > Executor::kMaxDirectJoinKeyParts)
+    return false;
+  size_t width = 0;
+  for (auto *eq : expr->equijoin_conditions) {
+    if (!Utils::is_simple_equijoin(eq)) return false;
+    auto *left = down_cast<Item_field *>(eq->get_arg(0)->real_item())->field;
+    auto *right = down_cast<Item_field *>(eq->get_arg(1)->real_item())->field;
+    Executor::DirectJoinKeyPart part;
+    if (!Executor::DirectJoinKeyFieldsCompatible(left, right) || !Executor::BuildDirectJoinKeyPart(left, &part))
+      return false;
+    width += part.width;
+  }
+  return width <= sizeof(uint64_t);
+}
+
+bool BatchScan(const AccessPath *source) {
+  while (source && source->type == AccessPath::FILTER) source = source->filter().child;
+  if (!source || source->type != AccessPath::TABLE_SCAN || source->parameter_tables) return false;
+  TABLE *table = source->table_scan().table;
+  return table && !table->part_info && Executor::CanBatchRecords(table);
+}
+
 struct HashSpillEstimate {
   bool blocking{false};
   double io_cost{0};
+  bool parallel_fits{false};
 };
 
 double ProjectedJoinWidth(AccessPath *input, bool *numeric = nullptr) {
@@ -2439,7 +2517,8 @@ double JoinKeyWidth(const RelationalExpression *expr) {
 }
 
 HashSpillEstimate EstimateHashSpillBytes(THD *thd, double build_rows, double build_width, double probe_rows,
-                                         double probe_width, double output_rows, double key_width) {
+                                         double probe_width, double output_rows, double key_width,
+                                         bool direct_key = false, bool unique_build = false) {
   const bool columnar = key_width >= 0;
   // Include retained hash metadata, not just the record image. Price the build
   // against what execution can actually grant it: the build keeps three
@@ -2455,11 +2534,17 @@ HashSpillEstimate EstimateHashSpillBytes(THD *thd, double build_rows, double bui
           ? std::min<size_t>(std::max<size_t>(requested, RapidCostConstants::kMinHashJoinMemoryGrant), limits.operation)
           : std::max<size_t>(requested, limits.query);
   const size_t build_budget = planning_grant - planning_grant / RapidCostConstants::kHashJoinBuildGrantDivisor;
+  const auto work =
+      RpdCostEstimator::ColumnarJoinCostEstimator::estimate(build_rows, probe_rows, build_width, key_width, direct_key);
   const double retained =
-      columnar ? RpdCostEstimator::ColumnarJoinCostEstimator::estimate(build_rows, probe_rows, build_width, key_width)
-                     .retained_bytes
-               : build_rows * (build_width + RapidCostConstants::kHashEntryOverheadBytes);
-  if (retained <= build_budget) return {};
+      columnar ? work.retained_bytes : build_rows * (build_width + RapidCostConstants::kHashEntryOverheadBytes);
+  if (retained <= build_budget) {
+    const double parallel_bytes =
+        direct_key && unique_build
+            ? retained + build_rows * Executor::VectorizedHashJoinIterator::ParallelRowOverhead(true, true)
+            : work.parallel_build_bytes;
+    return {false, 0, columnar && parallel_bytes <= build_budget};
+  }
   // Ordered spill writes and reads both inputs and the materialized output.
   // Temporary files are uncompressed disk I/O, not compressed IMCS reads. Recursive
   // repartitioning and skew can add passes beyond this baseline estimate.
@@ -2498,7 +2583,21 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
   // Composite unique-key refinement is applied to the costing copy only so the
   // stored AccessPath cardinality stays consistent across candidate paths.
   const RelationalExpression *hj_expr = hj.join_predicate ? hj.join_predicate->expr : nullptr;
-  const double output_rows = SelectivityEstimator::estimate_hash_join_rows(thd, path);
+  double output_rows = SelectivityEstimator::estimate_hash_join_rows(thd, path);
+  // Carry the corrected probe volume through a unique build, preserving
+  // this edge's selectivity. Leave the hypergraph cardinality unchanged.
+  const double logical_probe = hj.outer->num_output_rows();
+  if (logical_probe > 0 && outer_rows > logical_probe && output_rows == path->num_output_rows() && output_rows > 0 &&
+      output_rows <= logical_probe && BindsBuildPrimaryKey(path)) {
+    output_rows *= outer_rows / logical_probe;
+    if (thd->opt_trace.is_started()) {
+      Opt_trace_object trace(&thd->opt_trace);
+      trace.add_alnum("decision", "rapid_hash_probe_correction")
+          .add("logical_probe", logical_probe)
+          .add("costed_probe", outer_rows)
+          .add("costed_output", output_rows);
+    }
+  }
   if (!std::isfinite(output_rows) || output_rows < 0) return false;
 
   const bool build_side_is_a_choice = hj_expr != nullptr && (hj_expr->type == RelationalExpression::INNER_JOIN ||
@@ -2525,10 +2624,11 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
   DBUG_EXECUTE_IF("rapid_legacy_join_width_cost", { use_columnar_width = false; });
 
   const double key_width = use_columnar_width ? JoinKeyWidth(hj_expr) : -1;
+  const bool direct_key = use_columnar_width && DirectJoinKeys(hj_expr);
   double build_work_cost = build_cpu;
   if (use_columnar_width) {
-    const auto work =
-        RpdCostEstimator::ColumnarJoinCostEstimator::estimate(inner_rows, outer_rows, build_width, key_width);
+    const auto work = RpdCostEstimator::ColumnarJoinCostEstimator::estimate(inner_rows, outer_rows, build_width,
+                                                                            key_width, direct_key);
     // Byte costs distinguish narrow/wide candidate builds without changing
     // cardinalities or reconstructing plans. MySQL retains control of legal
     // join orders, hints, dependencies and physical ordering properties.
@@ -2547,8 +2647,9 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
     build_work_cost += copy;
   }
 
-  const auto spill = EstimateHashSpillBytes(thd, inner_rows, build_width, outer_rows, ProjectedJoinWidth(hj.outer),
-                                            output_rows, key_width);
+  const auto spill =
+      EstimateHashSpillBytes(thd, inner_rows, build_width, outer_rows, ProjectedJoinWidth(hj.outer), output_rows,
+                             key_width, direct_key, direct_key && BindsBuildPrimaryKey(path));
   const unsigned parallel_workers = Executor::Parallel::MaxThreads(thd);
   if (parallel_workers > 1 && use_columnar_width && !spill.blocking) {
     // A dependent lookup cannot supply independent probe morsels. The
@@ -2558,9 +2659,8 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
 
     const double worker_factor = 1.0 + (std::min<unsigned>(parallel_workers, 4) - 1) * 0.5;
     const double probe_work = join_cost - build_work_cost;
-    build_work_cost /= worker_factor;
-    join_cost =
-        build_work_cost + (source->type == AccessPath::NESTED_LOOP_JOIN ? probe_work : probe_work / worker_factor);
+    if (spill.parallel_fits && BatchScan(hj.inner)) build_work_cost /= worker_factor;
+    join_cost = build_work_cost + (BatchScan(source) ? probe_work / worker_factor : probe_work);
   }
 
   double total_cost = outer_cost + inner_cost + join_cost + spill.io_cost;
@@ -2574,14 +2674,27 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
   return false;
 }
 
-// The price ModifyHashJoinCost() charges; a nested loop run as a hash join pays the same.
+// The base build/probe/output price ModifyHashJoinCost() charges. A nested
+// loop priced as a hash join pays the same base; copy, key-byte and spill
+// terms are added by the caller where they apply.
 static double VectorizedHashJoinCost(double build_rows, double probe_rows) {
   return ShannonBase::rapid_cost_estimator()->cost(
       CostEstimator::Type::HASH_JOIN,
       CostInputs::Cards(static_cast<ha_rows>(build_rows), static_cast<ha_rows>(probe_rows)));
 }
 
-bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer, AccessPath *outer) {
+bool Utils::PreferOuterLookupBuild(const AccessPath *outer, const TABLE *table, double outer_rows) {
+  if (!outer || !table || outer->type == AccessPath::STREAM || outer->parameter_tables) return false;
+
+  const double inner_rows = RapidTableRowCount(table);
+  const double outer_width = projected_input_layout(outer).row_width;
+  const double inner_width = projected_column_layout(table).row_bytes;
+  return outer_rows > 0 && outer_width > 0 && inner_width > 0 &&
+         outer_rows * outer_width * 2 <= inner_rows * inner_width;
+}
+
+bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, bool build_outer, AccessPath *outer,
+                        LookupCosts *costs) {
   if (lookup == nullptr || outer_rows < 0.0) return false;
 
   TABLE *table{nullptr};
@@ -2622,16 +2735,20 @@ bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, b
   const double build_width = build_outer ? outer_width : table_width;
   const double probe_width = build_outer ? table_width : outer_width;
   const double key_width = ref->key_length;
+  const auto *field = Executor::detail::ParallelLookupKey(table, ref);
+  const bool direct_key = field && !field->is_unsigned();
   const auto work =
-      RpdCostEstimator::ColumnarJoinCostEstimator::estimate(build_rows, probe_rows, build_width, key_width);
+      RpdCostEstimator::ColumnarJoinCostEstimator::estimate(build_rows, probe_rows, build_width, key_width, direct_key);
   const double copy = work.build_copy_bytes * RapidCostConstants::kHashBuildCopyPerByte *
                       ShannonBase::rapid_cost_estimator()->memory_factor();
-  const auto spill = EstimateHashSpillBytes(thd, build_rows, build_width, probe_rows, probe_width,
-                                            outer_rows * std::max(1.0, lookup->num_output_rows()), key_width);
+  const auto spill =
+      EstimateHashSpillBytes(thd, build_rows, build_width, probe_rows, probe_width,
+                             outer_rows * std::max(1.0, lookup->num_output_rows()), key_width, direct_key);
   const double widened =
       cost + copy + spill.io_cost +
       (build_outer ? VectorizedHashJoinCost(outer_rows, rows) : VectorizedHashJoinCost(rows, outer_rows));
   const double probed = outer_rows * (lookup->cost() + RapidCostConstants::kIndexLookupFixedOverhead);
+  if (costs) *costs = {probed, widened, spill.io_cost, rows};
   const bool widen = widened <= probed;
   if (thd != nullptr && thd->opt_trace.is_started()) {
     Opt_trace_object trace(&thd->opt_trace);
@@ -2641,6 +2758,7 @@ bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, b
         .add("table_rows", rows)
         .add("lookup_cost", lookup->cost())
         .add("retained_bytes", work.retained_bytes)
+        .add("parallel_build_bytes", work.parallel_build_bytes)
         .add("spill_cost", spill.io_cost)
         .add("widened", widened)
         .add("probed", probed)
@@ -2684,13 +2802,6 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
   // Keep the correction local to costing, as required by the hypergraph.
   if (inner_lookup_is_ref) outer_rows = SelectivityEstimator::estimate_output_rows(thd, nlj.outer);
 
-  // Compare the lookup loop with the build+probe cost of a hash join using the
-  // actual table size and outer row estimate instead of a fixed cutoff.
-  const bool hash_build_wins = inner_lookup_is_ref &&
-                               Utils::can_convert_to_hash_join(path, graph, /*allow_filtered_lookup=*/true) &&
-                               WideningLookupCost(thd, inner_lookup, outer_rows, /*build_outer=*/false, nlj.outer);
-  const bool outer_is_hash_join = nlj.outer != nullptr && nlj.outer->type == AccessPath::HASH_JOIN;
-  const bool direct_lookup = nlj.inner == inner_lookup;
   TABLE *lookup_table{nullptr};
   if (inner_lookup != nullptr) {
     if (inner_lookup->type == AccessPath::REF)
@@ -2698,6 +2809,17 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
     else if (inner_lookup->type == AccessPath::EQ_REF)
       lookup_table = inner_lookup->eq_ref().table;
   }
+
+  const bool build_outer =
+      nlj.join_type == JoinType::INNER && Utils::PreferOuterLookupBuild(nlj.outer, lookup_table, outer_rows);
+  // Compare the lookup loop with the build+probe cost of a hash join using the
+  // actual table size and outer row estimate. A cost win alone is not always
+  // enough to reject the lookup: the row-count thresholds below still apply.
+  const bool hash_build_wins = inner_lookup_is_ref &&
+                               Utils::can_convert_to_hash_join(path, graph, /*allow_filtered_lookup=*/true) &&
+                               WideningLookupCost(thd, inner_lookup, outer_rows, build_outer, nlj.outer);
+  const bool outer_is_hash_join = nlj.outer != nullptr && nlj.outer->type == AccessPath::HASH_JOIN;
+  const bool direct_lookup = nlj.inner == inner_lookup;
 
   const double lookup_table_rows = RapidTableRowCount(lookup_table);
   const bool inner_table_is_small = lookup_table_rows > 0.0 && lookup_table_rows <= outer_rows * 0.25;
@@ -2709,6 +2831,7 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
       break;
     }
   }
+
   const bool build_dominated = lookup_table_rows > 0.0 && outer_rows > 0.0 && lookup_table_rows > outer_rows * 16.0;
   const bool anti_semi_hash_wins = hash_build_wins || build_dominated;
   const bool reject_anti_semi =
@@ -2807,6 +2930,40 @@ bool ModifyAggregateCost(THD *thd, const JoinHypergraph &graph, AccessPath *path
     inputs.per_row_cost = RapidCostConstants::kVectorCpuPerRow;
     const double estimated = estimator->cost(CostEstimator::Type::AGGREGATE, inputs);
     if (std::isfinite(estimated) && estimated >= 0) agg_cost = estimated;
+  }
+
+  // Sorting the outer input may elide a grouping sort, but it also makes
+  // the lookup loop the immediate child of a scalar aggregate. LocalAgg
+  // then requests records instead of batches. Charge that boundary once,
+  // even if several expressions require it.
+  if (agg.child->type == AccessPath::NESTED_LOOP_JOIN && graph.join() && graph.join()->query_block && child_rows > 0 &&
+      std::isfinite(child_rows)) {
+    const auto &loop = agg.child->nested_loop_join();
+    if (loop.join_type == JoinType::INNER && loop.outer->type == AccessPath::SORT &&
+        loop.inner->type == AccessPath::EQ_REF) {
+      for (Item *item : graph.join()->query_block->fields) {
+        if (!item || item->real_item()->type() != Item::SUM_FUNC_ITEM) continue;
+
+        auto *sum = down_cast<Item_sum *>(item->real_item());
+        if (sum->m_is_window_function || sum->has_with_distinct() || sum->arg_count != 1 ||
+            (sum->sum_func() != Item_sum::SUM_FUNC && sum->sum_func() != Item_sum::AVG_FUNC) ||
+            sum->get_arg(0)->real_item()->type() == Item::FIELD_ITEM || Executor::VectorizableAggregateValueExpr(sum))
+          continue;
+
+        const double bytes = Utils::projected_input_layout(agg.child).row_width;
+        const double conversion =
+            child_rows * (RapidCostConstants::kMemoryWritePerRow + bytes * RapidCostConstants::kHashBuildCopyPerByte);
+        agg_cost += conversion;
+        if (thd && thd->opt_trace.is_started()) {
+          Opt_trace_object trace(&thd->opt_trace);
+          trace.add_alnum("decision", "rapid_aggregate_row_conversion")
+              .add("rows", child_rows)
+              .add("row_bytes", bytes)
+              .add("cost", conversion);
+        }
+        break;
+      }
+    }
   }
 
   path->set_cost(child_cost + agg_cost);
