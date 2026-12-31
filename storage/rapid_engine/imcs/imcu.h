@@ -481,15 +481,14 @@ class Imcu : public MemoryObject {
    * @param callback: row callback (templated, no std::function erasure)
    * @return number of scanned rows
    */
-  template <typename CallBack>
+  template <typename CallBack, typename Batch = std::nullptr_t>
   size_t scan_rows_vectorized(Rapid_scan_context *context, const std::vector<uint32_t> &row_offsets,
                               const std::vector<std::unique_ptr<Predicate>> &predicates,
-                              const std::vector<uint32> &projection, CallBack &&callback) {
+                              const std::vector<uint32> &projection, CallBack &&callback, Batch batch = nullptr) {
     if (row_offsets.empty()) return 0;
 
-    std::nullptr_t no_batch = nullptr;
     return scan_vectorized<true>(context, 0, row_offsets.size(), &row_offsets, predicates, projection,
-                                 std::forward<CallBack>(callback), SIZE_MAX, no_batch);
+                                 std::forward<CallBack>(callback), SIZE_MAX, batch);
   }
 
   /**
@@ -1052,6 +1051,16 @@ class Imcu : public MemoryObject {
             else
               RAPID_COUNT(query_bitpacked_unpack_rows_total, batch_size);
           }
+        }
+      }
+
+      if constexpr (kGather && !std::is_same_v<Batch, std::nullptr_t>) {
+        // Only the unfiltered base image can use arbitrary physical
+        // offsets directly. Packed scratch is indexed by batch position.
+        if (all_pass && !any_packed && !context->limit && batch(ids)) {
+          context->rows_returned += batch_size;
+          scanned += batch_size;
+          continue;
         }
       }
 

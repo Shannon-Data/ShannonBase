@@ -23,8 +23,8 @@ staged_row_bytes	missing
 0	0
 dense_matches
 63019
-borrowed	reused
-1	1
+borrowed	reused	chained
+1	1	1
 replay_matches
 63019
 # Both build and finalize must execute, with composite keys, NULLs and encoded payloads.

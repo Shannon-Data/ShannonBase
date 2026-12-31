@@ -259,9 +259,43 @@ SET SESSION use_secondary_engine=FORCED;
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 
 --echo # Q2 -- Minimum Cost Supplier
---let $assert_query = select s_acctbal, s_name, n_name, p_partkey, p_mfgr, s_address, s_phone, s_comment from PART, SUPPLIER, PARTSUPP, NATION, REGION where p_partkey = ps_partkey and s_suppkey = ps_suppkey and p_size = 15 and p_type like '%BRASS' and s_nationkey = n_nationkey and n_regionkey = r_regionkey and r_name = 'EUROPE' and ps_supplycost = ( select min(ps_supplycost) from PARTSUPP, SUPPLIER, NATION, REGION where p_partkey = ps_partkey and s_suppkey = ps_suppkey and s_nationkey = n_nationkey and n_regionkey = r_regionkey and r_name = 'EUROPE') order by s_acctbal desc, n_name, s_name, p_partkey limit 100
+--let $q2 = select s_acctbal, s_name, n_name, p_partkey, p_mfgr, s_address, s_phone, s_comment from PART, SUPPLIER, PARTSUPP, NATION, REGION where p_partkey = ps_partkey and s_suppkey = ps_suppkey and p_size = 15 and p_type like '%BRASS' and s_nationkey = n_nationkey and n_regionkey = r_regionkey and r_name = 'EUROPE' and ps_supplycost = ( select min(ps_supplycost) from PARTSUPP, SUPPLIER, NATION, REGION where p_partkey = ps_partkey and s_suppkey = ps_suppkey and s_nationkey = n_nationkey and n_regionkey = r_regionkey and r_name = 'EUROPE') order by s_acctbal desc, n_name, s_name, p_partkey limit 100
+--let $assert_query = $q2
 --let $assert_ordered = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
+--echo # Q2 without indexes on query columns
+# Only unrelated row IDs are unique. Reuse the exact correlated query so
+# the scan/hash plan and the indexed plan both have to match InnoDB.
+--disable_query_log
+SET use_secondary_engine=OFF;
+CREATE DATABASE tpch_unindexed;
+USE tpch_unindexed;
+CREATE TABLE REGION (rid BIGINT AUTO_INCREMENT PRIMARY KEY) AS SELECT * FROM tpch.REGION;
+CREATE TABLE NATION (rid BIGINT AUTO_INCREMENT PRIMARY KEY) AS SELECT * FROM tpch.NATION;
+CREATE TABLE SUPPLIER (rid BIGINT AUTO_INCREMENT PRIMARY KEY) AS SELECT * FROM tpch.SUPPLIER;
+CREATE TABLE PART (rid BIGINT AUTO_INCREMENT PRIMARY KEY) AS SELECT * FROM tpch.PART;
+CREATE TABLE PARTSUPP (rid BIGINT AUTO_INCREMENT PRIMARY KEY) AS SELECT * FROM tpch.PARTSUPP;
+ALTER TABLE REGION SECONDARY_ENGINE=rapid;
+ALTER TABLE REGION SECONDARY_LOAD;
+ALTER TABLE NATION SECONDARY_ENGINE=rapid;
+ALTER TABLE NATION SECONDARY_LOAD;
+ALTER TABLE SUPPLIER SECONDARY_ENGINE=rapid;
+ALTER TABLE SUPPLIER SECONDARY_LOAD;
+ALTER TABLE PART SECONDARY_ENGINE=rapid;
+ALTER TABLE PART SECONDARY_LOAD;
+ALTER TABLE PARTSUPP SECONDARY_ENGINE=rapid;
+ALTER TABLE PARTSUPP SECONDARY_LOAD;
+SET use_secondary_engine=FORCED;
+--let $assert_query = $q2
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET use_secondary_engine=OFF;
+USE tpch;
+DROP DATABASE tpch_unindexed;
+SET use_secondary_engine=FORCED;
+--enable_query_log
 
 --echo # Q3 -- Shipping Priority
 --let $assert_query = select l_orderkey, sum(l_extendedprice * (1 - l_discount)) as revenue, o_orderdate, o_shippriority from CUSTOMER, ORDERS, LINEITEM where c_mktsegment = 'BUILDING' and c_custkey = o_custkey and l_orderkey = o_orderkey and o_orderdate < date '1995-03-15' and l_shipdate > date '1995-03-15' group by l_orderkey, o_orderdate, o_shippriority order by revenue desc, o_orderdate limit 10

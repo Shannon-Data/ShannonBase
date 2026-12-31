@@ -61,6 +61,12 @@ class VectorizedExpression {
   size_t PrefixLength(const VectorizedExpression &prior) const;
   [[nodiscard]] bool EvaluateWithPrefix(const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
                                         const std::pmr::vector<uint32_t> *selection, const VectorizedExpression *prior);
+  struct DateRange {
+    Field *field;
+    uint32_t lower;
+    uint32_t span;
+  };
+  [[nodiscard]] bool GetDateRange(const VectorizedExpression &other, DateRange *range) const;
   [[nodiscard]] bool SelectDateRange(const VectorizedExpression &other, const std::pmr::vector<ColumnChunk> &chunks,
                                      size_t rows, const std::pmr::vector<uint32_t> &selection,
                                      std::pmr::vector<uint32_t> &kept) const;

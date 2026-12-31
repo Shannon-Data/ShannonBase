@@ -1,0 +1,38 @@
+# Grouping across indexed joins and a residual HAVING above the aggregate.
+--source include/no_ps_protocol.inc
+--disable_query_log
+CREATE DATABASE rapid_grouped_lookup;
+USE rapid_grouped_lookup;
+SET use_secondary_engine=OFF,cte_max_recursion_depth=20000;
+CREATE TABLE dimension(id INT PRIMARY KEY, category INT) SECONDARY_ENGINE=rapid;
+CREATE TABLE categories(id INT PRIMARY KEY, weight INT) SECONDARY_ENGINE=rapid;
+CREATE TABLE facts(id INT PRIMARY KEY, k INT, v DECIMAL(10,2), KEY(k)) SECONDARY_ENGINE=rapid;
+INSERT INTO dimension WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<200)
+ SELECT n,MOD(n,7) FROM seq;
+INSERT INTO categories SELECT id-1,id FROM dimension WHERE id<=7;
+# Most keys have 80 matches. One range overflows a window, another has no match.
+INSERT INTO facts WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<16000)
+ SELECT n,GREATEST(1,MOD(n,200)),IF(MOD(n,19)=0,NULL,(MOD(n,53)-26)*1.25) FROM seq;
+ANALYZE TABLE dimension,categories,facts;
+ALTER TABLE dimension SECONDARY_LOAD;
+ALTER TABLE categories SECONDARY_LOAD;
+ALTER TABLE facts SECONDARY_LOAD;
+--disable_warnings
+SET optimizer_switch='hypergraph_optimizer=on',secondary_engine_cost_threshold=0;
+--enable_warnings
+SET use_secondary_engine=FORCED,rapid_parallel_workers=4;
+--let $assert_query = SELECT MOD(f.id,11) AS g,SUM(f.v*c.weight),COUNT(*) FROM facts f JOIN dimension d ON d.id=f.k JOIN categories c ON c.id=d.category GROUP BY g ORDER BY g
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+--let $assert_query = SELECT MOD(f.id,37) AS g,SUM(f.v) AS total FROM dimension d STRAIGHT_JOIN facts f FORCE INDEX(k) ON f.k=d.id WHERE d.id>1 GROUP BY g HAVING SUM(f.v)>0 ORDER BY total DESC,g
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+--let $assert_query = SELECT f.k,SUM(f.v) AS total FROM dimension d STRAIGHT_JOIN facts f FORCE INDEX(k) ON f.k=d.id GROUP BY f.k HAVING SUM(f.v)>0 ORDER BY total DESC,f.k
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET use_secondary_engine=OFF;
+DROP DATABASE rapid_grouped_lookup;
+--enable_query_log

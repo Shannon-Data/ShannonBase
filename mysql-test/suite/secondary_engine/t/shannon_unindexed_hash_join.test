@@ -1,0 +1,44 @@
+# Only the surrogate row IDs required for SECONDARY_LOAD are indexed.
+# There are no indexes or histograms on the join columns.
+--source include/no_ps_protocol.inc
+--disable_query_log
+CREATE DATABASE rapid_unindexed;
+USE rapid_unindexed;
+SET use_secondary_engine=OFF,cte_max_recursion_depth=20000;
+CREATE TABLE events(rid INT PRIMARY KEY, account_id INT, amount INT) SECONDARY_ENGINE=rapid;
+CREATE TABLE accounts(rid INT PRIMARY KEY, account_id INT, area_id INT) SECONDARY_ENGINE=rapid;
+CREATE TABLE areas(rid INT PRIMARY KEY, area_id INT, zone_id INT) SECONDARY_ENGINE=rapid;
+INSERT INTO events WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<16384)
+ SELECT n,IF(MOD(n,101)=0,NULL,MOD(n,4096)),MOD(n,31) FROM seq;
+INSERT INTO accounts SELECT rid,rid-1,MOD(rid,512) FROM events WHERE rid<=4096;
+INSERT INTO areas SELECT rid,rid-1,MOD(rid,7) FROM events WHERE rid<=512;
+# Key 0 fans out on both edges. NULL never joins and key 512 has no area.
+INSERT INTO accounts VALUES (4097,0,0),(4098,NULL,0),(4099,1,512);
+INSERT INTO areas VALUES (513,0,8),(514,NULL,9);
+ALTER TABLE events SECONDARY_LOAD;
+ALTER TABLE accounts SECONDARY_LOAD;
+ALTER TABLE areas SECONDARY_LOAD;
+
+--disable_warnings
+SET optimizer_switch='hypergraph_optimizer=on',secondary_engine_cost_threshold=0;
+--enable_warnings
+SET use_secondary_engine=FORCED,rapid_parallel_workers=4;
+SET optimizer_trace_max_mem_size=4194304,optimizer_trace='enabled=on';
+SELECT COUNT(*) AS matches,SUM(e.amount) AS total
+ FROM events e JOIN accounts a ON e.account_id=a.account_id JOIN areas r ON a.area_id=r.area_id;
+SET optimizer_trace='enabled=off';
+SET use_secondary_engine=OFF;
+# Check both edges without fixing the join order or the estimated costs.
+SELECT COUNT(*) AS hash_joins FROM information_schema.optimizer_trace,
+ JSON_TABLE(TRACE,'$**.rapid_parallel.candidates[*]' COLUMNS(op VARCHAR(32) PATH '$.operator')) AS plan
+ WHERE op='hash_join';
+
+SET use_secondary_engine=FORCED;
+--let $assert_query = SELECT r.zone_id,COUNT(*),SUM(e.amount) FROM events e JOIN accounts a ON e.account_id=a.account_id JOIN areas r ON a.area_id=r.area_id GROUP BY r.zone_id
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*),COUNT(a.rid),COUNT(r.rid),SUM(e.amount) FROM events e LEFT JOIN accounts a ON e.account_id=a.account_id LEFT JOIN areas r ON a.area_id=r.area_id
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET use_secondary_engine=OFF;
+DROP DATABASE rapid_unindexed;
+--enable_query_log

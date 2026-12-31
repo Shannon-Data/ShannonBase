@@ -1327,6 +1327,11 @@ int RapidCursor::index_prev(uchar * /*buf*/) {
   return index_row(/*reverse=*/true);
 }
 
+template <typename Offset>
+static bool AppendPhysicalColumns(Rapid_scan_context &context, size_t start, const Offset *offsets, size_t count,
+                                  std::pmr::vector<Executor::ColumnChunk> &chunks,
+                                  const std::vector<uint32_t> *projection, size_t span);
+
 int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<uint32_t> *proj_override,
                              std::pmr::vector<Executor::ColumnChunk> *target, Executor::IndexProbeWindow *probes) {
   if (!m_index_iter || !m_scan_context) {
@@ -1412,7 +1417,19 @@ int RapidCursor::index_batch(bool reverse, size_t max_rows, const std::vector<ui
                                     receiver.on_batch(run_imcu_ptr->get_start_row(), start, offsets, count);
                            });
       } else {
-        run_imcu_ptr->scan_rows_vectorized(m_scan_context.get(), run_offsets, m_scan_predicates, scan_proj, collector);
+        run_imcu_ptr->scan_rows_vectorized(
+            m_scan_context.get(), run_offsets, m_scan_predicates, scan_proj, collector,
+            [&](const std::vector<row_id_t> &ids) {
+              if (need_keys || ids.size() < 2 || receiver.append_failed) return false;
+              const auto last = *std::max_element(ids.begin(), ids.end());
+              if (last >= run_imcu_ptr->get_row_count() ||
+                  !AppendPhysicalColumns(*m_scan_context, 0, ids.data(), ids.size(), sink, &proj, last + 1))
+                return false;
+              for (auto id : ids) m_batch_row_ids.push_back(run_imcu_ptr->get_start_row() + id);
+              received += ids.size();
+              candidate += ids.size();
+              return true;
+            });
       }
     }
 
@@ -1547,15 +1564,16 @@ row_id_t RapidCursor::find(uchar *buf) {
   return INVALID_ROW_ID;
 }
 
-bool AppendScanColumns(Rapid_scan_context &context, size_t start, const uint16_t *offsets, size_t count,
-                       std::pmr::vector<Executor::ColumnChunk> &chunks, const std::vector<uint32_t> *projection) {
+template <typename Offset>
+static bool AppendPhysicalColumns(Rapid_scan_context &context, size_t start, const Offset *offsets, size_t count,
+                                  std::pmr::vector<Executor::ColumnChunk> &chunks,
+                                  const std::vector<uint32_t> *projection, size_t span) {
   // Validate the entire projection before writing. Versions need snapshot
   // resolution, and a pooled slot is a reference rather than its payload.
   if (count == 0) return true;
 
   if (context.proj_cus.size() != (projection ? projection->size() : chunks.size())) return false;
 
-  const size_t span = offsets ? offsets[count - 1] + 1 : count;
   auto target = [&](size_t i) -> Executor::ColumnChunk & { return chunks[projection ? (*projection)[i] : i]; };
   for (size_t i = 0; i < context.proj_cus.size(); ++i) {
     if (projection && (*projection)[i] >= chunks.size()) return false;
@@ -1611,6 +1629,14 @@ bool AppendScanColumns(Rapid_scan_context &context, size_t start, const uint16_t
   }
 
   return true;
+}
+
+bool AppendScanColumns(Rapid_scan_context &context, size_t start, const uint16_t *offsets, size_t count,
+                       std::pmr::vector<Executor::ColumnChunk> &chunks, const std::vector<uint32_t> *projection) {
+  if (count == 0) return true;
+
+  return AppendPhysicalColumns(context, start, offsets, count, chunks, projection,
+                               offsets ? offsets[count - 1] + 1 : count);
 }
 
 template <typename Reciever>

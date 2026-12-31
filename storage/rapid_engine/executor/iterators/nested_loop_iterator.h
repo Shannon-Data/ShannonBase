@@ -123,6 +123,7 @@ class BatchNestedLoop final : public RowIterator, public BatchReadable {
   std::pmr::vector<ColumnChunk> m_outer_chunks, m_inner_chunks;
   std::pmr::vector<uint32_t> m_probe_positions{&m_memory};
   std::pmr::vector<IndexProbeWindow::Range> m_lookup_ranges{&m_memory};
+  std::pmr::vector<row_id_t> m_lookup_ids{&m_memory};
   std::pmr::vector<uchar> m_lookup_values{&m_memory};
   std::shared_ptr<std::pmr::vector<ColumnChunk>> m_inner_block;
   size_t m_inner_block_rows{0};

@@ -732,6 +732,12 @@ class SelectivityEstimator : public MemoryObject {
   static double estimate_hash_join_rows(THD *thd, const AccessPath *path);
 
   /**
+   * Refine the physical row estimate of an unindexed inner hash join using
+   * IMCS distinct counts without changing the logical hypergraph cardinality.
+   */
+  static double UnindexedHashRows(THD *thd, const AccessPath *path, double rows);
+
+  /**
    * Estimate selectivity of an equijoin condition between two columns, using column statistics if available.
    * This is used to adjust join cost estimates based on expected output size.
    * @param left_field: Left column in the equijoin condition

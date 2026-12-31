@@ -256,7 +256,9 @@ void JoinAccessSelection::SelectLookup(THD *thd, LocalAgg &agg) {
   if (!probe_path && probe->type() == Type::FILTER && sort && sort->original_path &&
       sort->original_path->type == AccessPath::SORT)
     probe_path = sort->original_path->sort().child;
+
   if (!probe_path) return keep("missing_probe_path");
+
   if (!Utils::AnalyzePipelineCapabilities(thd, probe) ||
       !Utils::AnalyzePipelineCapabilities(thd, loop.children[1].get()) ||
       !Utils::AnalyzePipelineCapabilities(thd, &loop))
@@ -264,6 +266,7 @@ void JoinAccessSelection::SelectLookup(THD *thd, LocalAgg &agg) {
 
   std::vector<Item *> reduced_keys;
   if (sort && !restore_order) reduced_keys = ReducedGroupKeys(agg, probe);
+
   if (agg.strategy == AggregateStrategy::STREAMING && reduced_keys.empty()) return keep("group_dependency");
 
   // Cost helpers emit individual anonymous trace records, so keep them

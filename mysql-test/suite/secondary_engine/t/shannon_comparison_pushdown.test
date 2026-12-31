@@ -65,6 +65,36 @@ SELECT COUNT(*) AS unknowns FROM comparison_scan WHERE a NOT IN (3,NULL);
 SELECT id FROM comparison_scan WHERE s IN (1,2) ORDER BY id;
 SELECT id FROM comparison_scan WHERE a IN (b,4) ORDER BY id;
 SET use_secondary_engine=OFF;
+SET use_secondary_engine=FORCED,optimizer_trace='enabled=on';
+SELECT SUM(id) AS nested_list FROM comparison_scan
+ WHERE (a IN (3,4) AND d BETWEEN 7 AND 8) OR b IN (2,6);
+SELECT REGEXP_LIKE(TRACE,'"pushed_predicates":[[:space:]]*1') AS tree_pushed
+ FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off';
+SELECT SUM(id) AS nullable_list FROM comparison_scan WHERE a IN (3,NULL) OR b=6;
+SET use_secondary_engine=OFF;
 DROP TABLE comparison_scan;
+
+CREATE TABLE prefix_scan(id INT PRIMARY KEY, s VARCHAR(8) CHARACTER SET latin1 COLLATE latin1_bin)
+ SECONDARY_ENGINE=rapid;
+INSERT INTO prefix_scan VALUES (1,'Abc'),(2,'abc'),(3,'Ac'),(4,NULL),(5,'A'),(6,'');
+ALTER TABLE prefix_scan SECONDARY_LOAD;
+SET use_secondary_engine=FORCED;
+--let $rapid_stats_action = begin
+--source suite/secondary_engine/include/rapid_stats_check.inc
+--disable_query_log
+SELECT SUM(id) AS prefixes FROM prefix_scan WHERE SUBSTR(s,1,2) IN ('Ab','Ac');
+SELECT SUM(id) AS residual_prefix FROM prefix_scan WHERE ABS(id)>1 AND SUBSTR(s,1,2) IN ('Ab','Ac');
+--let $rapid_stats_action = end
+--let $rapid_stats_field = dictionary_predicate_rows
+--source suite/secondary_engine/include/rapid_stats_check.inc
+--disable_query_log
+SELECT SUM(id) AS nullable_residual FROM prefix_scan WHERE SUBSTR(s,1,2) IN ('Ab','Ac') AND NULLIF(ABS(id),1);
+SELECT SUM(id) AS multiple_residuals FROM prefix_scan
+ WHERE ABS(id)<3 AND SUBSTR(s,1,2) IN ('Ab','Ac') AND ABS(id)>0;
+SELECT SUM(id) AS padded FROM prefix_scan WHERE SUBSTR(s,1,2) IN ('A ','Ac');
+SELECT SUM(id) AS negated FROM prefix_scan WHERE SUBSTR(s,1,2) NOT IN ('Ab','Ac');
+SET use_secondary_engine=OFF;
+DROP TABLE prefix_scan;
 --enable_warnings
 --enable_query_log

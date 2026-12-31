@@ -30,6 +30,7 @@
 
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
 #include "storage/rapid_engine/executor/iterators/filter_iterator.h"
+#include "storage/rapid_engine/executor/iterators/runtime_join_key_set.h"
 
 #include <algorithm>
 #include <array>
@@ -878,6 +879,18 @@ static size_t ScanChunkBytes(const std::pmr::vector<Field *> &fields) {
   return bytes;
 }
 
+bool TableScanSource::SetJoinKeys(Field *key, const RuntimeJoinKeySet &keys, VectorizedExpression::DateRange range) {
+  auto k = std::find(m_fields.begin(), m_fields.end(), key);
+  auto d = std::find(m_fields.begin(), m_fields.end(), range.field);
+  if (k == m_fields.end() || d == m_fields.end() || key->real_type() != MYSQL_TYPE_LONG) return false;
+
+  m_key_column = k - m_fields.begin();
+  m_date_column = d - m_fields.begin();
+  m_range = range;
+  m_join_keys = &keys;
+  return true;
+}
+
 size_t TableScanSource::LocalStateBytes() const { return m_storage_scratch_bytes + ScanChunkBytes(m_fields); }
 
 size_t IndexScanSource::LocalStateBytes() const { return m_storage_scratch_bytes + ScanChunkBytes(m_fields); }
@@ -974,6 +987,36 @@ class TableScanSource::LocalState final : public LocalSourceState {
           },
           SIZE_MAX,
           [&](size_t start, const uint16_t *offsets, size_t rows) {
+            // Narrow the physical selection under the scan lock. Both
+            // consumers still check their predicates on the MVCC row path.
+            uint16_t kept[ParallelSource::kBatchRows];
+            if (rows && m_source->m_join_keys) {
+              const size_t span = offsets ? offsets[rows - 1] + 1 : rows;
+              const auto data = [&](size_t col, size_t width) -> const uchar * {
+                const auto *cu = m_context.proj_cus[col];
+                if (!cu || cu->get_normalized_length() != width || m_context.proj_null_masks[col] ||
+                    cu->has_version_in_range(start, span))
+                  return nullptr;
+                if (m_context.packed_widths[col]) return m_context.packed_scratch[col].data();
+                return cu->is_bitpacked() ? nullptr : cu->get_data_address(start);
+              };
+              const auto *dates = data(m_source->m_date_column, 3);
+              const auto *keys = data(m_source->m_key_column, sizeof(int32_t));
+              if (dates && keys) {
+                const auto &range = m_source->m_range;
+                size_t matches = 0;
+                for (size_t i = 0; i < rows; ++i) {
+                  const uint16_t row = offsets ? offsets[i] : i;
+                  if (uint3korr(dates + row * 3) - range.lower >= range.span) continue;
+                  int32_t key;
+                  std::memcpy(&key, keys + row * sizeof(key), sizeof(key));
+                  if (m_source->m_join_keys->Contains(key)) kept[matches++] = row;
+                }
+                if (!matches) return true;
+                offsets = kept;
+                rows = matches;
+              }
+            }
             if (failed || !Imcs::AppendScanColumns(m_context, start, offsets, rows, chunk.columns, nullptr))
               return false;
 

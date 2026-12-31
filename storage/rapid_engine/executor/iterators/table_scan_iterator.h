@@ -34,6 +34,7 @@
 #include "sql/iterators/basic_row_iterators.h"
 #include "sql/iterators/row_iterator.h"
 #include "sql/mem_root_array.h"
+#include "storage/rapid_engine/executor/iterators/expression_iterator.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/imcs/cu.h"
 #include "storage/rapid_engine/imcs/index/iterator.h"
@@ -54,6 +55,7 @@ class ART;
 
 namespace ShannonBase {
 namespace Executor {
+class RuntimeJoinKeySet;
 namespace Parallel {
 
 // Owned copy of what a parallel scan needs from the cursor: the IMCUs stay
@@ -91,6 +93,8 @@ class TableScanSource final : public ParallelSource {
   // Every scanned row is a distinct table row, visited once.
   bool ProducesUniqueRows() const override { return true; }
 
+  bool SetJoinKeys(Field *key, const RuntimeJoinKeySet &keys, VectorizedExpression::DateRange range);
+
   size_t LocalStateBytes() const override;
 
   std::unique_ptr<LocalSourceState> CreateLocalState(ExecutionContext &context) override;
@@ -98,6 +102,9 @@ class TableScanSource final : public ParallelSource {
  private:
   class LocalState;
 
+  const RuntimeJoinKeySet *m_join_keys{nullptr};
+  size_t m_key_column{0}, m_date_column{0};
+  VectorizedExpression::DateRange m_range{};
   ScanInputs m_inputs;
   std::pmr::vector<Field *> m_fields;
   std::pmr::vector<uint64_t> m_ordinal_bases;

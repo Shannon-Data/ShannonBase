@@ -18,6 +18,16 @@ SET use_secondary_engine=FORCED;
 SET optimizer_switch='hypergraph_optimizer=on';
 --enable_warnings
 SET secondary_engine_cost_threshold=0;
+SET use_secondary_engine=OFF;
+CREATE TABLE dates(id INT PRIMARY KEY, dt DATE NULL) SECONDARY_ENGINE=rapid;
+INSERT INTO dates SELECT id,IF(id%5=0,NULL,DATE_ADD('2024-02-28',INTERVAL (id%4) DAY)) FROM t;
+ALTER TABLE dates SECONDARY_LOAD;
+SET use_secondary_engine=FORCED;
+# Lower inclusive, upper exclusive, NULLs and an empty interval over many batches.
+--let $assert_query = SELECT COUNT(*),SUM(id) FROM dates WHERE dt>=DATE '2024-02-29' AND dt<DATE '2024-03-02'
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*),SUM(id) FROM dates WHERE dt>=DATE '2024-03-01' AND dt<DATE '2024-02-29'
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 --let $rapid_stats_action = begin
 --source suite/secondary_engine/include/rapid_stats_check.inc
 --let $assert_query = SELECT SUM(d*2),AVG(n),COUNT(n),COUNT(*) FROM t

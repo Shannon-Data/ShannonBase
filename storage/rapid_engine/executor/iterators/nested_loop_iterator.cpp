@@ -207,11 +207,12 @@ bool BatchNestedLoop::Init() {
   if ((m_inner_single_row || fanout > 1.0) && Parallel::MaxThreads(thd()) > 1) {
     const size_t bytes = m_reservation.bytes();
     const size_t cache_rows = SelectBatchRows(width, bytes, m_inner_single_row ? 1 : 2);
-    const size_t key_bytes = 4 * width + 2 * sizeof(IndexProbeWindow::Range);
+    const size_t range_rows = IndexProbeWindow::RangeRows(m_inner_single_row, fanout);
+    const size_t key_bytes = 4 * width + 2 * (sizeof(IndexProbeWindow::Range) + range_rows * sizeof(row_id_t));
     const size_t window = std::min({Parallel::ParallelSource::kBatchRows, cache_rows, bytes / key_bytes});
     if (m_inner_single_row) {
       m_capacity = std::max(m_capacity, window);
-    } else if (window > m_capacity && fanout <= IndexProbeWindow::kRangeRows) {
+    } else if (window > m_capacity && fanout < range_rows) {
       // Enlarging just the RowID window can leave the first gather too
       // little space and force a cursor replay. Request idle memory for
       // projected matches first. Keep the original size on refusal.
@@ -488,15 +489,20 @@ void BatchNestedLoop::StartLookupWindow() {
     lookup->StartWindow(&m_window);
     // A short first window may have occupied the grant with value copies.
     // Retire its buffers before admitting a larger set of RowID ranges.
-    if (m_outer_rows > m_lookup_ranges.capacity() && m_lookup_ranges.capacity()) {
+    const size_t range_rows = IndexProbeWindow::RangeRows(m_inner_single_row, record->LookupFanout());
+    const size_t range_bytes = sizeof(IndexProbeWindow::Range) + range_rows * sizeof(row_id_t);
+    if (m_outer_rows * range_rows > m_lookup_ids.capacity() && m_lookup_ids.capacity()) {
+      std::pmr::vector<row_id_t>(&m_memory).swap(m_lookup_ids);
       std::pmr::vector<uchar>(&m_memory).swap(m_lookup_values);
       std::pmr::vector<IndexProbeWindow::Range>(&m_memory).swap(m_lookup_ranges);
     }
 
     // Preserve headroom for output selection and lookahead.
-    if (m_outer_rows <= m_lookup_ranges.capacity() ||
-        m_outer_rows <= (m_memory.limit() - m_memory.used()) / (2 * sizeof(IndexProbeWindow::Range))) {
-      if (!m_serial_lookup && lookup->PrefetchWindow(m_lookup_ranges, m_lookup_values, m_memory)) return;
+    if ((m_outer_rows <= m_lookup_ranges.capacity() && m_outer_rows * range_rows <= m_lookup_ids.capacity()) ||
+        m_outer_rows <= (m_memory.limit() - m_memory.used()) / (2 * range_bytes)) {
+      if (!m_serial_lookup &&
+          lookup->PrefetchWindow(m_lookup_ranges, m_lookup_ids, range_rows, m_lookup_values, m_memory))
+        return;
     }
 
     if (thd()->opt_trace.is_started()) {

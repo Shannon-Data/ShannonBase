@@ -784,6 +784,21 @@ static bool DeliversGroupOrder(const PlanNode *node, ORDER *group_order) {
   return group_keys > 0 && group_keys == sort_keys;
 }
 
+// Inner nested loops emit matches in outer order. A grouping sort can
+// therefore survive several lookups before a final lookup is widened.
+// Check the translated plan so a swapped hash build breaks the proof.
+bool HasSortedLoopProbe(const PlanNode *node, const JOIN *join) {
+  if (!node || node->type() != PlanNode::Type::NESTED_LOOP_JOIN) return false;
+  while (node->type() == PlanNode::Type::NESTED_LOOP_JOIN) {
+    const auto *path = node->original_path;
+    if (!path || path->type != AccessPath::NESTED_LOOP_JOIN || path->nested_loop_join().join_type != JoinType::INNER ||
+        node->children.empty() || !node->children.front())
+      return false;
+    node = node->children.front().get();
+  }
+  return node->type() == PlanNode::Type::SORT && IsGroupingSortNode(static_cast<const Sort *>(node), join);
+}
+
 bool HasUnorderedHashOutput(const PlanNode *node) {
   if (node == nullptr) return false;
   if (node->type() == PlanNode::Type::HASH_JOIN) {
@@ -1935,7 +1950,8 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
                                  static_cast<const ScanTable *>(outer_state.plan_node.get())->has_required_order &&
                                  IsGroupOrderedIndexScan(nlj.outer, join);
       node->preserves_probe_order =
-          !swap_build && (IsGroupingSortOfJoin(nlj.outer, join, nlj.join_predicate) || ordered_probe);
+          !swap_build && (IsGroupingSortOfJoin(nlj.outer, join, nlj.join_predicate) || ordered_probe ||
+                          (widened_lookup && HasSortedLoopProbe(outer_state.plan_node.get(), join)));
       node->allow_spill = BuildExceedsMemoryBudget(thd, swap_build ? nlj.outer : inner_child);
       if (using_hypergraph) {
         if (nlj.join_predicate && nlj.join_predicate->expr)
@@ -2477,6 +2493,20 @@ bool Optimizer::translate_access_path(TranslateState *state, THD *thd, AccessPat
       node->strategy = use_hash_aggregate ? AggregateStrategy::HASH : AggregateStrategy::STREAMING;
       node->hash_output_order = use_hash_aggregate ? hash_output_order : nullptr;
       node->streaming_over_sorted_hash = !use_hash_aggregate && use_sorted_hash_join;
+      // A separate final sort orders the groups that survive HAVING.
+      // Expression keys still need the removed sort's key descriptor.
+      if (grouping_order && use_hash_aggregate && !is_rollup && join->having_cond && join->query_block &&
+          join->query_block->order_list.elements && !join->query_block->has_windows() &&
+          !join->query_block->select_limit && !QueryOrderMayDependOnGroupingSort(join)) {
+        bool fields_only = true;
+        for (ORDER *key = grouping_order; key; key = key->next) {
+          if ((*key->item)->real_item()->type() != Item::FIELD_ITEM) fields_only = false;
+        }
+        if (fields_only) {
+          node->hash_output_order = nullptr;
+          node->requires_hash_grouping = true;
+        }
+      }
       // Keep the grouping sort as a replay path. Only bypass it when no
       // consumer can depend on its order and all keys are direct fields.
       if (grouping_order && !is_rollup && !use_hash_aggregate && join->sum_funcs && join->sum_funcs[0] &&

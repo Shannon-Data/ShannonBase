@@ -71,6 +71,35 @@ SET SESSION internal_tmp_mem_storage_engine=MEMORY;
 --let $assert_query = SELECT /*+ NO_MERGE(d) */ SUM(d.v) FROM (SELECT DISTINCT v FROM t) d
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 
+--echo # Native DECIMAL temp-table columns keep vectorized materialization and exact row images.
+CREATE TABLE dec_t (id INT PRIMARY KEY, k INT, a DECIMAL(12,2) NULL, b DECIMAL(18,4) NOT NULL,
+                    c DECIMAL(38,10) NULL, w DECIMAL(60,10) NULL) SECONDARY_ENGINE=rapid;
+INSERT INTO dec_t WITH RECURSIVE seq AS
+ (SELECT 1 n UNION ALL SELECT n+1 FROM seq WHERE n<500)
+ SELECT n, MOD(n,17),
+        IF(MOD(n,7)=0,NULL,IF(MOD(n,3)=0,-n*1.25,n*1.25)),
+        IF(MOD(n,11)=0,-n*12345.6789,n*12345.6789),
+        IF(MOD(n,5)=0,NULL,-n*987654.123456789),
+        IF(MOD(n,13)=0,NULL,n*1234567890123456789012345678901234567890.0123456789)
+ FROM seq;
+ALTER TABLE dec_t SECONDARY_LOAD;
+--let $assert_query = SELECT /*+ NO_MERGE(d) */ COUNT(*),SUM(d.sb),MIN(d.mb),MAX(d.av) FROM (SELECT a,SUM(b) sb,MIN(c) mb,AVG(b) av FROM dec_t GROUP BY a) d JOIN dec_t t ON t.a=d.a AND t.c=d.mb
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*),SUM(t.a) FROM dec_t t JOIN (SELECT AVG(b) av FROM dec_t) d ON t.b>d.av WHERE t.id MOD 5=0
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT /*+ NO_MERGE(d) */ COUNT(*),SUM(d.a),SUM(d.w),COUNT(d.w) FROM (SELECT a,b,w FROM dec_t ORDER BY k,id LIMIT 333) d
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT /*+ NO_MERGE(d) */ d.id,d.a,d.b,d.c,d.w FROM (SELECT id,a,b,c,w FROM dec_t ORDER BY id LIMIT 25) d
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT a,SUM(b) AS total FROM dec_t GROUP BY a HAVING SUM(b)>(SELECT SUM(b)*0.01 FROM dec_t) ORDER BY total DESC,a
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET SESSION debug='+d,rapid_materialize_tiny_cache';
+--let $assert_query = SELECT /*+ NO_MERGE(d) */ SUM(d.a),SUM(d.b),COUNT(d.c) FROM (SELECT a,b,c FROM dec_t ORDER BY k,id LIMIT 333) d
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET SESSION debug='-d,rapid_materialize_tiny_cache';
+
 --echo # Repeated execution resets limits and discards retained lookahead.
 PREPARE pipeline_stmt FROM 'SELECT /*+ NO_MERGE(d) */ SUM(d.v) FROM (SELECT v,k FROM t ORDER BY k,id LIMIT 31 OFFSET 1023) d';
 EXECUTE pipeline_stmt;

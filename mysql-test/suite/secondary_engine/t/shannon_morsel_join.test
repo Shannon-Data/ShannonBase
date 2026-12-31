@@ -62,4 +62,21 @@ SET debug='-d,rapid_parallel_join_budget';
 --let $assert_ordered = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 SET use_secondary_engine=OFF;
+# A deep chain can exhaust 64-bit ordinals even when each key has
+# only one or two matches. Only surrogate row IDs are indexed.
+--disable_query_log
+CREATE TABLE probe_rows(rid INT PRIMARY KEY,k INT,v INT) SECONDARY_ENGINE=rapid;
+CREATE TABLE build_rows(rid INT PRIMARY KEY,k INT,v INT) SECONDARY_ENGINE=rapid;
+INSERT INTO probe_rows SELECT id,MOD(id,20000),id FROM fact;
+INSERT INTO build_rows SELECT id,id-1,id FROM fact WHERE id<=20000;
+INSERT INTO build_rows VALUES (20001,0,-1),(20002,1,-2),(20003,2,-3);
+ALTER TABLE probe_rows SECONDARY_LOAD;
+ALTER TABLE build_rows SECONDARY_LOAD;
+--enable_query_log
+--let $assert_query = SELECT MOD(p.k,5),COUNT(*),SUM(p.v+a.v+b.v+c.v+d.v) FROM probe_rows p LEFT JOIN build_rows a ON a.k=p.k LEFT JOIN build_rows b ON b.k=p.k LEFT JOIN build_rows c ON c.k=p.k LEFT JOIN build_rows d ON d.k=p.k GROUP BY MOD(p.k,5)
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Inner joins can estimate their work from distinct counts. Duplicate
+# matches still multiply, even when the estimate is close to one per key.
+--let $assert_query = SELECT COUNT(*),SUM(p.v+a.v+b.v) FROM probe_rows p JOIN build_rows a ON a.k=p.k JOIN build_rows b ON b.k=p.k
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 DROP DATABASE rapid_parallel_join;

@@ -1096,7 +1096,11 @@ AccessPath *Stream::ToAccessPath(THD *thd) {
   if (original_path == nullptr || original_path->type != AccessPath::STREAM) return original_path;
 
   AccessPath *child = (children.size() == 1 && children[0] != nullptr) ? children[0]->ToAccessPath(thd) : nullptr;
-  if (child == nullptr || !child->vectorized) {
+  // A residual HAVING reads Item_sum one group at a time. Keep the
+  // native filter and STREAM while retaining the translated aggregate.
+  const bool native_having = child && child->type == AccessPath::FILTER && child->filter().child &&
+                             child->filter().child->type == AccessPath::AGGREGATE && child->filter().child->vectorized;
+  if (child == nullptr || (!child->vectorized && !native_having)) {
     // Nothing below translated into a Rapid plan, so the rebuild would only
     // re-shape MySQL's own subtree. Keep the original island, all native.
     WalkAccessPaths(original_path, /*join=*/nullptr, WalkAccessPathPolicy::ENTIRE_TREE,

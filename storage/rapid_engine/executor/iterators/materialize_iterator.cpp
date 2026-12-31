@@ -65,8 +65,12 @@ bool VectorizedMaterializeIterator::CanVectorize(const AccessPath *path) {
 
     const Field *field = table->field[i];
     // Temp-table strings have no immutable IMCS dictionary, so they stay on the SQL path.
+    // Native DECIMAL slots keep their scaled-integer width in the column cache and are
+    // converted only when a row image is restored; only other normalized widths must
+    // match the MySQL record layout.
+    const bool native_decimal = Utils::Decimal::WidthForField(field) != 0;
     if (Utils::Util::is_off_page(field) || Utils::Util::is_string(field->type()) ||
-        Utils::Decimal::WidthForField(field) != 0 || Utils::Util::normalized_length(field) != field->pack_length())
+        (!native_decimal && Utils::Util::normalized_length(field) != field->pack_length()))
       return false;
   }
 
@@ -156,7 +160,7 @@ bool VectorizedMaterializeIterator::InitImpl() {
   for (uint i = 0; i < m_table->s->fields; ++i) {
     if (!bitmap_is_set(m_table->read_set, i)) continue;
 
-    width += m_table->field[i]->pack_length() + 1;
+    width += Utils::Util::normalized_length(m_table->field[i]) + 1;
   }
 
   if (width == 0 || width > m_reservation.bytes() / 8)
@@ -194,6 +198,7 @@ bool VectorizedMaterializeIterator::InitImpl() {
     }
   }
 
+  std::array<uchar, 16> native_decimal{};
   for (;;) {
     if (thd()->killed) {
       thd()->send_kill_message();
@@ -259,8 +264,19 @@ bool VectorizedMaterializeIterator::InitImpl() {
 
       Field *field = column.source_field();
       const bool is_null = field->is_null();
-      if (!column.add(is_null ? nullptr : field->field_ptr(), is_null ? 0 : field->pack_length(), is_null))
-        return Error("Rapid materialization could not retain a column");
+      const uchar *data = is_null ? nullptr : field->field_ptr();
+      size_t length = is_null ? 0 : field->pack_length();
+      if (!is_null) {
+        const uint8_t native_width = Utils::Decimal::WidthForField(field);
+        if (native_width != 0) {
+          if (!Utils::Decimal::EncodeFieldImageToSlot(field, data, length, native_decimal.data()))
+            return Error("Rapid materialization could not encode a DECIMAL column");
+          data = native_decimal.data();
+          length = native_width;
+        }
+      }
+
+      if (!column.add(data, length, is_null)) return Error("Rapid materialization could not retain a column");
     }
 
     ++m_rows;
@@ -327,7 +343,11 @@ bool VectorizedMaterializeIterator::Restore(const std::pmr::vector<ColumnChunk> 
       field->set_null();
     else {
       field->set_notnull();
-      memcpy(field->field_ptr(), column.data_fast(row), field->pack_length());
+      if (column.holds_native_slots() && Utils::Decimal::WidthForField(field) != 0) {
+        if (!Utils::Decimal::StoreSlotToField(field, column.data_fast(row), column.width())) return true;
+      } else {
+        memcpy(field->field_ptr(), column.data_fast(row), field->pack_length());
+      }
     }
   }
 
@@ -336,15 +356,16 @@ bool VectorizedMaterializeIterator::Restore(const std::pmr::vector<ColumnChunk> 
 
 int VectorizedMaterializeIterator::Read() {
   if (m_tail_count != 0) {
-    Restore(m_tail, m_tail_start++);
+    const bool failed = Restore(m_tail, m_tail_start++);
     --m_tail_count;
-    return 0;
+    return failed ? Error("Rapid materialization could not restore a DECIMAL row") : 0;
   }
 
   const int result = EnsureBlock();
   if (result != 0) return result;
 
-  Restore(*m_columns, m_position++);
+  if (Restore(*m_columns, m_position++)) return Error("Rapid materialization could not restore a DECIMAL row");
+
   ++m_emitted;
   return 0;
 }

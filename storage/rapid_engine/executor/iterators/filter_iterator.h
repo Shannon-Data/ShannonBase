@@ -30,6 +30,7 @@
 
 namespace ShannonBase {
 namespace Executor {
+class RuntimeJoinKeySet;
 // Batch-preserving FILTER adapter: the fast path keeps a physical selection, and
 // ReadBatch() is the explicit dense boundary. Unsupported layouts fall back to the
 // ordinary row path but still return a batch.
@@ -86,6 +87,8 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   }
 
   bool ParallelSource() const override { return true; }
+
+  static bool PushJoinKeysToScan(Parallel::ParallelSource *source, Field *key, const RuntimeJoinKeySet &keys);
 
   // Builds a FilterSource over a child parallel source. Refuses once execution
   // has started, while pushed-back rows remain, or when the condition reads a

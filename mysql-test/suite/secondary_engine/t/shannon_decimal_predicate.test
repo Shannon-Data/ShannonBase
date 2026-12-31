@@ -207,4 +207,25 @@ SELECT COUNT(*), SUM(i) FROM t1 WHERE s BETWEEN -9999 AND 0;
 
 SELECT COUNT(*), SUM(i) FROM t1 WHERE d IN (0.05, 0.07, 24.00);
 
+--echo # Four-byte native slots (precision <= 9) use their own comparison kernel.
+CREATE TABLE t2 (id INT PRIMARY KEY, n DECIMAL(9,3) NULL) SECONDARY_ENGINE=rapid;
+INSERT INTO t2 VALUES (1,-999999.999),(2,-1.000),(3,0.000),(4,0.050),(5,24.000),(6,NULL),(7,999999.999);
+ALTER TABLE t2 SECONDARY_LOAD;
+--let $assert_query = SELECT COUNT(*),SUM(id) FROM t2 WHERE n = 0.050
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*),SUM(id) FROM t2 WHERE n <> 0.050
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*),SUM(id) FROM t2 WHERE n < 0.000
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*),SUM(id) FROM t2 WHERE n >= 24.000
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*),SUM(id) FROM t2 WHERE n BETWEEN -1.000 AND 24.000
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*),SUM(id) FROM t2 WHERE n NOT BETWEEN -1.000 AND 24.000
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*),SUM(id) FROM t2 WHERE n IS NULL
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*),SUM(id) FROM t2 WHERE n IS NOT NULL
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
 DROP DATABASE sh_dec_db;

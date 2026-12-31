@@ -36,7 +36,8 @@ SET debug='+d,rapid_parallel_join_dense';
 SELECT STRAIGHT_JOIN COUNT(*) AS dense_matches FROM p JOIN b IGNORE INDEX(PRIMARY)
  ON p.id=b.id AND p.k=b.k;
 SELECT REGEXP_LIKE(TRACE,'"borrowed_spill_workspace":[[:space:]]*true') AS borrowed,
-       REGEXP_LIKE(TRACE,'"reused_buckets":[[:space:]]*true') AS reused
+       REGEXP_LIKE(TRACE,'"reused_buckets":[[:space:]]*true') AS reused,
+       REGEXP_LIKE(TRACE,'"chained_buckets":[[:space:]]*true') AS chained
 FROM information_schema.OPTIMIZER_TRACE;
 SET debug='+d,rapid_parallel_join_finalize_budget';
 SELECT STRAIGHT_JOIN COUNT(*) AS replay_matches FROM p JOIN b IGNORE INDEX(PRIMARY)

@@ -1,0 +1,4 @@
+Table	Op	Msg_type	Msg_text
+rapid_grouped_lookup.dimension	analyze	status	OK
+rapid_grouped_lookup.categories	analyze	status	OK
+rapid_grouped_lookup.facts	analyze	status	OK

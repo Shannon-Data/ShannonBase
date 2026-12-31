@@ -17,6 +17,11 @@ ALTER TABLE t SECONDARY_LOAD;
 SET use_secondary_engine=FORCED;
 SET optimizer_switch='hypergraph_optimizer=on';
 SET secondary_engine_cost_threshold=0;
+SET use_secondary_engine=OFF;
+CREATE TABLE dates(id INT PRIMARY KEY, dt DATE NULL) SECONDARY_ENGINE=rapid;
+INSERT INTO dates SELECT id,IF(id%5=0,NULL,DATE_ADD('2024-02-28',INTERVAL (id%4) DAY)) FROM t;
+ALTER TABLE dates SECONDARY_LOAD;
+SET use_secondary_engine=FORCED;
 # Exact global/grouped results at 2/4/8 workers, including NULL and collation.
 SET SESSION rapid_parallel_workers=2;
 SET SESSION rapid_parallel_workers=4;

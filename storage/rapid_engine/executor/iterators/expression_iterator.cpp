@@ -615,10 +615,7 @@ bool VectorizedExpression::CompileNode(Item *expression, size_t *index, unsigned
 
 // Both comparisons must already have passed CompileNode's date conversion.
 // Filter packed dates in one pass, without materializing two int128 columns.
-bool VectorizedExpression::SelectDateRange(const VectorizedExpression &other,
-                                           const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
-                                           const std::pmr::vector<uint32_t> &selection,
-                                           std::pmr::vector<uint32_t> &kept) const {
+bool VectorizedExpression::GetDateRange(const VectorizedExpression &other, DateRange *range) const {
   const auto bound = [](const auto &nodes, Op op) {
     return nodes.size() == 3 && nodes[0].op == Op::FIELD && nodes[0].field->real_type() == MYSQL_TYPE_NEWDATE &&
            nodes[1].op == Op::CONSTANT && !nodes[1].constant.is_null && nodes[1].scale == 0 && nodes[2].op == op &&
@@ -627,17 +624,47 @@ bool VectorizedExpression::SelectDateRange(const VectorizedExpression &other,
   if (!bound(m_nodes, Op::GE) || !bound(other.m_nodes, Op::LT) || m_nodes[0].field != other.m_nodes[0].field)
     return false;
 
-  const auto lower = m_nodes[1].constant.number;
-  const auto upper = other.m_nodes[1].constant.number;
-  for (const auto &chunk : chunks) {
-    if (!chunk.valid() || chunk.source_field() != m_nodes[0].field || chunk.width() != 3) continue;
+  // Packed NEWDATE occupies three bytes. Clamp both endpoints in the
+  // expression's wide type before reducing the range test to one unsigned
+  // comparison, including out-of-domain constants and inverted ranges.
+  constexpr int128_t end = int128_t{1} << 24;
+  const auto lower = static_cast<uint32_t>(std::clamp(m_nodes[1].constant.number, int128_t{0}, end));
+  const auto upper = static_cast<uint32_t>(std::clamp(other.m_nodes[1].constant.number, int128_t{0}, end));
+  *range = {m_nodes[0].field, lower, upper > lower ? upper - lower : 0};
+  return true;
+}
 
-    for (size_t i = 0; i < rows; ++i) {
-      const size_t row = selection.empty() ? i : selection[i];
-      if (row >= chunk.size()) return false;
-      if (chunk.nullable_fast(row)) continue;
-      const auto date = uint3korr(chunk.data_fast(row));
-      if (date >= lower && date < upper) kept.push_back(row);
+bool VectorizedExpression::SelectDateRange(const VectorizedExpression &other,
+                                           const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
+                                           const std::pmr::vector<uint32_t> &selection,
+                                           std::pmr::vector<uint32_t> &kept) const {
+  DateRange range;
+  if (!GetDateRange(other, &range)) return false;
+  const auto [field, lower, span] = range;
+  for (const auto &chunk : chunks) {
+    if (!chunk.valid() || chunk.source_field() != field || chunk.width() != 3) continue;
+
+    if (!span) return true;
+    if (selection.empty()) {
+      if (rows > chunk.size()) return false;
+      // Compact dense scans without a data-dependent branch per date.
+      kept.resize(rows);
+      size_t count = 0;
+      for (size_t row = 0; row < rows; ++row) {
+        if (chunk.nullable_fast(row)) continue;
+        kept[count] = row;
+        const uint32_t date = uint3korr(chunk.data_fast(row));
+        count += date - lower < span;
+      }
+      kept.resize(count);
+    } else {
+      for (size_t i = 0; i < rows; ++i) {
+        const size_t row = selection[i];
+        if (row >= chunk.size()) return false;
+        if (chunk.nullable_fast(row)) continue;
+        const uint32_t date = uint3korr(chunk.data_fast(row));
+        if (date - lower < span) kept.push_back(row);
+      }
     }
     return true;
   }
