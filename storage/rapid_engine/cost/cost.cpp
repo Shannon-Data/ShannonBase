@@ -2564,14 +2564,52 @@ HashSpillEstimate EstimateHashSpill(THD *thd, AccessPath *build, AccessPath *pro
 }
 }  // namespace
 
+// Without an index or histogram the server may price an equality as
+// matching a tenth of the Cartesian product. Use IMCS distinct counts
+// for the physical work only. Keep the logical rows shared by equivalent
+// hypergraph alternatives unchanged.
+double SelectivityEstimator::UnindexedHashRows(THD *thd, const AccessPath *path, double rows) {
+  if (!path || path->type != AccessPath::HASH_JOIN || !(rows > 0)) return rows;
+  const auto &join = path->hash_join();
+  const auto *expr = join.join_predicate ? join.join_predicate->expr : nullptr;
+  if (!expr || expr->type != RelationalExpression::INNER_JOIN) return rows;
+
+  double domain = 0;
+  for (auto *eq : expr->equijoin_conditions) {
+    if (eq->functype() != Item_func::EQ_FUNC) continue;
+
+    Item *a = eq->get_arg(0)->real_item();
+    Item *b = eq->get_arg(1)->real_item();
+    if (a->type() != Item::FIELD_ITEM || b->type() != Item::FIELD_ITEM) continue;
+
+    Field *left = down_cast<Item_field *>(a)->field;
+    Field *right = down_cast<Item_field *>(b)->field;
+    if (!left || !right || left->table == right->table || !left->eq_def(right) || !left->part_of_key.is_clear_all() ||
+        !right->part_of_key.is_clear_all() || left->table->find_histogram(left->field_index()) ||
+        right->table->find_histogram(right->field_index()))
+      continue;
+
+    ColumnEstimate l, r;
+    if (PlanningStatistics::Column(thd, left, &l) && PlanningStatistics::Column(thd, right, &r))
+      domain = std::max({domain, l.non_null_distinct_values, r.non_null_distinct_values});
+  }
+  if (domain <= 1) return rows;
+  const double outer = UnindexedHashRows(thd, join.outer, join.outer->num_output_rows());
+  const double inner = UnindexedHashRows(thd, join.inner, join.inner->num_output_rows());
+  if (!(outer > 0 && inner > 0)) return rows;
+  return std::min(rows, std::max(1.0, outer * inner / domain));
+}
+
 bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
                         ShannonBase::Rapid_execution_context *rapid_ctx) {
   auto &hj = path->hash_join();
 
   // Hash input work sees the same composite-key correction as an
   // indexed lookup over this child. Leave logical cardinalities alone.
-  const double outer_rows = SelectivityEstimator::estimate_output_rows(thd, hj.outer);
-  const double inner_rows = SelectivityEstimator::estimate_output_rows(thd, hj.inner);
+  const double outer_rows =
+      SelectivityEstimator::UnindexedHashRows(thd, hj.outer, SelectivityEstimator::estimate_output_rows(thd, hj.outer));
+  const double inner_rows =
+      SelectivityEstimator::UnindexedHashRows(thd, hj.inner, SelectivityEstimator::estimate_output_rows(thd, hj.inner));
   double outer_cost = hj.outer->cost();
   double inner_cost = hj.inner->cost();
   if (!std::isfinite(inner_rows) || !std::isfinite(outer_rows) || inner_rows < 0 || outer_rows < 0 ||
@@ -2583,7 +2621,8 @@ bool ModifyHashJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath *path,
   // Composite unique-key refinement is applied to the costing copy only so the
   // stored AccessPath cardinality stays consistent across candidate paths.
   const RelationalExpression *hj_expr = hj.join_predicate ? hj.join_predicate->expr : nullptr;
-  double output_rows = SelectivityEstimator::estimate_hash_join_rows(thd, path);
+  double output_rows =
+      SelectivityEstimator::UnindexedHashRows(thd, path, SelectivityEstimator::estimate_hash_join_rows(thd, path));
   // Carry the corrected probe volume through a unique build, preserving
   // this edge's selectivity. Leave the hypergraph cardinality unchanged.
   const double logical_probe = hj.outer->num_output_rows();
@@ -2886,6 +2925,13 @@ bool ModifyNestedLoopJoinCost(THD *thd, const JoinHypergraph &graph, AccessPath 
                          ? EstimateHashSpill(thd, nlj.inner, nlj.outer, refined_output_rows)
                          : HashSpillEstimate{};
   double nlj_cost = native_total;
+  // Even when the inner build is reusable, a loop over scans must
+  // evaluate its join condition once per candidate pair.
+  if (convertible && !inner_lookup_is_ref && !is_lateral && !inner_parameterized && nlj.join_type == JoinType::INNER &&
+      inner_rows > 0 && outer_rows > 0) {
+    const double comparisons = outer_rows * inner_rows * RapidCostConstants::kJoinPredicatePerRow;
+    if (std::isfinite(nlj_cost + comparisons)) nlj_cost += comparisons;
+  }
   if (convertible && !inner_is_lookup && !is_lateral && !inner_parameterized)
     nlj_cost =
         std::max(nlj_cost, outer_cost + inner_cost + VectorizedHashJoinCost(inner_rows, outer_rows) + spill.io_cost);

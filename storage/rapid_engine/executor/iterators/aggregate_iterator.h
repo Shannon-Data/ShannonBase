@@ -44,8 +44,9 @@
 #include <span>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
+
+#include <boost/unordered/unordered_flat_set.hpp>
 
 #include "sql/filesort.h"
 #include "sql/item_sum.h"
@@ -910,8 +911,14 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
 
     // The expression program has a fixed scale. An overflow replays the
     // untouched snapshot through the full-precision serial aggregate.
-    bool Add(int128_t value, unsigned value_scale);
-    bool Get(my_decimal *value) const;
+    inline bool Add(int128_t value, unsigned value_scale) {
+      if (count > 1 && scale != value_scale) return true;
+
+      scale = value_scale;
+      return SHANNON_ADD_OVERFLOW(total, value, &total);
+    }
+
+    inline bool Get(my_decimal *value) const { return !Utils::Decimal::ScaledToMyDecimal(total, scale, value); }
   };
 
   struct PartialGroup {
@@ -979,7 +986,11 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
           return std::hash<const PartialGroup *>{}(key.group) ^ std::rotl(std::hash<uint64_t>{}(key.value), 13);
         }
       };
-      std::pmr::unordered_set<DistinctValue, DistinctHash> distinct{&group_pool};
+      // Only group addresses escape the map. Distinct pairs can move freely
+      // during rehash and their storage is released before output.
+      using DistinctSet = boost::unordered_flat_set<DistinctValue, DistinctHash, std::equal_to<DistinctValue>,
+                                                    std::pmr::polymorphic_allocator<DistinctValue>>;
+      std::optional<DistinctSet> distinct;
       // One partial per input row when the grouping key is unique; written by
       // one worker and referenced by the resident output after workers join.
       std::pmr::vector<PartialGroup> unique;
@@ -990,11 +1001,12 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     };
 
     explicit ParallelOutput(ResMgmt::BoundedMemoryResource *memory)
-        : partitions(memory), order(memory), columns(memory) {}
+        : partitions(memory), order(memory), fields(memory), widths(memory) {}
 
     std::pmr::list<WorkerGroups> partitions;
     std::pmr::vector<const PartialGroup *> order;
-    std::pmr::vector<ColumnChunk> columns;
+    std::pmr::vector<Field *> fields;
+    std::pmr::vector<size_t> widths;
   };
   std::unique_ptr<ParallelOutput> m_resident_partitions;
   int ReadPartitionGroup();
@@ -1149,6 +1161,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   bool RestoreHashBatchRow(size_t row_idx, Field *already_restored = nullptr);
   bool RestoreBatchField(Field *field, size_t row_idx);
   // Same, for a caller that already holds the chunk.
+  bool RestoreFieldFromSlot(Field *field, const uchar *data, size_t width, bool null);
   bool RestoreFieldFromChunk(Field *field, const ColumnChunk &chunk, size_t row_idx);
   bool CanMaterializeBatchRows() const;
   bool CanBuildHashGroupKeyFromBatch() const;

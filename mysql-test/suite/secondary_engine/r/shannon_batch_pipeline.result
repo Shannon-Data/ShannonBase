@@ -59,6 +59,20 @@ Note	1003	Query is executed in secondary engine; the actual query plan may diver
 SET SESSION tmp_table_size=1024;
 SET SESSION max_heap_table_size=16384;
 SET SESSION internal_tmp_mem_storage_engine=MEMORY;
+# Native DECIMAL temp-table columns keep vectorized materialization and exact row images.
+CREATE TABLE dec_t (id INT PRIMARY KEY, k INT, a DECIMAL(12,2) NULL, b DECIMAL(18,4) NOT NULL,
+c DECIMAL(38,10) NULL, w DECIMAL(60,10) NULL) SECONDARY_ENGINE=rapid;
+INSERT INTO dec_t WITH RECURSIVE seq AS
+(SELECT 1 n UNION ALL SELECT n+1 FROM seq WHERE n<500)
+SELECT n, MOD(n,17),
+IF(MOD(n,7)=0,NULL,IF(MOD(n,3)=0,-n*1.25,n*1.25)),
+IF(MOD(n,11)=0,-n*12345.6789,n*12345.6789),
+IF(MOD(n,5)=0,NULL,-n*987654.123456789),
+IF(MOD(n,13)=0,NULL,n*1234567890123456789012345678901234567890.0123456789)
+FROM seq;
+ALTER TABLE dec_t SECONDARY_LOAD;
+SET SESSION debug='+d,rapid_materialize_tiny_cache';
+SET SESSION debug='-d,rapid_materialize_tiny_cache';
 # Repeated execution resets limits and discards retained lookahead.
 PREPARE pipeline_stmt FROM 'SELECT /*+ NO_MERGE(d) */ SUM(d.v) FROM (SELECT v,k FROM t ORDER BY k,id LIMIT 31 OFFSET 1023) d';
 EXECUTE pipeline_stmt;

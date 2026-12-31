@@ -29,6 +29,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <span>
 
 #include "sql/join_type.h"
 #include "sql/pack_rows.h"
@@ -68,10 +69,18 @@ struct IndexProbeWindow {
   // the coordinator has drained all batches, including partial ranges.
   static constexpr size_t kRangeRows = 64;
   struct Range {
-    row_id_t ids[kRangeRows];
+    std::span<row_id_t> ids;
     size_t count;
     size_t value_offset;
   };
+  // A full slice may be truncated. Allow one extra ID for an exact
+  // unique probe and grow only moderately expanding REF ranges.
+  static constexpr size_t kMaxRangeRows = 2 * kRangeRows;
+  static size_t RangeRows(bool unique, double fanout) {
+    if (unique) return 2;
+    return fanout >= kRangeRows && fanout < kMaxRangeRows ? kMaxRangeRows : kRangeRows;
+  }
+
   std::pmr::vector<Range> *ranges{nullptr};
   size_t offset{0};
   bool clustered{true};
@@ -381,8 +390,8 @@ class VectorizedLookup final : public RowIterator, public BatchReadable {
   // Both windowed and parallel probes accept simple REF and EQ_REF keys.
   Field *ParallelProbeField() const;
   void StartWindow(ProbeWindow *window) { m_window = window; }
-  int PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &ranges, std::pmr::vector<uchar> &values,
-                     ResMgmt::BoundedMemoryResource &budget);
+  int PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &ranges, std::pmr::vector<row_id_t> &ids, size_t range_rows,
+                     std::pmr::vector<uchar> &values, ResMgmt::BoundedMemoryResource &budget);
 
   // Parallel nested-loop probe. The coordinator builds this once after Init();
   // workers walk private ART cursors and gather projected rows from the pinned

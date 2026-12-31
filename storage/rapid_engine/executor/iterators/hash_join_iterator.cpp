@@ -2400,6 +2400,7 @@ struct FinalizeContext {
   size_t bucket_count{0};
   bool unique_build{false};
   bool fixed_layout{false};
+  bool chained{false};
   bool fail_finalize{false};
   bool direct_key{false};
 };
@@ -2450,7 +2451,18 @@ const char *VectorizedHashJoinIterator::FinalizePhase(THD *, void *context, size
           slots[i] = {ref.row->hash, ref.row->key_offset, static_cast<uint32_t>(i)};
         }
         const uint64_t hash = slots[i].hash;
-        LinkSlot(buckets.data(), slots.data(), hash & (bucket_count - 1), i, hash, unique_build);
+        const size_t index = hash & (bucket_count - 1);
+        if (ctx.chained) {
+          // Zero tags never match. Use every inline slot as a separate
+          // one-based chain head, mixing bits independent of the bucket index.
+          auto &bucket = buckets[index];
+          bucket.chained = true;
+          auto &head = bucket.slot[Bucket::Chain(hash)];
+          slots[i].next = head ? head - 1 : UINT32_MAX;
+          head = static_cast<uint32_t>(i + 1);
+        } else {
+          LinkSlot(buckets.data(), slots.data(), index, i, hash, unique_build);
+        }
       }
       continue;
     }
@@ -3017,6 +3029,13 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   const size_t bucket_limit = dense ? dense_limit : kMaxHashBuckets;
   while (bucket_count < rows / kPreferredLoadFactor && bucket_count < bucket_limit) bucket_count <<= 1;
 
+  // The scan gives us an upper bound including NULL keys. Keep the already
+  // charged directory if it accommodates that load without exceeding the
+  // normal growth threshold. Partitions must still own disjoint buckets.
+  if (scatter_slots && m_hash_buckets.size() >= partitions && m_hash_buckets.size() < bucket_count &&
+      CeilDivide(rows, kMaxLoadFactor) <= m_hash_buckets.size())
+    bucket_count = m_hash_buckets.size();
+
   candidate->bucket_shift = std::countr_zero(bucket_count / partitions);
 
   // Counts become disjoint write cursors after the coordinator prefix sum.
@@ -3096,7 +3115,7 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   std::pmr::vector<Bucket> buckets(&m_build_memory);
   std::pmr::vector<HashSlot> slots(&m_build_memory);
   std::pmr::vector<uchar> keys(&m_build_memory);
-  const bool reuse_buckets = dense && bucket_count == m_hash_buckets.size();
+  const bool reuse_buckets = scatter_slots && bucket_count == m_hash_buckets.size();
   const bool finalize_ready = ShannonBase::Utils::Allocation([&] {
     if (!reuse_buckets) buckets.assign(bucket_count, Bucket{});
     slots.resize(rows);
@@ -3134,6 +3153,7 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   finalize_context.bucket_count = bucket_count;
   finalize_context.unique_build = unique_build;
   finalize_context.fixed_layout = fixed_layout;
+  finalize_context.chained = scatter_slots && (rows > bucket_count * kBucketSlots || force_dense);
   finalize_context.fail_finalize = fail_finalize;
   finalize_context.direct_key = direct_key;
   const auto finalized = finish_phase(&VectorizedHashJoinIterator::FinalizePhase, finalize_context);
@@ -3196,6 +3216,7 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
         .add("retained_columns", fixed_layout)
         .add("bucket_count", static_cast<ulonglong>(bucket_count))
         .add("reused_buckets", reuse_buckets)
+        .add("chained_buckets", finalize_context.chained)
         .add("borrowed_spill_workspace", borrowed)
         .add("staged_row_bytes", static_cast<ulonglong>(scatter_slots ? 0 : sizeof(LocalRow)))
         .add("rows", static_cast<ulonglong>(input_rows));
@@ -5250,7 +5271,7 @@ int VectorizedHashJoinIterator::ProbeDirectBatch() {
               return nullptr;
             }
             match = slot.build_row_idx;
-            if (existence) break;
+            if (existence || bucket.chained) break;
           }
         }
         // Build the output selection in disjoint slices. Probe ordinals
@@ -5644,6 +5665,11 @@ bool VectorizedHashJoinIterator::BuildDirectJoinKey(const std::pmr::vector<Colum
     DirectJoinKeyPart part;
     if (!DirectJoinKeyFieldsCompatible(left_field, right_field) || !BuildDirectJoinKeyPart(left_field, &part))
       return false;
+
+    // MySQL row images store packed DECIMAL, while batches store scaled
+    // integers. Both sides must use the same encoder for the entire key,
+    // including composite keys too wide for ResolveDirectKey().
+    if (part.decimal64 && m_columns_hold_row_images) return false;
 
     const ColumnChunk *left_chunk = find_chunk(left_field);
     const ColumnChunk *right_chunk = find_chunk(right_field);
@@ -6625,10 +6651,9 @@ class VectorizedHashJoinIterator::HashJoinProbeSource::LocalState final : public
             }
           }
         }
-        // Preserve probe-major, then build insertion order, including nested
-        // joins. CreateParallelSource checked overflow.
-        const size_t ordinal = m_join.m_parallel_build ? slot_idx : slot.build_row_idx;
-        chunk.ordinals.push_back(m_base_id + (m_source->ordinal_stride == 1 ? 0 : ordinal));
+        // Duplicate keys are linked in insertion order. Number only the
+        // matches, retaining the next ordinal across output batch boundaries.
+        chunk.ordinals.push_back(m_base_id++);
         ++m_local_stats.output_rows;
         if (join_type == JoinType::SEMI) {
           m_mask = 0;
@@ -6788,9 +6813,24 @@ std::unique_ptr<Parallel::ParallelSource> VectorizedHashJoinIterator::CreatePara
 
     if (m_parallel_build) rows = std::max<uint64_t>(rows, m_hash_slots.size());
 
-    const uint64_t stride = rows + (m_join_type == JoinType::OUTER ? 1 : 0);
-    if (stride == 0 || source->child->MaxOrdinal() > (UINT64_MAX - stride) / stride) return {};
+    // An unmatched outer row replaces the matches, never follows them.
+    // If the full build bound overflows in a deep join, bound fanout by
+    // bucket occupancy instead. This also works without a declared key.
+    uint64_t stride = rows;
+    const uint64_t last = source->child->MaxOrdinal();
+    if (last > (UINT64_MAX - stride) / stride) {
+      stride = 1;
+      for (const Bucket &bucket : m_hash_buckets) {
+        // Split and multi-head chains are reserved for proven unique keys.
+        if (bucket.split || bucket.chained) continue;
 
+        uint64_t count = std::popcount(bucket.used_mask);
+        for (size_t slot = bucket.Overflow(0); slot != kInvalidHashSlot; slot = m_hash_slots[slot].Next()) ++count;
+
+        stride = std::max(stride, count);
+        if (last > (UINT64_MAX - stride) / stride) return {};
+      }
+    }
     source->ordinal_stride = stride;
   } else {
     source->ordinal_stride = 1;

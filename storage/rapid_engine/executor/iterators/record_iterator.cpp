@@ -734,10 +734,10 @@ Parallel::ParallelResultType LookupSource::Local::GetData(Parallel::ExecutionCon
       }
       auto &key = keys[i - begin];
       std::memcpy(key.data(), m_key.data(), m_key.size());
-      probes[i - begin] = {key.data(), static_cast<int>(m_key.size()), range.ids, std::size(range.ids), 0};
+      probes[i - begin] = {key.data(), static_cast<int>(m_key.size()), range.ids.data(), range.ids.size(), 0};
     } else {
       range.count =
-          LookupRowIds(m_source.m_index, m_source.m_descriptor, m_cursor, m_key, range.ids, std::size(range.ids));
+          LookupRowIds(m_source.m_index, m_source.m_descriptor, m_cursor, m_key, range.ids.data(), range.ids.size());
     }
   }
 
@@ -745,7 +745,7 @@ Parallel::ParallelResultType LookupSource::Local::GetData(Parallel::ExecutionCon
   for (size_t i = begin; i < end; ++i) {
     auto &range = m_source.m_ranges[i];
     if (exact) range.count = probes[i - begin].count;
-    if (range.count == std::size(range.ids)) {
+    if (range.count == range.ids.size()) {
       // The range might continue. Replay the unpublished window with
       // the ordinary resumable cursor rather than truncating a key.
       m_source.retry.store(true, std::memory_order_relaxed);
@@ -823,7 +823,8 @@ bool LookupBatch::GatherVisibleRows(Imcs::Imcu &imcu, Rapid_scan_context &scan, 
     const size_t width = widths[col];
     // Dispatch once per projected column so fixed-size copies inline even
     // for odd packed widths. Never read past the last cell of the page.
-    const auto gather = [&](size_t bytes) {
+    const auto gather = [&]<size_t Width>() {
+      const size_t bytes = Width ? Width : width;
       for (size_t i = 0; i < count; ++i) {
         const auto [row, slot] = rows[i];
         uchar *dst = values + slot * stride;
@@ -834,20 +835,32 @@ bool LookupBatch::GatherVisibleRows(Imcs::Imcu &imcu, Rapid_scan_context &scan, 
       }
     };
     switch (width) {
+      case 1:
+        gather.operator()<1>();
+        break;
+      case 2:
+        gather.operator()<2>();
+        break;
       case 3:
-        gather(3);
+        gather.operator()<3>();
         break;
       case 4:
-        gather(4);
+        gather.operator()<4>();
+        break;
+      case 5:
+        gather.operator()<5>();
+        break;
+      case 6:
+        gather.operator()<6>();
         break;
       case 7:
-        gather(7);
+        gather.operator()<7>();
         break;
       case 8:
-        gather(8);
+        gather.operator()<8>();
         break;
       default:
-        gather(width);
+        gather.operator()<0>();
         break;
     }
     offset += width;
@@ -881,8 +894,6 @@ bool LookupBatch::Read(Parallel::ExecutionContext &context, const std::vector<st
   m_candidates.resize(count);
   uint32_t slot = 0;
   visit([&](row_id_t id) {
-    // Invisible and rejected rows only need a cleared presence bit.
-    values[slot * stride] = 0;
     const size_t imcu = id / span;
     m_candidates[m_ends[imcu]++] = {static_cast<uint32_t>(id - imcu * span), slot++};
   });
@@ -904,7 +915,11 @@ bool LookupBatch::Read(Parallel::ExecutionContext &context, const std::vector<st
 
     const row_id_t imcu_start = imcus[i]->get_start_row();
     m_offsets.clear();
-    for (size_t j = begin; j < end; ++j) m_offsets.push_back(m_candidates[j].offset);
+    for (size_t j = begin; j < end; ++j) {
+      // Only the visibility/predicate path can leave a slot unwritten.
+      values[m_candidates[j].slot * stride] = 0;
+      m_offsets.push_back(m_candidates[j].offset);
+    }
     size_t next = begin;
     auto collect = [&](row_id_t id, const std::vector<const uchar *> &cells) {
       // scan_rows_vectorized passes the global row id; subtracting this IMCU's
@@ -1803,7 +1818,8 @@ std::unique_ptr<Parallel::ParallelSource> VectorizedLookup::CreateParallelJoin(
       std::move(programs), std::move(residual_source_fields));
 }
 
-int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &ranges, std::pmr::vector<uchar> &values,
+int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &ranges, std::pmr::vector<row_id_t> &ids,
+                                     size_t range_rows, std::pmr::vector<uchar> &values,
                                      ResMgmt::BoundedMemoryResource &budget) {
   auto &window = *m_window;
   const auto decline = [&](const char *reason) {
@@ -1834,7 +1850,12 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
     return decline("index_metadata");
   if (!Utils::Reserve(ranges, window.count)) return decline("range_budget");
 
+  if (!Utils::Reserve(ids, window.count * range_rows)) return decline("rowid_budget");
+
+  ids.resize(window.count * range_rows);
   ranges.resize(window.count);
+  for (size_t i = 0; i < window.count; ++i) ranges[i].ids = {ids.data() + i * range_rows, range_rows};
+
   LookupSource source(window, index->impl(), *desc, ranges);
   auto *cursor = m_handler->m_cursor.get();
   const size_t span = table->meta().rows_per_imcu;
@@ -1867,7 +1888,7 @@ int VectorizedLookup::PrefetchWindow(std::pmr::vector<ProbeWindow::Range> &range
   DBUG_EXECUTE_IF("rapid_lookup_no_gather_budget", { available = 0; });
 
   const size_t room = available - std::min(available, headroom);
-  const size_t min_values = IndexProbeWindow::kRangeRows * stride;
+  const size_t min_values = range_rows * stride;
   const size_t affordable = (room - std::min(room, min_values)) / per_worker;
   if (gather && affordable >= 2)
     workers = std::min(workers, affordable);

@@ -37,6 +37,7 @@
 #include "sql/item.h"
 #include "sql/item_cmpfunc.h"
 #include "sql/item_func.h"
+#include "sql/item_strfunc.h"
 #include "sql/opt_trace.h"
 #include "sql/sql_class.h"
 #include "sql/table.h"  // TABLE
@@ -148,9 +149,123 @@ BatchReadable *VectorizedFilterIterator::LocalLookupInput(TABLE *table) const {
   return m_simple_predicate.op == SimplePredicateOp::DATE_BETWEEN || m_expression.compiled() ? m_batch_source : nullptr;
 }
 
+namespace {
+// For bytewise single-byte collations, a full-width literal with no
+// trailing space is an exact prefix test even with PAD SPACE semantics.
+// Leave shorter strings, coercions and other collations to MySQL.
+bool SelectDictionaryPrefixes(Item *condition, BatchReadable *source, const std::pmr::vector<ColumnChunk> &chunks,
+                              size_t rows, const std::pmr::vector<uint32_t> &input,
+                              std::pmr::vector<uint32_t> &output) {
+  auto *in = dynamic_cast<Item_func_in *>(condition);
+  constexpr size_t max_literals = 8;
+  if (!in || in->negated || in->argument_count() < 2 || in->argument_count() > max_literals + 1) return false;
+
+  auto *prefix = dynamic_cast<Item_func_substr *>(in->arguments()[0]);
+  if (!prefix || prefix->argument_count() != 3) return false;
+
+  auto args = prefix->arguments();
+  if (args[0]->type() != Item::FIELD_ITEM || args[1]->type() != Item::INT_ITEM || args[2]->type() != Item::INT_ITEM ||
+      args[1]->val_int() != 1)
+    return false;
+
+  const auto width = static_cast<size_t>(args[2]->val_int());
+  Field *field = down_cast<Item_field *>(args[0])->field;
+  if (!field || !width || width > sizeof(uint64_t) ||
+      (field->real_type() != MYSQL_TYPE_STRING && field->real_type() != MYSQL_TYPE_VARCHAR))
+    return false;
+
+  const auto *cs = field->charset();
+  if (cs->mbmaxlen != 1 || !(cs->state & MY_CS_BINSORT) || cs != in->compare_collation() ||
+      cs != prefix->collation.collation)
+    return false;
+
+  uint64_t literals[max_literals]{};
+  const size_t count = in->argument_count() - 1;
+  for (size_t i = 0; i < count; ++i) {
+    Item *arg = in->arguments()[i + 1];
+    if (arg->type() != Item::STRING_ITEM) return false;
+
+    String buffer;
+    const auto *value = arg->val_str(&buffer);
+    if (!value || value->length() != width || value->ptr()[width - 1] == ' ' || !my_charset_same(cs, value->charset()))
+      return false;
+
+    std::memcpy(&literals[i], value->ptr(), width);
+  }
+
+  auto dictionary = source->Dictionary(field);
+  if (!dictionary) return false;
+
+  for (const auto &column : chunks) {
+    if (!column.valid() || column.source_field() != field || column.width() != sizeof(uint32_t)) continue;
+
+    output.clear();
+    if (!Utils::Reserve(output, rows)) return false;
+    for (size_t i = 0; i < rows; ++i) {
+      const auto row = input.empty() ? i : input[i];
+      if (column.nullable_fast(row)) continue;
+
+      uint32_t code;
+      std::memcpy(&code, column.data_fast(row), sizeof(code));
+      const auto text = dictionary->get_view(code);
+      if (!text.data()) return false;  // Compressed entry needs the ordinary decoder.
+      if (text.size() < width) continue;
+
+      uint64_t key{0};
+      std::memcpy(&key, text.data(), width);
+      if (std::find(literals, literals + count, key) != literals + count) output.push_back(row);
+    }
+    RAPID_COUNT(query_dictionary_predicate_rows_total, rows);
+    return true;
+  }
+  return false;
+}
+}  // namespace
+
 bool VectorizedFilterIterator::EvaluateDictionaryPredicateBatch(const std::pmr::vector<ColumnChunk> &chunks,
                                                                 size_t rows) {
-  if (!m_dictionary_predicate) return false;
+  const auto evaluate_residual = [&](Item *residual) {
+    const size_t candidates = m_selection.size();
+    size_t kept{0};
+    for (uint32_t row : m_selection) {
+      if (MaterializeConditionRow(chunks, row)) {
+        AllocationError("Rapid dictionary predicate could not restore residual fields");
+        return false;
+      }
+
+      const bool matched = residual->val_bool() && !residual->null_value;
+      if (thd()->is_error()) return false;
+
+      if (matched) m_selection[kept++] = row;
+    }
+
+    m_selection.resize(kept);
+    m_stats.scalar_fallback_rows += candidates;
+    RAPID_COUNT(query_scalar_expression_rows_total, candidates);
+    return true;
+  };
+
+  if (!m_dictionary_predicate) {
+    if (!m_condition || !m_batch_source || m_condition->is_non_deterministic()) return false;
+    const auto select_prefix = [&](Item *item) {
+      return SelectDictionaryPrefixes(item, m_batch_source, chunks, rows, m_input_selection, m_selection);
+    };
+    if (m_condition->type() != Item::COND_ITEM) return select_prefix(m_condition);
+    auto *cond = down_cast<Item_cond *>(m_condition);
+    if (cond->functype() != Item_func::COND_AND_FUNC) return false;
+    for (Item &child : *cond->argument_list()) {
+      if (!select_prefix(&child)) continue;
+      // The dictionary already proved this conjunct for every selected row.
+      // A single remaining term can be evaluated without rebuilding the AND.
+      if (cond->argument_list()->elements == 2) {
+        for (Item &other : *cond->argument_list()) {
+          if (&other != &child) return evaluate_residual(&other);
+        }
+      }
+      return evaluate_residual(m_condition);
+    }
+    return false;
+  }
 
   const ColumnChunk *column{nullptr};
   for (const auto &chunk : chunks) {
@@ -216,27 +331,7 @@ bool VectorizedFilterIterator::EvaluateDictionaryPredicateBatch(const std::pmr::
     RAPID_COUNT(query_dictionary_predicate_rows_total, masked);
   }
 
-  if (m_dictionary_residual) {
-    const size_t candidates = m_selection.size();
-    size_t kept{0};
-    for (uint32_t row : m_selection) {
-      if (MaterializeConditionRow(chunks, row)) {
-        AllocationError("Rapid dictionary predicate could not restore residual fields");
-        return false;
-      }
-
-      const bool matched = m_condition->val_int() != 0 && !m_condition->null_value;
-      if (thd()->is_error()) return false;
-
-      if (matched) m_selection[kept++] = row;
-    }
-
-    m_selection.resize(kept);
-    m_stats.scalar_fallback_rows += candidates;
-    RAPID_COUNT(query_scalar_expression_rows_total, candidates);
-  }
-
-  return true;
+  return !m_dictionary_residual || evaluate_residual(m_condition);
 }
 
 void VectorizedFilterIterator::CompileSimplePredicate() {
@@ -482,6 +577,18 @@ bool VectorizedFilterIterator::FilterSource::Compile(Item *condition) {
   }
   programs.emplace_back(programs.get_allocator().resource());
   return programs.back().Compile(condition);
+}
+
+bool VectorizedFilterIterator::PushJoinKeysToScan(Parallel::ParallelSource *source, Field *key,
+                                                  const RuntimeJoinKeySet &keys) {
+  auto *filter = dynamic_cast<FilterSource *>(source);
+  if (!filter || filter->programs.size() != 2) return false;
+
+  VectorizedExpression::DateRange range;
+  if (!filter->programs[0].GetDateRange(filter->programs[1], &range)) return false;
+
+  auto *scan = dynamic_cast<Parallel::TableScanSource *>(filter->child.get());
+  return scan && scan->SetJoinKeys(key, keys, range);
 }
 
 size_t VectorizedFilterIterator::FilterSource::MaxThreads() const { return child->MaxThreads(); }

@@ -229,6 +229,17 @@ SELECT JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2 OR
 COMMIT;
 --eval $read_matches
 SET use_secondary_engine=OFF,rapid_parallel_workers=DEFAULT;
+# Scattered physical offsets and repeated keys must preserve all projected
+# cells in lookup order. Include a width which is not a machine word.
+CREATE TABLE scattered(id INT PRIMARY KEY,k INT NOT NULL,v DATE NOT NULL,KEY ix(k)) SECONDARY_ENGINE=rapid;
+INSERT INTO scattered SELECT id,MOD(id,11),DATE_ADD('2000-01-01',INTERVAL id DAY) FROM probe_rows;
+ALTER TABLE scattered SECONDARY_LOAD;
+--let $assert_query = SELECT a.id,b.id,b.v FROM probe_keys a STRAIGHT_JOIN scattered b FORCE INDEX(ix) ON a.k=b.k ORDER BY a.id,b.id
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET use_secondary_engine=OFF;
+DROP TABLE scattered;
 DROP TABLE count_keys,many_keys,probe_keys,probe_rows;
 SET use_secondary_engine=FORCED,optimizer_switch='hypergraph_optimizer=off',cte_max_recursion_depth=DEFAULT;
 --enable_warnings

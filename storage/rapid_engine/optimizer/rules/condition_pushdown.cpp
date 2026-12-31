@@ -101,6 +101,27 @@ std::unique_ptr<Imcs::Predicate> scan_membership(const Item_func_in *in) {
   return choices;
 }
 
+// Use the same membership restrictions at every depth. An unsupported
+// branch must leave the complete disjunction with the SQL evaluator.
+std::unique_ptr<Imcs::Predicate> scan_predicate(Item *item) {
+  if (item->type() == Item::FUNC_ITEM && down_cast<Item_func *>(item)->functype() == Item_func::IN_FUNC)
+    return scan_membership(down_cast<Item_func_in *>(item));
+
+  if (item->type() != Item::COND_ITEM) return Optimizer::convert_item_to_predicate(current_thd, item);
+
+  auto *cond = down_cast<Item_cond *>(item);
+  const auto op =
+      cond->functype() == Item_func::COND_AND_FUNC ? Imcs::PredicateOperator::AND : Imcs::PredicateOperator::OR;
+  auto result = std::make_unique<Imcs::Compound_Predicate>(op);
+  for (Item &child : *cond->argument_list()) {
+    auto predicate = scan_predicate(&child);
+    if (!predicate) return nullptr;
+
+    result->add_child(std::move(predicate));
+  }
+  return result;
+}
+
 /** A simple `col BETWEEN lo AND hi` predicate, or false for any other shape. */
 bool is_between(const Imcs::Predicate &pred) {
   const auto *between = as_simple(&pred);
@@ -633,13 +654,8 @@ Plan PredicatePushDown::push_into_scan(Plan &scan, std::vector<Item *> &pending_
     if (scan_node->prune_predicate) predicates->add_child(std::move(scan_node->prune_predicate));
 
     for (const auto &f : to_storage_engine) {
-      const bool membership =
-          f->type() == Item::FUNC_ITEM && down_cast<Item_func *>(f)->functype() == Item_func::IN_FUNC;
-      auto child_pre = membership ? scan_membership(down_cast<Item_func_in *>(f))
-                                  : Optimizer::convert_item_to_predicate(current_thd, f);
-      const bool safe = child_pre && (membership || f->type() == Item::COND_ITEM
-                                          ? safe_scan_comparisons(*child_pre, scan_table)
-                                          : Utils::is_storage_index_predicate_safe(child_pre.get()));
+      auto child_pre = scan_predicate(f);
+      const bool safe = child_pre && safe_scan_comparisons(*child_pre, scan_table);
       if (!safe) {
         // Conversion success is not enough: pushed predicates participate in
         // final row qualification. Preserve any unproven semantics as a MySQL
@@ -848,7 +864,9 @@ bool PredicatePushDown::is_scan_predicate(Item *item, bool nested) {
       case Item_func::GE_FUNC:
         return true;
       case Item_func::IN_FUNC:
+        return true;
       case Item_func::BETWEEN:
+        return !down_cast<Item_func_between *>(func)->negated;
       case Item_func::LIKE_FUNC:
         return !nested;
       case Item_func::NOT_FUNC: {

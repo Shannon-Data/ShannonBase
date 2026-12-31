@@ -1252,6 +1252,46 @@ bool InsideBounds(PredicateOperator op, int lower_order, int upper_order) {
   const bool inside = (lower_order >= 0 && upper_order <= 0);
   return op == PredicateOperator::BETWEEN ? inside : !inside;
 }
+
+/** Encode one bound into the exact scaled integer of a native DECIMAL column. */
+bool ScaledDecimalBound(const PredicateValue &bound, int precision, int scale, int128_t *out) {
+  my_decimal dec;
+  switch (bound.type) {
+    case PredicateValueType::DECIMAL:
+    case PredicateValueType::STRING:
+      if (bound.string_value.empty()) return false;
+      if (str2my_decimal(kAcceptNothing, bound.string_value.data(), bound.string_value.size(), &my_charset_numeric,
+                         &dec) != E_DEC_OK)
+        return false;
+      break;
+    case PredicateValueType::INT64:
+      if (int2my_decimal(kAcceptNothing, bound.int_value, bound.unsigned_int64, &dec) != E_DEC_OK) return false;
+      break;
+    default:
+      return false;
+  }
+
+  uchar packed[DECIMAL_MAX_FIELD_SIZE] = {0};
+  if (my_decimal2binary(kAcceptNothing, &dec, packed, precision, scale) != E_DEC_OK) return false;
+  return Utils::Decimal::DecodePackedToScaled(packed, decimal_bin_size(precision, scale), precision, scale, out);
+}
+
+/** Write one mask byte per eight rows, matching EvaluateOrderedBatch's layout. */
+template <class Matches>
+void WriteOrderedMask(const uchar *const *cells, size_t rows, bit_array_t &result, Matches matches) {
+  for (size_t first = 0; first < rows; first += 8) {
+    const size_t count = std::min<size_t>(8, rows - first);
+    uint8_t mask{0};
+    for (size_t lane = 0; lane < count; ++lane) {
+      const uchar *cell = cells[first + lane];
+      if (cell != nullptr && matches(cell)) mask = static_cast<uint8_t>(mask | (1u << lane));
+    }
+
+    const auto valid = static_cast<uint8_t>((1u << count) - 1u);
+    uint8_t &byte = result.data[first >> 3];
+    byte = static_cast<uint8_t>((byte & ~valid) | mask);
+  }
+}
 }  // namespace
 
 size_t Simple_Predicate::packed_decimal_bounds(const Field *field) const {
@@ -1272,6 +1312,114 @@ size_t Simple_Predicate::packed_decimal_bounds(const Field *field) const {
     m_packed_bin_size = static_cast<size_t>(bin_size);
   });
   return m_packed_bin_size;
+}
+
+void Simple_Predicate::evaluate_decimal_native(const std::vector<const uchar *> &col_data, size_t num_rows,
+                                               bit_array_t &result, const Field *field) {
+  const uint8_t width = Utils::Decimal::WidthForField(field);
+  if (width == 0) {
+    EvaluateScalarPrefix(*this, col_data, num_rows, result);
+    return;
+  }
+
+  const auto *decimal = down_cast<const Field_new_decimal *>(field);
+  const int precision = static_cast<int>(decimal->precision);
+  const int scale = static_cast<int>(decimal->decimals());
+  int128_t lower{0}, upper{0};
+  if (!ScaledDecimalBound(value, precision, scale, &lower)) {
+    EvaluateScalarPrefix(*this, col_data, num_rows, result);
+    return;
+  }
+
+  const bool two_bounds = (m_oper == PredicateOperator::BETWEEN || m_oper == PredicateOperator::NOT_BETWEEN);
+  if (two_bounds && !ScaledDecimalBound(value2, precision, scale, &upper)) {
+    EvaluateScalarPrefix(*this, col_data, num_rows, result);
+    return;
+  }
+
+  const size_t rows = std::min({num_rows, result.rows, col_data.size()});
+  const auto *cells = col_data.data();
+
+  if (width == 2) {
+    const auto read = [](const uchar *cell) -> int64_t {
+      uint16_t raw{0};
+      std::memcpy(&raw, cell, sizeof(raw));
+      return static_cast<int64_t>(static_cast<int16_t>(raw));
+    };
+    if (!EvaluateOrderedBatch(col_data, rows, result, read, static_cast<int64_t>(lower), static_cast<int64_t>(upper))) {
+      EvaluateScalarPrefix(*this, col_data, num_rows, result);
+    }
+    return;
+  }
+
+  if (width == 4 || width == 8) {
+    if (two_bounds) {
+      const bool negate = m_oper == PredicateOperator::NOT_BETWEEN;
+      if (width == 4)
+        Utils::SIMD::filter_range_int32_bitmap(cells, rows, static_cast<int32_t>(lower), static_cast<int32_t>(upper),
+                                               false, negate, result.data);
+      else
+        Utils::SIMD::filter_range_int64_bitmap(cells, rows, static_cast<int64_t>(lower), static_cast<int64_t>(upper),
+                                               false, negate, result.data);
+      return;
+    }
+
+    Utils::SIMD::CompareOp cmp_op;
+    if (!ToCompareOp(m_oper, &cmp_op)) {
+      EvaluateScalarPrefix(*this, col_data, num_rows, result);
+      return;
+    }
+
+    if (width == 4)
+      Utils::SIMD::filter_compare_int32_bitmap(cells, rows, static_cast<int32_t>(lower), cmp_op, false, result.data);
+    else
+      Utils::SIMD::filter_compare_int64_bitmap(cells, rows, static_cast<int64_t>(lower), cmp_op, false, result.data);
+    return;
+  }
+
+  if (width == 16) {
+    const auto read = [](const uchar *cell) {
+      int128_t value{0};
+      Utils::Decimal::Load(cell, 16, &value);
+      return value;
+    };
+    switch (m_oper) {
+      case PredicateOperator::EQUAL:
+        WriteOrderedMask(cells, rows, result, [&](const uchar *cell) { return read(cell) == lower; });
+        return;
+      case PredicateOperator::NOT_EQUAL:
+        WriteOrderedMask(cells, rows, result, [&](const uchar *cell) { return read(cell) != lower; });
+        return;
+      case PredicateOperator::LESS_THAN:
+        WriteOrderedMask(cells, rows, result, [&](const uchar *cell) { return read(cell) < lower; });
+        return;
+      case PredicateOperator::LESS_EQUAL:
+        WriteOrderedMask(cells, rows, result, [&](const uchar *cell) { return read(cell) <= lower; });
+        return;
+      case PredicateOperator::GREATER_THAN:
+        WriteOrderedMask(cells, rows, result, [&](const uchar *cell) { return read(cell) > lower; });
+        return;
+      case PredicateOperator::GREATER_EQUAL:
+        WriteOrderedMask(cells, rows, result, [&](const uchar *cell) { return read(cell) >= lower; });
+        return;
+      case PredicateOperator::BETWEEN:
+        WriteOrderedMask(cells, rows, result, [&](const uchar *cell) {
+          const int128_t value = read(cell);
+          return value >= lower && value <= upper;
+        });
+        return;
+      case PredicateOperator::NOT_BETWEEN:
+        WriteOrderedMask(cells, rows, result, [&](const uchar *cell) {
+          const int128_t value = read(cell);
+          return value < lower || value > upper;
+        });
+        return;
+      default:
+        break;
+    }
+  }
+
+  EvaluateScalarPrefix(*this, col_data, num_rows, result);
 }
 
 void Simple_Predicate::evaluate_decimal_packed(const std::vector<const uchar *> &col_data, size_t num_rows,
@@ -1300,76 +1448,6 @@ void Simple_Predicate::evaluate_decimal_packed(const std::vector<const uchar *> 
       row_matches = true;
     } else {
       row_matches = OrderingMatches(m_oper, memcmp(cell, m_packed_lower_bound, bin_size));
-    }
-
-    if (row_matches) {
-      Utils::Util::bit_array_set(&result, i);
-    } else {
-      Utils::Util::bit_array_reset(&result, i);
-    }
-  }
-}
-
-void Simple_Predicate::evaluate_decimal_native(const std::vector<const uchar *> &col_data, size_t num_rows,
-                                               bit_array_t &result, const Field *field) {
-  const auto *decimal = down_cast<const Field_new_decimal *>(field);
-  const uint8_t width = Utils::Decimal::WidthForPrecision(decimal->precision);
-  const int precision = static_cast<int>(decimal->precision);
-  const int scale = static_cast<int>(decimal->decimals());
-
-  const auto bound_to_scaled = [&](const PredicateValue &bound, int128_t *out) -> bool {
-    my_decimal dec;
-    switch (bound.type) {
-      case PredicateValueType::DECIMAL:
-      case PredicateValueType::STRING:
-        if (bound.string_value.empty()) return false;
-        if (str2my_decimal(kAcceptNothing, bound.string_value.data(), bound.string_value.size(), &my_charset_numeric,
-                           &dec) != E_DEC_OK)
-          return false;
-        break;
-      case PredicateValueType::INT64:
-        if (int2my_decimal(kAcceptNothing, bound.int_value, bound.unsigned_int64, &dec) != E_DEC_OK) return false;
-        break;
-      default:
-        return false;
-    }
-
-    uchar packed[DECIMAL_MAX_FIELD_SIZE] = {0};
-    if (my_decimal2binary(kAcceptNothing, &dec, packed, precision, scale) != E_DEC_OK) return false;
-    return Utils::Decimal::DecodePackedToScaled(packed, decimal_bin_size(precision, scale), precision, scale, out);
-  };
-
-  int128_t lower{0}, upper{0};
-  if (!bound_to_scaled(value, &lower)) {
-    EvaluateScalarPrefix(*this, col_data, num_rows, result);
-    return;
-  }
-
-  const bool two_bounds = (m_oper == PredicateOperator::BETWEEN || m_oper == PredicateOperator::NOT_BETWEEN);
-  if (two_bounds && !bound_to_scaled(value2, &upper)) {
-    EvaluateScalarPrefix(*this, col_data, num_rows, result);
-    return;
-  }
-
-  const size_t rows = std::min({num_rows, result.rows, col_data.size()});
-  for (size_t i = 0; i < rows; ++i) {
-    const uchar *cell = col_data[i];
-    bool row_matches{false};
-    if (cell != nullptr) {
-      int128_t cell_value{0};
-      if (!Utils::Decimal::Load(cell, width, &cell_value)) {
-        EvaluateScalarPrefix(*this, col_data, num_rows, result);
-        return;
-      }
-
-      if (two_bounds) {
-        const int lower_order = cell_value < lower ? -1 : (cell_value > lower ? 1 : 0);
-        const int upper_order = cell_value < upper ? -1 : (cell_value > upper ? 1 : 0);
-        row_matches = InsideBounds(m_oper, lower_order, upper_order);
-      } else {
-        const int order = cell_value < lower ? -1 : (cell_value > lower ? 1 : 0);
-        row_matches = OrderingMatches(m_oper, order);
-      }
     }
 
     if (row_matches) {

@@ -39,6 +39,7 @@ Warning	1287	The hypergraph optimizer is highly experimental and is meant for te
 SET SESSION use_secondary_engine=FORCED;
 # Q1 -- Pricing Summary Report
 # Q2 -- Minimum Cost Supplier
+# Q2 without indexes on query columns
 # Q3 -- Shipping Priority
 # Q4 -- Order Priority Checking
 # Q5 -- Local Supplier Volume

@@ -713,10 +713,13 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
     uint32_t overflow_tail{0};
     uint16_t used_mask{0};  // bits set for occupied inline slots
     bool split{false};
+    bool chained{false};
+
+    static size_t Chain(uint64_t hash) { return (hash >> 32) & (kBucketSlots - 1); }
 
     // Unique builds can use the tail word as a second chain head.
     size_t Overflow(uint64_t hash) const {
-      const uint32_t head = split && (hash >> 63) ? overflow_tail : overflow;
+      const uint32_t head = chained ? slot[Chain(hash)] : (split && (hash >> 63) ? overflow_tail : overflow);
       return head ? head - 1 : kInvalidHashSlot;
     }
   };
