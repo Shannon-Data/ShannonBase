@@ -108,7 +108,7 @@ class ColumnStatistics : public MemoryObject {
     uint64 string_non_null_count{0};
     bool has_string_seen{false};
 
-    // Bounded reservoir used only for LIKE prefix selectivity.
+    // Bounded reservoir used for LIKE selectivity.
     std::vector<std::string> samples;
     uint64 sample_seen{0};
   };
@@ -299,6 +299,9 @@ class ColumnStatistics : public MemoryObject {
   double estimate_equality_selectivity(double value) const;
   double estimate_null_selectivity() const;
   bool estimate_like_prefix_selectivity(std::string_view prefix, bool case_insensitive, double *selectivity) const;
+
+  bool estimate_like_literal_selectivity(std::string_view literal, bool case_insensitive, bool contains,
+                                         double *selectivity) const;
 
   bool serialize(std::ostream &out) const;
   bool deserialize(std::istream &in);

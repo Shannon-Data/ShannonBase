@@ -80,6 +80,22 @@ TEST(ColumnStatisticsTest, ConstantRangeSelectivity) {
   EXPECT_DOUBLE_EQ(stats.estimate_range_selectivity(43.0, 100.0), 0.0);
 }
 
+TEST(ColumnStatisticsTest, LikeSubstringAndPrefixUseDifferentSamplePositions) {
+  ColumnStatistics stats(0, "col", MYSQL_TYPE_VAR_STRING);
+  double estimate;
+  EXPECT_FALSE(stats.estimate_like_literal_selectivity("red", false, true, &estimate));
+  stats.update(std::string("red"));
+  stats.update(std::string("infraRED"));
+  stats.update(std::string("red red"));
+  stats.update(std::string("blue"));
+  EXPECT_TRUE(stats.estimate_like_prefix_selectivity("red", true, &estimate));
+  EXPECT_DOUBLE_EQ(0.5, estimate);
+  EXPECT_TRUE(stats.estimate_like_literal_selectivity("red", true, true, &estimate));
+  EXPECT_DOUBLE_EQ(0.7, estimate);
+  EXPECT_TRUE(stats.estimate_like_literal_selectivity("red", false, true, &estimate));
+  EXPECT_DOUBLE_EQ(0.5, estimate);
+}
+
 TEST(ColumnStatisticsTest, StringRangeSelectivityFallback) {
   ColumnStatistics stats(0, "col", MYSQL_TYPE_VAR_STRING);
   stats.update(std::string("abc"));

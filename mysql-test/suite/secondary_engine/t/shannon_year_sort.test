@@ -41,6 +41,12 @@ SELECT EXISTS(SELECT 1 FROM JSON_TABLE(TRACE,'$.steps[*]'
 --let $assert_queries_off = 1
 --let $assert_warnings_off = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# A second reference to the DATE must retain month and day in the grouping cache.
+--let $assert_query = SELECT EXTRACT(YEAR FROM d) AS yr,d,SUM(id) FROM year_rows GROUP BY yr,d ORDER BY yr,d
+--let $assert_ordered = 1
+--let $assert_queries_off = 1
+--let $assert_warnings_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 --let $assert_query = SELECT id FROM year_rows ORDER BY EXTRACT(MONTH FROM d),id
 --let $assert_ordered = 1
 --let $assert_queries_off = 1

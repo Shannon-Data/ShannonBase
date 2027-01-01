@@ -822,6 +822,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     size_t width{0};
     enum_field_types type{MYSQL_TYPE_NULL};
     Encoding encoding{Encoding::kGeneric};
+    bool year_only{false};
   };
 
   std::pmr::vector<GroupKeyField> m_group_key_fields{&m_aux_memory};

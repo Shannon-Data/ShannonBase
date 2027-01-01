@@ -44,6 +44,7 @@
 #include "sql/dd/cache/dictionary_client.h"
 #include "sql/debug_sync.h"
 #include "sql/item_cmpfunc.h"
+#include "sql/item_timefunc.h"
 #include "sql/opt_trace.h"
 #include "sql/sql_class.h"
 #include "sql/sql_executor.h"
@@ -2224,7 +2225,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
     return SHANNON_SUCCESS;
   };
 
-  // Cache the complete physical inputs of the expression tuple. Equal bytes imply the same result, but different bytes
+  // Cache the inputs of the expression tuple. Equal bytes imply the same result, but different bytes
   // may compare equal under SQL collations or rounding. Only the canonical encoder can create groups. A collision
   // simply replaces the previous shortcut.
   std::pmr::vector<uint32_t> scalar_groups(&m_aux_memory);
@@ -2260,7 +2261,13 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
     for (const auto &key : m_group_key_fields) {
       const auto &chunk = m_batch_col_chunks[key.chunk_idx];
       if (row >= chunk.size() || chunk.nullable_fast(row)) return nullptr;
-      std::memcpy(dst, chunk.data_fast(row), chunk.width());
+      if (key.year_only && chunk.width() == 3) {
+        // Field_newdate stores the month and day in its low nine bits.
+        // Only the cache key is reduced. Misses still use MySQL's encoder.
+        int3store(dst, uint3korr(chunk.data_fast(row)) >> 9);
+      } else {
+        std::memcpy(dst, chunk.data_fast(row), chunk.width());
+      }
       dst += chunk.width();
     }
     const size_t slot = XXH64(scratch, input_width, 0) & (scalar_groups.size() - 1);
@@ -5446,15 +5453,24 @@ void VectorizedAggregateIterator::ResolveGroupKeyFields() {
   // may have sparse positions and repeated references to the same field.
   if (m_scalar_keys) {
     for (ORDER *order = m_hash_output_order; order; order = order->next) {
-      if (WalkItem((*order->item)->real_item(), enum_walk::PREFIX, [&](Item *item) {
+      Item *expression = (*order->item)->real_item();
+      auto *extract = dynamic_cast<Item_extract *>(expression);
+      const bool year = extract && extract->int_type == INTERVAL_YEAR &&
+                        extract->arguments()[0]->type() == Item::FIELD_ITEM;
+      if (WalkItem(expression, enum_walk::PREFIX, [&](Item *item) {
             if (item->type() != Item::FIELD_ITEM) return false;
             Field *field = down_cast<Item_field *>(item)->field;
             auto it = m_field_to_batch_chunk_idx.find(field);
             if (it == m_field_to_batch_chunk_idx.end() || it->second >= m_batch_col_chunks.size()) return true;
-            for (const GroupKeyField &key : m_group_key_fields)
-              if (key.field == field) return false;
+            for (auto &key : m_group_key_fields) {
+              if (key.field != field) continue;
+              // Any other use of the same date requires its full image.
+              key.year_only &= year;
+              return false;
+            }
             if (!Utils::Grow(m_group_key_fields, m_group_key_fields.size() + 1)) return true;
             m_group_key_fields.push_back({field, it->second});
+            m_group_key_fields.back().year_only = year && field->real_type() == MYSQL_TYPE_NEWDATE;
             return false;
           }))
         return;
