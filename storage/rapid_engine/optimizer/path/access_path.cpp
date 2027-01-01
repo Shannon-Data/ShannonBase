@@ -887,6 +887,9 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
 
         if (path->vectorized && path->secondary_engine_data != nullptr) {
           const auto *params = static_cast<const RapidNestedLoopParameters *>(path->secondary_engine_data);
+          // The physical plan is complete. Publish the corrected join estimate
+          // before consuming the parameters so EXPLAIN and the iterator agree.
+          path->set_num_output_rows(ExecutionSizingRows(path));
           iterator = NewIterator<ShannonBase::Executor::VectorizedNestedLoopIterator>(
               thd, mem_root, std::move(job.children[0]), std::move(job.children[1]), param.join_type,
               param.pfs_batch_mode, GetUsedTables(path, true), GetUsedTables(param.outer, true),
@@ -1045,6 +1048,7 @@ unique_ptr_destroy_only<RowIterator> PathGenerator::CreateIteratorFromAccessPath
           preserve_probe_order = hash_params->preserves_probe_order;
         }
         if (use_vectorized_hash_join) {
+          path->set_num_output_rows(ExecutionSizingRows(path));
           iterator = NewIterator<ShannonBase::Executor::VectorizedHashJoinIterator>(
               thd, mem_root, std::move(job.children[1]), build_tables, estimated_build_rows, std::move(job.children[0]),
               probe_tables, param.store_rowids, param.tables_to_get_rowid_for, Utils::hash_join_memory_budget(thd),

@@ -55,6 +55,9 @@ SELECT STRAIGHT_JOIN SUM(d.a) AS hash_sum FROM fact_key f
 SELECT REGEXP_LIKE(TRACE,'"decision":[[:space:]]*"rapid_hash_probe_correction"[^}]*"costed_probe":[[:space:]]*30[[:space:],}]') AS hash_propagated,
        MISSING_BYTES_BEYOND_MAX_MEM_SIZE AS missing
 FROM information_schema.OPTIMIZER_TRACE;
+# Publish the corrected estimate on the final vectorized join in EXPLAIN.
+--let $plan = query_get_value(EXPLAIN FORMAT=TREE SELECT STRAIGHT_JOIN SUM(f.id) FROM fact_key f JOIN small_pairs p IGNORE INDEX(PRIMARY) ON p.a=f.a AND p.b=f.b WHERE f.id<=100, EXPLAIN, 1)
+--eval SELECT REGEXP_LIKE('$plan','Vectorized inner hash join[^\n]*rows=30[)]') AS physical_estimate
 # Force the MySQL filesort fallback for an expression sort; it must receive
 # the physical estimate.
 SET SESSION debug = '+d,rapid_disable_vectorized_sort';

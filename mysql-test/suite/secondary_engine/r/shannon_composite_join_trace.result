@@ -18,6 +18,8 @@ hash_sum
 6
 hash_propagated	missing
 1	0
+physical_estimate
+1
 sort_estimate	sort_rows
 30	10
 sorted_id
