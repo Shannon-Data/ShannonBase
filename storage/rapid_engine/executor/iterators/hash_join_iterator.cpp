@@ -49,6 +49,7 @@
 #include "sql/opt_trace.h"
 #include "sql/sql_lex.h"
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
+#include "storage/rapid_engine/cost/planning_statistics.h"
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
 #include "storage/rapid_engine/imcs/imcs.h"
 #include "storage/rapid_engine/include/rapid_context.h"
@@ -88,6 +89,8 @@ constexpr size_t kAllocatorOverheadAllowance{CACHE_LINE_SIZE};
 // multi-column length/type byte and the NULL-safe-equality byte.
 constexpr size_t kScalarJoinKeyBufferBytes = DECIMAL_MAX_STR_LENGTH + 2 * sizeof(uint8_t);
 constexpr size_t kStringJoinKeyTagsBytes = sizeof(uint32_t) + sizeof(uint8_t);
+
+size_t AntiBitmapBytes(size_t available) { return std::min<size_t>(available / 32, 128 * SHANNON_KB); }
 
 size_t CeilDivide(size_t value, size_t divisor) { return value / divisor + (value % divisor != 0); }
 
@@ -2398,7 +2401,7 @@ struct FinalizeContext {
   std::atomic<size_t> *next_partition{nullptr};
   size_t partitions{0};
   size_t bucket_count{0};
-  bool unique_build{false};
+  bool scatter_slots{false};
   bool fixed_layout{false};
   bool chained{false};
   bool fail_finalize{false};
@@ -2417,7 +2420,7 @@ const char *VectorizedHashJoinIterator::FinalizePhase(THD *, void *context, size
   auto &next_partition = *ctx.next_partition;
   const size_t partitions = ctx.partitions;
   const size_t bucket_count = ctx.bucket_count;
-  const bool unique_build = ctx.unique_build;
+  const bool scatter_slots = ctx.scatter_slots;
   const bool fixed_layout = ctx.fixed_layout;
   const bool fail_finalize = ctx.fail_finalize;
   const bool direct_key = ctx.direct_key;
@@ -2433,7 +2436,7 @@ const char *VectorizedHashJoinIterator::FinalizePhase(THD *, void *context, size
     auto &part = candidate.partitions[p];
     // A pure antijoin observes only existence. No build row is returned
     // and no residual expression can observe the order of equal keys.
-    if (!unique_build && (m_join_type != JoinType::ANTI || m_extra_condition)) {
+    if (!scatter_slots && (m_join_type != JoinType::ANTI || m_extra_condition)) {
       auto first = refs.begin() + part.begin;
       std::sort(first, first + part.count,
                 [](const RowRef &a, const RowRef &b) { return a.row->ordinal < b.row->ordinal; });
@@ -2445,7 +2448,7 @@ const char *VectorizedHashJoinIterator::FinalizePhase(THD *, void *context, size
       for (size_t i = part.begin; i < part.begin + count; ++i) {
         if (((i - part.begin) & kCancellationCheckMask) == 0 && cancelled.load(std::memory_order_relaxed))
           return nullptr;
-        if (!unique_build) {
+        if (!scatter_slots) {
           const auto &ref = refs[i];
           candidate.locations[i] = {ref.batch->index, static_cast<uint32_t>(ref.row->offset)};
           slots[i] = {ref.row->hash, ref.row->key_offset, static_cast<uint32_t>(i)};
@@ -2461,7 +2464,7 @@ const char *VectorizedHashJoinIterator::FinalizePhase(THD *, void *context, size
           slots[i].next = head ? head - 1 : UINT32_MAX;
           head = static_cast<uint32_t>(i + 1);
         } else {
-          LinkSlot(buckets.data(), slots.data(), index, i, hash, unique_build);
+          LinkSlot(buckets.data(), slots.data(), index, i, hash, scatter_slots);
         }
       }
       continue;
@@ -2787,6 +2790,20 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   constexpr size_t min_rows =
       kMinimumParallelWorkers * Parallel::kMinWindowsPerWorker * Parallel::ParallelSource::kBatchRows;
   if (m_estimated_build_rows > 0 && m_estimated_build_rows < min_rows) return decline("estimated_rows_below_min");
+  // Serial bitmap deduplication can index fewer keys than one parallel
+  // lane would scatter. Statistics guide scheduling only. ReadBuildBatch
+  // still checks every key and keeps values outside the bitmap.
+  if (direct_key && m_join_type == JoinType::ANTI && !m_extra_condition && key_part_count == 1 &&
+      m_join_conditions.front().join_condition()->functype() == Item_func::EQ_FUNC &&
+      dynamic_cast<VectorizedTableScanIterator *>(m_build_batch_input)) {
+    const Field *field = fields[key_parts.front().column];
+    const size_t bits = AntiBitmapBytes(m_aux_memory.limit() - m_aux_memory.used()) * CHAR_BIT;
+    if (field->type() == MYSQL_TYPE_LONG &&
+        Optimizer::PlanningStatistics::FitsDistinctBitmap(thd(), field, bits,
+                                                         m_estimated_build_rows / Parallel::MaxThreads(thd())))
+      return decline("anti_bitmap");
+    if (thd()->is_error()) return 1;
+  }
   auto source = m_build_batch_input->CreateParallelSource(&m_aux_memory, fields);
 
   if (thd()->is_error()) return 1;
@@ -2822,7 +2839,9 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   // Canonical bytes are still needed for hashing, only in worker scratch.
   const size_t stored_key_bytes = direct_key ? 0 : key_bytes;
   const size_t key_length_bytes = direct_key ? 0 : sizeof(uint32_t);
-  const bool scatter_slots = fixed_layout && unique_build;
+  // A pure anti join never returns a build row. Equal keys can share the
+  // unordered scatter path even when the build key is not unique.
+  const bool scatter_slots = fixed_layout && (unique_build || (m_join_type == JoinType::ANTI && !m_extra_condition));
   const size_t payload_bytes =
       scatter_slots ? row_bytes - fields.size() + CeilDivide(fields.size(), CHAR_BIT) : row_bytes;
   const size_t staged_bytes =
@@ -3005,10 +3024,10 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   if (refuse_finalize) withhold_finalize.emplace(&m_build_memory, m_build_memory.limit() - m_build_memory.used());
 
   const size_t cache_bytes = std::max<size_t>(1, CACHE_L2_BYTES / kFinalizeCacheDivisor);
-  // With a unique key there is no sort. Only the buckets need random
+  // With direct scatter there is no sort. Only the buckets need random
   // access during finalize. Larger partitions keep the scatter from
   // writing hundreds of independent streams for the sequential columns.
-  const size_t cache_row_bytes = unique_build ? bucket_bytes_per_row : fixed_bytes + bucket_bytes_per_row;
+  const size_t cache_row_bytes = scatter_slots ? bucket_bytes_per_row : fixed_bytes + bucket_bytes_per_row;
   const size_t cache_partitions = CeilDivide(SaturatingMultiply(rows, cache_row_bytes), cache_bytes);
 
   // Enough parallel work, without shrinking partitions below one input batch.
@@ -3151,7 +3170,7 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
   finalize_context.next_partition = &next_partition;
   finalize_context.partitions = partitions;
   finalize_context.bucket_count = bucket_count;
-  finalize_context.unique_build = unique_build;
+  finalize_context.scatter_slots = scatter_slots;
   finalize_context.fixed_layout = fixed_layout;
   finalize_context.chained = scatter_slots && (rows > bucket_count * kBucketSlots || force_dense);
   finalize_context.fail_finalize = fail_finalize;
@@ -3808,7 +3827,7 @@ bool VectorizedHashJoinIterator::BuildHashTable() {
         anti_column = i;
       }
     }
-    const size_t bytes = std::min<size_t>((m_aux_memory.limit() - m_aux_memory.used()) / 32, 128 * SHANNON_KB);
+    const size_t bytes = AntiBitmapBytes(m_aux_memory.limit() - m_aux_memory.used());
     if (anti_column != SIZE_MAX && bytes && ShannonBase::Utils::Reserve(m_build_selection, m_batch_size))
       ShannonBase::Utils::Allocation([&] { seen.resize(bytes); });
   }

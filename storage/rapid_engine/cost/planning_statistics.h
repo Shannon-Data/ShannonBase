@@ -55,6 +55,7 @@ class PlanningStatistics {
   explicit PlanningStatistics(uint64_t query_id) : m_query_id(query_id) {}
 
   static bool Column(THD *thd, const Field *field, ColumnEstimate *result);
+  static bool FitsDistinctBitmap(THD *thd, const Field *field, size_t bits, double max_distinct);
   static bool Predicate(THD *thd, Item *condition, double *selectivity);
   static double HavingRows(THD *thd, const TABLE *table, Item *condition, double groups);
   static bool Groups(THD *thd, const std::vector<Item *> &keys, double input_rows, double *groups);
