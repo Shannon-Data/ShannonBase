@@ -45,6 +45,29 @@ SELECT JSON_VALID(TRACE) AND
     IF(JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2,
        '"serial_lookup"','"parallel_lookup"')) AS parallel_plan
   FROM information_schema.optimizer_trace;
+# Scalar sums have no grouping order. Preserve every matching detail.
+SET rapid_parallel_workers=1, optimizer_trace='enabled=on';
+SELECT COUNT(*),SUM(v) FROM orders JOIN details ON oid=o WHERE d BETWEEN 1 AND 10;
+SET optimizer_trace='enabled=off';
+SELECT JSON_CONTAINS(JSON_EXTRACT(TRACE,'$**.selected'),'"hash"') AS scalar_scan
+  FROM information_schema.optimizer_trace;
+SET rapid_parallel_workers=4, optimizer_trace='enabled=on';
+SELECT COUNT(*),SUM(v) FROM orders JOIN details ON oid=o WHERE d BETWEEN 1 AND 10;
+SET optimizer_trace='enabled=off';
+SELECT JSON_CONTAINS(JSON_EXTRACT(TRACE,'$**.selected'),
+  IF(JSON_VALUE(TRACE,'$**.rapid_parallel.worker_limit') < 2,
+     '"hash"','"parallel_lookup"')) AS scalar_parallel
+  FROM information_schema.optimizer_trace;
+SET rapid_parallel_workers=1;
+# At the same fanout and probe count, adding a value column increases gather work.
+--let $narrow = query_get_value(EXPLAIN FORMAT=TREE SELECT COUNT(*) FROM orders JOIN details ON oid=o WHERE d BETWEEN 1 AND 6, EXPLAIN, 1)
+--let $wide = query_get_value(EXPLAIN FORMAT=TREE SELECT SUM(v) FROM orders JOIN details ON oid=o WHERE d BETWEEN 1 AND 6, EXPLAIN, 1)
+--eval SELECT LOCATE('index lookup on details', '$narrow') > 0 AND LOCATE('Vectorized inner hash join', '$wide') > 0 AS width_choice
+--let $forced = query_get_value(EXPLAIN FORMAT=TREE SELECT SUM(v) FROM orders JOIN details FORCE INDEX(PRIMARY) ON oid=o WHERE d BETWEEN 1 AND 10, EXPLAIN, 1)
+--eval SELECT LOCATE('index lookup on details', '$forced') > 0 AS forced_lookup
+SET rapid_parallel_workers=4;
+--let $assert_query = SELECT COUNT(*),SUM(v) FROM orders JOIN details FORCE INDEX(PRIMARY) ON oid=o WHERE d BETWEEN 1 AND 10
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 # Moving the lookup input sort to the completed groups must preserve
 # descending order, mixed directions and the outer LIMIT.
 --let $assert_query = SELECT priority,SUM(CASE WHEN region=1 OR region=3 THEN 1 ELSE 0 END) FROM orders JOIN customers ON cust=c GROUP BY priority ORDER BY priority DESC LIMIT 4

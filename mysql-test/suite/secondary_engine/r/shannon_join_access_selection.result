@@ -2,3 +2,15 @@ serial_plan
 1
 parallel_plan
 1
+COUNT(*)	SUM(v)
+2064	30951
+scalar_scan
+1
+COUNT(*)	SUM(v)
+2064	30951
+scalar_parallel
+1
+width_choice
+1
+forced_lookup
+1

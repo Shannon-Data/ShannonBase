@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "sql/item_sum.h"
 #include "sql/opt_hints.h"
 #include "sql/opt_trace.h"
 #include "sql/sql_class.h"
@@ -208,8 +209,9 @@ void JoinAccessSelection::SelectLookup(THD *thd, LocalAgg &agg) {
   const auto keep = [&](const char *reason) { trace.add_alnum("kept", reason); };
   const auto *block = agg.join->query_block;
   const auto *hints = block->opt_hints_qb;
-  if ((agg.strategy != AggregateStrategy::HASH && !agg.can_hash_sorted_loop) || agg.temptable_src || agg.key_set ||
-      agg.hash_output_order || agg.group_by.empty() || (block->active_options() & SELECT_STRAIGHT_JOIN) ||
+  const bool scalar = agg.is_global && agg.group_by.empty();
+  if ((!scalar && (agg.group_by.empty() || (agg.strategy != AggregateStrategy::HASH && !agg.can_hash_sorted_loop))) ||
+      agg.temptable_src || agg.key_set || agg.hash_output_order || (block->active_options() & SELECT_STRAIGHT_JOIN) ||
       (hints && (hints->is_specified(JOIN_ORDER_HINT_ENUM) || hints->is_specified(JOIN_PREFIX_HINT_ENUM) ||
                  hints->is_specified(JOIN_SUFFIX_HINT_ENUM))))
     return keep("aggregate_or_order");
@@ -222,6 +224,19 @@ void JoinAccessSelection::SelectLookup(THD *thd, LocalAgg &agg) {
         filter->condition->has_subquery() || filter->condition->is_non_deterministic())
       return keep("residual");
     leaf = &filter->children.front();
+  }
+
+  // A global aggregate can change input order only for order-independent
+  // expressions. Keep ordered, approximate, DISTINCT and volatile cases.
+  if (scalar) {
+    if (filter || outer->type() != Type::SCAN || agg.aggregates.empty()) return keep("scalar_input");
+    for (Item_func *function : agg.aggregates) {
+      auto *sum = down_cast<Item_sum *>(function);
+      if (sum->has_with_distinct() || sum->is_non_deterministic() || sum->has_subquery() ||
+          (sum->sum_func() != Item_sum::COUNT_FUNC &&
+           (sum->sum_func() != Item_sum::SUM_FUNC || sum->result_type() != DECIMAL_RESULT)))
+        return keep("scalar_expression");
+    }
   }
 
   auto *lookup = (*leaf)->original_path;
@@ -267,7 +282,7 @@ void JoinAccessSelection::SelectLookup(THD *thd, LocalAgg &agg) {
   std::vector<Item *> reduced_keys;
   if (sort && !restore_order) reduced_keys = ReducedGroupKeys(agg, probe);
 
-  if (agg.strategy == AggregateStrategy::STREAMING && reduced_keys.empty()) return keep("group_dependency");
+  if (!scalar && agg.strategy == AggregateStrategy::STREAMING && reduced_keys.empty()) return keep("group_dependency");
 
   // Cost helpers emit individual anonymous trace records, so keep them
   // inside an array even when several build orientations are considered.
@@ -277,6 +292,9 @@ void JoinAccessSelection::SelectLookup(THD *thd, LocalAgg &agg) {
   {
     Opt_trace_array estimates(&thd->opt_trace, "estimates");
     probes = SelectivityEstimator::estimate_output_rows(thd, probe_path);
+    // The scan may have gained a sampled predicate since enumeration.
+    if (scalar && static_cast<ScanTable *>(probe)->prune_predicate && probe->estimated_rows != HA_POS_ERROR)
+      probes = probe->estimated_rows;
     build_outer = Utils::PreferOuterLookupBuild(probe_path, table, probes);
     if (probes > 0 && std::isfinite(probes)) {
       WideningLookupCost(thd, lookup, probes, build_outer, probe_path, &costs);
@@ -326,6 +344,20 @@ void JoinAccessSelection::SelectLookup(THD *thd, LocalAgg &agg) {
   // The newly exposed residual runs against the entire inner scan.
   const double hash =
       hashable ? costs.hash + (filter ? costs.table_rows * RapidCostConstants::kVectorCpuPerRow : 0) : 0;
+  if (scalar) {
+    // Price only the extra scattered range gathers. The base REF cost
+    // already includes positioning, projected cell decoding and staging.
+    // Serial reads cannot overlap random column loads across worker windows.
+    const auto layout = Utils::projected_column_layout(table);
+    if (!hashable || unique || fanout <= 1 || !layout.numeric_only || !(layout.row_bytes > 0))
+      return keep("scalar_lookup");
+    const double bytes = probes * (fanout - 1) * layout.row_bytes;
+    constexpr double kSerialGatherPerByte = 0.004;
+    constexpr double kParallelGatherPerByte = 0.0002;
+    costs.lookup += bytes * kSerialGatherPerByte;
+    if (parallel > 0) parallel += bytes * kParallelGatherPerByte;
+    trace.add("gather_bytes", bytes).add("lookup_workers", workers);
+  }
   const Strategy method = JoinAccessSelection::Choose(costs.lookup + saved_sort, costs.lookup, parallel, hash);
   trace.add_utf8("table", table->s->table_name.str)
       .add("probes", probes)
@@ -375,7 +407,7 @@ void JoinAccessSelection::SelectLookup(THD *thd, LocalAgg &agg) {
   }
 
   if (replacement) {
-    agg.requires_hash_grouping = true;
+    if (!scalar) agg.requires_hash_grouping = true;
     replacement->children[build_outer ? 1 : 0] = std::move(outer);
     replacement->children[build_outer ? 0 : 1] = std::move(loop.children[1]);
 
