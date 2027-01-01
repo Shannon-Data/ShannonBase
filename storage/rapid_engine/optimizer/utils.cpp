@@ -343,7 +343,7 @@ bool is_equality_comparison(Imcs::PredicateOperator op) {
 }
 }  // namespace
 
-LikePatternInfo AnalyzeLikePattern(const Item_func *like_func) {
+static LikePatternInfo ParseLikePattern(const Item_func *like_func, std::string *contains) {
   LikePatternInfo info;
   if (like_func == nullptr || like_func->functype() != Item_func::LIKE_FUNC || like_func->argument_count() < 2)
     return info;
@@ -360,8 +360,7 @@ LikePatternInfo AnalyzeLikePattern(const Item_func *like_func) {
   if (pattern == nullptr || pattern->length() == 0) return info;
 
   info.constant = true;
-  // Inspect the pattern in place; only an eligible prefix needs to outlive the
-  // caller's val_str() buffer, so it is the only thing copied.
+  // Copy only simple literals that must outlive the val_str() buffer.
   std::string_view value(pattern->ptr(), pattern->length());
   info.leading_wildcard = value.front() == '%';
   info.trailing_wildcard = value.back() == '%';
@@ -370,6 +369,7 @@ LikePatternInfo AnalyzeLikePattern(const Item_func *like_func) {
   // other wildcards in the literal part.
   if (value.size() >= 2 && info.trailing_wildcard) {
     value.remove_suffix(1);
+    if (info.leading_wildcard && contains && like_func->argument_count() == 2) value.remove_prefix(1);
     bool valid = !value.empty();
     for (char c : value) {
       if (c == '%' || c == '_' || c == '\\') {
@@ -377,7 +377,9 @@ LikePatternInfo AnalyzeLikePattern(const Item_func *like_func) {
         break;
       }
     }
-    if (valid) {
+    if (valid && info.leading_wildcard && contains) {
+      contains->assign(value);
+    } else if (valid) {
       info.prefix.assign(value.data(), value.size());
       info.prefix_eligible = true;
     }
@@ -385,15 +387,25 @@ LikePatternInfo AnalyzeLikePattern(const Item_func *like_func) {
   return info;
 }
 
+LikePatternInfo AnalyzeLikePattern(const Item_func *like_func) { return ParseLikePattern(like_func, nullptr); }
+
 double like_pattern_selectivity(const Item_func *like_func) {
-  // A leading wildcard forces a substring search over the whole column, which
-  // in practice matches far less than a prefix does; an anchored pattern is
-  // closer to an equality. Neither is derived from statistics -- these are the
-  // conventional defaults, and they exist to be less wrong than a flat 0.5.
   constexpr double kContainsSelectivity{0.05};
   constexpr double kAnchoredSelectivity{0.1};
 
-  const LikePatternInfo pattern = AnalyzeLikePattern(like_func);
+  std::string contains;
+  const LikePatternInfo pattern = ParseLikePattern(like_func, &contains);
+  // A leading wildcard cannot prune storage ranges. The sampled match
+  // fraction still matters when pricing repeated inner index probes.
+  if (!contains.empty() && pattern.field && pattern.field->table) {
+    auto *table = rpd_lookup_func()(pattern.field->table);
+    const auto *stats = table ? table->get_column_stats(pattern.field->field_index()) : nullptr;
+    const auto *cs = pattern.field->charset();
+    double estimate;
+    if (stats && cs && stats->estimate_like_literal_selectivity(
+                           contains, !(cs->state & (MY_CS_CSSORT | MY_CS_BINSORT)), true, &estimate))
+      return estimate;
+  }
   if (!pattern.constant) return kAnchoredSelectivity;
   return (pattern.leading_wildcard && pattern.trailing_wildcard) ? kContainsSelectivity : kAnchoredSelectivity;
 }

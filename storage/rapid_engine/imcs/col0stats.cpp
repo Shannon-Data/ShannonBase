@@ -29,6 +29,7 @@
 #include "storage/rapid_engine/imcs/col0stats.h"
 
 #include <limits.h>
+#include <algorithm>
 #include <cassert>
 #include <iostream>
 #include <random>
@@ -655,7 +656,12 @@ double ColumnStatistics::estimate_null_selectivity() const {
 }
 bool ColumnStatistics::estimate_like_prefix_selectivity(std::string_view prefix, bool case_insensitive,
                                                         double *selectivity) const {
-  if (!selectivity || prefix.empty() || !m_string_stats) return false;
+  return estimate_like_literal_selectivity(prefix, case_insensitive, false, selectivity);
+}
+
+bool ColumnStatistics::estimate_like_literal_selectivity(std::string_view literal, bool case_insensitive, bool contains,
+                                                         double *selectivity) const {
+  if (!selectivity || literal.empty() || !m_string_stats) return false;
 
   std::lock_guard<std::mutex> lk(m_string_mutex);
   const auto &samples = m_string_stats->samples;
@@ -664,17 +670,13 @@ bool ColumnStatistics::estimate_like_prefix_selectivity(std::string_view prefix,
   auto ascii_lower = [](unsigned char c) -> unsigned char {
     return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : c;
   };
-  auto matches = [&](const std::string &value) {
-    if (value.size() < prefix.size()) return false;
-
-    if (!case_insensitive) return std::string_view(value).substr(0, prefix.size()) == prefix;
-
-    for (size_t i = 0; i < prefix.size(); ++i) {
-      if (ascii_lower(static_cast<unsigned char>(value[i])) != ascii_lower(static_cast<unsigned char>(prefix[i])))
-        return false;
-    }
-
-    return true;
+  const auto equal = [&](unsigned char a, unsigned char b) {
+    return case_insensitive ? ascii_lower(a) == ascii_lower(b) : a == b;
+  };
+  const auto matches = [&](std::string_view value) {
+    if (value.size() < literal.size()) return false;
+    if (!contains) return std::equal(literal.begin(), literal.end(), value.begin(), equal);
+    return std::search(value.begin(), value.end(), literal.begin(), literal.end(), equal) != value.end();
   };
 
   size_t matched{0};
