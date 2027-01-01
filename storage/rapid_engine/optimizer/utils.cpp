@@ -402,8 +402,9 @@ double like_pattern_selectivity(const Item_func *like_func) {
     const auto *stats = table ? table->get_column_stats(pattern.field->field_index()) : nullptr;
     const auto *cs = pattern.field->charset();
     double estimate;
-    if (stats && cs && stats->estimate_like_literal_selectivity(
-                           contains, !(cs->state & (MY_CS_CSSORT | MY_CS_BINSORT)), true, &estimate))
+    if (stats && cs &&
+        stats->estimate_like_literal_selectivity(contains, !(cs->state & (MY_CS_CSSORT | MY_CS_BINSORT)), true,
+                                                 &estimate))
       return estimate;
   }
   if (!pattern.constant) return kAnchoredSelectivity;

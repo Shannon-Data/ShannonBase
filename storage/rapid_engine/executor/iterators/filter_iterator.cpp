@@ -618,8 +618,10 @@ class VectorizedFilterIterator::FilterSource::LocalState final : public Parallel
 
       const size_t count = chunk.selection.empty() ? chunk.rows : chunk.selection.size();
       m_kept.clear();
-      if (m_expressions.size() == 2 &&
-          m_expressions[0].SelectDateRange(m_expressions[1], chunk.columns, count, chunk.selection, m_kept)) {
+      if ((m_expressions.size() == 1 &&
+           m_expressions[0].SelectDateComparison(chunk.columns, count, chunk.selection, m_kept)) ||
+          (m_expressions.size() == 2 &&
+           m_expressions[0].SelectDateRange(m_expressions[1], chunk.columns, count, chunk.selection, m_kept))) {
         if (m_kept.empty()) continue;
         chunk.selection.swap(m_kept);
         return Parallel::ParallelResultType::kHaveMoreOutput;

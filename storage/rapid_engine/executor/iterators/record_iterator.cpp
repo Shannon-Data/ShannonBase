@@ -1159,7 +1159,7 @@ LookupJoinSource::LocalState::LocalState(LookupJoinSource *source, Parallel::Exe
   m_ids.resize(LookupJoinSource::kOrdinalStride);
   m_key.reserve(source->m_descriptor != nullptr ? source->m_descriptor->max_art_key_length : 0);
   m_slot_rowids.reserve(LookupJoinSource::kMaxCandidates);
-  if (!source->m_residual_programs.empty()) m_slot_outer_phys.reserve(LookupJoinSource::kMaxCandidates);
+  if (!source->m_residual_programs.empty()) m_slot_window_row.reserve(LookupJoinSource::kMaxCandidates);
 }
 
 bool LookupJoinSource::LocalState::Init(Parallel::ExecutionContext &context) {
@@ -1391,7 +1391,7 @@ bool LookupJoinSource::LocalState::LoadIds(Parallel::ExecutionContext &context) 
 bool LookupJoinSource::LocalState::BuildWindow(Parallel::ExecutionContext &context) {
   m_window_rows.clear();
   m_slot_rowids.clear();
-  m_slot_outer_phys.clear();
+  m_slot_window_row.clear();
   m_window_loaded = false;
   m_emit_row = m_emit_slot = 0;
   m_emit_found = false;
@@ -1446,7 +1446,7 @@ bool LookupJoinSource::LocalState::BuildWindow(Parallel::ExecutionContext &conte
     window_row.slot_count = m_ids_count;
     m_window_rows.push_back(window_row);
     m_slot_rowids.insert(m_slot_rowids.end(), m_ids.begin(), m_ids.begin() + m_ids_count);
-    if (!m_residuals.empty()) m_slot_outer_phys.insert(m_slot_outer_phys.end(), m_ids_count, row);
+    if (!m_residuals.empty()) m_slot_window_row.insert(m_slot_window_row.end(), m_ids_count, m_window_rows.size() - 1);
     slots += m_ids_count;
     ++m_outer_pos;
     if (slots >= LookupJoinSource::kMaxCandidates) break;
@@ -1469,8 +1469,16 @@ bool LookupJoinSource::LocalState::BuildWindow(Parallel::ExecutionContext &conte
       for (row_id_t id : m_slot_rowids) emit(id);
     };
 
+    // A semi or anti join needs only the first passing candidate. IMCU
+    // visits can arrive out of order, so still test earlier logical slots.
+    const bool existence = m_source->m_type == JoinType::SEMI || m_source->m_type == JoinType::ANTI;
+    size_t matched = SIZE_MAX;
     auto accept = [&](size_t slot, const std::vector<const uchar *> &cells) {
-      return !m_residual_retry && ResidualPass(cells, m_slot_outer_phys[slot]);
+      const size_t index = m_slot_window_row[slot];
+      if (existence && matched < slot && m_slot_window_row[matched] == index) return false;
+      if (m_residual_retry || !ResidualPass(cells, m_window_rows[index].outer_phys)) return false;
+      matched = slot;
+      return true;
     };
     const bool read =
         m_residuals.empty()

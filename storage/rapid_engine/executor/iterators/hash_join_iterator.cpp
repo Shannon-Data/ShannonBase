@@ -2800,7 +2800,7 @@ int VectorizedHashJoinIterator::BuildParallelHashTable() {
     const size_t bits = AntiBitmapBytes(m_aux_memory.limit() - m_aux_memory.used()) * CHAR_BIT;
     if (field->type() == MYSQL_TYPE_LONG &&
         Optimizer::PlanningStatistics::FitsDistinctBitmap(thd(), field, bits,
-                                                         m_estimated_build_rows / Parallel::MaxThreads(thd())))
+                                                          m_estimated_build_rows / Parallel::MaxThreads(thd())))
       return decline("anti_bitmap");
     if (thd()->is_error()) return 1;
   }

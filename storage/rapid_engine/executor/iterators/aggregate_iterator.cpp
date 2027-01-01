@@ -5457,8 +5457,8 @@ void VectorizedAggregateIterator::ResolveGroupKeyFields() {
     for (ORDER *order = m_hash_output_order; order; order = order->next) {
       Item *expression = (*order->item)->real_item();
       auto *extract = dynamic_cast<Item_extract *>(expression);
-      const bool year = extract && extract->int_type == INTERVAL_YEAR &&
-                        extract->arguments()[0]->type() == Item::FIELD_ITEM;
+      const bool year =
+          extract && extract->int_type == INTERVAL_YEAR && extract->arguments()[0]->type() == Item::FIELD_ITEM;
       if (WalkItem(expression, enum_walk::PREFIX, [&](Item *item) {
             if (item->type() != Item::FIELD_ITEM) return false;
             Field *field = down_cast<Item_field *>(item)->field;
