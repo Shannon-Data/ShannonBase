@@ -30,6 +30,13 @@ SET SESSION debug='+d,rapid_require_batch_expression';
 --let $assert_query = SELECT fact.g,SUM(CASE WHEN dim.s='d1' OR dim.s='d2' THEN 1 ELSE 0 END) FROM fact JOIN dim ON fact.g=dim.id GROUP BY fact.g
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 
+# An unknown LIKE takes ELSE, while a matching NULL product stays NULL.
+--let $assert_query = SELECT SUM(CASE WHEN dim.s LIKE 'd1%' THEN fact.d*(1-dim.d) ELSE 0 END),SUM(fact.d*(1-dim.d)) FROM fact JOIN dim ON fact.g=dim.id
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT g,SUM(CASE WHEN s LIKE 'V_' THEN d*(1-d) ELSE 0 END) FROM fact GROUP BY g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT SUM(CASE WHEN s LIKE 'v%' THEN d ELSE 0 END) FROM fact WHERE id<0
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 --let $rapid_stats_action = end
 --let $rapid_stats_field = expression_rows
 --source suite/secondary_engine/include/rapid_stats_check.inc

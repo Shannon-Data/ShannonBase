@@ -5240,10 +5240,12 @@ bool VectorizedAggregateIterator::SetupBatchChunks() {
   }
 
   for (auto &info : m_vectorizer.aggregate_infos) {
-    if (!info.value_expr || info.expression_fields.size() != 1) continue;
-
-    auto it = m_batch_dictionaries.find(info.expression_fields.front());
-    if (it != m_batch_dictionaries.end()) info.expression.CompileDictionaryCase(info.value_expr, *it->second);
+    if (!info.value_expr) continue;
+    for (Field *field : info.expression_fields) {
+      auto it = m_batch_dictionaries.find(field);
+      if (it != m_batch_dictionaries.end() && info.expression.CompileDictionaryCase(info.value_expr, *it->second))
+        break;
+    }
   }
 
   // A column consumed only by COUNT/SUM/MIN/MAX can be reduced by the scan.
