@@ -1589,6 +1589,26 @@ static bool AppendPhysicalColumns(Rapid_scan_context &context, size_t start, con
     if (!context.row_buffer[i]) return false;
   }
 
+  // A nearly full selection often has just a few holes. Discover runs
+  // once for all projected columns. Arbitrary index order and fragmented
+  // selections can always fall back to the exact-width gather below.
+  std::array<size_t, 64> ends;
+  size_t runs = 0;
+  if (offsets && count >= 16 && span >= count && span - count <= count / 16) {
+    for (size_t i = 1; i < count; ++i) {
+      if (offsets[i] == offsets[i - 1] + 1) continue;
+      if (runs == ends.size() - 1) {
+        runs = ends.size();
+        break;
+      }
+      ends[runs++] = i;
+    }
+    if (runs < ends.size() && runs + 1 <= count / 16)
+      ends[runs++] = count;
+    else
+      runs = 0;
+  }
+
   for (size_t i = 0; i < context.proj_cus.size(); ++i) {
     auto &chunk = target(i);
     const size_t width = chunk.width();
@@ -1596,27 +1616,40 @@ static bool AppendPhysicalColumns(Rapid_scan_context &context, size_t start, con
     uchar *dst = chunk.mutable_data_base() + chunk.size() * width;
     if (!offsets) {
       std::memcpy(dst, src, count * width);
+    } else if (runs) {
+      size_t begin = 0;
+      for (size_t run = 0; run < runs; ++run) {
+        std::memcpy(dst + begin * width, src + offsets[begin] * width, (ends[run] - begin) * width);
+        begin = ends[run];
+      }
     } else {
       // Dispatch once per selected column. DATE and packed DECIMAL slots
       // need exact-width loads even at the end of the CU.
-      const auto gather = [&](size_t bytes) {
+      const auto gather = [&]<size_t Width>() {
+        const size_t bytes = Width ? Width : width;
         for (size_t j = 0; j < count; ++j) std::memcpy(dst + j * bytes, src + offsets[j] * bytes, bytes);
       };
       switch (width) {
+        case 1:
+          gather.template operator()<1>();
+          break;
+        case 2:
+          gather.template operator()<2>();
+          break;
         case 3:
-          gather(3);
+          gather.template operator()<3>();
           break;
         case 4:
-          gather(4);
+          gather.template operator()<4>();
           break;
         case 7:
-          gather(7);
+          gather.template operator()<7>();
           break;
         case 8:
-          gather(8);
+          gather.template operator()<8>();
           break;
         default:
-          gather(width);
+          gather.template operator()<0>();
       }
     }
     // clear() reuses the bitmap. Preserve earlier rows in the first byte.
