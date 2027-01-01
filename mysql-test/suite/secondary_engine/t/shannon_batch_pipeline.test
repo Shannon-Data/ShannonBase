@@ -23,6 +23,10 @@ SET optimizer_switch='hypergraph_optimizer=on';
 --let $assert_ordered = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 
+# Exercise nearly dense projected runs on either side of a missing row.
+--let $assert_query = SELECT id,s FROM t WHERE id<>127 AND id<>2049 AND id<>4999
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+
 # A grouped derived table adds a stream and record adapter below the cache.
 # Leave room for the parent sort and both LIMIT iterators.
 --let $assert_query = SELECT a.id,d.mv FROM t a JOIN (SELECT b.k,MIN(c.v) mv FROM t b JOIN t c ON c.id=b.id GROUP BY b.k) d ON d.k=a.k JOIN t e ON e.id=a.id WHERE e.v>0 ORDER BY d.mv,a.id LIMIT 37
