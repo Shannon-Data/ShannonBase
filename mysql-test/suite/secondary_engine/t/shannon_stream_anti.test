@@ -38,6 +38,11 @@ INSERT INTO events VALUES (70001,1,-1,NULL,NULL),(70002,3,-2,NULL,NULL);
 ALTER TABLE events SECONDARY_LOAD;
 SET rapid_parallel_workers=4;
 SET use_secondary_engine=FORCED;
+# The parallel pure anti build may discard duplicate order. A NULL probe
+# survives and a residual predicate must still inspect matching payloads.
+--let $assert_query = SELECT p.id FROM p WHERE NOT EXISTS (SELECT 1 FROM events e WHERE p.k=e.k)
+--let $assert_queries_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 --let $assert_query = SELECT p.id FROM p WHERE NOT EXISTS (SELECT 1 FROM events e WHERE p.k=e.k AND p.v<>e.v AND e.d1>e.d2)
 --let $assert_queries_off = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc

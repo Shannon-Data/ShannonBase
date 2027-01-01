@@ -93,6 +93,13 @@ bool PlanningStatistics::Column(THD *thd, const Field *field, ColumnEstimate *re
   return true;
 }
 
+bool PlanningStatistics::FitsDistinctBitmap(THD *thd, const Field *field, size_t bits, double max_distinct) {
+  auto *planning = For(thd);
+  const auto *stats = planning ? planning->Find(field) : nullptr;
+  return stats && stats->ndv > 0 && stats->ndv < max_distinct && stats->minimum >= 0 &&
+         stats->maximum >= stats->minimum && stats->maximum < bits;
+}
+
 bool PlanningStatistics::Groups(THD *thd, const std::vector<Item *> &keys, double input_rows, double *groups) {
   if (!groups || !std::isfinite(input_rows) || input_rows < 0 || keys.empty()) return false;
 
