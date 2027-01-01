@@ -54,8 +54,7 @@ bool Rescale(int128_t value, unsigned scale, int128_t *result) {
 constexpr uint8_t kUnknownCode = 2;
 constexpr size_t kMaxCaseCodes = 1u << 16;
 
-// Admit a single searched WHEN with literal signed integer results. Neither
-// branch can throw or produce warnings when evaluated for an unselected row.
+// A dictionary condition is evaluated once per code on the coordinator.
 // logic is UNKNOWN_FUNC at the top level, or the enclosing condition's
 // COND_AND_FUNC/COND_OR_FUNC for a term of that condition.
 bool CaseCondition(Item *condition, Field **column, Item_func::Functype logic = Item_func::UNKNOWN_FUNC,
@@ -79,6 +78,7 @@ bool CaseCondition(Item *condition, Field **column, Item_func::Functype logic = 
   auto *cmp = dynamic_cast<Item_bool_func2 *>(condition);
   if (!cmp || cmp->argument_count() != 2) return false;
   switch (cmp->functype()) {
+    case Item_func::LIKE_FUNC:
     case Item_func::EQ_FUNC:
     case Item_func::NE_FUNC:
     case Item_func::LT_FUNC:
@@ -97,7 +97,9 @@ bool CaseCondition(Item *condition, Field **column, Item_func::Functype logic = 
   Field *field = down_cast<Item_field *>(lhs)->field;
   if (!field || (*column && *column != field)) return false;
   *column = field;
-  if (cmp->compare_type() != STRING_RESULT)
+  const auto *like = dynamic_cast<Item_func_like *>(cmp);
+  if (like && (field->type() != MYSQL_TYPE_VARCHAR || !like->escape_is_evaluated())) return false;
+  if (!like && cmp->compare_type() != STRING_RESULT)
     return !mask && (cmp->compare_type() == INT_RESULT || cmp->compare_type() == DECIMAL_RESULT) &&
            (rhs->type() == Item::INT_ITEM || rhs->type() == Item::DECIMAL_ITEM) &&
            (lhs->result_type() == INT_RESULT || lhs->result_type() == DECIMAL_RESULT) && !lhs->unsigned_flag &&
@@ -105,13 +107,13 @@ bool CaseCondition(Item *condition, Field **column, Item_func::Functype logic = 
 
   const auto *cs = field->charset();
   if ((field->type() != MYSQL_TYPE_STRING && field->type() != MYSQL_TYPE_VARCHAR) || rhs->type() != Item::STRING_ITEM ||
-      cmp->compare_collation() != cs || rhs->collation.collation != cs ||
-      (cmp->functype() != Item_func::EQ_FUNC && cmp->functype() != Item_func::NE_FUNC))
+      cmp->compare_collation() != cs || (!like && rhs->collation.collation != cs) ||
+      (!like && cmp->functype() != Item_func::EQ_FUNC && cmp->functype() != Item_func::NE_FUNC))
     return false;
   if (!mask) return true;
 
   String scratch;
-  String *literal = rhs->val_str(&scratch);
+  String *literal = like ? eval_string_arg(cs, rhs, &scratch) : rhs->val_str(&scratch);
   if (!literal) return false;
   for (size_t id = 1; id < mask->size(); ++id) {
     auto value = dictionary->get_view(id);
@@ -122,9 +124,17 @@ bool CaseCondition(Item *condition, Field **column, Item_func::Functype logic = 
 
     if (field->type() == MYSQL_TYPE_STRING) value = value.substr(0, cs->cset->lengthsp(cs, value.data(), value.size()));
 
-    const bool equal = cs->coll->strnncollsp(cs, reinterpret_cast<const uchar *>(value.data()), value.size(),
-                                             reinterpret_cast<const uchar *>(literal->ptr()), literal->length()) == 0;
-    const bool match = equal == (cmp->functype() == Item_func::EQ_FUNC);
+    bool match;
+    if (like) {
+      const int escape = like->escape();
+      match = my_wildcmp(cs, value.data(), value.data() + value.size(), literal->ptr(),
+                         literal->ptr() + literal->length(), escape, escape == '_' ? -1 : '_',
+                         escape == '%' ? -1 : '%') == 0;
+    } else {
+      const bool equal = cs->coll->strnncollsp(cs, reinterpret_cast<const uchar *>(value.data()), value.size(),
+                                               reinterpret_cast<const uchar *>(literal->ptr()), literal->length()) == 0;
+      match = equal == (cmp->functype() == Item_func::EQ_FUNC);
+    }
     if (logic == Item_func::COND_AND_FUNC)
       (*mask)[id] &= match;
     else
@@ -132,17 +142,43 @@ bool CaseCondition(Item *condition, Field **column, Item_func::Functype logic = 
   }
   return true;
 }
+
+// Both arms run before selection. Exclude conversions, division, integer
+// arithmetic and scale truncation that could warn on an unselected row.
+bool ExactCaseArm(Item *item, unsigned depth = 0) {
+  if (depth > 16 || item->unsigned_flag || item->decimal_precision() > kMaxExactPrecision) return false;
+  if (item->type() == Item::INT_ITEM || item->type() == Item::DECIMAL_ITEM) return true;
+  if (item->result_type() != DECIMAL_RESULT) return false;
+  if (item->type() == Item::FIELD_ITEM) return item->data_type() == MYSQL_TYPE_NEWDECIMAL;
+  if (item->type() != Item::FUNC_ITEM) return false;
+  auto *func = down_cast<Item_func *>(item);
+  const auto op = func->functype();
+  if (op != Item_func::PLUS_FUNC && op != Item_func::MINUS_FUNC && op != Item_func::MUL_FUNC) return false;
+  Item **args = func->arguments();
+  if (!ExactCaseArm(args[0], depth + 1) || !ExactCaseArm(args[1], depth + 1)) return false;
+  const auto scale = op == Item_func::MUL_FUNC ? args[0]->decimals + args[1]->decimals
+                                               : std::max(args[0]->decimals, args[1]->decimals);
+  return scale == item->decimals;
+}
 }  // namespace
 
 bool VectorizedExpression::SupportsCase(Item *expression) {
   auto *item = dynamic_cast<Item_func_case *>(expression);
   if (!item || item->get_first_expr_num() != -1 || item->get_else_expr_num() != 2 || item->argument_count() != 3 ||
-      item->result_type() != INT_RESULT || item->unsigned_flag)
+      item->unsigned_flag)
     return false;
 
-  for (size_t i = 1; i <= 2; ++i) {
-    Item *arm = item->arguments()[i];
-    if ((arm->type() != Item::INT_ITEM && arm->type() != Item::NULL_ITEM) || arm->unsigned_flag) return false;
+  if (item->result_type() == DECIMAL_RESULT) {
+    Item **args = item->arguments();
+    if (args[2]->type() != Item::INT_ITEM || args[2]->unsigned_flag || args[2]->val_int() != 0 ||
+        args[1]->result_type() != DECIMAL_RESULT || args[1]->decimals != item->decimals || !ExactCaseArm(args[1]))
+      return false;
+  } else {
+    if (item->result_type() != INT_RESULT) return false;
+    for (size_t i = 1; i <= 2; ++i) {
+      Item *arm = item->arguments()[i];
+      if ((arm->type() != Item::INT_ITEM && arm->type() != Item::NULL_ITEM) || arm->unsigned_flag) return false;
+    }
   }
   Field *column = nullptr;
   return CaseCondition(item->arguments()[0], &column) && column;
@@ -302,7 +338,8 @@ bool VectorizedExpression::Compile(Item *expression) {
     auto **args = down_cast<Item_func_case *>(expression)->arguments();
     Node result;
     result.op = Op::CASE_WHEN;
-    result.integer = true;
+    result.integer = expression->result_type() == INT_RESULT;
+    result.scale = result.integer ? 0 : expression->decimals;
     Node test;
     if (!CaseCondition(args[0], &test.field)) return false;
 
@@ -731,13 +768,21 @@ bool VectorizedExpression::EvaluateWithPrefix(const std::pmr::vector<ColumnChunk
     }
 
     if (node.op == Op::CASE_WHEN) {
+      // The ELSE literal immediately follows the complete THEN subtree.
       const auto &yes = m_nodes[node.right].constant;
       const auto &no = m_nodes[node.right + 1].constant;
       for (size_t row = 0; row < rows; ++row) {
         const size_t pos = node.left * rows + row;
-        const auto &arm = !m_nulls[pos] && m_numbers[pos] ? yes : no;
-        out[row] = arm.number;
-        out_null[row] = arm.is_null;
+        const bool take = !m_nulls[pos] && m_numbers[pos];
+        if (take && m_nodes[node.right].op != Op::CONSTANT) {
+          const size_t source = node.right * rows + row;
+          out[row] = m_numbers[source];
+          out_null[row] = m_nulls[source];
+        } else {
+          const auto &arm = take ? yes : no;
+          out[row] = arm.number;
+          out_null[row] = arm.is_null;
+        }
       }
       continue;
     }
