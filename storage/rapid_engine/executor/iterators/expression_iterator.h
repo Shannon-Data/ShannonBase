@@ -67,6 +67,9 @@ class VectorizedExpression {
     uint32_t span;
   };
   [[nodiscard]] bool GetDateRange(const VectorizedExpression &other, DateRange *range) const;
+  [[nodiscard]] bool SelectDateComparison(const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
+                                          const std::pmr::vector<uint32_t> &selection,
+                                          std::pmr::vector<uint32_t> &kept) const;
   [[nodiscard]] bool SelectDateRange(const VectorizedExpression &other, const std::pmr::vector<ColumnChunk> &chunks,
                                      size_t rows, const std::pmr::vector<uint32_t> &selection,
                                      std::pmr::vector<uint32_t> &kept) const;

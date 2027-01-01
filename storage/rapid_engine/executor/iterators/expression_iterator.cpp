@@ -127,9 +127,9 @@ bool CaseCondition(Item *condition, Field **column, Item_func::Functype logic = 
     bool match;
     if (like) {
       const int escape = like->escape();
-      match = my_wildcmp(cs, value.data(), value.data() + value.size(), literal->ptr(),
-                         literal->ptr() + literal->length(), escape, escape == '_' ? -1 : '_',
-                         escape == '%' ? -1 : '%') == 0;
+      match =
+          my_wildcmp(cs, value.data(), value.data() + value.size(), literal->ptr(), literal->ptr() + literal->length(),
+                     escape, escape == '_' ? -1 : '_', escape == '%' ? -1 : '%') == 0;
     } else {
       const bool equal = cs->coll->strnncollsp(cs, reinterpret_cast<const uchar *>(value.data()), value.size(),
                                                reinterpret_cast<const uchar *>(literal->ptr()), literal->length()) == 0;
@@ -668,6 +668,38 @@ bool VectorizedExpression::GetDateRange(const VectorizedExpression &other, DateR
   const auto lower = static_cast<uint32_t>(std::clamp(m_nodes[1].constant.number, int128_t{0}, end));
   const auto upper = static_cast<uint32_t>(std::clamp(other.m_nodes[1].constant.number, int128_t{0}, end));
   *range = {m_nodes[0].field, lower, upper > lower ? upper - lower : 0};
+  return true;
+}
+
+// Two packed DATE columns have the same order as their decoded values.
+// Filter directly into the selection without building three int128 vectors.
+bool VectorizedExpression::SelectDateComparison(const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
+                                                const std::pmr::vector<uint32_t> &selection,
+                                                std::pmr::vector<uint32_t> &kept) const {
+  if (m_nodes.size() != 3 || (m_nodes[2].op != Op::GT && m_nodes[2].op != Op::LT)) return false;
+  const ColumnChunk *dates[2]{};
+  for (size_t i = 0; i < 2; ++i) {
+    const auto &node = m_nodes[i];
+    if (node.op != Op::FIELD || !node.field || node.field->real_type() != MYSQL_TYPE_NEWDATE) return false;
+    for (const auto &chunk : chunks) {
+      if (chunk.valid() && chunk.source_field() == node.field && chunk.width() == 3) {
+        dates[i] = &chunk;
+        break;
+      }
+    }
+    if (!dates[i]) return false;
+  }
+  if (m_nodes[2].op == Op::LT) std::swap(dates[0], dates[1]);
+  kept.resize(rows);
+  size_t count = 0;
+  for (size_t i = 0; i < rows; ++i) {
+    const size_t row = selection.empty() ? i : selection[i];
+    if (row >= dates[0]->size() || row >= dates[1]->size()) return false;
+    if (dates[0]->nullable_fast(row) || dates[1]->nullable_fast(row)) continue;
+    kept[count] = row;
+    count += uint3korr(dates[0]->data_fast(row)) > uint3korr(dates[1]->data_fast(row));
+  }
+  kept.resize(count);
   return true;
 }
 

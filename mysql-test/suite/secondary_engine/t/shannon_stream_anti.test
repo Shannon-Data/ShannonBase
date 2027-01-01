@@ -58,6 +58,12 @@ SET rapid_parallel_workers=4;
 --let $assert_query = SELECT COUNT(*) FROM events WHERE d1>d2
 --let $assert_queries_off = 1
 --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT SUM(id) FROM events WHERE d2<d1
+--let $assert_queries_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT COUNT(*) FROM events e WHERE e.d1>e.d2 AND EXISTS (SELECT 1 FROM b WHERE b.k=e.k AND b.v<>e.v)
+--let $assert_queries_off = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
 SET use_secondary_engine=OFF;
 SET rapid_parallel_workers=DEFAULT;
 SET cte_max_recursion_depth=DEFAULT;

@@ -319,7 +319,7 @@ class LookupJoinSource::LocalState final : public Parallel::LocalSourceState {
   std::vector<row_id_t> m_ids;
   std::vector<WindowRow> m_window_rows;
   std::vector<row_id_t> m_slot_rowids;
-  std::vector<size_t> m_slot_outer_phys;
+  std::vector<size_t> m_slot_window_row;
   size_t m_ids_count{0};
   size_t m_outer_count{0}, m_outer_pos{0}, m_outer_phys{0};
   size_t m_emit_row{0}, m_emit_slot{0};
