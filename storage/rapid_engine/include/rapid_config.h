@@ -39,6 +39,17 @@ namespace Utils {
 class MemoryPool;
 }  // namespace Utils
 
+// This is use for Rapid cluster in future. in next, we will build up a AP clust
+// for ShannonBase.
+enum class RPD_NODE_ROLE {
+  // meta node and primary role, name node.
+  NODE_PRIMARY_NODE = 0,
+  // secondary node: data node
+  NODE_SECONDARY_NODE
+};
+
+enum class OPER_TYPE : uint8 { OPER_NONE = 0, OPER_INSERT, OPER_UPDATE, OPER_DELETE };
+
 struct SHANNON_ALIGNAS RpdEngineConfig {
   /**
    * whether to enable schema embedding, for user to query table schema via natual language.

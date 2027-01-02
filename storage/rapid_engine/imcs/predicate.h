@@ -603,6 +603,14 @@ class Simple_Predicate : public Predicate {
 
   bool has_mysql_like() const { return m_like_oper.has_value(); }
 
+  // Prefix membership carries its width in the otherwise unused scalar operand.
+  int prefix_length() const {
+    if (m_oper != PredicateOperator::IN || value.type != PredicateValueType::INT64 || value.int_value <= 0 ||
+        value.int_value > 255)
+      return 0;
+    return static_cast<int>(value.int_value);
+  }
+
   std::shared_ptr<const std::vector<uint8_t>> dictionary_mask(const std::shared_ptr<Compress::Dictionary> &dictionary,
                                                               size_t max_entries = size_t{1} << 22) const;
 

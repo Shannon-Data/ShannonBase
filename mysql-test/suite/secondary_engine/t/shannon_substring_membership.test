@@ -1,0 +1,73 @@
+# substr(col, 1, N) IN (...) lowers to a scan prefix-membership predicate on
+# binary single-byte columns, and keeps SQL evaluation for everything else.
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF;
+CREATE TABLE phone_prefix (
+  id INT PRIMARY KEY,
+  phone CHAR(15) CHARACTER SET latin1 COLLATE latin1_bin,
+  acct DECIMAL(15,2)
+) SECONDARY_ENGINE=rapid;
+INSERT INTO phone_prefix VALUES
+ (1,'1312345',10.00),(2,'3112345',-1.00),(3,'1712345',20.00),(4,'9912345',30.00),
+ (5,'1',40.00),(6,'13',50.00),(7,'13',60.00),(8,NULL,70.00),(9,'131',80.00),
+ (10,'173',90.00),(11,'3112',100.00);
+ALTER TABLE phone_prefix SECONDARY_LOAD;
+SET optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED,
+    secondary_engine_cost_threshold=0,optimizer_trace='enabled=on',
+    optimizer_trace_max_mem_size=1048576;
+--enable_query_log
+SELECT COUNT(*) AS matched, SUM(acct) AS total
+FROM phone_prefix WHERE substr(phone,1,2) IN ('13','17','31');
+SELECT REGEXP_LIKE(TRACE,'"rapid_predicate_pushdown"[^}]*"pushed_predicates":[[:space:]]*1[^}]*"residual_predicates":[[:space:]]*0') AS prefix_pushed
+FROM information_schema.OPTIMIZER_TRACE;
+# The same expression inside a materialized scalar subquery.
+SELECT id, (SELECT SUM(acct) FROM phone_prefix WHERE substr(phone,1,2) IN ('13','17')) AS subtotal
+FROM phone_prefix WHERE id=1;
+# Inner filters of a materialized derived table are pushed as well.
+SELECT COUNT(*) FROM (SELECT phone FROM phone_prefix WHERE substr(phone,1,2) IN ('13','17')) d;
+SET optimizer_trace='enabled=off';
+# Literal lengths shorter than the prefix stay on the SQL evaluator.
+SELECT COUNT(*) AS short_literals, SUM(acct) AS total
+FROM phone_prefix WHERE substr(phone,1,2) IN ('1');
+# All results and NULL handling must match InnoDB.
+--let $assert_query = SELECT id,acct FROM phone_prefix WHERE substr(phone,1,2) IN ('13','17','31') ORDER BY id
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT id FROM phone_prefix WHERE substr(phone,1,2) IN ('1') ORDER BY id
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT id FROM phone_prefix WHERE substr(phone,2,2) IN ('3','7') ORDER BY id
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT id FROM phone_prefix WHERE substr(phone,1,2) NOT IN ('13','17') ORDER BY id
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# latin1_bin uses PAD SPACE, so a short prefix can equal a padded literal.
+--let $assert_query = SELECT id FROM phone_prefix WHERE substr(phone,1,2) IN ('1 ','17') ORDER BY id
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Non-binary collations and multi-byte charsets keep their original evaluation.
+SET use_secondary_engine=OFF;
+CREATE TABLE phone_ci (
+  id INT PRIMARY KEY,
+  phone VARCHAR(15) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci
+) SECONDARY_ENGINE=rapid;
+INSERT INTO phone_ci VALUES (1,'13abc'),(2,'13xyz'),(3,'31abc'),(4,'99abc'),(5,NULL);
+ALTER TABLE phone_ci SECONDARY_LOAD;
+SET use_secondary_engine=FORCED;
+--let $assert_query = SELECT id FROM phone_ci WHERE substr(phone,1,2) IN ('13','31') ORDER BY id
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET optimizer_switch='hypergraph_optimizer=off';
+--let $assert_query = SELECT COUNT(*) AS matched,SUM(acct) AS total FROM phone_prefix WHERE substr(phone,1,2) IN ('13','17','31')
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT id FROM phone_ci WHERE substr(phone,1,2) IN ('13','31') ORDER BY id
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+SET use_secondary_engine=OFF;
+DROP TABLE phone_ci, phone_prefix;
+--enable_warnings
+--enable_query_log

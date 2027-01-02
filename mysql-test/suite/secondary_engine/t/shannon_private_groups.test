@@ -1,0 +1,103 @@
+# Repeated groups and DISTINCT pairs span scan claims. Verify that Rapid
+# actually uses worker-private maps before comparing results with InnoDB.
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF, cte_max_recursion_depth=100000;
+CREATE TABLE private_rows (
+  id INT PRIMARY KEY, g INT, k BIGINT, d DECIMAL(15,2), flag CHAR(1), bucket INT,
+  s VARCHAR(12) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci
+) SECONDARY_ENGINE=rapid;
+INSERT INTO private_rows WITH RECURSIVE seq(n) AS
+ (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<90000)
+ SELECT n,IF(n%3=0,NULL,n%3),IF(n%3=0 OR n%7=0,NULL,n%11-5),
+        IF(n%13=0,NULL,(n-45000)*1.25),IF(n%9=0,NULL,IF(n%2=0,'A','B')),n%32000,IF(n%2=0,'Alpha','alpha ') FROM seq;
+CREATE TABLE private_dim (k BIGINT NOT NULL, v INT PRIMARY KEY) SECONDARY_ENGINE=rapid;
+INSERT INTO private_dim VALUES (-2,1),(-2,2),(0,3),(4,4);
+ALTER TABLE private_rows SECONDARY_LOAD;
+ALTER TABLE private_dim SECONDARY_LOAD;
+SET optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED,
+    secondary_engine_cost_threshold=0,rapid_parallel_workers=4,
+    optimizer_trace='enabled=on',optimizer_trace_max_mem_size=4194304;
+SELECT g,COUNT(DISTINCT k) AS n FROM private_rows GROUP BY g ORDER BY n DESC,g;
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.workers') >= 2 AND
+       JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.private_maps') = 'true' AND
+       REGEXP_LIKE(TRACE,'rapid_parallel_distinct') AS private_distinct
+  FROM information_schema.OPTIMIZER_TRACE;
+# A scalar subquery creates a serial join below a high-cardinality aggregate.
+--disable_result_log
+SELECT bucket,SUM(d*k) AS v FROM private_rows GROUP BY bucket
+ HAVING SUM(d*k) > (SELECT SUM(v) FROM private_dim) ORDER BY v DESC,bucket LIMIT 30;
+--enable_result_log
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.buffered_rows') AS buffered_rows
+  FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off';
+--let $assert_query = SELECT g,COUNT(DISTINCT s) AS n FROM private_rows GROUP BY g ORDER BY n DESC,g
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT bucket,SUM(d*k) AS v FROM private_rows GROUP BY bucket HAVING SUM(d*k) > (SELECT SUM(v) FROM private_dim) ORDER BY v DESC,bucket LIMIT 30
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Four matches per probe exceed the input buffer and require serial replay.
+--let $assert_query = SELECT p.bucket,SUM(p.d*b.v) AS v FROM private_rows p LEFT JOIN private_dim b ON TRUE GROUP BY p.bucket ORDER BY v DESC,p.bucket LIMIT 30
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Both identical and different keys occur in multiple private maps.
+--let $assert_query = SELECT flag,g,LOWER(RTRIM(s)),COUNT(DISTINCT k) AS n FROM private_rows GROUP BY flag,g,s ORDER BY n DESC,g,flag
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Scalar, empty and multi-row conditionless builds must preserve join fanout.
+--let $assert_query = SELECT p.g,SUM(p.d*p.k),MAX(b.v) FROM private_rows p LEFT JOIN (SELECT MAX(v) v FROM private_dim) b ON TRUE GROUP BY p.g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT p.g,COUNT(*),COUNT(b.v) FROM private_rows p LEFT JOIN private_dim b ON TRUE GROUP BY p.g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT p.g,COUNT(*),COUNT(b.v) FROM private_rows p LEFT JOIN (SELECT v FROM private_dim WHERE v<0 LIMIT 1) b ON TRUE GROUP BY p.g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Dense rank slots include the NULL group and multiple aggregate programs.
+--let $assert_query = SELECT flag,SUM(d),AVG(d),COUNT(*),SUM(d*k),SUM(d*k*(1.00-d)) FROM private_rows GROUP BY flag
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# A sparse selection and a NULL-complemented build column cross byte and batch boundaries.
+--let $assert_query = SELECT p.g,COUNT(*),COUNT(b.v),SUM(p.d*b.v) FROM private_rows p LEFT JOIN private_dim b ON p.k=b.k WHERE p.id%17<>0 GROUP BY p.g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT g,SUM(d*k),AVG(d*k),SUM(d*k*(1.00-d)) FROM private_rows GROUP BY g HAVING SUM(d*k) IS NOT NULL
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET rapid_parallel_workers=1;
+SET optimizer_trace='enabled=on';
+--disable_result_log
+SELECT g,SUM(d*k) AS total FROM private_rows GROUP BY g HAVING SUM(d*k) IS NOT NULL ORDER BY total DESC;
+--enable_result_log
+SELECT JSON_VALUE(TRACE,'$**.rapid_serial_aggregate.shared_sum') = 'true' AS shared_sum
+  FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off';
+# HAVING repeats the exact sum. A different multiplier must keep its own state.
+--let $assert_query = SELECT g,SUM(d*k) FROM private_rows GROUP BY g HAVING SUM(d*k) IS NOT NULL
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT g,SUM(d*k),SUM(d*(k+1)) FROM private_rows GROUP BY g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Scalar, empty and multi-row conditionless builds must preserve join fanout.
+--let $assert_query = SELECT p.g,SUM(p.d*p.k),MAX(b.v) FROM private_rows p LEFT JOIN (SELECT MAX(v) v FROM private_dim) b ON TRUE GROUP BY p.g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT p.g,COUNT(*),COUNT(b.v) FROM private_rows p LEFT JOIN private_dim b ON TRUE GROUP BY p.g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT p.g,COUNT(*),COUNT(b.v) FROM private_rows p LEFT JOIN (SELECT v FROM private_dim WHERE v<0 LIMIT 1) b ON TRUE GROUP BY p.g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+# Streaming expression reduction must keep the scale and ignore NULLs.
+--let $assert_query = SELECT SUM(d*k) FROM private_rows
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT AVG(d*k) FROM private_rows
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT g,SUM(d*k),AVG(d*k),SUM(d*k*(1.00-d)) FROM private_rows GROUP BY g HAVING SUM(d*k) IS NOT NULL
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET optimizer_switch='hypergraph_optimizer=off',rapid_parallel_workers=4;
+--let $assert_query = SELECT g,COUNT(DISTINCT k) AS n FROM private_rows GROUP BY g ORDER BY n DESC,g
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--let $assert_query = SELECT bucket,SUM(d*k) AS v FROM private_rows GROUP BY bucket HAVING SUM(d*k) > (SELECT SUM(v) FROM private_dim) ORDER BY v DESC,bucket LIMIT 30
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET use_secondary_engine=OFF;
+DROP TABLE private_dim,private_rows;
+--enable_warnings
+--enable_query_log

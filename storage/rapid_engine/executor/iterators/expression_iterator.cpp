@@ -29,6 +29,7 @@
 #include <cstring>
 #include <limits>
 
+#include "my_byteorder.h"
 #include "my_time.h"
 #include "sql/item_cmpfunc.h"
 #include "storage/rapid_engine/compress/dictionary/dictionary.h"
@@ -744,7 +745,8 @@ bool VectorizedExpression::SelectDateRange(const VectorizedExpression &other,
 // start of another is a subtree whose root is the only live result.
 size_t VectorizedExpression::PrefixLength(const VectorizedExpression &prior) const {
   if ((!m_nodes.empty() && m_nodes.back().op == Op::CASE_WHEN) || prior.m_nodes.empty() ||
-      prior.m_nodes.size() >= m_nodes.size() || prior.m_nodes.back().op == Op::CONSTANT)
+      prior.m_nodes.size() > m_nodes.size() || prior.m_nodes.back().op == Op::CONSTANT || !m_case_mask.empty() ||
+      !prior.m_case_mask.empty())
     return 0;
 
   for (size_t i = 0; i < prior.m_nodes.size(); ++i) {
@@ -858,9 +860,66 @@ bool VectorizedExpression::EvaluateWithPrefix(const std::pmr::vector<ColumnChunk
 
       const size_t width = input->width();
 
+      bool no_nulls{false};
+      if (!has_selection) {
+        // Scanning the batch's null bitmap once is cheaper than a bit test per
+        // row for the common non-null columns.
+        const uint8_t *mask = input->null_mask_data();
+        const size_t full_bytes = rows >> 3;
+        uint8_t any{0};
+        for (size_t i = 0; i < full_bytes; ++i) any |= mask[i];
+
+        if ((rows & 7) != 0) any |= static_cast<uint8_t>(mask[full_bytes] & ((1u << (rows & 7)) - 1u));
+        no_nulls = any == 0;
+      }
+
+      std::memset(out_null, 0, rows);
+      if (no_nulls) {
+        const uchar *base = input->data_fast(0);
+        if (field->real_type() == MYSQL_TYPE_NEWDECIMAL && decimal_width == 8) {
+          for (size_t row = 0; row < rows; ++row) out[row] = sint8korr(base + row * width);
+          continue;
+        }
+        if (field->real_type() == MYSQL_TYPE_LONGLONG) {
+          for (size_t row = 0; row < rows; ++row) {
+            int64_t raw;
+            std::memcpy(&raw, base + row * width, sizeof(raw));
+            out[row] = raw;
+          }
+          continue;
+        }
+        if (field->real_type() == MYSQL_TYPE_LONG) {
+          for (size_t row = 0; row < rows; ++row) {
+            int32_t raw;
+            std::memcpy(&raw, base + row * width, sizeof(raw));
+            out[row] = raw;
+          }
+          continue;
+        }
+      }
+
       const auto decode_rows = [&](auto &&decode) -> bool {
+        if (!has_selection) {
+          const uchar *base = input->data_fast(0);
+          if (no_nulls) {
+            for (size_t row = 0; row < rows; ++row) {
+              if (!decode(base + row * width, &out[row])) return false;
+            }
+            return true;
+          }
+          for (size_t row = 0; row < rows; ++row) {
+            if (input->nullable_fast(row)) {
+              out[row] = 0;
+              out_null[row] = 1;
+              continue;
+            }
+            if (!decode(base + row * width, &out[row])) return false;
+          }
+          return true;
+        }
+
         for (size_t row = 0; row < rows; ++row) {
-          const size_t physical = has_selection ? (*selection)[row] : row;
+          const size_t physical = (*selection)[row];
           if (physical >= capacity) return false;
 
           if (input->nullable_fast(physical)) {
@@ -869,7 +928,6 @@ bool VectorizedExpression::EvaluateWithPrefix(const std::pmr::vector<ColumnChunk
             continue;
           }
 
-          out_null[row] = 0;
           if (!decode(input->data_fast(physical), &out[row])) return false;
         }
 
@@ -991,9 +1049,9 @@ bool VectorizedExpression::EvaluateWithPrefix(const std::pmr::vector<ColumnChunk
     }
 
     // One tight loop per operator: the opcode is loop-invariant, so dispatching
-    // it per row is what the compiler needs to specialize the body.
-    const bool narrow = node.integer && m_nodes[node.left].integer && m_nodes[node.right].integer && left_factor == 1 &&
-                        right_factor == 1;
+    // it per row is what the compiler needs to specialize the body. Decimal
+    // arithmetic tries 64-bit operands first; the 128-bit path handles wide
+    // values and preserves the exact overflow rejection contract.
     const auto run = [&](auto &&apply) -> bool {
       for (size_t row = 0; row < rows; ++row) {
         const size_t li = row * left_stride, ri = row * right_stride;
@@ -1020,45 +1078,65 @@ bool VectorizedExpression::EvaluateWithPrefix(const std::pmr::vector<ColumnChunk
 
       return true;
     };
-    // Integer-only nodes take a 64-bit overflow check; the rest need int128.
-    const auto add_narrow = [](int128_t a, int128_t b, int128_t *r) {
-      int64_t v;
-      if (SHANNON_ADD_OVERFLOW(static_cast<int64_t>(a), static_cast<int64_t>(b), &v)) return false;
 
-      *r = v;
+    const bool factors_fit64 =
+        left_factor >= std::numeric_limits<int64_t>::min() && left_factor <= std::numeric_limits<int64_t>::max() &&
+        right_factor >= std::numeric_limits<int64_t>::min() && right_factor <= std::numeric_limits<int64_t>::max();
+    const int64_t left_factor64 = static_cast<int64_t>(left_factor);
+    const int64_t right_factor64 = static_cast<int64_t>(right_factor);
+    const auto run_wide = [&](auto &&apply) -> bool {
+      for (size_t row = 0; row < rows; ++row) {
+        const size_t li = row * left_stride, ri = row * right_stride;
+        if (left_null[li] || right_null[ri]) {
+          out[row] = 0;
+          out_null[row] = 1;
+          continue;
+        }
+
+        const int128_t av = left[li], bv = right[ri];
+        if (factors_fit64 && av >= std::numeric_limits<int64_t>::min() && av <= std::numeric_limits<int64_t>::max() &&
+            bv >= std::numeric_limits<int64_t>::min() && bv <= std::numeric_limits<int64_t>::max()) {
+          int64_t a64 = static_cast<int64_t>(av), b64 = static_cast<int64_t>(bv);
+          bool ok64{true};
+          if (left_factor != 1) ok64 = !SHANNON_MUL_OVERFLOW(a64, left_factor64, &a64);
+          if (ok64 && right_factor != 1) ok64 = !SHANNON_MUL_OVERFLOW(b64, right_factor64, &b64);
+          int64_t result64{0};
+          if (ok64 && apply(a64, b64, &result64)) {
+            out[row] = result64;
+            out_null[row] = 0;
+            continue;
+          }
+        }
+
+        int128_t a = av, b = bv, result{0};
+        if ((left_factor != 1 && SHANNON_MUL_OVERFLOW(a, left_factor, &a)) ||
+            (right_factor != 1 && SHANNON_MUL_OVERFLOW(b, right_factor, &b)))
+          return false;
+
+        if (!apply(a, b, &result)) return false;
+        if (node.integer &&
+            (result < std::numeric_limits<int64_t>::min() || result > std::numeric_limits<int64_t>::max()))
+          return false;
+
+        out[row] = result;
+        out_null[row] = 0;
+      }
+
       return true;
     };
-    const auto add_wide = [](int128_t a, int128_t b, int128_t *r) { return !SHANNON_ADD_OVERFLOW(a, b, r); };
-    const auto sub_narrow = [](int128_t a, int128_t b, int128_t *r) {
-      int64_t v;
-      if (SHANNON_SUB_OVERFLOW(static_cast<int64_t>(a), static_cast<int64_t>(b), &v)) return false;
-
-      *r = v;
-      return true;
-    };
-    const auto sub_wide = [](int128_t a, int128_t b, int128_t *r) { return !SHANNON_SUB_OVERFLOW(a, b, r); };
-    const auto mul_narrow = [](int128_t a, int128_t b, int128_t *r) {
-      int64_t v;
-      if (SHANNON_MUL_OVERFLOW(static_cast<int64_t>(a), static_cast<int64_t>(b), &v)) return false;
-
-      *r = v;
-      return true;
-    };
-    const auto mul_wide = [](int128_t a, int128_t b, int128_t *r) { return !SHANNON_MUL_OVERFLOW(a, b, r); };
-
     bool ok{false};
     switch (node.op) {
       case Op::ADD:
-        ok = narrow ? run(add_narrow) : run(add_wide);
+        ok = run_wide([](auto a, auto b, auto *r) { return !SHANNON_ADD_OVERFLOW(a, b, r); });
         break;
       case Op::SUBTRACT:
-        ok = narrow ? run(sub_narrow) : run(sub_wide);
+        ok = run_wide([](auto a, auto b, auto *r) { return !SHANNON_SUB_OVERFLOW(a, b, r); });
         break;
       case Op::MULTIPLY:
-        ok = narrow ? run(mul_narrow) : run(mul_wide);
+        ok = run_wide([](auto a, auto b, auto *r) { return !SHANNON_MUL_OVERFLOW(a, b, r); });
         break;
       case Op::NEGATE:
-        ok = run([](int128_t a, int128_t, int128_t *r) { return !SHANNON_SUB_OVERFLOW(int128_t{0}, a, r); });
+        ok = run_wide([](auto a, auto, auto *r) { return !SHANNON_SUB_OVERFLOW(decltype(a){0}, a, r); });
         break;
       case Op::EQ:
         ok = run([](int128_t a, int128_t b, int128_t *r) {

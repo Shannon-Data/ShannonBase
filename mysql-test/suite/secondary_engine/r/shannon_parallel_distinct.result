@@ -21,3 +21,8 @@ k	total
 4	3
 scan_keys
 1
+k	total
+-5	3
+4	3
+direct_scan_keys
+1

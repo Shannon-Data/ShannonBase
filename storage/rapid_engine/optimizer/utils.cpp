@@ -437,6 +437,13 @@ bool is_storage_index_predicate_safe(const Imcs::Predicate *predicate) {
     return simple->has_mysql_like() && field != nullptr && ShannonBase::Utils::Util::is_string(type) &&
            !ShannonBase::Utils::Util::is_off_page(field);
 
+  if (simple->prefix_length() > 0) {
+    const CHARSET_INFO *charset = field ? field->charset() : nullptr;
+    return field != nullptr && ShannonBase::Utils::Util::is_string(type) &&
+           !ShannonBase::Utils::Util::is_off_page(field) && charset != nullptr && charset->mbmaxlen == 1 &&
+           (charset->state & MY_CS_BINSORT);
+  }
+
   if (!is_pushable_comparison(simple->m_oper)) return false;
 
   switch (type) {

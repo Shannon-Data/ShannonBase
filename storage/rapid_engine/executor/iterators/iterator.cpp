@@ -524,11 +524,8 @@ bool ColumnChunk::add(const uchar *data, size_t length, bool null) {
   // A chunk whose buffers could not be allocated stays unusable.
   if ((!data && !null) || !valid()) return false;
 
-  size_t actual_idx = m_current_size++;
-  if (actual_idx >= m_chunk_size) {
-    --m_current_size;
-    return false;
-  }
+  if (m_current_size >= m_chunk_size) return false;
+  const size_t actual_idx = m_current_size++;
 
   uchar *dest = m_cols_buffer_data + (actual_idx * m_field_width);
   const size_t byte_index = actual_idx >> 3;
@@ -572,6 +569,9 @@ bool ColumnChunk::add(const uchar *data, size_t length, bool null) {
           std::memcpy(dest, &value, sizeof(value));
           return true;
         }
+        case 16:
+          std::memcpy(dest, data, 16);
+          return true;
         default:
           break;
       }
@@ -689,6 +689,13 @@ bool ColumnChunk::append_range_from(const ColumnChunk &source, size_t source_row
   return true;
 }
 
+namespace {
+template <typename T>
+struct CopyTag {
+  using type = T;
+};
+}  // namespace
+
 bool ColumnChunk::append_rows_from(const ColumnChunk &source, const uint32_t *rows, size_t count) {
   if (count == 0) return true;
 
@@ -720,23 +727,85 @@ bool ColumnChunk::append_rows_from(const ColumnChunk &source, const uint32_t *ro
     // unspecified, exactly as add() leaves them, because nullable_fast() gates
     // every read of this buffer.
     std::memcpy(m_cols_buffer_data + start * m_field_width, source.m_cols_buffer_data, count * m_field_width);
+    const uint8_t *source_mask = source.null_mask_data();
+    if ((start & 7) == 0) {
+      const size_t full_bytes = count >> 3;
+      const size_t tail_bits = count & 7;
+      if (full_bytes != 0) std::memcpy(m_null_mask_data + (start >> 3), source_mask, full_bytes);
+      if (tail_bits != 0) {
+        const uint8_t mask = static_cast<uint8_t>((1u << tail_bits) - 1u);
+        uint8_t &dest = m_null_mask_data[(start >> 3) + full_bytes];
+        dest = static_cast<uint8_t>((dest & ~mask) | (source_mask[full_bytes] & mask));
+      }
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        const size_t index = start + i;
+        const uint8_t bit = static_cast<uint8_t>(1u << (index & 7));
+        const uint8_t value = source.nullable_fast(i) ? bit : uint8_t{0};
+        uint8_t &dest = m_null_mask_data[index >> 3];
+        dest = static_cast<uint8_t>((dest & static_cast<uint8_t>(~bit)) | value);
+      }
+    }
+
+    m_current_size += count;
+    return true;
   }
 
-  for (size_t i = 0; i < count; ++i) {
-    const size_t source_row = rows ? rows[i] : i;
-    if (source_row >= source.size()) return false;
+  // Fixed-width slots dominate join payloads. Dispatch the width once so the
+  // per-row copies compile to typed loads/stores instead of libc memcpy calls.
+  const auto copy_rows = [&](auto tag) -> bool {
+    using T = typename decltype(tag)::type;
+    for (size_t i = 0; i < count; ++i) {
+      const size_t source_row = rows[i];
+      if (source_row >= source.size()) return false;
 
-    const size_t index = start + i;
-    if (rows != nullptr)
+      T value;
+      std::memcpy(&value, source.data_fast(source_row), sizeof(T));
+      const size_t index = start + i;
+      uchar *dest_ptr = m_cols_buffer_data + index * m_field_width;
+      std::memcpy(dest_ptr, &value, sizeof(T));
+      const uint8_t bit = static_cast<uint8_t>(1u << (index & 7));
+      const uint8_t null_value = source.nullable_fast(source_row) ? bit : uint8_t{0};
+      uint8_t &dest_mask = m_null_mask_data[index >> 3];
+      dest_mask = static_cast<uint8_t>((dest_mask & static_cast<uint8_t>(~bit)) | null_value);
+    }
+    return true;
+  };
+
+  bool copied{false};
+  switch (m_field_width) {
+    case 1:
+      copied = copy_rows(CopyTag<uint8_t>{});
+      break;
+    case 2:
+      copied = copy_rows(CopyTag<uint16_t>{});
+      break;
+    case 4:
+      copied = copy_rows(CopyTag<uint32_t>{});
+      break;
+    case 8:
+      copied = copy_rows(CopyTag<uint64_t>{});
+      break;
+    default:
+      break;
+  }
+
+  if (!copied && m_field_width != 1 && m_field_width != 2 && m_field_width != 4 && m_field_width != 8) {
+    for (size_t i = 0; i < count; ++i) {
+      const size_t source_row = rows[i];
+      if (source_row >= source.size()) return false;
+
+      const size_t index = start + i;
       std::memcpy(m_cols_buffer_data + index * m_field_width, source.data_fast(source_row), m_field_width);
-    // Null bits are indexed per row on both sides, so they never move in bulk.
-    const uint8_t bit = static_cast<uint8_t>(1u << (index & 7));
-    if (source.nullable_fast(source_row))
-      m_null_mask_data[index >> 3] |= bit;
-    else
-      m_null_mask_data[index >> 3] &= static_cast<uint8_t>(~bit);
+      const uint8_t bit = static_cast<uint8_t>(1u << (index & 7));
+      const uint8_t null_value = source.nullable_fast(source_row) ? bit : uint8_t{0};
+      uint8_t &dest_mask = m_null_mask_data[index >> 3];
+      dest_mask = static_cast<uint8_t>((dest_mask & static_cast<uint8_t>(~bit)) | null_value);
+    }
+    copied = true;
   }
 
+  if (!copied) return false;
   m_current_size += count;
   return true;
 }

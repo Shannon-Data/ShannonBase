@@ -56,6 +56,7 @@
 #include "storage/rapid_engine/cost/planning_statistics.h"
 #include "storage/rapid_engine/dpu/operator.h"
 #include "storage/rapid_engine/executor/iterators/filter_iterator.h"
+#include "storage/rapid_engine/executor/iterators/materialize_iterator.h"
 #include "storage/rapid_engine/executor/iterators/record_iterator.h"
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
 #include "storage/rapid_engine/handler/ha_shannon_rapid.h"
@@ -234,13 +235,23 @@ bool VectorizedAggregateIterator::ParallelOutput::WorkerMemory::do_is_equal(
 }
 
 int VectorizedAggregateIterator::TryOrderedGroups() {
-  if (m_rollup || !m_batch_source || !m_batch_source->ParallelSource() || !m_vectorization_enabled ||
-      Parallel::MaxThreads(thd()) < 2 || !m_join->sum_funcs || !m_join->sum_funcs[0] || m_join->sum_funcs[1] ||
-      m_join->sum_funcs[0]->sum_func() != Item_sum::SUM_FUNC || m_join->group_fields.elements != 1)
+  const auto refuse = [&](const char *reason) -> int {
+    if (thd()->opt_trace.is_started()) {
+      Opt_trace_object wrapper(&thd()->opt_trace);
+      Opt_trace_object trace(&thd()->opt_trace, "rapid_ordered_groups_refused");
+      trace.add_alnum("reason", reason);
+    }
     return -1;
+  };
+
+  if (m_rollup || !m_batch_source || !m_batch_source->ParallelSource() || !m_vectorization_enabled ||
+      !m_join->sum_funcs || !m_join->sum_funcs[0] || m_join->sum_funcs[1] ||
+      m_join->sum_funcs[0]->sum_func() != Item_sum::SUM_FUNC || m_join->group_fields.elements != 1)
+    return refuse("unsupported_shape");
+  if (Parallel::MaxThreads(thd()) < 2) return refuse("insufficient_workers");
 
   const auto isolation = ResMgmt::work_governor().mode();
-  if (!Parallel::WorkersAllowed(isolation)) return -1;
+  if (!Parallel::WorkersAllowed(isolation)) return refuse("workers_disallowed");
 
   if (!m_vectorizer.analysis_complete) {
     m_vectorizer.can_vectorize_curr_grp = AnalyzeAggregatesForVectorization();
@@ -248,23 +259,24 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
     if (thd()->is_error()) return 1;
   }
 
-  if (!m_vectorizer.can_vectorize_curr_grp || m_vectorizer.aggregate_infos.size() != 1) return -1;
+  if (!m_vectorizer.can_vectorize_curr_grp || m_vectorizer.aggregate_infos.size() != 1)
+    return refuse("unsupported_aggregate");
 
   const auto &info = m_vectorizer.aggregate_infos.front();
   Field *value = info.source_field;
   if (!info.vectorizable || info.value_expr || info.item != m_join->sum_funcs[0] || !value ||
       value->type() != MYSQL_TYPE_NEWDECIMAL || value->is_nullable() || info.decimal_width == 0 ||
       value->pack_length() > sizeof(OrderedGroups::Partial::first) || value->table->file->inited != handler::INDEX)
-    return -1;
+    return refuse("unsupported_field");
 
   if (!m_batch_chunks_initialized && SetupBatchChunks()) return 1;
 
   if (!CanUseBatchGrouping() || !m_group_key_fields_resolved || m_group_key_fields.size() != 1 ||
       m_field_to_batch_chunk_idx.size() != 2 || m_group_key_fields.front().encoding != GroupKeyField::Encoding::kInt32)
-    return -1;
+    return refuse("unsupported_grouping");
 
   Field *key = m_group_key_fields.front().field;
-  if (key->is_nullable() || key->table != value->table || key->table->is_nullable()) return -1;
+  if (key->is_nullable() || key->table != value->table || key->table->is_nullable()) return refuse("nullable_key");
 
   std::pmr::vector<Field *> fields(&m_aux_memory);
   std::unique_ptr<Parallel::ParallelSource> source;
@@ -272,11 +284,11 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
         fields = {key, value};
         source = m_batch_source->CreateParallelSource(&m_aux_memory, fields);
       }))
-    return -1;
+    return refuse("source_allocation");
 
   if (thd()->is_error()) return 1;
   auto *index = dynamic_cast<Parallel::IndexScanSource *>(source.get());
-  if (!index) return -1;
+  if (!index) return refuse("not_index_scan");
 
   // A clustered load often already has the grouping order. Scan independent
   // column ranges instead of serializing workers on a shared ART cursor.
@@ -295,23 +307,36 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
       }
     }
   }
-  if (physical_scan && !Utils::Allocation([&] { source = std::move(*index).TakeTableScan(&m_aux_memory); })) return -1;
+  if (physical_scan && !Utils::Allocation([&] { source = std::move(*index).TakeTableScan(&m_aux_memory); }))
+    return refuse("table_scan_allocation");
 
   size_t workers = Parallel::WorkersForSource(
       *source, std::min<size_t>(Parallel::MaxThreads(thd()), ResMgmt::work_governor().parallel_limit()));
   const size_t scratch = source->LocalStateBytes() + 128 * SHANNON_KB;
 
-  if (workers < 2) return -1;
+  if (workers < 2) return refuse("insufficient_workers");
   auto admission = ResMgmt::work_governor().try_acquire_parallel_workers(workers, 2);
-  if (!admission) return -1;
+  if (!admission) return refuse("worker_admission");
   workers = admission.size();
   // Bound the request by the actual index cardinality. Allow a partially
   // filled block per batch and keep the scan scratch separate from output.
   const size_t rows = source->MaxOrdinal() + 1;
   const size_t groups =
       m_expected_hash_groups > 0 && m_expected_hash_groups < rows ? static_cast<size_t>(m_expected_hash_groups) : rows;
-  const size_t batches = (rows + Parallel::ParallelSource::kBatchRows - 1) / Parallel::ParallelSource::kBatchRows;
-  const size_t estimated = groups * sizeof(OrderedGroups::Partial) + batches * sizeof(OrderedGroups::Block);
+  // With a clustered physical scan each worker keeps one block open across  batches, so resident blocks track the
+  // distinct group count instead of one block per batch. Keep 1/8 headroom for statistics that underestimate the group
+  // count, and one block per worker for per-range rounding. Other index  orders may start a new block per batch.
+  size_t estimated{0};
+  if (physical_scan) {
+    const size_t estimated_groups = groups + groups / 8;
+    const size_t estimated_blocks =
+        (estimated_groups + OrderedGroups::kGroupsPerBlock - 1) / OrderedGroups::kGroupsPerBlock + workers;
+    estimated = estimated_blocks * sizeof(OrderedGroups::Block);
+  } else {
+    const size_t batches = (rows + Parallel::ParallelSource::kBatchRows - 1) / Parallel::ParallelSource::kBatchRows;
+    estimated = groups * sizeof(OrderedGroups::Partial) + batches * sizeof(OrderedGroups::Block);
+  }
+
   const size_t needed = estimated + workers * (scratch + sizeof(OrderedGroups::BlockPage));
   if (m_hash_memory_limit < needed) {
     Utils::Allocation([&] {
@@ -320,7 +345,18 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
     });
     m_hash_memory_limit = m_memory_reservation.bytes() - m_aux_memory.limit();
   }
-  if (m_hash_memory_limit / workers <= scratch) return -1;
+
+  if (m_hash_memory_limit < needed || m_hash_memory_limit / workers <= scratch) {
+    if (thd()->opt_trace.is_started()) {
+      Opt_trace_object wrapper(&thd()->opt_trace);
+      Opt_trace_object trace(&thd()->opt_trace, "rapid_ordered_groups_refused");
+      trace.add_alnum("reason", "memory_budget")
+          .add("needed_bytes", static_cast<ulonglong>(needed))
+          .add("granted_bytes", static_cast<ulonglong>(m_hash_memory_limit))
+          .add("workers", static_cast<ulonglong>(workers));
+    }
+    return -1;
+  }
 
   std::unique_ptr<OrderedGroups> output;
   std::pmr::vector<OrderedGroups::Stream *> streams(&m_aux_memory);
@@ -329,13 +365,16 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
         auto shared = std::make_shared<ParallelOutput::SharedGrowthMemory>(m_hash_memory_limit - workers * scratch);
         for (size_t i = 0; i < workers; ++i) streams.push_back(&output->streams.emplace_back(shared));
       }))
-    return -1;
+    return refuse("output_allocation");
 
   std::atomic<bool> retry{false};
   const auto run = Parallel::WorkerScheduler::ScheduleParallel(
       thd(), admission, [&](size_t index, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
         ResMgmt::BoundedMemoryResource memory(scratch);
         auto &stream = *streams[index];
+        // A clustered physical scan splits disjoint ordered row ranges among workers, so one block can stay open across
+        // consecutive batches.
+        OrderedGroups::Block *carried_block{nullptr};
         const auto result = source->Execute(worker, &memory, cancelled, [&](const DataChunk &batch) {
           if (retry.load(std::memory_order_relaxed)) return false;
 
@@ -347,7 +386,7 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
             return false;
           }
 
-          OrderedGroups::Block *block{nullptr};
+          OrderedGroups::Block *block = physical_scan ? carried_block : nullptr;
           for (size_t row = 0; row < batch.rows; ++row) {
             int32_t group;
             int64_t amount;
@@ -372,6 +411,7 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
             }
             block->groups[block->size - 1].total += amount;
           }
+          if (physical_scan) carried_block = block;
           stream.rows += batch.rows;
           return false;
         });
@@ -386,7 +426,7 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
 
   if (run != Parallel::ScheduleResult::kSuccess || retry.load()) {
     RAPID_COUNT(query_parallel_fallbacks_total, 1);
-    return -1;
+    return refuse("worker_retry");
   }
 
   size_t blocks{0};
@@ -395,7 +435,7 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
       blocks += (stream->pages.size() - 1) * OrderedGroups::BlockPage::kBlocks + stream->pages.back().used;
   }
 
-  if (!Utils::Reserve(output->order, blocks)) return -1;
+  if (!Utils::Reserve(output->order, blocks)) return refuse("order_allocation");
 
   for (auto *stream : streams) {
     m_stats.rows_in += stream->rows;
@@ -435,6 +475,7 @@ int VectorizedAggregateIterator::TryOrderedGroups() {
   Opt_trace_object wrapper(&thd()->opt_trace);
   Opt_trace_object trace(&thd()->opt_trace, "rapid_ordered_groups");
   trace.add("workers", static_cast<ulonglong>(workers)).add("rows", static_cast<ulonglong>(m_stats.rows_in));
+  trace.add("workspace_bytes", static_cast<ulonglong>(needed));
   // For SUM(non-null DECIMAL) > integer, the comparison is exact in the
   // accumulator's units. The packed layout limits scale to 18, so scaling
   // even an unsigned 64-bit literal fits in a signed 128-bit accumulator.
@@ -737,6 +778,9 @@ void VectorizedAggregateIterator::ResetExecutionState() {
   m_parallel_output = false;
   m_resident_partitions.reset();
   m_ordered_groups.reset();
+  m_buffered_input.reset();
+  m_buffered_rows = m_buffered_pos = 0;
+  m_buffered_eof = false;
   m_parallel_attempted = false;
   m_evict_requested = false;
   m_evict_target = 0;
@@ -892,7 +936,7 @@ bool VectorizedAggregateIterator::InitImpl() {
     m_batch_source = dynamic_cast<BatchReadable *>(m_distinct_input->real_iterator());
     if (m_batch_source && m_batch_source->SupportsBatchRead()) {
       m_try_distinct = m_source_supports_batch = true;
-      const int result = TryBuildParallelGroups();
+      const int result = BuildParallelGroups();
       if (result == 1 || thd()->is_error()) return true;
       if (result == SHANNON_SUCCESS) {
         // Finalize MySQL's empty DISTINCT accumulator once, before supplying
@@ -961,7 +1005,7 @@ int VectorizedAggregateIterator::ReadImpl() {
 
   if (!m_parallel_attempted && m_strategy != AggregateStrategy::HASH && m_join->group_fields.is_empty()) {
     m_parallel_attempted = true;
-    const int parallel = TryBuildParallelGroups();
+    const int parallel = BuildParallelGroups();
     if (parallel == 1) return 1;
 
     if (parallel == SHANNON_SUCCESS) {
@@ -1195,6 +1239,8 @@ int VectorizedAggregateIterator::ReadPartitionGroup() {
   (void)update_item_cache_if_changed(m_join->group_fields);
   SetRollupLevel(m_join->send_group_parts);
 
+  my_decimal total;
+  const PartialValue *previous = nullptr;
   for (size_t i = 0; i < group.values.size(); ++i) {
     const auto &info = m_vectorizer.aggregate_infos[i];
     const auto &value = group.values[i];
@@ -1203,9 +1249,11 @@ int VectorizedAggregateIterator::ReadPartitionGroup() {
     state.count = value.count;
     state.has_value = value.count != 0;
     state.decimal_value = info.type != Item_sum::COUNT_FUNC;
-    my_decimal total;
-
-    if (state.decimal_value && value.Get(&total)) return kFatalError;
+    if (state.decimal_value && (!previous || previous->scale != value.scale || previous->total != value.total)) {
+      if (value.scale > DECIMAL_MAX_SCALE) return kFatalError;
+      total = DecimalFromScaledInt128(value.total, value.scale);
+      previous = &value;
+    }
 
     state.decimal_total = &total;
     if (EmitAggregateState(info, state)) return kFatalError;
@@ -1440,7 +1488,8 @@ bool VectorizedAggregateIterator::WriteHashSpillRow(HashSpillFile *file, std::st
 bool VectorizedAggregateIterator::WriteHashSpillState(HashSpillFile *file, const GroupState &group) {
   const uint8_t record_type = static_cast<uint8_t>(HashSpillRecordType::STATE);
   const uint64_t key_length = static_cast<uint64_t>(group.key.size());
-  const uint32_t aggregate_count = static_cast<uint32_t>(group.aggregates.size());
+  const bool shared_sum = m_hash_arena->shared_sum;
+  const uint32_t aggregate_count = static_cast<uint32_t>(shared_sum ? 2 : group.aggregates.size());
   const uint32_t order_count = group.order_count;
 
   if (WriteHashSpillRaw(file, &record_type, sizeof(record_type)) ||
@@ -1451,7 +1500,8 @@ bool VectorizedAggregateIterator::WriteHashSpillState(HashSpillFile *file, const
       WriteHashSpillRaw(file, &aggregate_count, sizeof(aggregate_count)))
     return true;
 
-  for (const HashAggregateState &state : group.aggregates) {
+  for (size_t index = 0; index < aggregate_count; ++index) {
+    const auto &state = group.aggregates[shared_sum ? 0 : index];
     my_decimal total;
     if (state.decimal_value && state.GetDecimalValue(&total)) return true;
 
@@ -2141,7 +2191,7 @@ int VectorizedAggregateIterator::BuildHashGroups() {
   // A parallel build is attempted once; a refusal falls through to the serial path.
   if (!m_parallel_attempted) {
     m_parallel_attempted = true;
-    const int parallel = TryBuildParallelGroups();
+    const int parallel = BuildParallelGroups();
     if (parallel != -1) return parallel;
   }
 
@@ -2159,6 +2209,19 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
   if (ReserveHashGroupKey(&m_hash_key_scratch)) return kFatalError;
 
   const size_t packed_row_capacity = ComputeRowSizeUpperBound(m_tables);
+
+  // HAVING may introduce another Item_sum for the exact same expression.
+  // Only share identical compiled decimal sums on the ordinary integer-key
+  // path. Dictionary reductions update their logical slots independently.
+  const auto &infos = m_vectorizer.aggregate_infos;
+  const bool shared_sum =
+      infos.size() == 2 && m_scaled_aggregate && m_group_key_fields.size() == 1 &&
+      m_group_key_fields.front().encoding == GroupKeyField::Encoding::kInt32 && infos[0].type == Item_sum::SUM_FUNC &&
+      infos[1].type == Item_sum::SUM_FUNC && infos[0].value_expr && infos[1].value_expr &&
+      infos[0].expression.compiled() && infos[1].expression.compiled() &&
+      infos[0].expression.row_bytes() == infos[1].expression.row_bytes() &&
+      infos[1].expression.PrefixLength(infos[0].expression) && infos[0].value_expr->eq(infos[1].value_expr, true);
+  m_hash_arena->shared_sum = shared_sum;
 
   // Dense integer dimensions can address the group directly. Keep the hash
   // table authoritative for first occurrences, NULLs, sparse keys and spill.
@@ -2753,6 +2816,16 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
   }
 
   if (sync_dense_accum() != SHANNON_SUCCESS) return kFatalError;
+  if (thd()->opt_trace.is_started()) {
+    Opt_trace_object wrapper(&thd()->opt_trace);
+    Opt_trace_object trace(&thd()->opt_trace, "rapid_serial_aggregate");
+    trace.add("spilled", m_hash_spilled)
+        .add("shared_sum", shared_sum)
+        .add("buffered_rows", static_cast<ulonglong>(m_buffered_rows))
+        .add("buffered_eof", m_buffered_eof)
+        .add("hash_memory_limit", static_cast<ulonglong>(m_hash_memory_limit))
+        .add("peak_bytes", static_cast<ulonglong>(m_stats.hash_memory_peak_bytes));
+  }
   if (m_scalar_cache_rows && thd()->opt_trace.is_started()) {
     Opt_trace_object trace(&thd()->opt_trace);
     trace.add_alnum("decision", "rapid_scalar_group_reuse")
@@ -3003,6 +3076,13 @@ int VectorizedAggregateIterator::FindHashGroup(uint64_t hash, std::string_view k
 }
 
 int VectorizedAggregateIterator::CaptureRepresentativeRow(GroupState *group, size_t packed_row_capacity) {
+  // Fixed projections fit directly in the group slot. Use the same SQL
+  // packing routine as the spill path, without staging a second row image.
+  auto &image = group->representative_row;
+  if (packed_row_capacity && packed_row_capacity <= sizeof(image.bytes) && !m_tables.has_blob_column()) {
+    image.length = static_cast<uint8_t>(pack_rows::StoreFromTableBuffersRaw(m_tables, image.bytes) - image.bytes);
+    return SHANNON_SUCCESS;
+  }
   String &representative = m_hash_representative_scratch;
   const size_t capacity = packed_row_capacity != 0 ? packed_row_capacity : ComputeRowSizeUpperBound(m_tables);
   if (!PrepareBudgetedString(&representative, &m_hash_representative_storage, capacity))
@@ -3020,7 +3100,8 @@ int VectorizedAggregateIterator::CaptureRepresentativeRow(GroupState *group, siz
 int VectorizedAggregateIterator::InsertHashGroup(std::string_view key, uint64_t hash, size_t packed_row_capacity,
                                                  uint64_t input_ordinal, size_t *group_index) {
   const size_t index = m_hash_arena->groups.size();
-  if (!m_hash_arena->Append(key, m_vectorizer.aggregate_infos.size())) return HashMemoryLimitExceeded();
+  const size_t states = m_hash_arena->shared_sum ? 1 : m_vectorizer.aggregate_infos.size();
+  if (!m_hash_arena->Append(key, states)) return HashMemoryLimitExceeded();
 
   GroupState &group = m_hash_arena->groups.back();
   const auto undo = [&] { m_hash_arena->PopLast(); };
@@ -3278,16 +3359,15 @@ int VectorizedAggregateIterator::ConsumeHashBatchRow(size_t row_idx, size_t pack
 // because functional dependency may expose other columns of the same row.
 // set_null_row() is sticky, so clear it before restoring anything.
 bool VectorizedAggregateIterator::RestoreHashBatchRow(size_t row_idx, Field *already_restored) {
-  for (const auto &[field, chunk_idx] : m_field_to_batch_chunk_idx) {
-    (void)chunk_idx;
-    if (field != nullptr && field->table != nullptr && field->table->null_row) field->table->reset_null_row();
+  for (const auto &table : m_tables.tables()) {
+    if (table.table->null_row) table.table->reset_null_row();
   }
 
-  for (const auto &[field, chunk_idx] : m_field_to_batch_chunk_idx) {
-    (void)chunk_idx;
-    if (field == already_restored) continue;
-
-    if (RestoreBatchField(field, row_idx)) return true;
+  for (size_t i = 0; i < m_source_batch_columns; ++i) {
+    const auto &chunk = m_batch_col_chunks[i];
+    Field *field = chunk.source_field();
+    if (!field || field == already_restored) continue;
+    if (Utils::Util::is_off_page(field) || RestoreFieldFromChunk(field, chunk, row_idx)) return true;
   }
 
   ++m_stats.row_materializations;
@@ -3323,7 +3403,17 @@ bool VectorizedAggregateIterator::RestoreFieldFromSlot(Field *field, const uchar
   }
 
   field->set_notnull();
-  if (Utils::Util::is_string(field->type())) {
+  const enum_field_types field_type = field->type();
+  if (field_type == MYSQL_TYPE_LONG && width == sizeof(int32_t) && field->pack_length() == sizeof(int32_t) &&
+      field->table != nullptr && field->table->s != nullptr && field->table->s->db_low_byte_first) {
+    int32_t value;
+    std::memcpy(&value, data, sizeof(value));
+    std::memcpy(field->field_ptr(), &value, sizeof(value));
+    m_stats.bytes_copied += width;
+    return false;
+  }
+
+  if (Utils::Util::is_string(field_type)) {
     auto it = m_batch_dictionaries.find(field);
     if (it == m_batch_dictionaries.end() || width != sizeof(uint32_t)) return true;
 
@@ -3755,7 +3845,7 @@ int VectorizedAggregateIterator::UpdateHashGroupFromBatch(HashAggregateState *ag
                                                           size_t group_index, const uint64_t *code) {
   if (aggregates == nullptr) return kFatalError;
 
-  const size_t aggregate_count = m_vectorizer.aggregate_infos.size();
+  const size_t aggregate_count = m_hash_arena->shared_sum ? 1 : m_vectorizer.aggregate_infos.size();
 
   // Extremum buffers grow before any aggregate state changes.
   if (m_has_extremum) {
@@ -4018,12 +4108,24 @@ int VectorizedAggregateIterator::MaterializeHashGroup(const GroupState &group) {
   (void)update_item_cache_if_changed(m_join->group_fields);
   SetRollupLevel(m_join->send_group_parts);
 
+  my_decimal total;
+  const HashAggregateState *previous = nullptr;
   for (size_t index = 0; index < m_vectorizer.aggregate_infos.size(); ++index) {
     const auto &info = m_vectorizer.aggregate_infos[index];
-    const HashAggregateState &state = group.aggregates[index];
+    const HashAggregateState &state = group.aggregates[m_hash_arena->shared_sum ? 0 : index];
 
-    my_decimal total;
-    if (state.decimal_value && state.GetDecimalValue(&total)) return kFatalError;
+    // SELECT and HAVING can have independent SUM slots for the same
+    // expression. Convert equal, exact scaled totals only once per group.
+    if (state.decimal_value) {
+      if (!previous || state.decimal_wide_sum || previous->decimal_scale != state.decimal_scale ||
+          previous->decimal_scaled_sum != state.decimal_scaled_sum) {
+        if (!state.decimal_wide_sum && state.decimal_scale <= DECIMAL_MAX_SCALE)
+          total = DecimalFromScaledInt128(state.decimal_scaled_sum, state.decimal_scale);
+        else if (state.GetDecimalValue(&total))
+          return kFatalError;
+      }
+      previous = state.decimal_wide_sum ? nullptr : &state;
+    }
 
     AccumulatedAggregate accumulated;
     accumulated.count = state.count;
@@ -4761,6 +4863,24 @@ int VectorizedAggregateIterator::ReduceSingleAggregateRange(const std::pmr::vect
   if (info.source_field == nullptr || info.batch_chunk_idx == kInvalidChunkIndex ||
       info.batch_chunk_idx >= col_chunks.size())
     return -1;
+
+  // A single streaming expression already has exact scaled values. Consume
+  // the live range before the child reuses its batch, including split groups.
+  if (info.expression_batch_ready) {
+    HashAggregateState state(&m_aux_memory);
+    for (size_t row = start; row < start + row_count; ++row) {
+      if (info.expression_nulls[row]) continue;
+      if (state.AddDecimalScaled(info.expression_values[row], info.expression_scale)) return kFatalError;
+      ++state.count;
+    }
+    if (!state.count) return SHANNON_SUCCESS;
+    my_decimal total;
+    if (state.GetDecimalValue(&total) ||
+        m_vectorizer.Sum(down_cast<Item_sum_sum *>(info.item), info.source_field, total))
+      return kFatalError;
+    if (info.type == Item_sum::AVG_FUNC) down_cast<Item_sum_avg *>(info.item)->add_count(state.count);
+    return SHANNON_SUCCESS;
+  }
 
   const ColumnChunk &chunk = col_chunks[info.batch_chunk_idx];
   if (!chunk.valid() || chunk.has_reduction() || start + row_count > chunk.size()) return -1;
@@ -5931,20 +6051,13 @@ bool VectorizedAggregateIterator::CanEvaluateExpressionsFromBatch() const {
   return true;
 }
 
-int VectorizedAggregateIterator::ReadSourceBatch(size_t &rows, bool selected) {
-  m_join_key_set_discarded_batch = false;
+int VectorizedAggregateIterator::ReadChildBatch(size_t &rows, bool selected) {
   // Synthetic expression slots are owned by this operator. The child sees
   // only its own schema, for both HASH and STREAMING ingestion.
   m_expression_chunk_scratch.clear();
   while (m_batch_col_chunks.size() > m_source_batch_columns) {
     m_expression_chunk_scratch.emplace_back(std::move(m_batch_col_chunks.back()));
     m_batch_col_chunks.pop_back();
-  }
-
-  for (auto &info : m_vectorizer.aggregate_infos) {
-    info.expression_batch_ready = false;
-    info.expression_values = nullptr;
-    info.expression_nulls = nullptr;
   }
 
   m_hash_batch_selection.clear();
@@ -5956,6 +6069,34 @@ int VectorizedAggregateIterator::ReadSourceBatch(size_t &rows, bool selected) {
     m_expression_chunk_scratch.pop_back();
   }
 
+  return result;
+}
+
+int VectorizedAggregateIterator::ReadSourceBatch(size_t &rows, bool selected) {
+  m_join_key_set_discarded_batch = false;
+  for (auto &info : m_vectorizer.aggregate_infos) {
+    info.expression_batch_ready = false;
+    info.expression_values = nullptr;
+    info.expression_nulls = nullptr;
+  }
+
+  int result = 0;
+  if (m_buffered_input) {
+    m_hash_batch_selection.clear();
+    rows = std::min(m_vectorizer.opt_batch_size, m_buffered_rows - m_buffered_pos);
+    for (size_t i = 0; i < m_source_batch_columns; ++i) {
+      auto &chunk = m_batch_col_chunks[i];
+      if (chunk.valid() && rows && !chunk.append_range_from((*m_buffered_input)[i], m_buffered_pos, rows))
+        return AllocationError("Rapid could not replay buffered aggregate input");
+    }
+    m_buffered_pos += rows;
+    if (m_buffered_pos == m_buffered_rows) {
+      m_buffered_input.reset();
+      if (m_buffered_eof) result = HA_ERR_END_OF_FILE;
+    }
+  } else {
+    result = ReadChildBatch(rows, selected);
+  }
   if (result != 0 && result != HA_ERR_END_OF_FILE) return result;
 
   if (rows) {
@@ -6097,9 +6238,33 @@ bool VectorizedAggregateIterator::BuildExpressionChunksFromBatch(size_t rows) {
     ColumnChunk &target = m_batch_col_chunks[info.batch_chunk_idx];
     if (!target.valid()) return true;
 
-    if (info.expression.Evaluate(m_batch_col_chunks, rows)) {
-      if (m_strategy == AggregateStrategy::HASH && m_scaled_aggregate &&
-          info.expression.GetResultView(&info.expression_values, &info.expression_nulls, &info.expression_scale)) {
+    // Only a live view from this batch can supply a complete result or a subtree. Each aggregate still owns its
+    // accumulator and NULL semantics.
+    const VectorizedExpression *prefix = nullptr;
+    size_t longest = 0;
+    for (const auto &prior : m_vectorizer.aggregate_infos) {
+      if (&prior == &info) break;
+      if (!prior.expression_batch_ready) continue;
+      const size_t length = info.expression.PrefixLength(prior.expression);
+      if (length <= longest) continue;
+      if (info.expression.row_bytes() == prior.expression.row_bytes()) {
+        info.expression_values = prior.expression_values;
+        info.expression_nulls = prior.expression_nulls;
+        info.expression_scale = prior.expression_scale;
+        info.expression_batch_ready = true;
+        break;
+      }
+      prefix = &prior.expression;
+      longest = length;
+    }
+    if (info.expression_batch_ready) continue;
+    if (info.expression.EvaluateWithPrefix(m_batch_col_chunks, rows, nullptr, prefix)) {
+      const bool reduce_directly = m_strategy == AggregateStrategy::HASH ||
+                                   (m_vectorizer.aggregate_infos.size() == 1 && info.vectorizable &&
+                                    (info.type == Item_sum::SUM_FUNC || info.type == Item_sum::AVG_FUNC));
+      if (reduce_directly && m_scaled_aggregate &&
+          info.expression.GetResultView(&info.expression_values, &info.expression_nulls, &info.expression_scale) &&
+          (m_strategy == AggregateStrategy::HASH || info.expression_scale == info.source_field->decimals())) {
         info.expression_batch_ready = true;
         m_stats.expression_batch_rows += rows;
         RAPID_COUNT(query_vectorized_expression_rows_total, rows);
@@ -6438,7 +6603,68 @@ bool TransferDecimal(my_decimal *value, bool write, Transfer &&transfer) {
 }
 }  // namespace
 
-int VectorizedAggregateIterator::TryBuildParallelGroups() {
+// A serial join can still feed parallel grouping. Read only complete batches into a bounded column block. If the block
+// fills before EOF, the serial consumer replays the prefix and continues from the same child cursor.
+int VectorizedAggregateIterator::BufferHashInput(size_t row_bytes) {
+  constexpr size_t minimum = 2 * Parallel::kMinWindowsPerWorker * Parallel::ParallelSource::kBatchRows;
+  if (m_strategy != AggregateStrategy::HASH || m_hash_input_mode != HashInputMode::BATCH || m_join_key_set ||
+      m_expected_hash_groups < minimum || m_group_key_fields.size() != 1 || !row_bytes ||
+      m_group_key_fields.front().encoding != GroupKeyField::Encoding::kInt32 || !HasExpressionAggregate() ||
+      !m_vectorizer.can_vectorize_curr_grp || !m_vectorizer.opt_batch_size)
+    return -1;
+
+  for (const auto &info : m_vectorizer.aggregate_infos) {
+    if (info.type != Item_sum::SUM_FUNC || !info.expression.compiled()) return -1;
+  }
+
+  for (size_t i = 0; i < m_source_batch_columns; ++i) {
+    if (m_batch_col_chunks[i].varlen_capable()) return -1;
+  }
+
+  // Leave auxiliary space for the output directory, expression scratch and spill.
+  const size_t desired = static_cast<size_t>(std::min<double>(4 * m_expected_hash_groups, 128 * SHANNON_KB));
+  while (desired > (m_aux_memory.limit() - m_aux_memory.used()) / row_bytes / 2) {
+    if (!GrowHashBudget(true)) break;
+  }
+  const size_t available = m_aux_memory.limit() - m_aux_memory.used();
+  const size_t capacity = std::min(desired, (available - available / 4) / row_bytes);
+  if (capacity < minimum) return -1;
+
+  using Block = std::pmr::vector<ColumnChunk>;
+  std::shared_ptr<Block> block;
+  if (!Utils::Allocation([&] {
+        block = std::allocate_shared<Block>(std::pmr::polymorphic_allocator<Block>(&m_aux_memory));
+        block->reserve(m_source_batch_columns);
+        for (size_t i = 0; i < m_source_batch_columns; ++i) {
+          Field *field = m_batch_col_chunks[i].source_field();
+          block->emplace_back(field, field ? capacity : 0, &m_aux_memory);
+          if (block->back().failed()) break;
+        }
+      }) ||
+      block->size() != m_source_batch_columns || block->back().failed())
+    return -1;
+
+  while (capacity - m_buffered_rows >= m_vectorizer.opt_batch_size) {
+    for (auto &chunk : m_batch_col_chunks) chunk.clear();
+
+    size_t rows = 0;
+    const int result = ReadChildBatch(rows, false);
+    if (result != 0 && result != HA_ERR_END_OF_FILE) return 1;
+
+    for (size_t i = 0; rows && i < block->size(); ++i) {
+      auto &column = (*block)[i];
+      if (column.valid() && !column.append_range_from(m_batch_col_chunks[i], 0, rows))
+        return AllocationError("Rapid could not buffer aggregate input");
+    }
+    m_buffered_rows += rows;
+    m_buffered_eof = result == HA_ERR_END_OF_FILE || rows == 0;
+    if (m_buffered_eof) break;
+  }
+  m_buffered_input = std::move(block);
+  return m_buffered_eof && m_buffered_rows >= minimum ? 0 : -1;
+}
+
+int VectorizedAggregateIterator::BuildParallelGroups() {
   // Item evaluation and its TABLE buffers belong to the coordinator.
   if (m_scalar_keys) return -1;
   const auto isolation = ResMgmt::work_governor().mode();
@@ -6491,7 +6717,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
 
   size_t row_bytes{0}, scratch_bytes = 512 * SHANNON_KB;
 
-  // One row image per worker: a null flag plus the packed value per column.
+  // One representative per group: a null flag plus the packed value per column.
   for (size_t i = 0; i < m_source_batch_columns; ++i) {
     Field *field = m_batch_col_chunks[i].source_field();
     if (!field) continue;
@@ -6500,7 +6726,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
     fields.push_back(field);
     field_widths.push_back(width);
     row_bytes += 1 + width;
-    scratch_bytes += 2048 * (width + 1);
+    scratch_bytes += 2 * SHANNON_KB * (width + 1);
   }
 
   // The join finishes publishing the key set before it initializes this
@@ -6537,6 +6763,16 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
 
   if (thd()->is_error()) return 1;
 
+  if (!source) {
+    const int buffered = BufferHashInput(row_bytes);
+    if (buffered != 0) return buffered;
+    if (!Utils::Allocation([&] {
+          source =
+              std::make_unique<Parallel::MaterializedSource>(&m_aux_memory, m_buffered_input, m_buffered_rows, fields);
+        }))
+      return allocation_error();
+    expected_groups = m_buffered_rows;
+  }
   if (!source || source->MaxThreads() < 2) return -1;
 
   const size_t available_workers = Parallel::WorkersForSource(
@@ -6609,6 +6845,10 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
     size_t prefix = SIZE_MAX, longest = 0;
     for (size_t prior = 0; prior < index; ++prior) {
       const size_t length = programs.back().PrefixLength(programs[prior]);
+      if (length && programs.back().row_bytes() == programs[prior].row_bytes()) {
+        program = inputs[prior].program;
+        break;
+      }
       if (length > longest) {
         prefix = prior;
         longest = length;
@@ -6664,8 +6904,8 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
     group_key_bytes += 1 + (ranks[k] ? sizeof(uint32_t) : field_widths[group_columns[k]]);
   }
 
-  // One batch of routing keys and row links per worker. Short keys stay inline.
-  scratch_bytes += Parallel::ParallelSource::kBatchRows * (sizeof(std::pmr::string) + group_key_bytes + sizeof(size_t));
+  // One encoded key and an optional dense slot per batch position.
+  scratch_bytes += group_key_bytes + Parallel::ParallelSource::kBatchRows * sizeof(uint32_t);
   scratch_bytes += source->LocalStateBytes();
   const double local_group_bytes =
       sizeof(PartialMap::value_type) + row_bytes + programs.size() * sizeof(PartialValue) + group_key_bytes;
@@ -6729,10 +6969,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
       tiny_budget ? std::min<size_t>(64 * SHANNON_KB, share - scratch_bytes) : share - scratch_bytes;
   if (worker_limit > SIZE_MAX / workers) return -1;
 
-  // Give each partition its own allocator budget instead of one mutex-protected
-  // pool shared by every worker: each partition is already serialized by its
-  // own lock, so allocations inside it need no cross-partition contention. The
-  // total budget is unchanged (worker_limit per partition).
+  // Each scan worker owns its map, allocation budget and spill file.
   using SharedMemory = ParallelOutput::SharedGrowthMemory;
   using WorkerGroups = ParallelOutput::WorkerGroups;
   std::pmr::list<WorkerGroups> partials(&m_aux_memory);
@@ -6757,13 +6994,12 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
   // join. Leave room for canonical keys, representative rows and spill readers.
   const size_t retain_limit = (m_aux_memory.limit() - m_aux_memory.used()) / 2 / workers;
 
-  // Share resident partitions only when they can plausibly fit. For a
-  // spilling workload each worker owns its map and file throughout the scan.
+  // Prefer resident output for larger group sets and exact DISTINCT.
+  // Actual spills still use the ordinary partial-file merge.
   const double expected_bytes = expected_groups * local_group_bytes;
-  // The tiny-budget test deliberately exercises a mid-scan ownership change.
   const bool partitioned =
       !group_columns.empty() &&
-      (m_try_distinct || tiny_budget ||
+      (m_try_distinct || m_buffered_input || tiny_budget ||
        (expected_bytes > std::min(retain_limit, worker_limit) && expected_bytes <= worker_limit * workers));
   std::pmr::vector<WorkerGroups *> partitions(&m_aux_memory);
   if (!Utils::Reserve(partitions, workers)) return allocation_error();
@@ -6774,8 +7010,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
       group_columns.size() == 1 && m_group_key_fields.front().encoding == GroupKeyField::Encoding::kInt32;
   const size_t slot_limit = worker_limit / (16 * sizeof(PartialGroup *));
   size_t domain{0};
-  if (!tiny_budget && integer_key && expected_groups >= 1 &&
-      expected_groups < slot_limit * (partitioned ? workers : 1)) {
+  if (!tiny_budget && integer_key && expected_groups >= 1 && expected_groups < slot_limit) {
     domain = static_cast<size_t>(expected_groups) + 1;
   } else if (!tiny_budget && !group_columns.empty() && group_columns.size() <= 2) {
     domain = 1;
@@ -6789,26 +7024,57 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
     }
   }
 
+  // Dictionary-coded grouping columns address a dense domain through rank
+  // tables. Cache the code-to-slot mapping once so the row loop does not
+  // re-walk the rank tables and bounds checks for every row.
+  std::pmr::vector<size_t> dense_address(&m_aux_memory);
+  size_t dense_columns{0};
+  constexpr size_t kMaxDenseAddressEntries{64 * SHANNON_KB};
+  if (!tiny_budget && domain > 0 && !integer_key && group_columns.size() <= 2) {
+    if (group_columns.size() == 1 && ranks[0] != nullptr) {
+      const auto &r0 = ranks[0]->ranks;
+      if (r0.size() <= kMaxDenseAddressEntries && ShannonBase::Utils::Reserve(dense_address, r0.size())) {
+        for (const uint32_t rank : r0) {
+          dense_address.push_back(rank < r0.size() ? static_cast<size_t>(rank) + 1 : SIZE_MAX);
+        }
+        dense_columns = 1;
+      }
+    } else if (group_columns.size() == 2 && ranks[0] != nullptr && ranks[1] != nullptr) {
+      const auto &r0 = ranks[0]->ranks;
+      const auto &r1 = ranks[1]->ranks;
+      if (!r1.empty() && r0.size() <= kMaxDenseAddressEntries / r1.size() &&
+          ShannonBase::Utils::Reserve(dense_address, r0.size() * r1.size())) {
+        const size_t width = r1.size() + 1;
+        for (const uint32_t rank0 : r0) {
+          for (const uint32_t rank1 : r1) {
+            dense_address.push_back(rank0 < r0.size() && rank1 < r1.size()
+                                        ? (static_cast<size_t>(rank0) + 1) * width + static_cast<size_t>(rank1) + 1
+                                        : SIZE_MAX);
+          }
+        }
+        dense_columns = 2;
+      }
+    }
+  }
+
   // Lookup joins often produce a run of matches for one integer key.
-  // Reduce COUNT(field) before locking its partition, including zero-count
+  // Reduce COUNT(field) before probing the map, including zero-count
   // runs from a left join. Keep the earliest representative by ordinal.
   const bool count_runs = !m_try_distinct && !partial_count && partitioned && domain && integer_key &&
                           inputs.size() == 1 && inputs[0].count_column != SIZE_MAX;
   for (auto &part : partials) {
     partitions.push_back(&part);
     if (m_try_distinct) {
-      // Seed before workers take partition locks. Bound the hint even when
-      // the optimizer overestimates the number of groups.
-      const size_t cap = worker_limit / (16 * sizeof(WorkerGroups::DistinctValue));
-      const size_t hint = static_cast<size_t>(std::clamp(expected_groups / workers, 0.0, double(cap)));
+      // Bound the hint when the optimizer overestimates the number of groups.
+      const size_t cap = worker_limit / (8 * sizeof(WorkerGroups::DistinctValue));
+      const size_t hint = static_cast<size_t>(std::clamp(1.5 * expected_groups / workers, 0.0, double(cap)));
       if (!Utils::Allocation([&] {
             part.distinct.emplace(&part.memory);
             part.distinct->reserve(hint);
           }))
         return part.memory.last_failure() == ResMgmt::AllocationFailure::kPoolExhausted ? allocation_error() : -1;
     }
-    const size_t slots = partitioned ? (domain + workers - 1) / workers : domain;
-    if (slots && !Utils::Allocation([&] { part.slots.resize(slots); })) return allocation_error();
+    if (domain && !Utils::Allocation([&] { part.slots.resize(domain); })) return allocation_error();
 
     if (partitioned && !tiny_budget && expected_groups > 0) {
       const size_t expected = static_cast<size_t>(expected_groups);
@@ -6818,9 +7084,6 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
     }
   }
 
-  // Spill files belong to one worker. If a shared map fills unexpectedly,
-  // retire shared routing before any worker starts writing its own file.
-  std::atomic<bool> spill_locally{false};
   const auto flush = [&](WorkerGroups &part, THD *worker) {
     auto &groups = part.groups;
     if (!part.file) {
@@ -6864,9 +7127,11 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
   if (thd()->is_error() || thd()->killed) return 1;
   // PrepareCountScan proved the group column is the outer table's primary key
   // and the outer source visits each row once, so every emitted row is already
-  // a distinct group. Skip key encoding, partition locks and the group map.
+  // a distinct group. Skip key encoding and the group map.
   const bool unique_groups =
       partial_count && count_scan && lookup->OuterKeyUnique() && partitioned && !tiny_budget && !m_hash_output_order;
+  const bool has_count_column =
+      std::any_of(inputs.begin(), inputs.end(), [](const AggregateInput &in) { return in.count_column != SIZE_MAX; });
   std::atomic<uint64_t> input_rows{0}, local_spills{0};
   const auto run = Parallel::WorkerScheduler::ScheduleParallel(
       thd(), admission, [&](size_t worker_index, THD *worker, const std::atomic<bool> &cancelled) -> const char * {
@@ -6881,7 +7146,11 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
         };
         std::pmr::vector<BatchValues> values(&scratch);
         std::pmr::vector<VectorizedExpression> expressions(&scratch);
-        if (!Utils::Allocation([&] { values.resize(programs.size()); }) ||
+        std::pmr::vector<uint8_t> agg_is_count(&scratch);
+        if (!Utils::Allocation([&] {
+              values.resize(programs.size());
+              agg_is_count.resize(programs.size());
+            }) ||
             !ShannonBase::Utils::Reserve(expressions, programs.size()) || !ShannonBase::Utils::Allocation([&] {
               for (size_t p = 0; p < programs.size(); ++p) expressions.emplace_back(&scratch);
             })) {
@@ -6900,19 +7169,14 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
           return "Rapid could not copy parallel expression program";
         }
 
+        for (size_t a = 0; a < programs.size(); ++a) {
+          agg_is_count[a] = m_vectorizer.aggregate_infos[a].type == Item_sum::COUNT_FUNC ? uint8_t{1} : uint8_t{0};
+        }
+
         std::pmr::string key(&scratch);
         if (!ShannonBase::Utils::Reserve(key, group_key_bytes)) {
           retry.store(true, std::memory_order_relaxed);
           return nullptr;
-        }
-
-        std::pmr::vector<std::pmr::string> keys(&scratch);
-        std::pmr::vector<size_t> heads(&scratch), links(&scratch);
-        if (partitioned) {
-          keys.resize(Parallel::ParallelSource::kBatchRows);
-          heads.resize(workers);
-          links.resize(keys.size());
-          for (auto &encoded : keys) encoded.reserve(group_key_bytes);
         }
 
         std::pmr::vector<uint32_t> key_set_rows(&scratch);
@@ -6920,14 +7184,14 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
           retry.store(true, std::memory_order_relaxed);
           return nullptr;
         }
+        std::pmr::vector<uint32_t> row_slots(&scratch);
+        const bool use_dense_slots = dense_columns != 0;
+        if (use_dense_slots && !Utils::Reserve(row_slots, Parallel::ParallelSource::kBatchRows)) {
+          retry.store(true, std::memory_order_relaxed);
+          return nullptr;
+        }
 
-        bool private_map = !partitioned;
-        const auto take_private_map = [&](std::unique_lock<std::mutex> &lock) {
-          lock.unlock();
-          // The last writer must leave our map before we can use it without a lock.
-          std::lock_guard drain(partitions[worker_index]->mutex);
-          private_map = true;
-        };
+        auto &part = *partitions[worker_index];
         bool io_error{false};
         bool local_retry{false};
         const auto request_retry = [&] {
@@ -6972,7 +7236,6 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
 
           if (unique_groups) {
             constexpr size_t kCancelCheckMask{127};
-            auto &part = *partitions[worker_index];
             if (!ShannonBase::Utils::Grow(part.unique, part.unique.size() + selected)) return request_retry();
             const auto &count_chunk = chunks.back();
             if (!count_chunk.valid() || count_chunk.width() != sizeof(uint32_t)) return request_retry();
@@ -7030,6 +7293,26 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
           };
           const auto address = [&](size_t row) -> size_t {
             if (!domain) return SIZE_MAX;
+            if (dense_columns != 0) {
+              if (dense_columns == 1) {
+                const auto &chunk = chunks[group_columns[0]];
+                if (!chunk.nullable_fast(row)) {
+                  uint32_t code;
+                  std::memcpy(&code, chunk.data_fast(row), sizeof(code));
+                  return code < ranks[0]->ranks.size() ? dense_address[code] : SIZE_MAX;
+                }
+              } else {
+                const auto &c0 = chunks[group_columns[0]];
+                const auto &c1 = chunks[group_columns[1]];
+                if (!c0.nullable_fast(row) && !c1.nullable_fast(row)) {
+                  uint32_t code0, code1;
+                  std::memcpy(&code0, c0.data_fast(row), sizeof(code0));
+                  std::memcpy(&code1, c1.data_fast(row), sizeof(code1));
+                  const size_t n0 = ranks[0]->ranks.size(), n1 = ranks[1]->ranks.size();
+                  return code0 < n0 && code1 < n1 ? dense_address[static_cast<size_t>(code0) * n1 + code1] : SIZE_MAX;
+                }
+              }
+            }
 
             size_t index{0};
             for (size_t k = 0; k < group_columns.size(); ++k) {
@@ -7053,194 +7336,182 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
 
             return index;
           };
-          static_assert(Parallel::ParallelSource::kBatchRows <= UINT16_MAX);
-          uint16_t counts[Parallel::ParallelSource::kBatchRows];
-          // Route batch positions before taking any partition lock. Each
-          // partition is acquired at most once per batch, even for hot keys.
-          if (partitioned) {
-            if (selected > keys.size()) return true;
-
-            std::fill(heads.begin(), heads.end(), SIZE_MAX);
-            size_t next_slot = SIZE_MAX;
-            for (size_t end = selected; end > 0; --end) {
-              const size_t pos = end - 1;
+          // Once the small dictionary domain is populated, reduce a
+          // column at a time. A missing slot or earlier representative
+          // needs the normal insertion path for the entire batch.
+          constexpr size_t kSmallDomain = 32;
+          bool reduce_dense = use_dense_slots && domain <= kSmallDomain && !has_count_column &&
+                              selected <= Parallel::ParallelSource::kBatchRows;
+          if (reduce_dense) {
+            row_slots.resize(selected);
+            for (size_t pos = 0; pos < selected; ++pos) {
               const size_t row = selection.empty() ? pos : selection[pos];
               const size_t slot = address(row);
-              if (slot == SIZE_MAX && encode(row, keys[pos])) return true;
-              // Mix the quotient into the remainder to spread strided keys.
-              const size_t partition = slot == SIZE_MAX ? XXH64(keys[pos].data(), keys[pos].size(), 0) % workers
-                                                        : (slot + slot / workers) % workers;
-              if (count_runs) {
-                counts[pos] = !chunks[inputs[0].count_column].nullable_fast(row);
-                if (slot != SIZE_MAX && slot == next_slot) {
-                  const size_t next_row = selection.empty() ? end : selection[end];
-                  if (ordinals[row] <= ordinals[next_row]) {
-                    counts[pos] += counts[end];
-                    heads[partition] = links[end];
-                  }
-                }
-                next_slot = slot;
+              if (slot >= domain || !part.slots[slot] || ordinals[row] < part.slots[slot]->second.ordinal) {
+                reduce_dense = false;
+                break;
               }
-              links[pos] = heads[partition];
-              heads[partition] = pos;
+              row_slots[pos] = static_cast<uint32_t>(slot);
             }
           }
-
-          // Visit uncontended buckets first, then drain the deferred ones.
-          const size_t buckets = partitioned ? workers : 1;
-          for (size_t step = 0; step < (partitioned ? 2 * workers : 1); ++step) {
-            const size_t bucket = partitioned ? (worker_index + step) % workers : 0;
-            size_t pos = partitioned ? heads[bucket] : 0;
-            if (pos >= selected) continue;
-            std::unique_lock lock(partitions[bucket]->mutex, std::defer_lock);
-            if (!private_map) {
-              if (step < buckets) {
-                if (!lock.try_lock()) continue;
+          if (reduce_dense) {
+            for (size_t a = 0; a < expressions.size(); ++a) {
+              const auto &view = values[a];
+              std::array<int128_t, kSmallDomain> sums{};
+              std::array<size_t, kSmallDomain> counts{};
+              if (agg_is_count[a]) {
+                for (size_t pos = 0; pos < selected; ++pos) counts[row_slots[pos]] += !view.nulls[pos];
               } else {
-                // Selective scans often leave just a handful of updates per
-                // partition. Give the current owner time to finish before
-                // parking a worker. Large batches go straight to sleep.
-                if (selected < Parallel::ParallelSource::kBatchRows / workers) {
-                  for (unsigned delay = 1; delay <= 64 && !lock.try_lock(); delay *= 2) {
-                    for (unsigned i = 0; i < delay; ++i) UT_RELAX_CPU();
-                  }
+                for (size_t pos = 0; pos < selected; ++pos) {
+                  if (view.nulls[pos]) continue;
+                  const size_t slot = row_slots[pos];
+                  ++counts[slot];
+                  if (SHANNON_ADD_OVERFLOW(sums[slot], view.numbers[pos], &sums[slot])) return request_retry();
                 }
-                if (!lock.owns_lock()) lock.lock();
               }
-              if (spill_locally.load()) take_private_map(lock);
+              for (size_t slot = 0; slot < domain; ++slot) {
+                if (!counts[slot]) continue;
+                auto &dst = part.slots[slot]->second.values[a];
+                if (!agg_is_count[a] && dst.Add(sums[slot], view.scale)) return request_retry();
+                dst.count += counts[slot];
+              }
             }
-            if (partitioned) heads[bucket] = SIZE_MAX;
-            while (pos < selected) {
-              auto &part = *partitions[private_map ? worker_index : bucket];
-              const size_t row = selection.empty() ? pos : selection[pos];
-              const size_t slot = address(row);
-              const bool use_slot = slot != SIZE_MAX && (!partitioned || !private_map || bucket == worker_index);
-              PartialGroup **entry = use_slot ? &part.slots[partitioned ? slot / workers : slot] : nullptr;
-              PartialGroup *partial = entry ? *entry : nullptr;
-              if (!partial) {
-                if ((!partitioned || slot != SIZE_MAX) && encode(row, key)) return true;
+            input_rows.fetch_add(selected, std::memory_order_relaxed);
+            return false;
+          }
 
-                const auto &group_key = partitioned && slot == SIZE_MAX ? keys[pos] : key;
-                auto &groups = part.groups;
-                auto &groups_memory = part.group_pool;
-                auto &partition_memory = part.memory;
-                auto it = groups->find(group_key);
-                if (it == groups->end()) {
-                  // Construct everything before publishing the entry. An allocation
-                  // refusal cannot partly apply this row and hence permits a spill/retry.
-                  const auto insert = [&]() {
-                    return ShannonBase::Utils::Allocation([&] {
-                      PartialGroup group(&groups_memory);
-                      group.ordinal = ordinals[row];
-                      group.row.reserve(row_bytes);
-                      group.values.resize(expressions.size());
-                      for (size_t col = 0; col < fields.size(); ++col) {
-                        const auto &chunk = chunks[col];
-                        const bool null = chunk.nullable_fast(row);
-                        group.row.push_back(null);
-                        if (null)
-                          group.row.insert(group.row.end(), chunk.width(), 0);
-                        else
-                          group.row.insert(group.row.end(), chunk.data_fast(row), chunk.data_fast(row) + chunk.width());
-                      }
+          for (size_t pos = 0; pos < selected; ++pos) {
+            const size_t row = selection.empty() ? pos : selection[pos];
+            const size_t slot = address(row);
+            auto **entry = slot == SIZE_MAX ? nullptr : &part.slots[slot];
+            auto *node = entry ? *entry : nullptr;
+            if (!node) {
+              if (encode(row, key)) return true;
+              auto &groups = part.groups;
+              auto &groups_memory = part.group_pool;
+              auto &partition_memory = part.memory;
+              auto it = groups->find(key);
+              if (it == groups->end()) {
+                // Construct everything before publishing the entry. An allocation
+                // refusal cannot partly apply this row and hence permits a spill/retry.
+                const auto insert = [&]() {
+                  return ShannonBase::Utils::Allocation([&] {
+                    PartialGroup group(&groups_memory);
+                    group.ordinal = ordinals[row];
+                    group.row.reserve(row_bytes);
+                    group.values.resize(expressions.size());
+                    for (size_t col = 0; col < fields.size(); ++col) {
+                      const auto &chunk = chunks[col];
+                      const bool null = chunk.nullable_fast(row);
+                      group.row.push_back(null);
+                      if (null)
+                        group.row.insert(group.row.end(), chunk.width(), 0);
+                      else
+                        group.row.insert(group.row.end(), chunk.data_fast(row), chunk.data_fast(row) + chunk.width());
+                    }
 
-                      it = groups->emplace(std::pmr::string(group_key, &groups_memory), std::move(group)).first;
-                    });
-                  };
+                    it = groups->emplace(std::pmr::string(key, &groups_memory), std::move(group)).first;
+                  });
+                };
 
+                if (!insert()) {
+                  // A pool exhaustion is fatal; a budget refusal first publishes
+                  // what this worker already has, then retries once on empty state.
+                  if (partition_memory.last_failure() == ResMgmt::AllocationFailure::kPoolExhausted) return true;
+
+                  if (m_try_distinct || groups->empty()) {
+                    return request_retry();
+                  }
+
+                  if (flush(part, worker)) {
+                    io_error = true;
+                    return true;
+                  }
+
+                  ++local_spills;
                   if (!insert()) {
-                    // A pool exhaustion is fatal; a budget refusal first publishes
-                    // what this worker already has, then retries once on empty state.
                     if (partition_memory.last_failure() == ResMgmt::AllocationFailure::kPoolExhausted) return true;
 
-                    if (m_try_distinct || groups->empty()) {
-                      return request_retry();
-                    }
-
-                    if (!private_map) {
-                      spill_locally.store(true);
-                      take_private_map(lock);
-                      continue;  // Retry this uncommitted row on our own map.
-                    }
-                    if (flush(part, worker)) {
-                      io_error = true;
-                      return true;
-                    }
-
-                    ++local_spills;
-                    if (!insert()) {
-                      if (partition_memory.last_failure() == ResMgmt::AllocationFailure::kPoolExhausted) return true;
-
-                      return request_retry();
-                    }
-                  }
-                }
-
-                partial = &it->second;
-                if (entry) *entry = partial;
-              }
-
-              auto &group = *partial;
-              if (ordinals[row] < group.ordinal) {
-                group.ordinal = ordinals[row];
-                size_t offset{0};
-                for (size_t col = 0; col < fields.size(); ++col) {
-                  const auto &chunk = chunks[col];
-                  const bool null = chunk.nullable_fast(row);
-                  group.row[offset++] = null;
-                  if (!null) std::memcpy(group.row.data() + offset, chunk.data_fast(row), chunk.width());
-
-                  offset += chunk.width();
-                }
-              }
-
-              if (m_try_distinct) {
-                const auto &chunk = chunks[inputs.front().count_column];
-                if (!chunk.nullable_fast(row)) {
-                  // All occurrences of this group use the same locked
-                  // partition, including rows produced by other workers.
-                  uint64_t value{0};
-                  if (chunk.width() > sizeof(value)) return request_retry();
-
-                  std::memcpy(&value, chunk.data_fast(row), chunk.width());
-                  if (distinct_ranks) {
-                    if (value >= distinct_ranks->ranks.size() || distinct_ranks->ranks[value] == UINT32_MAX)
-                      return request_retry();
-                    value = distinct_ranks->ranks[value];
-                  }
-                  if (!Utils::Allocation(
-                          [&] { group.values[0].count += part.distinct->insert({partial, value}).second; })) {
-                    if (part.memory.last_failure() == ResMgmt::AllocationFailure::kPoolExhausted) return true;
                     return request_retry();
                   }
                 }
-                pos = partitioned ? links[pos] : pos + 1;
-                continue;
               }
 
-              if (partial_count || count_runs) {
-                uint32_t count;
-                if (partial_count)
-                  std::memcpy(&count, chunks.back().data_fast(row), sizeof(count));
-                else
-                  count = counts[pos];
-                group.values[0].count += count;
-                pos = partitioned ? links[pos] : pos + 1;
-                continue;
+              node = &*it;
+              if (entry) *entry = node;
+            }
+
+            auto &group = node->second;
+            if (ordinals[row] < group.ordinal) {
+              group.ordinal = ordinals[row];
+              size_t offset{0};
+              for (size_t col = 0; col < fields.size(); ++col) {
+                const auto &chunk = chunks[col];
+                const bool null = chunk.nullable_fast(row);
+                group.row[offset++] = null;
+                if (!null) std::memcpy(group.row.data() + offset, chunk.data_fast(row), chunk.width());
+
+                offset += chunk.width();
               }
-              // Accumulate this row's contributions into the group partials.
+            }
+
+            if (m_try_distinct) {
+              const auto &chunk = chunks[inputs.front().count_column];
+              if (!chunk.nullable_fast(row)) {
+                uint64_t value{0};
+                if (chunk.width() > sizeof(value)) return request_retry();
+
+                std::memcpy(&value, chunk.data_fast(row), chunk.width());
+                if (distinct_ranks) {
+                  if (value >= distinct_ranks->ranks.size() || distinct_ranks->ranks[value] == UINT32_MAX)
+                    return request_retry();
+                  value = distinct_ranks->ranks[value];
+                }
+                if (!Utils::Allocation([&] { group.values[0].count += part.distinct->insert({node, value}).second; })) {
+                  if (part.memory.last_failure() == ResMgmt::AllocationFailure::kPoolExhausted) return true;
+                  return request_retry();
+                }
+              }
+              continue;
+            }
+
+            if (partial_count || count_runs) {
+              uint32_t count;
+              if (partial_count)
+                std::memcpy(&count, chunks.back().data_fast(row), sizeof(count));
+              else {
+                const auto &column = chunks[inputs[0].count_column];
+                count = !column.nullable_fast(row);
+                while (slot != SIZE_MAX && pos + 1 < selected) {
+                  const size_t next = selection.empty() ? pos + 1 : selection[pos + 1];
+                  if (ordinals[next] < ordinals[row] || address(next) != slot) break;
+                  count += !column.nullable_fast(next);
+                  ++pos;
+                }
+              }
+              group.values[0].count += count;
+              continue;
+            }
+            // Accumulate this row's contributions into the group partials.
+            if (!has_count_column) {
+              for (size_t a = 0; a < expressions.size(); ++a) {
+                const auto &view = values[a];
+                if (view.nulls[pos]) continue;
+
+                auto &accumulator = group.values[a];
+                ++accumulator.count;
+                if (!agg_is_count[a] && accumulator.Add(view.numbers[pos], view.scale)) return request_retry();
+              }
+            } else {
               for (size_t a = 0; a < expressions.size(); ++a) {
                 const auto &view = values[a];
                 const size_t column = inputs[a].count_column;
                 if (column != SIZE_MAX ? chunks[column].nullable_fast(row) : view.nulls[pos]) continue;
 
-                ++group.values[a].count;
-                if (m_vectorizer.aggregate_infos[a].type != Item_sum::COUNT_FUNC &&
-                    group.values[a].Add(view.numbers[pos], view.scale)) {
-                  return request_retry();
-                }
+                auto &accumulator = group.values[a];
+                ++accumulator.count;
+                if (!agg_is_count[a] && accumulator.Add(view.numbers[pos], view.scale)) return request_retry();
               }
-              pos = partitioned ? links[pos] : pos + 1;
             }
           }
 
@@ -7267,6 +7538,8 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
         .add("input_rows", static_cast<ulonglong>(input_rows.load()))
         .add("local_spills", static_cast<ulonglong>(local_spills.load()))
         .add("partitioned", partitioned)
+        .add("private_maps", true)
+        .add("buffered_rows", static_cast<ulonglong>(m_buffered_rows))
         .add("lookup_partial_count", partial_count)
         .add("lookup_count_scan", count_scan)
         .add("lookup_unique_groups", unique_groups)
@@ -7279,7 +7552,6 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
         .add("expected_groups", static_cast<ulonglong>(expected_groups))
         .add("domain", static_cast<ulonglong>(domain));
   }
-  admission.reset();
   if (run == Parallel::ScheduleResult::kError) return 1;
 
   if (run == Parallel::ScheduleResult::kRetry || retry.load()) {
@@ -7297,11 +7569,8 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
     m_seen_eof = true;
     return m_strategy == AggregateStrategy::HASH ? SHANNON_SUCCESS : SHANNON_EOF;
   }
-  if (m_try_distinct) {
-    if (tiny_budget) return -1;
-    for (auto &part : partials) part.distinct.reset();
-  }
-
+  if (m_try_distinct && tiny_budget) return -1;
+  if (!m_try_distinct) admission.reset();
   m_parallel_output = true;
   if (tiny_budget) {
     m_hash_memory_limit = std::min<size_t>(m_hash_memory_limit, 64 * SHANNON_KB);
@@ -7320,7 +7589,7 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
   RAPID_COUNT(query_parallel_rows_total, input_rows.load());
   RAPID_COUNT(query_parallel_spills_total, local_spills.load());
 
-  // Disjoint resident partitions already contain the final aggregate values.
+  // Merge resident partials by key after the scan, without SQL row conversion.
   // Preserve first-appearance order by sorting references instead of rebuilding
   // the groups and converting their decimal accumulators on the coordinator.
   Field *order_field{nullptr};
@@ -7336,22 +7605,91 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
     }
   }
 
-  if (partitioned && !tiny_budget && !spill_locally.load() && (!m_hash_output_order || order_field)) {
+  if (partitioned && !tiny_budget && local_spills.load() == 0 && (!m_hash_output_order || order_field)) {
     size_t count{0};
     for (const auto &part : partials) count += unique_groups ? part.unique.size() : part.groups->size();
 
     auto output = std::unique_ptr<ParallelOutput>(new (std::nothrow) ParallelOutput(&m_aux_memory));
     if (output && Utils::Reserve(output->order, count)) {
+      const auto find_owner = [&](size_t index, const std::pmr::string &key) -> PartialGroup * {
+        for (size_t prior = 0; prior < index; ++prior) {
+          auto &map = *partitions[prior]->groups;
+          auto match = map.find(key);
+          if (match != map.end()) return &match->second;
+        }
+        return nullptr;
+      };
+      output->order.resize(count);
+      if (m_try_distinct) {
+        // Each pair contributes in the first worker containing it. Keys are
+        // canonical (including collation ranks), but node addresses are local.
+        // Only the owning worker writes its counts. All sets stay immutable.
+        const auto dedup = Parallel::WorkerScheduler::ScheduleParallel(
+            thd(), admission, [&](size_t index, THD *, const std::atomic<bool> &cancelled) -> const char * {
+              auto &local = *partitions[index];
+              // The maps stay structurally immutable until the coordinator
+              // compacts these disjoint slices in the same iteration order.
+              size_t offset = 0;
+              for (size_t prev = 0; prev < index; ++prev) offset += partitions[prev]->groups->size();
+              for (const auto &entry : *local.groups) {
+                if (cancelled.load(std::memory_order_relaxed)) return nullptr;
+                output->order[offset++] = find_owner(index, entry.first);
+              }
+              for (const auto &pair : *local.distinct) {
+                if (cancelled.load(std::memory_order_relaxed)) break;
+                for (size_t prev = 0; prev < index; ++prev) {
+                  if (partitions[prev]->distinct->contains(pair)) {
+                    --pair.entry->second.values.front().count;
+                    break;
+                  }
+                }
+              }
+              return nullptr;
+            });
+        if (dedup == Parallel::ScheduleResult::kError) return 1;
+        admission.reset();
+        if (dedup != Parallel::ScheduleResult::kSuccess) {
+          m_parallel_output = false;
+          return -1;
+        }
+        for (auto &part : partials) part.distinct.reset();
+      }
+
+      size_t read = 0, written = 0;
       output->fields = std::move(fields);
       output->widths = std::move(field_widths);
-      for (const auto &part : partials) {
+      for (size_t index = 0; index < workers; ++index) {
+        auto &part = *partitions[index];
         if (unique_groups) {
-          for (const auto &group : part.unique) output->order.push_back(&group);
-        } else {
-          for (const auto &entry : *part.groups) output->order.push_back(&entry.second);
+          for (auto &group : part.unique) output->order[written++] = &group;
+          continue;
+        }
+        for (auto &[key, group] : *part.groups) {
+          if (thd()->killed) return 1;
+          auto *target = m_try_distinct ? output->order[read++] : find_owner(index, key);
+          if (!target) {
+            output->order[written++] = &group;
+            continue;
+          }
+          if (group.ordinal < target->ordinal) {
+            target->ordinal = group.ordinal;
+            std::memcpy(target->row.data(), group.row.data(), row_bytes);
+          }
+          for (size_t a = 0; a < group.values.size(); ++a) {
+            const auto &src = group.values[a];
+            if (!src.count) continue;
+            auto &dst = target->values[a];
+            if ((dst.count && src.scale != dst.scale) || SHANNON_ADD_OVERFLOW(dst.total, src.total, &dst.total)) {
+              m_parallel_output = false;
+              return -1;
+            }
+            dst.scale = src.scale;
+            dst.count += src.count;
+          }
         }
       }
 
+      output->order.resize(written);
       std::sort(output->order.begin(), output->order.end(), [&](const PartialGroup *a, const PartialGroup *b) {
         if (order_field) {
           const bool a_null = a->row[order_offset], b_null = b->row[order_offset];
@@ -7368,8 +7706,9 @@ int VectorizedAggregateIterator::TryBuildParallelGroups() {
       output->partitions.splice(output->partitions.end(), partials);
       if (m_try_distinct && thd()->opt_trace.is_started()) {
         Opt_trace_object trace(&thd()->opt_trace);
-        trace.add_alnum("decision", "rapid_parallel_distinct").add("groups", count);
+        trace.add_alnum("decision", "rapid_parallel_distinct").add("groups", output->order.size());
       }
+      m_buffered_input.reset();
       m_resident_partitions = std::move(output);
       m_stats.rows_in += input_rows.load();
       source->CommitStats();

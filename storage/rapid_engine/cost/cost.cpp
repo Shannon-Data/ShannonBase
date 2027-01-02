@@ -2788,7 +2788,11 @@ bool WideningLookupCost(THD *thd, const AccessPath *lookup, double outer_rows, b
       (build_outer ? VectorizedHashJoinCost(outer_rows, rows) : VectorizedHashJoinCost(rows, outer_rows));
   const double probed = outer_rows * (lookup->cost() + RapidCostConstants::kIndexLookupFixedOverhead);
   if (costs) *costs = {probed, widened, spill.io_cost, rows};
-  const bool widen = widened <= probed;
+  // Repeating a dependent lookup once per outer row pays scattered index probes every time; widening turns that into
+  // one sequential inner scan and a resident hash build, which wins only when the probe count is high  enough and the
+  // inner rows fit in memory. A spilling build is much dearer than the block-based spill estimate prices it, so keep
+  // the lookup unless the build is estimated to stay resident and the widened plan is cheaper.
+  const bool widen = spill.io_cost == 0.0 && widened <= probed;
   if (thd != nullptr && thd->opt_trace.is_started()) {
     Opt_trace_object trace(&thd->opt_trace);
     trace.add_alnum("decision", "rapid_widen_lookup")

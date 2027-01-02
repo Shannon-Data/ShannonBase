@@ -28,6 +28,7 @@
 
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <functional>
@@ -67,6 +68,24 @@ class Dictionary;
 }
 
 namespace Utils {
+inline bool are_equal(double a, double b, double epsilon = SHANNON_EPSILON) { return (std::fabs(a - b) < epsilon); }
+
+inline bool is_less_than(double a, double b, double epsilon = SHANNON_EPSILON) { return ((b - a) > epsilon); }
+
+inline bool is_less_than_or_eq(double a, double b, double epsilon = SHANNON_EPSILON) {
+  return (((b - a) > epsilon) || are_equal(a, b));
+}
+
+inline bool is_greater_than(double a, double b, double epsilon = SHANNON_EPSILON) { return ((a - b) > epsilon); }
+
+inline bool is_greater_than_or_eq(double a, double b, double epsilon = SHANNON_EPSILON) {
+  return (((a - b) > epsilon) || are_equal(a, b));
+}
+
+inline bool is_valid(double a) { return are_equal(a, SHANNON_MIN_DOUBLE); }
+
+inline bool is_valid(int a) { return are_equal(a, SHANNON_MIN_INT); }
+
 /**
  * Background thread handle used by Rapid utilities.
  *

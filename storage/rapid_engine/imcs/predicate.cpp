@@ -191,6 +191,16 @@ std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
     case PredicateOperator::NOT_LIKE:
       if (!m_like_oper) return {};
       break;
+    case PredicateOperator::IN: {
+      const int prefix = prefix_length();
+      if (prefix == 0 || m_like_oper || !field_meta.load(std::memory_order_acquire)) return {};
+      for (const auto &candidate : value_list) {
+        if (candidate.is_null() || candidate.type != PredicateValueType::STRING ||
+            candidate.string_value.size() != static_cast<size_t>(prefix))
+          return {};
+      }
+      break;
+    }
     default:
       return {};
   }
@@ -234,6 +244,23 @@ std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
 
   try {
     auto mask = std::make_shared<std::vector<uint8_t>>(entries, 0);
+    const int prefix = prefix_length();
+    const bool prefix_in = prefix > 0;
+    const Field *field = prefix_in ? field_meta.load(std::memory_order_acquire) : nullptr;
+    const CHARSET_INFO *field_charset = field ? field->charset() : nullptr;
+    const bool trim_padding =
+        field != nullptr && field->type() == MYSQL_TYPE_STRING && field_charset && field_charset != &my_charset_bin;
+    const auto prefix_matches = [&](std::string_view text) {
+      size_t length = text.size();
+      if (trim_padding) length = field_charset->cset->lengthsp(field_charset, text.data(), text.size());
+      if (length < static_cast<size_t>(prefix)) return false;
+      for (const auto &candidate : value_list) {
+        if (candidate.string_value.size() == static_cast<size_t>(prefix) &&
+            std::memcmp(text.data(), candidate.string_value.data(), prefix) == 0)
+          return true;
+      }
+      return false;
+    };
     // Batch independent slot, entry and payload loads just as the gather
     // kernel does. Compressed entries still need an owned decoded value.
     uint32 ids[32];
@@ -249,9 +276,12 @@ std::shared_ptr<const std::vector<uint8_t>> Simple_Predicate::dictionary_mask(
           decoded = dictionary->get(ids[i]);
           text = decoded;
         }
-        (*mask)[first + i] =
-            literal ? literal->matches(text) != (m_oper == PredicateOperator::NOT_LIKE)
-                    : evaluate(reinterpret_cast<const uchar *>(text.data()), text.size()) == TruthValue::TRUE_VALUE;
+        if (prefix_in)
+          (*mask)[first + i] = prefix_matches(text);
+        else
+          (*mask)[first + i] =
+              literal ? literal->matches(text) != (m_oper == PredicateOperator::NOT_LIKE)
+                      : evaluate(reinterpret_cast<const uchar *>(text.data()), text.size()) == TruthValue::TRUE_VALUE;
       }
     }
     // A writer may publish an entry while the mask is built. Never cache a
@@ -1614,8 +1644,14 @@ TruthValue Simple_Predicate::evaluate_impl(const uchar *input_value, size_t inpu
 
       return (col_value < value || col_value > value2) ? TruthValue::TRUE_VALUE : TruthValue::FALSE_VALUE;
     case PredicateOperator::IN: {
+      const int prefix = prefix_length();
       const bool matched = std::any_of(value_list.begin(), value_list.end(), [&](const PredicateValue &candidate) {
-        return !candidate.is_null() && col_value == candidate;
+        if (candidate.is_null()) return false;
+        if (prefix == 0) return col_value == candidate;
+        return col_value.type == PredicateValueType::STRING && candidate.type == PredicateValueType::STRING &&
+               col_value.string_value.size() >= static_cast<size_t>(prefix) &&
+               candidate.string_value.size() == static_cast<size_t>(prefix) &&
+               std::memcmp(col_value.string_value.data(), candidate.string_value.data(), prefix) == 0;
       });
       if (matched) return TruthValue::TRUE_VALUE;
 
@@ -1624,8 +1660,14 @@ TruthValue Simple_Predicate::evaluate_impl(const uchar *input_value, size_t inpu
       return list_has_null ? TruthValue::UNKNOWN : TruthValue::FALSE_VALUE;
     }
     case PredicateOperator::NOT_IN: {
+      const int prefix = prefix_length();
       const bool matched = std::any_of(value_list.begin(), value_list.end(), [&](const PredicateValue &candidate) {
-        return !candidate.is_null() && col_value == candidate;
+        if (candidate.is_null()) return false;
+        if (prefix == 0) return col_value == candidate;
+        return col_value.type == PredicateValueType::STRING && candidate.type == PredicateValueType::STRING &&
+               col_value.string_value.size() >= static_cast<size_t>(prefix) &&
+               candidate.string_value.size() == static_cast<size_t>(prefix) &&
+               std::memcmp(col_value.string_value.data(), candidate.string_value.data(), prefix) == 0;
       });
       if (matched) return TruthValue::FALSE_VALUE;
 

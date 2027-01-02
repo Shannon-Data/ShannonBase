@@ -291,6 +291,8 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // Fills the argument chunk of each expression aggregate for one batch.
   bool BuildExpressionChunksFromBatch(size_t rows);
   int ReadSourceBatch(size_t &rows, bool selected);
+  int ReadChildBatch(size_t &rows, bool selected);
+  int BufferHashInput(size_t row_bytes);
 
  private:
   // Core members (identical to original AggregateIterator)
@@ -696,6 +698,9 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
     size_t row_image_used{0};
     // Deque avoids rewriting every group record when the group count doubles.
     std::pmr::deque<GroupState> groups;
+    // The serial batch builder can share one physical state for identical
+    // SELECT and HAVING sums. Spill records always contain both logical slots.
+    bool shared_sum{false};
   };
 
   struct HashStatsReportGuard {
@@ -786,6 +791,11 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   std::array<std::unique_ptr<HashSpillFile>, kHashSpillFanout> m_hash_spill_partitions;
   std::unique_ptr<HashSpillFile> m_hash_spill_output;
 
+  // The serial child may have advanced before worker admission or a retry.
+  // Keep its prefix independently of the hash arena, which spills can reset.
+  std::shared_ptr<std::pmr::vector<ColumnChunk>> m_buffered_input;
+  size_t m_buffered_rows{0}, m_buffered_pos{0};
+  bool m_buffered_eof{false};
   std::pmr::vector<ColumnChunk> m_batch_col_chunks{&m_aux_memory};
   std::pmr::vector<uint32_t> m_hash_batch_selection{&m_aux_memory};
   std::pmr::vector<uint32_t> m_join_key_set_selection{&m_aux_memory};
@@ -900,8 +910,9 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
    * ReportHashSpillError() and never returns kHashNeedSpill either.
    */
   int BuildHashGroups();
+
   // -1: ineligible/replay serial; 0: built; 1: statement error.
-  int TryBuildParallelGroups();
+  int BuildParallelGroups();
   // A parallel group build is attempted at most once per execution; failure
   // leaves m_parallel_output false and the build restarts serially, so the
   // attempt never has to be unrolled.
@@ -969,23 +980,25 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
             groups(std::in_place, &group_pool),
             unique(&group_pool) {}
 
-      std::mutex mutex;
       WorkerMemory memory;
-      // Per-partition small-block cache. Objects stay private to the partition
-      // (serialized by mutex during scan, single-threaded afterwards), so one
-      // pool chunk replaces dozens of contended global-pool allocations.
+      // One writer per map during the scan. The coordinator takes ownership
+      // only after all workers have joined.
       std::pmr::unsynchronized_pool_resource group_pool;
       std::optional<PartialMap> groups;
       // Map nodes have stable addresses until the entire partition is discarded.
       struct DistinctValue {
-        const PartialGroup *group;
+        PartialMap::value_type *entry;
         uint64_t value;
-        bool operator==(const DistinctValue &) const = default;
+        // Rehash and cross-worker probes reuse the same canonical hash.
+        size_t hash{std::hash<std::string_view>{}(entry->first) ^ std::rotl(std::hash<uint64_t>{}(value), 13)};
+        // Local node pointers differ across workers. Compare canonical
+        // group bytes only when the value and pointer fast paths require it.
+        bool operator==(const DistinctValue &other) const {
+          return value == other.value && (entry == other.entry || entry->first == other.entry->first);
+        }
       };
       struct DistinctHash {
-        size_t operator()(const DistinctValue &key) const noexcept {
-          return std::hash<const PartialGroup *>{}(key.group) ^ std::rotl(std::hash<uint64_t>{}(key.value), 13);
-        }
+        size_t operator()(const DistinctValue &key) const noexcept { return key.hash; }
       };
       // Only group addresses escape the map. Distinct pairs can move freely
       // during rehash and their storage is released before output.
@@ -996,7 +1009,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
       // one worker and referenced by the resident output after workers join.
       std::pmr::vector<PartialGroup> unique;
       // Node addresses survive unordered_map rehash, but not a partition flush.
-      std::pmr::vector<PartialGroup *> slots{&memory};
+      std::pmr::vector<PartialMap::value_type *> slots{&memory};
       ResMgmt::BoundedMemoryResource::Reservation file_charge, retained_charge;
       std::unique_ptr<HashSpillFile> file;
     };
@@ -1005,7 +1018,7 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
         : partitions(memory), order(memory), fields(memory), widths(memory) {}
 
     std::pmr::list<WorkerGroups> partitions;
-    std::pmr::vector<const PartialGroup *> order;
+    std::pmr::vector<PartialGroup *> order;
     std::pmr::vector<Field *> fields;
     std::pmr::vector<size_t> widths;
   };
@@ -1021,12 +1034,14 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
       int32_t key;
       uchar first[8];
     };
-    // Keep separate blocks at batch boundaries, since another worker can
-    // own the gap. Allocate several together to amortize the budget lock.
+    // Keep separate blocks at batch boundaries unless the input is a
+    // clustered physical scan whose worker ranges are disjoint and ordered.
+    // Allocate several together to amortize the budget lock.
+    static constexpr size_t kGroupsPerBlock{128};
     struct Block {
       uint64_t ordinal{0};
       size_t size{0}, offset{0};
-      Partial groups[128];
+      Partial groups[kGroupsPerBlock];
 
       const Partial &current() const { return groups[offset]; }
     };

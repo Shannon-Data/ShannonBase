@@ -167,38 +167,6 @@ constexpr auto SHANNON_GC_RATIO_THRESHOLD = 0.8;
 
 constexpr double SHANNON_EPSILON = 1e-10;
 
-inline bool are_equal(double a, double b, double epsilon = SHANNON_EPSILON) { return (std::fabs(a - b) < epsilon); }
-
-inline bool is_less_than(double a, double b, double epsilon = SHANNON_EPSILON) { return ((b - a) > epsilon); }
-
-inline bool is_less_than_or_eq(double a, double b, double epsilon = SHANNON_EPSILON) {
-  return (((b - a) > epsilon) || are_equal(a, b));
-}
-
-inline bool is_greater_than(double a, double b, double epsilon = SHANNON_EPSILON) { return ((a - b) > epsilon); }
-
-inline bool is_greater_than_or_eq(double a, double b, double epsilon = SHANNON_EPSILON) {
-  return (((a - b) > epsilon) || are_equal(a, b));
-}
-
-inline bool is_valid(double a) { return are_equal(a, SHANNON_MIN_DOUBLE); }
-
-inline bool is_valid(int a) { return are_equal(a, SHANNON_MIN_INT); }
-// This is use for Rapid cluster in future. in next, we will build up a AP clust
-// for ShannonBase.
-enum class RPD_NODE_ROLE {
-  // meta node and primary role, name node.
-  NODE_PRIMARY_NODE = 0,
-  // secondary node: data node
-  NODE_SECONDARY_NODE
-};
-
-enum class OPER_TYPE : uint8 { OPER_NONE = 0, OPER_INSERT, OPER_UPDATE, OPER_DELETE };
-
-// key_part_len, part name of key. such as composite index <keypart1, keypart2, ..., keypartn>
-// key_part_len, the field length of that key part. and the field name of that key part.
-using key_meta_t = std::pair<uint, std::vector<std::string>>;
-
 // optimization factors.
 // read factor.
 constexpr double SHANNON_HD_READ_FACTOR{0.8f};

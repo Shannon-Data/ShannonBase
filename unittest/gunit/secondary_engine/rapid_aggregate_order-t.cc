@@ -44,6 +44,25 @@
 using AggregateOrderEstimator = ShannonBase::Optimizer::RpdCostEstimator::AggregateOrderEstimator;
 using ShannonBase::Executor::VectorizedAggregateIterator;
 
+TEST(RapidPackedDecimal, CheckedSubtractionAtBothWidths) {
+  const auto check = []<typename T>(T min, T max) {
+    for (auto subtract : {+[](T a, T b, T *r) { return SHANNON_SUB_OVERFLOW(a, b, r); },
+                          ShannonBase::Arch::sub_overflow<T, T, T>}) {
+      T result{0};
+      EXPECT_FALSE(subtract(0, 1, &result));
+      EXPECT_EQ(T{-1}, result);
+      EXPECT_TRUE(subtract(min, 1, &result));
+      EXPECT_EQ(max, result);
+      EXPECT_TRUE(subtract(max, -1, &result));
+      EXPECT_EQ(min, result);
+      EXPECT_TRUE(subtract(0, min, &result));
+      EXPECT_EQ(min, result);
+    }
+  };
+  check(std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max());
+  check(std::numeric_limits<ShannonBase::int128_t>::min(), std::numeric_limits<ShannonBase::int128_t>::max());
+}
+
 TEST(RapidPackedDecimal, WideDeclaredPrecisionsPreserveExactScaledSums) {
   for (unsigned precision = 1; precision <= DECIMAL_MAX_PRECISION; ++precision) {
     for (unsigned scale = 0; scale <= precision && scale <= DECIMAL_MAX_SCALE; ++scale) {
