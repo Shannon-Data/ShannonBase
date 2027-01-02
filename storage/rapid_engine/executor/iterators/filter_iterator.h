@@ -115,6 +115,12 @@ class VectorizedFilterIterator final : public RowIterator, public BatchReadable 
   size_t vectorized_predicate_rows() const { return m_stats.simd_rows + m_stats.scalar_fallback_rows; }
 
  private:
+  // Rows to observe before deciding whether two-phase deferred projection pays off.
+  static constexpr size_t kLateDecisionRows{8192};
+  static bool SelectDictionaryPrefixes(Item *condition, BatchReadable *source,
+                                       const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
+                                       const std::pmr::vector<uint32_t> &input, std::pmr::vector<uint32_t> &output);
+
   // Single-column fast path: signed LONG/LONGLONG against an integer constant,
   // or NEWDATE BETWEEN two DATE constants. Anything else stays on the
   // expression engine.

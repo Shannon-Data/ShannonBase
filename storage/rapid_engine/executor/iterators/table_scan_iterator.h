@@ -228,6 +228,16 @@ class VectorizedTableScanIterator final : public TableRowIterator, public BatchR
   const VectorizedOperatorStats &GetOperatorStats() const { return m_operator_stats; }
 
  private:
+  // Latency band of the batch-size controller: growing below kFastBatchMs keeps
+  // the doubled batch under kSlowBatchMs, so the controller cannot oscillate.
+  static constexpr double kSlowBatchMs{50.0};
+  static constexpr double kFastBatchMs{10.0};
+  static constexpr size_t kAdaptEvery{8};  // batches per decision
+  static constexpr double kEwmaAlpha{0.3};
+  static constexpr double kRowsCap{10000.0};
+  // A batch of whole kernel blocks leaves no ragged tail block per fetch.
+  static size_t AlignBatchRows(size_t rows);
+
   int ReadScanBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows,
                     const std::vector<std::unique_ptr<Imcs::Predicate>> *join_range);
   size_t EstimateRowSize() const;

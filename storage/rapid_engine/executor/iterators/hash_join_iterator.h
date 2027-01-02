@@ -39,15 +39,20 @@
 #include <optional>
 #include <vector>
 
+#include "my_dbug.h"
+#include "mysqld_error.h"
+#include "sql-common/my_decimal.h"
 #include "sql/iterators/basic_row_iterators.h"
 #include "sql/iterators/hash_join_buffer.h"
 #include "sql/iterators/hash_join_chunk.h"
 #include "sql/iterators/hash_join_iterator.h"
 #include "sql/join_type.h"  //JoinType
+#include "sql/pack_rows.h"
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/executor/iterators/join_key.h"
 #include "storage/rapid_engine/executor/iterators/runtime_join_key_set.h"
 #include "storage/rapid_engine/include/rapid_arch_inf.h"
+#include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/resource_management/io_scheduler.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
@@ -203,6 +208,210 @@ inline HashJoinGrowth PlanHashJoinGrowth(size_t used, size_t limit, size_t slot_
 }
 
 // this vectorized version of HashJoinIterator. The More Hash Iterator, refere to HashJoinIterator.
+namespace detail {
+// Policy choices and grant arithmetic for the vectorized hash join. Stored-data sizes are derived from their types.
+class HashJoinParams final {
+ public:
+  static constexpr size_t kCapacityGrowthFactor{2};
+  static constexpr size_t kAntiProbeLimit{256};
+  static constexpr size_t kInitialAppendCapacity{64};  // initial vector element count, not bytes
+  static constexpr size_t kAuxiliaryGrantDivisor{8};
+  static constexpr size_t kSmallGrantAuxiliaryDivisor{4};
+  static constexpr size_t kSpillGrantDivisor{8};
+
+  // A partition pair and its output runs open one spill file each; a refused
+  // file turns a spill into an error, so the workspace keeps a floor.
+  static constexpr size_t kMinimumSpillWorkspace{256 * SHANNON_KB};
+  static constexpr size_t kInputWorkspaceDivisor{8};
+  static constexpr size_t kGrowthHeadroomDivisor{4};
+
+  // One batch must be able to reach the grant it needs; a single doubling leaves
+  // a large build spilling while the pool still has room.
+  static constexpr size_t kMaxGrowthSteps{4};
+  static constexpr size_t kMinimumJoinGrant{4 * SHANNON_MB};
+  static constexpr size_t kBucketBudgetDivisor{4};
+  static constexpr size_t kFinalizeCacheDivisor{4};  // leave L2 for source tuples and other operators
+  static constexpr size_t kMinimumParallelWorkers{2};
+  static constexpr size_t kBloomMinimumBuildRows{128};
+  static constexpr double kBloomMinimumProbeRatio{2.0};
+  static constexpr size_t kBloomFirstSampleRows{4 * SHANNON_KB};
+  static constexpr size_t kBloomResampleRows{64 * SHANNON_KB};
+  static constexpr size_t kAllocatorOverheadAllowance{CACHE_LINE_SIZE};
+
+  // The decimal text bound also bounds its binary encoding. Include the
+  // multi-column length/type byte and the NULL-safe-equality byte.
+  static constexpr size_t kScalarJoinKeyBufferBytes{DECIMAL_MAX_STR_LENGTH + 2 * sizeof(uint8_t)};
+  static constexpr size_t kStringJoinKeyTagsBytes{sizeof(uint32_t) + sizeof(uint8_t)};
+
+  static size_t AntiBitmapBytes(size_t available);
+  static size_t CeilDivide(size_t value, size_t divisor);
+  static size_t SaturatingMultiply(size_t left, size_t right);
+  static size_t InitialJoinBatchRows(const pack_rows::TableCollection &build, const pack_rows::TableCollection &probe,
+                                     size_t grant, size_t lanes, bool batch_probes);
+  // Keep allocation refusal local: iterator callers use status returns, and a
+  // budget refusal must not escape into the SQL executor as a C++ exception.
+  template <class Allocate>
+  static bool AllocateJoinAux(Allocate allocate) {
+    bool injected_failure{false};
+
+    DBUG_EXECUTE_IF("rapid_join_aux_bad_alloc", { injected_failure = true; });
+
+    if (!injected_failure && ShannonBase::Utils::Allocation(allocate)) return false;
+
+    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid hash join auxiliary memory exhausted");
+    return true;
+  }
+
+  // The build keeps three quarters of the grant at scale: an eighth for
+  // auxiliary buffers and an eighth for spill workspace, the latter never below
+  // its floor. Whatever the caller does not ask for stays in the workspace.
+  struct GrantSplit {
+    size_t build{0};
+    size_t auxiliary{0};
+    size_t spill{0};
+  };
+  static GrantSplit SplitJoinGrant(size_t requested, size_t grant);
+
+  static size_t RetainedBuildLimit(size_t requested, size_t grant);
+  static size_t AuxiliaryGrantFor(size_t grant);
+  static size_t SpillGrantFor(size_t requested, size_t grant);
+  static size_t ColumnChunkStorageBytes(const ColumnChunk &chunk, size_t capacity);
+  static size_t GrowthCapacity(size_t current, size_t required);
+};
+
+// Dynamic claims can give one worker most of the input. Share the budget
+// across batches, keeping the row loop and the worker scratch independent.
+struct BatchMemory final : std::pmr::memory_resource {
+  explicit BatchMemory(size_t limit) : budget(limit) {}
+
+  void *do_allocate(size_t bytes, size_t alignment) override;
+  void do_deallocate(void *ptr, size_t bytes, size_t alignment) override;
+  bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override { return this == &other; }
+
+  ResMgmt::BoundedMemoryResource budget;
+
+ private:
+  std::mutex m_lock;
+};
+
+struct LocalRow {
+  uint64_t ordinal, hash;
+  size_t offset;
+  size_t key_offset;
+};
+
+struct LocalBatch {
+  LocalBatch(BatchMemory *memory, size_t column_bytes);
+
+  std::pmr::vector<LocalRow> rows;
+  std::pmr::vector<uint32_t> key_lengths;  // non-direct keys only
+  std::pmr::vector<uchar> bytes;
+  // Reserve the column descriptors and buffers together. The list keeps
+  // the arena and all allocator pointers stable through publication.
+  std::pmr::monotonic_buffer_resource arena;
+  ResMgmt::BoundedMemoryResource storage;
+  std::pmr::vector<ColumnChunk> columns;
+  uint32_t index{0};
+};
+
+struct ParallelKeyPart {
+  bool is_string{false};
+  DirectJoinKeyPart direct;
+  size_t column{0};
+  size_t buffered_index{0};
+};
+
+// Fixed columns already contain the canonical input for every key part.
+// A unique build can revisit them during count and scatter without retaining
+// a LocalRow for every input row. Both passes must skip exactly the same NULLs.
+template <class Visit>
+bool VisitFixedKeys(const LocalBatch &batch, const std::pmr::vector<ParallelKeyPart> &key_parts, Visit visit);
+
+struct LocalBuild {
+  explicit LocalBuild(BatchMemory *memory) : batches(memory) {}
+
+  std::pmr::list<LocalBatch> batches;
+  size_t input_rows{0};
+};
+
+struct RowRef {
+  const LocalRow *row;
+  const LocalBatch *batch;
+};
+
+struct ParallelBuildContext {
+  LocalBuild *local{nullptr};
+  BatchMemory *batches_memory{nullptr};
+  std::pmr::string *key{nullptr};
+  std::atomic<bool> *retry{nullptr};
+  const std::atomic<bool> *cancelled{nullptr};
+  const std::pmr::vector<ParallelKeyPart> *key_parts{nullptr};
+  bool direct_key{false};
+  bool fixed_direct{false};
+  bool scatter_slots{false};
+  size_t row_bytes{0};
+  size_t stored_key_bytes{0};
+  bool local_retry{false};
+};
+
+struct FinalizeContext {
+  void *candidate{nullptr};
+  std::pmr::vector<RowRef> *refs{nullptr};
+  void *buckets{nullptr};
+  void *slots{nullptr};
+  std::pmr::vector<uchar> *keys{nullptr};
+  std::atomic<size_t> *next_partition{nullptr};
+  size_t partitions{0};
+  size_t bucket_count{0};
+  bool scatter_slots{false};
+  bool fixed_layout{false};
+  bool chained{false};
+  bool fail_finalize{false};
+  bool direct_key{false};
+};
+
+struct BuildScanContext {
+  Parallel::ParallelSource *source{nullptr};
+  std::pmr::vector<std::optional<LocalBuild>> *locals{nullptr};
+  BatchMemory *batches_memory{nullptr};
+  std::pmr::vector<ParallelKeyPart> *key_parts{nullptr};
+  std::atomic<bool> *retry{nullptr};
+  bool direct_key{false};
+  bool fixed_direct{false};
+  bool scatter_slots{false};
+  bool fail_build{false};
+  bool skew_build{false};
+  size_t scratch_bytes{0};
+  size_t key_bytes{0};
+  size_t row_bytes{0};
+  size_t stored_key_bytes{0};
+};
+
+struct CountContext {
+  const std::pmr::vector<ParallelKeyPart> *retained_keys{nullptr};
+  std::pmr::vector<std::optional<LocalBuild>> *locals{nullptr};
+  void *candidate{nullptr};
+  std::pmr::vector<size_t> *next{nullptr};
+  std::pmr::vector<size_t> *payload{nullptr};
+  std::pmr::vector<size_t> *key_offsets{nullptr};
+  size_t partitions{0};
+  size_t varlen{0};
+  bool direct_key{false};
+};
+
+struct ScatterContext {
+  const std::pmr::vector<ParallelKeyPart> *retained_keys{nullptr};
+  std::pmr::vector<std::optional<LocalBuild>> *locals{nullptr};
+  void *candidate{nullptr};
+  std::pmr::vector<size_t> *key_offsets{nullptr};
+  std::pmr::vector<size_t> *next{nullptr};
+  std::pmr::vector<RowRef> *refs{nullptr};
+  void *unique_slots{nullptr};
+  size_t partitions{0};
+  bool direct_key{false};
+};
+}  // namespace detail
+
 class VectorizedHashJoinIterator final : public RowIterator, public BatchReadable, public ResMgmt::Evictable {
   // Declared first so the reservation outlives all retained buffers.
   ResMgmt::MemoryBudget::Reservation m_memory_reservation;
@@ -304,6 +513,10 @@ class VectorizedHashJoinIterator final : public RowIterator, public BatchReadabl
   std::shared_ptr<Compress::Dictionary> Dictionary(const Field *field) const override;
   int ReadBatch(std::pmr::vector<ColumnChunk> &col_chunks, size_t capacity, size_t &rows_read) override;
   bool ParallelSource() const override { return true; }
+  bool IsSingletonOuter() const {
+    return !m_spilled && m_join_type == JoinType::OUTER && m_join_conditions.empty() && !m_extra_condition &&
+           m_hash_slots.size() == 1;
+  }
 
   std::unique_ptr<Parallel::ParallelSource> CreateParallelSource(ResMgmt::BoundedMemoryResource *memory,
                                                                  const std::pmr::vector<Field *> &fields) override;

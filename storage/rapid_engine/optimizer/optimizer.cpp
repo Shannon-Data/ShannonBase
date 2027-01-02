@@ -128,7 +128,7 @@ constexpr bool IsFieldTypeOneOf(enum_field_types type, Types... allowed) {
 }
 
 bool IsHashAggregateGroupField(const Field *field) {
-  return field != nullptr && ShannonBase::Executor::IsHashGroupKeyFieldType(field->type());
+  return field != nullptr && ShannonBase::Executor::VectorizedAggregateIterator::IsHashGroupKeyFieldType(field->type());
 }
 
 // Sorting a dictionary-encoded group key wins only when the dictionary is
@@ -1240,6 +1240,12 @@ ParallelizableContext ClassifyParallelInput(const PlanNode *node) {
       return result;
     }
     if (join->join_conditions.empty()) {
+      // A one-row build can be broadcast. The executor verifies the actual
+      // cardinality and absence of residual predicates before starting workers.
+      if (join->join_type == JoinType::OUTER && join->children.size() == 2 && join->children[1] &&
+          join->children[1]->estimated_rows == 1)
+        return {true, "singleton_outer_candidate"};
+
       result = {false, "no_equality_condition"};
       return result;
     }

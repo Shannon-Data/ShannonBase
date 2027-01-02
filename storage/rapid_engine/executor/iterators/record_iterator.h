@@ -94,6 +94,10 @@ struct IndexProbeWindow {
 };
 
 namespace detail {
+// Shared batch-transport helpers used by record and lookup adapters.
+int BatchTransportError();
+bool HasDirectLookupCursor(const TABLE *table);
+
 // The coordinator owns the outer batch and the read view. Each worker
 // walks a private ART cursor and publishes only candidate IDs, into the
 // slice belonging to the logical key. Visibility stays in index_batch().
@@ -409,6 +413,10 @@ class VectorizedLookup final : public RowIterator, public BatchReadable {
   int Start();
   int Error(int error);
   bool SaveCache(const std::pmr::vector<ColumnChunk> &chunks);
+  static bool LookupPredicateLeavesSafe(const Imcs::Predicate *predicate);
+  static bool ConvertLookupCondition(THD *thd, Item *item, std::unique_ptr<Imcs::Predicate> *out);
+  static void SplitLookupCondition(THD *thd, Item *item, std::vector<std::unique_ptr<Imcs::Predicate>> &storage,
+                                   std::vector<Item *> &residual);
 
   unique_ptr_destroy_only<RowIterator> m_native;
   TABLE *m_table{nullptr};

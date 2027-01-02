@@ -1,0 +1,322 @@
+g	n
+1	11
+2	11
+0	0
+TRACE
+{
+  "steps": [
+    {
+      "join_preparation": {
+        "select#": 1,
+        "steps": [
+          {
+            "expanded_query": "/* select#1 */ select `distinct_rows`.`g` AS `g`,count(distinct `distinct_rows`.`k`) AS `n` from `distinct_rows` group by `distinct_rows`.`g` order by `n` desc,`distinct_rows`.`g`"
+          }
+        ]
+      }
+    },
+    {
+      "join_optimization": {
+        "select#": 1,
+        "steps": [
+          {
+            "substitute_generated_columns": {
+            }
+          },
+          {
+            "table_dependencies": [
+              {
+                "table": "`distinct_rows`",
+                "row_may_be_null": false,
+                "map_bit": 0,
+                "depends_on_map_bits": [
+                ]
+              }
+            ]
+          },
+          {
+            "rows_estimation": [
+              {
+                "table": "`distinct_rows`",
+                "table_scan": {
+                  "rows": 90000,
+                  "cost": 2812.5
+                }
+              }
+            ]
+          },
+          {
+            "considered_execution_plans": [
+              {
+                "plan_prefix": [
+                ],
+                "table": "`distinct_rows`",
+                "best_access_path": {
+                  "considered_access_paths": [
+                    {
+                      "rows_to_scan": 90000,
+                      "access_type": "scan",
+                      "resulting_rows": 90000,
+                      "cost": 11812.5,
+                      "chosen": true
+                    }
+                  ]
+                },
+                "condition_filtering_pct": 100,
+                "rows_for_plan": 90000,
+                "cost_for_plan": 11812.5,
+                "secondary_engine_cost": 0.28871,
+                "chosen": true
+              }
+            ]
+          },
+          {
+            "attaching_conditions_to_tables": {
+              "original_condition": null,
+              "attached_conditions_computation": [
+              ],
+              "attached_conditions_summary": [
+                {
+                  "table": "`distinct_rows`",
+                  "attached": null
+                }
+              ]
+            }
+          },
+          {
+            "optimizing_distinct_group_by_order_by": {
+              "simplifying_order_by": {
+                "original_clause": "`n` desc,`distinct_rows`.`g`",
+                "items": [
+                  {
+                    "item": "count(distinct `distinct_rows`.`k`)"
+                  },
+                  {
+                    "item": "`distinct_rows`.`g`"
+                  }
+                ],
+                "resulting_clause_is_simple": false,
+                "resulting_clause": "`n` desc,`distinct_rows`.`g`"
+              },
+              "simplifying_group_by": {
+                "original_clause": "`distinct_rows`.`g`",
+                "items": [
+                  {
+                    "item": "`distinct_rows`.`g`"
+                  }
+                ],
+                "resulting_clause_is_simple": true,
+                "resulting_clause": "`distinct_rows`.`g`"
+              }
+            }
+          },
+          {
+            "finalizing_table_conditions": [
+            ]
+          },
+          {
+            "refine_plan": [
+              {
+                "table": "`distinct_rows`"
+              }
+            ]
+          },
+          {
+            "considering_tmp_tables": [
+              {
+                "adding_tmp_table_in_plan_at_position": 1,
+                "filesort": {
+                  "adding_sort_to_table": "distinct_rows"
+                },
+                "unknown_key_1": {
+                  "creating_tmp_table": {
+                    "tmp_table_info": {
+                      "table": "intermediate_tmp_table",
+                      "columns": 1,
+                      "row_length": 9,
+                      "key_length": 9,
+                      "unique_constraint": false,
+                      "makes_grouped_rows": false,
+                      "cannot_insert_duplicates": true,
+                      "location": "TempTable"
+                    }
+                  }
+                },
+                "write_method": "write_group_row_when_complete"
+              },
+              {
+                "adding_sort_to_table": ""
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "decision": "rapid_hash_aggregate_miss",
+      "reason": "aggregate_distinct"
+    },
+    {
+      "decision": "rapid_agg_plan",
+      "strategy": "streaming",
+      "can_hash": false,
+      "grouping_sort": true,
+      "sorted_hash_join": false,
+      "prefer_sorted_dictionary": false,
+      "prefer_ordered_scan": false
+    },
+    {
+      "rapid_optimizer_rules": [
+        {
+          "rule": "PredicatePushDown",
+          "decisions": [
+          ]
+        },
+        {
+          "rule": "StorageIndexPrune",
+          "decisions": [
+            {
+              "decision": "rapid_storage_index_prune",
+              "table": "distinct_rows",
+              "cause": "no_predicates"
+            }
+          ]
+        },
+        {
+          "rule": "ProjectionPruning",
+          "decisions": [
+            {
+              "decision": "rapid_projection_pruning",
+              "table": "distinct_rows",
+              "total_columns": 4,
+              "required_columns": 2,
+              "includes_mysql_read_set": true,
+              "input_cost": 11812.5,
+              "estimated_cost": 5906.25,
+              "chosen": "required_columns"
+            }
+          ]
+        },
+        {
+          "rule": "TopNPushDown",
+          "decisions": [
+          ]
+        },
+        {
+          "rule": "AggregationPushDown",
+          "decisions": [
+          ]
+        },
+        {
+          "rule": "JoinReOrder",
+          "decisions": [
+            {
+              "decision": "rapid_join_reorder",
+              "applied": false,
+              "cause": "plan_shape_not_eligible"
+            }
+          ]
+        },
+        {
+          "rule": "JoinAccessSelection",
+          "decisions": [
+          ]
+        },
+        {
+          "rule": "CostRefinement",
+          "decisions": [
+            {
+              "decision": "rapid_cost_refinement",
+              "source": "imcs_single_column_ndv",
+              "previous_groups": 300,
+              "input_rows": 90000,
+              "estimated_groups": 3,
+              "cost": 20812.5
+            }
+          ]
+        }
+      ],
+      "rapid_parallel": {
+        "session_workers": 4,
+        "recommended_workers": 1,
+        "worker_limit": 12,
+        "isolation": "off",
+        "parallel_capable": "no",
+        "blocked_by": "plan_shape",
+        "candidates": [
+          {
+            "operator": "aggregate",
+            "parallel_capable": "no",
+            "reason": "unsupported_aggregate"
+          }
+        ]
+      }
+    },
+    {
+      "join_execution": {
+        "select#": 1,
+        "steps": [
+          {
+            "rapid_cardinality_observation": {
+              "operator": "scan",
+              "actual_rows": 90000,
+              "estimate_known": true,
+              "estimated_rows": 90000,
+              "q_error": 1
+            }
+          },
+          {
+            "rapid_vectorized_sort": {
+              "remove_duplicates": false,
+              "memory_grant_bytes": 16777216,
+              "key_bytes": 5,
+              "batch_input": true,
+              "top_n": false,
+              "radix_runs": 0,
+              "comparison_runs": 1,
+              "merge_runs": 0,
+              "spilled": false
+            }
+          },
+          {
+            "sorting_table": "<temporary>",
+            "filesort_information": [
+              {
+                "direction": "desc",
+                "expression": "`n`"
+              },
+              {
+                "direction": "asc",
+                "expression": "`distinct_rows`.`g`"
+              }
+            ],
+            "filesort_priority_queue_optimization": {
+              "usable": false,
+              "cause": "not applicable (no LIMIT)"
+            },
+            "filesort_execution": [
+              {
+                "rapid_ordered_groups_refused": {
+                  "reason": "unsupported_shape"
+                }
+              }
+            ],
+            "filesort_summary": {
+              "memory_available": 262144,
+              "key_size": 17,
+              "row_size": 30,
+              "max_rows_per_buffer": 15,
+              "num_rows_estimate": 15,
+              "num_rows_found": 3,
+              "num_initial_chunks_spilled_to_disk": 0,
+              "peak_memory_used": 32800,
+              "sort_algorithm": "std::sort",
+              "unpacked_addon_fields": "skip_heuristic",
+              "sort_mode": "<fixed_sort_key, additional_fields>"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

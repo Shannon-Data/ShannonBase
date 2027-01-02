@@ -1,0 +1,19 @@
+g	n
+1	11
+2	11
+0	0
+g	n
+1	1
+2	1
+0	0
+k	g
+-5	1
+-5	2
+4	1
+4	2
+rapid_group_queries
+3
+k	total
+4	3
+rapid_date_queries
+1

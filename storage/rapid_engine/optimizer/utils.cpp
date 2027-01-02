@@ -403,7 +403,7 @@ double like_pattern_selectivity(const Item_func *like_func) {
     const auto *cs = pattern.field->charset();
     double estimate;
     if (stats && cs &&
-        stats->estimate_like_literal_selectivity(contains, !(cs->state & (MY_CS_CSSORT | MY_CS_BINSORT)), true,
+        stats->estimate_like_literal_selectivity(*table, contains, !(cs->state & (MY_CS_CSSORT | MY_CS_BINSORT)), true,
                                                  &estimate))
       return estimate;
   }

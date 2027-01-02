@@ -1,0 +1,557 @@
+k	total
+4	3
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	PRIMARY	b	NULL	ALL	PRIMARY	NULL	NULL	NULL	2	100.00	Using temporary; Using filesort; Using secondary engine Rapid
+1	PRIMARY	<derived2>	NULL	ALL	NULL	NULL	NULL	NULL	9997	10.00	Using where; Using join buffer (hash join)
+2	DERIVED	dated_rows	NULL	ALL	NULL	NULL	NULL	NULL	90000	11.11	Using where; Using temporary; Using secondary engine Rapid
+TRACE
+{
+  "steps": [
+    {
+      "join_preparation": {
+        "select#": 1,
+        "steps": [
+          {
+            "join_preparation": {
+              "select#": 2,
+              "steps": [
+                {
+                  "expanded_query": "/* select#2 */ select `dated_rows`.`k` AS `k`,count(`dated_rows`.`v`) AS `total` from `dated_rows` where ((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day))) group by `dated_rows`.`k`"
+                }
+              ]
+            }
+          },
+          {
+            "derived": {
+              "table": " `d`",
+              "select#": 2,
+              "materialized": true
+            }
+          },
+          {
+            "expanded_query": "/* select#1 */ select `d`.`k` AS `k`,`d`.`total` AS `total` from ((/* select#2 */ select `dated_rows`.`k` AS `k`,count(`dated_rows`.`v`) AS `total` from `dated_rows` where ((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day))) group by `dated_rows`.`k`) `d` join `dated_keys` `b` on((`d`.`k` = `b`.`k`))) order by `d`.`k`"
+          },
+          {
+            "transformations_to_nested_joins": {
+              "transformations": [
+                "JOIN_condition_to_WHERE",
+                "parenthesis_removal"
+              ],
+              "expanded_query": "/* select#1 */ select `d`.`k` AS `k`,`d`.`total` AS `total` from (/* select#2 */ select `dated_rows`.`k` AS `k`,count(`dated_rows`.`v`) AS `total` from `dated_rows` where ((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day))) group by `dated_rows`.`k`) `d` join `dated_keys` `b` where (`d`.`k` = `b`.`k`) order by `d`.`k`"
+            }
+          },
+          {
+            "condition_pushdown_to_derived": {
+              "table": " `d`",
+              "original_condition": "(`d`.`k` = `b`.`k`)",
+              "condition_to_push": null,
+              "remaining_condition": "(`d`.`k` = `b`.`k`)"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "join_optimization": {
+        "select#": 1,
+        "steps": [
+          {
+            "join_optimization": {
+              "select#": 2,
+              "steps": [
+                {
+                  "condition_processing": {
+                    "condition": "WHERE",
+                    "original_condition": "((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day)))",
+                    "steps": [
+                      {
+                        "transformation": "equality_propagation",
+                        "resulting_condition": "((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day)))"
+                      },
+                      {
+                        "transformation": "constant_propagation",
+                        "resulting_condition": "((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day)))"
+                      },
+                      {
+                        "transformation": "trivial_condition_removal",
+                        "resulting_condition": "((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day)))"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "substitute_generated_columns": {
+                  }
+                },
+                {
+                  "table_dependencies": [
+                    {
+                      "table": "`dated_rows`",
+                      "row_may_be_null": false,
+                      "map_bit": 0,
+                      "depends_on_map_bits": [
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "ref_optimizer_key_uses": [
+                  ]
+                },
+                {
+                  "rows_estimation": [
+                    {
+                      "table": "`dated_rows`",
+                      "table_scan": {
+                        "rows": 90000,
+                        "cost": 2812.5
+                      }
+                    }
+                  ]
+                },
+                {
+                  "considered_execution_plans": [
+                    {
+                      "plan_prefix": [
+                      ],
+                      "table": "`dated_rows`",
+                      "best_access_path": {
+                        "considered_access_paths": [
+                          {
+                            "rows_to_scan": 90000,
+                            "filtering_effect": [
+                            ],
+                            "final_filtering_effect": 0.111089,
+                            "access_type": "scan",
+                            "resulting_rows": 9998,
+                            "cost": 11812.5,
+                            "chosen": true,
+                            "use_tmp_table": true
+                          }
+                        ]
+                      },
+                      "condition_filtering_pct": 100,
+                      "rows_for_plan": 9998,
+                      "cost_for_plan": 11812.5,
+                      "sort_cost": 9998,
+                      "new_cost_for_plan": 21810.5,
+                      "secondary_engine_cost": 280.229,
+                      "chosen": true
+                    }
+                  ]
+                },
+                {
+                  "attaching_conditions_to_tables": {
+                    "original_condition": "((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day)))",
+                    "attached_conditions_computation": [
+                    ],
+                    "attached_conditions_summary": [
+                      {
+                        "table": "`dated_rows`",
+                        "attached": "((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day)))"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "optimizing_distinct_group_by_order_by": {
+                    "simplifying_group_by": {
+                      "original_clause": "`dated_rows`.`k`",
+                      "items": [
+                        {
+                          "item": "`dated_rows`.`k`"
+                        }
+                      ],
+                      "resulting_clause_is_simple": true,
+                      "resulting_clause": "`dated_rows`.`k`"
+                    }
+                  }
+                },
+                {
+                  "finalizing_table_conditions": [
+                    {
+                      "table": "`dated_rows`",
+                      "original_table_condition": "((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day)))",
+                      "final_table_condition   ": "((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < <cache>((DATE'2024-02-29' + interval 2 day))))"
+                    }
+                  ]
+                },
+                {
+                  "refine_plan": [
+                    {
+                      "table": "`dated_rows`"
+                    }
+                  ]
+                },
+                {
+                  "considering_tmp_tables": [
+                    {
+                      "adding_tmp_table_in_plan_at_position": 1,
+                      "write_method": "continuously_update_group_row"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "condition_processing": {
+              "condition": "WHERE",
+              "original_condition": "(`d`.`k` = `b`.`k`)",
+              "steps": [
+                {
+                  "transformation": "equality_propagation",
+                  "resulting_condition": "multiple equal(`d`.`k`, `b`.`k`)"
+                },
+                {
+                  "transformation": "constant_propagation",
+                  "resulting_condition": "multiple equal(`d`.`k`, `b`.`k`)"
+                },
+                {
+                  "transformation": "trivial_condition_removal",
+                  "resulting_condition": "multiple equal(`d`.`k`, `b`.`k`)"
+                }
+              ]
+            }
+          },
+          {
+            "substitute_generated_columns": {
+            }
+          },
+          {
+            "table_dependencies": [
+              {
+                "table": " `d`",
+                "row_may_be_null": false,
+                "map_bit": 0,
+                "depends_on_map_bits": [
+                ]
+              },
+              {
+                "table": "`dated_keys` `b`",
+                "row_may_be_null": false,
+                "map_bit": 1,
+                "depends_on_map_bits": [
+                ]
+              }
+            ]
+          },
+          {
+            "ref_optimizer_key_uses": [
+              {
+                "table": "`dated_keys` `b`",
+                "field": "k",
+                "equals": "`d`.`k`",
+                "null_rejecting": true
+              }
+            ]
+          },
+          {
+            "rows_estimation": [
+              {
+                "table": " `d`",
+                "table_scan": {
+                  "rows": 9997,
+                  "cost": 127.463
+                }
+              },
+              {
+                "table": "`dated_keys` `b`",
+                "table_scan": {
+                  "rows": 2,
+                  "cost": 0.0625
+                }
+              }
+            ]
+          },
+          {
+            "considered_execution_plans": [
+              {
+                "plan_prefix": [
+                ],
+                "table": " `d`",
+                "best_access_path": {
+                  "considered_access_paths": [
+                    {
+                      "rows_to_scan": 9997,
+                      "filtering_effect": [
+                      ],
+                      "final_filtering_effect": 1,
+                      "access_type": "scan",
+                      "resulting_rows": 9997,
+                      "cost": 1127.16,
+                      "chosen": true,
+                      "use_tmp_table": true
+                    }
+                  ]
+                },
+                "condition_filtering_pct": 100,
+                "rows_for_plan": 9997,
+                "cost_for_plan": 1127.16,
+                "rest_of_plan": [
+                  {
+                    "plan_prefix": [
+                      " `d`"
+                    ],
+                    "table": "`dated_keys` `b`",
+                    "best_access_path": {
+                      "considered_access_paths": [
+                        {
+                          "access_type": "eq_ref",
+                          "index": "PRIMARY",
+                          "rows": 1,
+                          "cost": 3498.95,
+                          "chosen": true
+                        },
+                        {
+                          "rows_to_scan": 2,
+                          "filtering_effect": [
+                          ],
+                          "final_filtering_effect": 1,
+                          "access_type": "scan",
+                          "using_join_cache": true,
+                          "buffers_needed": 1,
+                          "resulting_rows": 2,
+                          "cost": 1999.49,
+                          "chosen": true
+                        }
+                      ]
+                    },
+                    "condition_filtering_pct": 50,
+                    "rows_for_plan": 9997,
+                    "cost_for_plan": 3126.65,
+                    "sort_cost": 9997,
+                    "new_cost_for_plan": 13123.7,
+                    "secondary_engine_cost": 288.535,
+                    "chosen": true
+                  }
+                ]
+              },
+              {
+                "plan_prefix": [
+                ],
+                "table": "`dated_keys` `b`",
+                "best_access_path": {
+                  "considered_access_paths": [
+                    {
+                      "access_type": "ref",
+                      "index": "PRIMARY",
+                      "usable": false,
+                      "chosen": false
+                    },
+                    {
+                      "rows_to_scan": 2,
+                      "filtering_effect": [
+                      ],
+                      "final_filtering_effect": 1,
+                      "access_type": "scan",
+                      "resulting_rows": 2,
+                      "cost": 0.2625,
+                      "chosen": true
+                    }
+                  ]
+                },
+                "condition_filtering_pct": 100,
+                "rows_for_plan": 2,
+                "cost_for_plan": 0.2625,
+                "rest_of_plan": [
+                  {
+                    "plan_prefix": [
+                      "`dated_keys` `b`"
+                    ],
+                    "table": " `d`",
+                    "best_access_path": {
+                      "considered_access_paths": [
+                        {
+                          "rows_to_scan": 9997,
+                          "filtering_effect": [
+                          ],
+                          "final_filtering_effect": 1,
+                          "access_type": "scan",
+                          "using_join_cache": true,
+                          "buffers_needed": 1,
+                          "resulting_rows": 9997,
+                          "cost": 2126.87,
+                          "chosen": true
+                        }
+                      ]
+                    },
+                    "condition_filtering_pct": 10,
+                    "rows_for_plan": 1999.4,
+                    "cost_for_plan": 2127.13,
+                    "sort_cost": 1999.4,
+                    "new_cost_for_plan": 4126.53,
+                    "secondary_engine_cost": 96.7866,
+                    "chosen": true
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "attaching_conditions_to_tables": {
+              "original_condition": "(`d`.`k` = `b`.`k`)",
+              "attached_conditions_computation": [
+              ],
+              "attached_conditions_summary": [
+                {
+                  "table": "`dated_keys` `b`",
+                  "attached": null
+                },
+                {
+                  "table": " `d`",
+                  "attached": "(`d`.`k` = `b`.`k`)"
+                }
+              ]
+            }
+          },
+          {
+            "optimizing_distinct_group_by_order_by": {
+              "simplifying_order_by": {
+                "original_clause": "`d`.`k`",
+                "items": [
+                  {
+                    "item": "`d`.`k`"
+                  }
+                ],
+                "resulting_clause_is_simple": false,
+                "resulting_clause": "`d`.`k`"
+              }
+            }
+          },
+          {
+            "finalizing_table_conditions": [
+              {
+                "table": " `d`",
+                "original_table_condition": "(`d`.`k` = `b`.`k`)",
+                "final_table_condition   ": "(`d`.`k` = `b`.`k`)"
+              }
+            ]
+          },
+          {
+            "refine_plan": [
+              {
+                "table": "`dated_keys` `b`"
+              },
+              {
+                "table": " `d`"
+              }
+            ]
+          },
+          {
+            "considering_tmp_tables": [
+              {
+                "adding_tmp_table_in_plan_at_position": 2,
+                "write_method": "write_all_rows"
+              },
+              {
+                "adding_sort_to_table": ""
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "decision": "rapid_join_key_set_miss",
+      "reason": "derived_empty"
+    },
+    {
+      "rapid_optimizer_rules": [
+        {
+          "rule": "PredicatePushDown",
+          "decisions": [
+          ]
+        },
+        {
+          "rule": "StorageIndexPrune",
+          "decisions": [
+            {
+              "decision": "rapid_storage_index_prune",
+              "table": "b",
+              "cause": "no_predicates"
+            }
+          ]
+        },
+        {
+          "rule": "ProjectionPruning",
+          "decisions": [
+            {
+              "decision": "rapid_projection_pruning",
+              "table": "b",
+              "total_columns": 1,
+              "required_columns": 1,
+              "includes_mysql_read_set": true,
+              "input_cost": 0.2625,
+              "estimated_cost": 0.2625,
+              "chosen": "required_columns"
+            }
+          ]
+        },
+        {
+          "rule": "TopNPushDown",
+          "decisions": [
+          ]
+        },
+        {
+          "rule": "AggregationPushDown",
+          "decisions": [
+          ]
+        },
+        {
+          "rule": "JoinReOrder",
+          "decisions": [
+            {
+              "decision": "rapid_join_reorder",
+              "applied": false,
+              "cause": "plan_shape_not_eligible"
+            }
+          ]
+        },
+        {
+          "rule": "JoinAccessSelection",
+          "decisions": [
+          ]
+        },
+        {
+          "rule": "CostRefinement",
+          "decisions": [
+          ]
+        }
+      ],
+      "rapid_parallel": {
+        "session_workers": 12,
+        "recommended_workers": 12,
+        "worker_limit": 12,
+        "isolation": "off",
+        "parallel_capable": "yes",
+        "candidates": [
+          {
+            "operator": "hash_join",
+            "parallel_capable": "yes",
+            "reason": "batch_pipeline"
+          },
+          {
+            "operator": "materialized_derived",
+            "parallel_capable": "yes",
+            "reason": "batch_pipeline"
+          }
+        ]
+      }
+    },
+    {
+      "join_explain": {
+        "select#": 1,
+        "steps": [
+          {
+            "join_explain": {
+              "select#": 2,
+              "steps": [
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

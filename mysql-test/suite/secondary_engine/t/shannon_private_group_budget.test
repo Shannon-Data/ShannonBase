@@ -1,0 +1,28 @@
+# Each worker sees almost the full key domain even though rows are disjoint.
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF, cte_max_recursion_depth=200000;
+CREATE TABLE repeated_groups(id INT PRIMARY KEY, g INT NOT NULL, v DECIMAL(15,2)) SECONDARY_ENGINE=rapid;
+INSERT INTO repeated_groups WITH RECURSIVE seq(n) AS
+  (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<180000)
+  SELECT n,MOD(n,9000),IF(n%13=0,NULL,n*0.01) FROM seq;
+ANALYZE TABLE repeated_groups;
+ALTER TABLE repeated_groups SECONDARY_LOAD;
+SET optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED,
+    secondary_engine_cost_threshold=0,rapid_parallel_workers=4,
+    optimizer_trace='enabled=on',optimizer_trace_max_mem_size=4194304;
+--disable_result_log
+SELECT g,SUM(v*2) FROM repeated_groups GROUP BY g;
+--enable_result_log
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.workers') >= 2 AS parallel_build,
+       JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.local_spills') = 0 AS resident_groups
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off';
+--let $assert_query = SELECT g,SUM(v*2) FROM repeated_groups GROUP BY g
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET use_secondary_engine=OFF;
+DROP TABLE repeated_groups;
+--enable_warnings
+--enable_query_log

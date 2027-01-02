@@ -195,6 +195,16 @@ void Registry::mark_stale(table_id_t tid, stale_reason_t reason) {
   }
 }
 
+uint64_t Registry::TableInfoSnapshot::live_rows() const {
+  // A registry snapshot can outlive an unload. Pin the resident table only
+  // for the count and retain the recorded metadata for other load states.
+  if (meta_info.load_status == load_status_t::AVAIL_RPDGSTABSTATE) {
+    auto table = Imcs::Imcs::instance()->get_rpd_table<std::shared_ptr<Imcs::RpdTable>>(tid);
+    if (table) return table->count_total_rows();
+  }
+  return meta_info.nrows;
+}
+
 std::vector<Registry::TableInfoSnapshot> Registry::snapshot() {
   std::shared_lock lock(m_mutex);
   std::vector<TableInfoSnapshot> result;

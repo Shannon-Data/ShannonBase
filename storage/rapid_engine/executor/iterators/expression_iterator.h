@@ -90,6 +90,18 @@ class VectorizedExpression {
   size_t row_bytes() const { return m_nodes.size() * (sizeof(int128_t) + sizeof(uint8_t)); }
 
  private:
+  // Scalar program helpers; kept private so callers only see the operator API.
+  static constexpr unsigned kMaxExactPrecision{38};
+  static constexpr uint8_t kUnknownCode{2};
+  static constexpr size_t kMaxCaseCodes{1u << 16};
+  enum class CaseLogic : uint8_t { kUnknown = 0, kAnd, kOr };
+
+  static bool Rescale(int128_t value, unsigned scale, int128_t *result);
+  static bool CaseCondition(Item *condition, Field **column, CaseLogic logic = CaseLogic::kUnknown,
+                            std::pmr::vector<uint8_t> *mask = nullptr,
+                            const Compress::Dictionary *dictionary = nullptr);
+  static bool ExactCaseArm(Item *item, unsigned depth = 0);
+
   enum class Op {
     FIELD,
     CONSTANT,

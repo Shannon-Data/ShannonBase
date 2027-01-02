@@ -56,6 +56,7 @@
 #include "storage/rapid_engine/cost/planning_statistics.h"
 #include "storage/rapid_engine/dpu/operator.h"
 #include "storage/rapid_engine/executor/iterators/filter_iterator.h"
+#include "storage/rapid_engine/executor/iterators/hash_join_iterator.h"
 #include "storage/rapid_engine/executor/iterators/materialize_iterator.h"
 #include "storage/rapid_engine/executor/iterators/record_iterator.h"
 #include "storage/rapid_engine/executor/iterators/table_scan_iterator.h"
@@ -70,70 +71,68 @@
 
 namespace ShannonBase {
 namespace Executor {
-namespace {
+namespace detail {
 // Sample size and hit rate that retire the dictionary-code group cache.
 constexpr size_t kDictionaryCacheHitDenominator{16};
-// Unresolved entry of AggregateInfo::batch_chunk_idx.
-constexpr size_t kInvalidChunkIndex = static_cast<size_t>(-1);
 // Rough bytes per dictionary code index entry, used to bound the cache.
 constexpr size_t kCodeIndexBytesPerEntry{512};
 
-my_decimal DecimalFromScaledInt128(int128_t value, unsigned scale);
+bool HashGroupKeyCodec::IsRawBytesType(enum_field_types type) {
+  return type == MYSQL_TYPE_NEWDECIMAL || Utils::Util::is_datetime(type);
+}
 
-// Types that need Field::make_sort_key() to become collation-comparable bytes.
-inline bool IsHashGroupSortKeyType(enum_field_types type) {
+bool HashGroupKeyCodec::IsBatchFieldType(enum_field_types type) {
+  return Utils::Util::is_integer(type) || IsRawBytesType(type);
+}
+
+bool HashGroupKeyCodec::NeedsSortKey(enum_field_types type) {
   return Utils::Util::is_string(type) || Utils::Util::is_datetime(type);
 }
 
-// Upper bound on the bytes Field::make_sort_key() writes for `field`.
-inline size_t HashGroupSortKeyLength(const Field *field) {
+size_t HashGroupKeyCodec::SortKeyLength(const Field *field) {
   const CHARSET_INFO *cs = field->charset();
   if (cs != nullptr && field->result_type() == STRING_RESULT) return cs->coll->strnxfrmlen(cs, field->field_length);
 
   return field->pack_length();
 }
 
-// Types whose packed image already is a canonical equality key.
-inline bool IsRawBytesGroupKeyType(enum_field_types type) {
-  return type == MYSQL_TYPE_NEWDECIMAL || Utils::Util::is_datetime(type);
-}
-
-// Types the batch path can encode straight from the chunk.
-inline bool IsBatchGroupKeyFieldType(enum_field_types type) {
-  return Utils::Util::is_integer(type) || IsRawBytesGroupKeyType(type);
-}
-
-inline void AppendGroupKeyNullMarker(std::pmr::string *key, bool is_null) {
+void HashGroupKeyCodec::AppendNullMarker(std::pmr::string *key, bool is_null) {
   const char null_marker = is_null ? 1 : 0;
   key->append(&null_marker, sizeof(null_marker));
 }
 
-inline void AppendGroupKeyTypeTag(std::pmr::string *key, enum_field_types type) {
+void HashGroupKeyCodec::AppendTypeTag(std::pmr::string *key, enum_field_types type) {
   const auto tag = static_cast<uint8_t>(type);
   key->append(pointer_cast<const char *>(&tag), sizeof(tag));
 }
 
-inline void AppendGroupKeyRawBytes(std::pmr::string *key, enum_field_types type, const uchar *data, size_t width) {
-  AppendGroupKeyTypeTag(key, type);
+void HashGroupKeyCodec::AppendRawBytesValue(std::pmr::string *key, enum_field_types type, const uchar *data,
+                                            size_t width) {
+  AppendTypeTag(key, type);
   const uint32_t length = static_cast<uint32_t>(width);
   key->append(pointer_cast<const char *>(&length), sizeof(length));
   key->append(pointer_cast<const char *>(data), width);
 }
 
-inline void AppendGroupKeyInt(std::pmr::string *key, longlong value) {
+void HashGroupKeyCodec::AppendInt(std::pmr::string *key, longlong value) {
   key->append(pointer_cast<const char *>(&value), sizeof(value));
 }
 
-inline void AppendGroupKeyDouble(std::pmr::string *key, double value) {
+void HashGroupKeyCodec::AppendIntValue(std::pmr::string *key, enum_field_types type, longlong value) {
+  AppendTypeTag(key, type);
+  AppendInt(key, value);
+}
+
+void HashGroupKeyCodec::AppendDouble(std::pmr::string *key, double value) {
   if (value == 0.0) value = 0.0;  // -0.0 and 0.0 must encode identically.
   if (std::isnan(value)) value = std::numeric_limits<double>::quiet_NaN();
   key->append(pointer_cast<const char *>(&value), sizeof(value));
 }
 
-inline bool AppendGroupKeySortKey(std::pmr::string *key, Field *field) {
-  if (!IsHashGroupSortKeyType(field->type())) return true;
+bool HashGroupKeyCodec::AppendSortKey(std::pmr::string *key, Field *field) {
+  if (!NeedsSortKey(field->type())) return true;
 
-  const size_t bytes = HashGroupSortKeyLength(field);
+  const size_t bytes = SortKeyLength(field);
   if (bytes == 0) return true;
 
   const size_t offset = key->size();
@@ -147,41 +146,53 @@ inline bool AppendGroupKeySortKey(std::pmr::string *key, Field *field) {
   return false;
 }
 
-// Encodes one field value; the layout must match the batch encoder byte for byte.
-bool AppendGroupKeyValue(std::pmr::string *key, Field *field) {
+bool HashGroupKeyCodec::AppendValue(std::pmr::string *key, Field *field) {
   const enum_field_types type = field->type();
-  if (IsRawBytesGroupKeyType(type)) {
+  if (IsRawBytesType(type)) {
     if (type == MYSQL_TYPE_NEWDECIMAL && Utils::Decimal::WidthForField(field) != 0) {
       uchar slot[16];
       if (!Utils::Decimal::EncodeFieldImageToSlot(field, field->data_ptr(), field->pack_length(), slot)) return true;
 
-      AppendGroupKeyRawBytes(key, type, slot, Utils::Decimal::WidthForField(field));
+      AppendRawBytesValue(key, type, slot, Utils::Decimal::WidthForField(field));
       return false;
     }
 
-    AppendGroupKeyRawBytes(key, type, field->data_ptr(), field->pack_length());
+    AppendRawBytesValue(key, type, field->data_ptr(), field->pack_length());
     return false;
   }
 
-  AppendGroupKeyTypeTag(key, type);
+  AppendTypeTag(key, type);
   if (Utils::Util::is_integer(type)) {
-    AppendGroupKeyInt(key, field->val_int());
+    AppendInt(key, field->val_int());
     return false;
   }
   // Only FLOAT/DOUBLE reach here: DECIMAL is already handled as raw bytes above.
   if (Utils::Util::is_binary_float(type)) {
-    AppendGroupKeyDouble(key, field->val_real());
+    AppendDouble(key, field->val_real());
     return false;
   }
 
-  return AppendGroupKeySortKey(key, field);
+  return AppendSortKey(key, field);
 }
-}  // namespace
 
-bool IsHashGroupKeyFieldType(enum_field_types type) {
+// Scalar evaluation produces a MySQL record image. The aggregate reducers
+// expect the same native decimal slots as a scan or a compiled expression.
+bool AppendAggregateField(ColumnChunk &chunk, Field *field, bool is_null) {
+  if (is_null) return chunk.add(nullptr, 0, true);
+  const uint8_t width = Utils::Decimal::WidthForField(field);
+  if (!width) return chunk.add(field->data_ptr(), field->pack_length(), false);
+
+  uchar slot[16];
+  return chunk.width() == width &&
+         Utils::Decimal::EncodeFieldImageToSlot(field, field->data_ptr(), field->pack_length(), slot) &&
+         chunk.add(slot, width, false);
+}
+}  // namespace detail
+
+bool VectorizedAggregateIterator::IsHashGroupKeyFieldType(enum_field_types type) {
   if (Utils::Util::is_integer(type) || type == MYSQL_TYPE_NEWDECIMAL) return true;
 
-  return IsHashGroupSortKeyType(type);
+  return detail::HashGroupKeyCodec::NeedsSortKey(type);
 }
 
 bool VectorizedAggregateIterator::HashSpillFile::RewindForRead() {
@@ -538,7 +549,8 @@ int VectorizedAggregateIterator::ReadOrderedGroup() {
 
   SetRollupLevel(m_join->send_group_parts);
   info.item->aggregator_clear();
-  if (m_vectorizer.Sum(down_cast<Item_sum_sum *>(info.item), value, DecimalFromScaledInt128(total, value->decimals())))
+  if (m_vectorizer.Sum(down_cast<Item_sum_sum *>(info.item), value,
+                       Utils::Decimal::ScaledToMyDecimalOrZero(total, value->decimals())))
     return kFatalError;
 
   if (m_output_slice != -1) m_join->set_ref_item_slice(m_output_slice);
@@ -1251,7 +1263,7 @@ int VectorizedAggregateIterator::ReadPartitionGroup() {
     state.decimal_value = info.type != Item_sum::COUNT_FUNC;
     if (state.decimal_value && (!previous || previous->scale != value.scale || previous->total != value.total)) {
       if (value.scale > DECIMAL_MAX_SCALE) return kFatalError;
-      total = DecimalFromScaledInt128(value.total, value.scale);
+      total = Utils::Decimal::ScaledToMyDecimalOrZero(value.total, value.scale);
       previous = &value;
     }
 
@@ -2795,7 +2807,7 @@ int VectorizedAggregateIterator::BuildHashGroupsBatch() {
 
     // Retire an ineffective directory once it has had a full sample.
     if (!scalar_groups.empty() && cache_misses >= std::max<size_t>(SHANNON_KB, scalar_groups.size()) &&
-        cache_hits < cache_misses / kDictionaryCacheHitDenominator)
+        cache_hits < cache_misses / detail::kDictionaryCacheHitDenominator)
       release_scalar_cache();
 
     ++m_stats.total_batches_processed;
@@ -3237,7 +3249,7 @@ int VectorizedAggregateIterator::ConsumeHashBatchRow(size_t row_idx, size_t pack
 
     ++m_stats.dict_code_cache_misses;
     if (m_stats.dict_code_cache_misses >= SHANNON_KB &&
-        m_stats.dict_code_cache_hits < m_stats.dict_code_cache_misses / kDictionaryCacheHitDenominator) {
+        m_stats.dict_code_cache_hits < m_stats.dict_code_cache_misses / detail::kDictionaryCacheHitDenominator) {
       // A unique-code column never hits; drop the cache after the sample proves it.
       decltype(m_hash_arena->code_index) empty(&m_hash_arena->memory);
       m_hash_arena->code_index.swap(empty);
@@ -3468,7 +3480,7 @@ bool VectorizedAggregateIterator::CanBuildHashGroupKeyFromBatch() const {
     Field *field = down_cast<Item_field *>(item)->field;
     if (field == nullptr) return false;
 
-    if (!IsBatchGroupKeyFieldType(field->type()) && !m_cache_dictionary_group_codes) return false;
+    if (!detail::HashGroupKeyCodec::IsBatchFieldType(field->type()) && !m_cache_dictionary_group_codes) return false;
 
     auto it = m_field_to_batch_chunk_idx.find(field);
     if (it == m_field_to_batch_chunk_idx.end() || it->second >= m_batch_col_chunks.size()) return false;
@@ -3502,8 +3514,8 @@ bool VectorizedAggregateIterator::ReserveHashGroupKey(std::pmr::string *key) con
   size_t bytes{0};
   for (const Cached_item &cached : m_join->group_fields) {
     Field *field = down_cast<Item_field *>(cached.get_item())->field;
-    const size_t payload = IsHashGroupSortKeyType(field->type())
-                               ? HashGroupSortKeyLength(field)
+    const size_t payload = detail::HashGroupKeyCodec::NeedsSortKey(field->type())
+                               ? detail::HashGroupKeyCodec::SortKeyLength(field)
                                : std::max<size_t>(sizeof(longlong), field->pack_length());
     constexpr size_t overhead = 1 + 1 + sizeof(uint32_t);
     if (payload > key->max_size() - overhead || bytes > key->max_size() - overhead - payload)
@@ -3535,32 +3547,31 @@ bool VectorizedAggregateIterator::BuildHashGroupKeyFromBatch(size_t row_idx, std
     if (!chunk.valid() || row_idx >= chunk.size()) return true;
 
     const bool is_null = chunk.nullable_fast(row_idx);
-    AppendGroupKeyNullMarker(key, is_null);
+    detail::HashGroupKeyCodec::AppendNullMarker(key, is_null);
     if (is_null) continue;
 
     // Fast paths for the dominant AP grouping keys: read the value straight out
-    // of the chunk, then hand it to the same layout helpers the row encoder
-    // uses, so only where the value came from differs, never its bytes.
+    // of the chunk, then hand it to the codec the row encoder uses, so only
+    // where the value came from differs, never its bytes.
     switch (gk.encoding) {
       case GroupKeyField::Encoding::kInt32: {
         int32_t raw;
         std::memcpy(&raw, chunk.data_fast(row_idx), sizeof(raw));
-        AppendGroupKeyTypeTag(key, gk.type);
-        AppendGroupKeyInt(key, raw);
+        detail::HashGroupKeyCodec::AppendIntValue(key, gk.type, raw);
         continue;
       }
       case GroupKeyField::Encoding::kInt64: {
         int64_t raw;
         std::memcpy(&raw, chunk.data_fast(row_idx), sizeof(raw));
-        AppendGroupKeyTypeTag(key, gk.type);
-        AppendGroupKeyInt(key, raw);
+        detail::HashGroupKeyCodec::AppendIntValue(key, gk.type, raw);
         continue;
       }
       case GroupKeyField::Encoding::kRawBytes:
-        AppendGroupKeyRawBytes(key, gk.type, chunk.data_fast(row_idx), gk.width);
+        detail::HashGroupKeyCodec::AppendRawBytesValue(key, gk.type, chunk.data_fast(row_idx), gk.width);
         continue;
       case GroupKeyField::Encoding::kDictionary:
-        if (RestoreFieldFromChunk(gk.field, chunk, row_idx) || AppendGroupKeyValue(key, gk.field)) return true;
+        if (RestoreFieldFromChunk(gk.field, chunk, row_idx) || detail::HashGroupKeyCodec::AppendValue(key, gk.field))
+          return true;
 
         continue;
       case GroupKeyField::Encoding::kGeneric:
@@ -3570,8 +3581,8 @@ bool VectorizedAggregateIterator::BuildHashGroupKeyFromBatch(size_t row_idx, std
     // Less common encodings still materialize only this key Field, never the
     // complete input row, and then run the canonical encoder on it.
     // The chunk is already in hand; RestoreBatchField() would look it up again.
-    if (!IsBatchGroupKeyFieldType(gk.type) || RestoreFieldFromChunk(gk.field, chunk, row_idx) ||
-        AppendGroupKeyValue(key, gk.field))
+    if (!detail::HashGroupKeyCodec::IsBatchFieldType(gk.type) || RestoreFieldFromChunk(gk.field, chunk, row_idx) ||
+        detail::HashGroupKeyCodec::AppendValue(key, gk.field))
       return true;
   }
 
@@ -3608,10 +3619,10 @@ bool VectorizedAggregateIterator::BuildHashGroupKey(std::pmr::string *key) const
   for (const Cached_item &cached : m_join->group_fields) {
     Field *field = down_cast<Item_field *>(cached.get_item())->field;
     const bool is_null = field->is_null();
-    AppendGroupKeyNullMarker(key, is_null);
+    detail::HashGroupKeyCodec::AppendNullMarker(key, is_null);
     if (is_null) continue;
 
-    if (AppendGroupKeyValue(key, field)) return true;
+    if (detail::HashGroupKeyCodec::AppendValue(key, field)) return true;
   }
 
   return false;
@@ -3864,7 +3875,7 @@ int VectorizedAggregateIterator::UpdateHashGroupFromBatch(HashAggregateState *ag
 
   // Charge the optional code lookup to the arena before any state change.
   if (code != nullptr && group_index != SIZE_MAX &&
-      m_hash_arena->code_index.size() < m_hash_memory_limit / kCodeIndexBytesPerEntry &&
+      m_hash_arena->code_index.size() < m_hash_memory_limit / detail::kCodeIndexBytesPerEntry &&
       !ShannonBase::Utils::Emplace(m_hash_arena->code_index, *code, group_index)) {
     return HashMemoryLimitExceeded();
   }
@@ -4120,7 +4131,7 @@ int VectorizedAggregateIterator::MaterializeHashGroup(const GroupState &group) {
       if (!previous || state.decimal_wide_sum || previous->decimal_scale != state.decimal_scale ||
           previous->decimal_scaled_sum != state.decimal_scaled_sum) {
         if (!state.decimal_wide_sum && state.decimal_scale <= DECIMAL_MAX_SCALE)
-          total = DecimalFromScaledInt128(state.decimal_scaled_sum, state.decimal_scale);
+          total = Utils::Decimal::ScaledToMyDecimalOrZero(state.decimal_scaled_sum, state.decimal_scale);
         else if (state.GetDecimalValue(&total))
           return kFatalError;
       }
@@ -4916,7 +4927,7 @@ int VectorizedAggregateIterator::ReduceSingleAggregateRange(const std::pmr::vect
 
     if (non_null == 0) return 0;
 
-    my_decimal value = DecimalFromScaledInt128(total, info.source_field->decimals());
+    my_decimal value = Utils::Decimal::ScaledToMyDecimalOrZero(total, info.source_field->decimals());
     if (info.type == Item_sum::SUM_FUNC) {
       if (m_vectorizer.Sum(down_cast<Item_sum_sum *>(info.item), info.source_field, value)) return 1;
 
@@ -5377,61 +5388,6 @@ bool VectorizedAggregateIterator::SetupBatchChunks() {
   return false;
 }
 
-namespace {
-// my_decimal from an accumulated int128_t sum, exactly. Once per batch, so the
-// decimal string conversion costs nothing measurable.
-my_decimal DecimalFromInt128(int128_t value) {
-  uint128_t magnitude = value < 0 ? -static_cast<uint128_t>(value) : static_cast<uint128_t>(value);
-  char digits[48];
-  char *begin = digits + sizeof(digits);
-  *--begin = '\0';
-  do {
-    *--begin = static_cast<char>('0' + static_cast<int>(magnitude % 10));
-    magnitude /= 10;
-  } while (magnitude != 0);
-  if (value < 0) *--begin = '-';
-
-  my_decimal converted;
-  if (str2my_decimal(E_DEC_OK, begin, std::strlen(begin), &my_charset_bin, &converted) != E_DEC_OK)
-    int2my_decimal(E_DEC_OK, 0, false, &converted);
-  return converted;
-}
-
-my_decimal DecimalFromScaledInt128(int128_t value, unsigned scale) {
-  // Ordered aggregation can finish hundreds of thousands of short groups.
-  // Move the decimal point directly when the subtotal fits in a signed word.
-  // decimal_shift strips trailing zeros. Restore the declared scale in
-  // place so whole-valued subtotals need no text formatting or parsing.
-  if (value >= INT64_MIN && value <= INT64_MAX) {
-    my_decimal result;
-    if (int2my_decimal(E_DEC_OK, static_cast<int64_t>(value), false, &result) == E_DEC_OK &&
-        decimal_shift(&result, -static_cast<int>(scale)) == E_DEC_OK &&
-        (result.frac == static_cast<int>(scale) ||
-         (result.frac < static_cast<int>(scale) &&
-          decimal_round(&result, &result, static_cast<int>(scale), TRUNCATE) == E_DEC_OK)))
-      return result;
-  }
-
-  uint128_t magnitude = value < 0 ? -static_cast<uint128_t>(value) : static_cast<uint128_t>(value);
-  char digits[48 + DECIMAL_MAX_SCALE];
-  char *begin = digits + sizeof(digits);
-  *--begin = '\0';
-  unsigned written{0};
-  do {
-    if (scale != 0 && written == scale) *--begin = '.';
-    *--begin = static_cast<char>('0' + static_cast<int>(magnitude % 10));
-    magnitude /= 10;
-    ++written;
-  } while (magnitude != 0 || written <= scale);
-  if (value < 0) *--begin = '-';
-
-  my_decimal converted;
-  if (str2my_decimal(E_DEC_OK, begin, std::strlen(begin), &my_charset_bin, &converted) != E_DEC_OK)
-    int2my_decimal(E_DEC_OK, 0, false, &converted);
-  return converted;
-}
-}  // namespace
-
 void VectorizedAggregateIterator::RequestPackedReductions() {
   if (m_batch_source == nullptr) return;
   // Only a source that serves whole rows of one scan can carry a reduction
@@ -5528,7 +5484,7 @@ int VectorizedAggregateIterator::AddReducedBatch(const PackedReduction &reductio
       // A batch of nothing but NULLs adds no row, exactly as the value path.
       if (reduction.non_null == 0) break;
 
-      my_decimal delta = DecimalFromInt128(reduction.sum);
+      my_decimal delta = Utils::Decimal::ScaledToMyDecimalOrZero(reduction.sum, 0);
       if (m_vectorizer.Sum(down_cast<Item_sum_sum *>(info.item), info.source_field, delta)) return kFatalError;
 
       break;
@@ -5628,7 +5584,7 @@ void VectorizedAggregateIterator::ResolveGroupKeyFields() {
       gk.encoding = GroupKeyField::Encoding::kInt32;
     else if (!field->is_unsigned() && gk.type == MYSQL_TYPE_LONGLONG && width == sizeof(int64_t))
       gk.encoding = GroupKeyField::Encoding::kInt64;
-    else if (IsRawBytesGroupKeyType(gk.type) &&
+    else if (detail::HashGroupKeyCodec::IsRawBytesType(gk.type) &&
              width == (Utils::Decimal::WidthForField(field) != 0
                            ? static_cast<size_t>(Utils::Decimal::WidthForField(field))
                            : field->pack_length()))
@@ -5859,10 +5815,9 @@ Field *VectorizedAggregateIterator::GetPrimaryFieldForAggregate(Item_sum *item) 
   return nullptr;
 }
 
-namespace {
 // Scale the decimal arithmetic really produces, or -1 when unknown. It differs
 // from item->decimals wherever MySQL clamps the declared scale at DECIMAL_MAX_SCALE.
-int ExactDecimalScale(const Item *item, int depth = 0) {
+int VectorizedAggregateIterator::ExactDecimalScale(const Item *item, int depth) {
   if (item == nullptr || depth > 16) return -1;
 
   const Item *real = item->real_item();
@@ -5899,7 +5854,7 @@ int ExactDecimalScale(const Item *item, int depth = 0) {
 
 // Whether this is an arithmetic tree we may evaluate into a synthetic field:
 // +, -, * and negate over columns and constants, with a provable exact scale.
-bool IsStorableArithmeticTree(const Item *item, int depth = 0) {
+bool VectorizedAggregateIterator::IsStorableArithmeticTree(const Item *item, int depth) {
   if (item == nullptr || depth > 16) return false;
 
   const Item *real = item->real_item();
@@ -5926,7 +5881,6 @@ bool IsStorableArithmeticTree(const Item *item, int depth = 0) {
 
   return true;
 }
-}  // namespace
 
 Item *VectorizedAggregateIterator::GetAggregateValueExpr(Item_sum *item) const {
   return VectorizableAggregateValueExpr(item);
@@ -5973,12 +5927,12 @@ Item *VectorizableAggregateValueExpr(Item_sum *item) {
   if (arg->const_item()) return nullptr;
 
   if (VectorizedExpression::SupportsCase(expr)) return expr;
-  if (!IsStorableArithmeticTree(expr)) return nullptr;
+  if (!VectorizedAggregateIterator::IsStorableArithmeticTree(expr)) return nullptr;
 
   // The exact result scale must equal the declared one, or store_decimal()
   // would round a value MySQL accumulates unrounded.
   if (expr->result_type() == DECIMAL_RESULT) {
-    const int exact_scale = ExactDecimalScale(expr);
+    const int exact_scale = VectorizedAggregateIterator::ExactDecimalScale(expr);
     if (exact_scale < 0 || exact_scale != static_cast<int>(expr->decimals)) return nullptr;
   }
 
@@ -6320,7 +6274,7 @@ bool VectorizedAggregateIterator::BuildExpressionChunksFromBatch(size_t rows) {
       if (is_null) out->set_null();
       if (current_thd->is_error()) return true;
 
-      if (!target.add(is_null ? nullptr : out->data_ptr(), is_null ? 0 : out->pack_length(), is_null)) return true;
+      if (!detail::AppendAggregateField(target, out, is_null)) return true;
     }
   }
 
@@ -6384,12 +6338,11 @@ bool VectorizedAggregateIterator::AppendCurrentRowToChunks() {
 
     auto &chunk = m_vectorizer.current_batch.column_chunks[i];
     Field *field = agg_info.source_field;
-    bool is_null = field->is_null();
-    const uchar *data = is_null ? nullptr : field->data_ptr();
-    size_t data_len = is_null ? 0 : field->pack_length();
-    if (!chunk.add(data, data_len, is_null)) return AllocationError("Rapid aggregate could not append a column row");
+    const bool is_null = field->is_null();
+    if (!detail::AppendAggregateField(chunk, field, is_null))
+      return AllocationError("Rapid aggregate could not append a column row");
 
-    if (!is_null) m_stats.bytes_copied += data_len;
+    if (!is_null) m_stats.bytes_copied += chunk.width();
   }
 
   m_vectorizer.current_batch.row_count++;
@@ -6582,11 +6535,10 @@ int VectorizedTemptableAggregateIterator::Read() {
   return m_table_iterator->Read();
 }
 
-namespace {
 // Files are private to one worker until join. Serialize the digit words pointed
 // to by buf, never the pointer itself; the reader keeps its own internal buffer.
 template <class Transfer>
-bool TransferDecimal(my_decimal *value, bool write, Transfer &&transfer) {
+bool VectorizedAggregateIterator::TransferDecimal(my_decimal *value, bool write, Transfer &&transfer) {
   int32_t intg = value->intg, frac = value->frac;
   uint8_t sign = value->sign();
   if (transfer(&intg, sizeof(intg)) || transfer(&frac, sizeof(frac)) || transfer(&sign, sizeof(sign)) ||
@@ -6601,7 +6553,6 @@ bool TransferDecimal(my_decimal *value, bool write, Transfer &&transfer) {
 
   return false;
 }
-}  // namespace
 
 // A serial join can still feed parallel grouping. Read only complete batches into a bounded column block. If the block
 // fills before EOF, the serial consumer replays the prefix and continues from the same child cursor.
@@ -6927,10 +6878,23 @@ int VectorizedAggregateIterator::BuildParallelGroups() {
   // the split pays repeated flush/merge cycles just to reclaim the headroom
   // that the serial path claims lazily.
   if (!tiny_budget && expected_groups > 0 && local_group_bytes > 0.0 && std::isfinite(local_group_bytes)) {
-    const double group_need_d = static_cast<double>(expected_groups) * local_group_bytes;
+    // A repeated scan key can appear in every private map. Bound the
+    // combined population by the scan's ordinal range. Join ordinals need
+    // not be dense and a buffered join already counts each row once.
+    double partial_groups = expected_groups;
+    const auto *join = dynamic_cast<const VectorizedHashJoinIterator *>(m_batch_source);
+    // A singleton broadcast also preserves the probe ordinals. Unlike the
+    // buffered fallback it has no exact row count to size the private maps.
+    if ((source->ProducesUniqueRows() || (!m_buffered_input && join && join->IsSingletonOuter())) &&
+        !m_join_key_set && !m_try_distinct) {
+      partial_groups = std::min(expected_groups * available_workers, static_cast<double>(source->MaxOrdinal()) + 1);
+    }
+    const double group_need_d = partial_groups * local_group_bytes;
     if (std::isfinite(group_need_d) && group_need_d > 0.0 && group_need_d <= static_cast<double>(SIZE_MAX / 2)) {
       const size_t group_need = static_cast<size_t>(std::ceil(group_need_d));
-      const size_t scratch_total = workers <= SIZE_MAX / scratch_bytes ? workers * scratch_bytes : SIZE_MAX;
+      // Growth may admit additional workers. Price their scratch as well.
+      const size_t scratch_total =
+          available_workers <= SIZE_MAX / scratch_bytes ? available_workers * scratch_bytes : SIZE_MAX;
       // The parallel partial maps carry per-group pool/map metadata beyond
       // the raw estimate; request double the group bytes so a 4-way split does
       // not spill four small partitions and then merge them again.

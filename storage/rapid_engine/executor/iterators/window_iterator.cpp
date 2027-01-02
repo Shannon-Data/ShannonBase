@@ -50,28 +50,9 @@
 
 namespace ShannonBase {
 namespace Executor {
-namespace {
-void SwitchSlice(JOIN *join, int slice_num) {
-  if (slice_num != -1 && !join->ref_items[slice_num].is_null()) {
-    join->set_ref_item_slice(slice_num);
-  }
-}
-
-// Keep the window iterator's existing SQL error code while naming the refused buffer.
-inline bool WindowAllocationError(const char *buffer) {
-  my_printf_error(ER_OUT_OF_RESOURCES, "%s", MYF(0), buffer);
-  return true;
-}
-
-/// Bit array layout shared with Utils::SIMD: bit set means NULL.
-/// Read-only view adapter: the shared helper takes a non-const pointer.
-inline bool GetNullBit(const bit_array_t &bits, size_t index) {
-  return Utils::Util::bit_array_get(const_cast<bit_array_t *>(&bits), index);
-}
-
 // Whether the bits for [from, to) are all clear. A segment is one peer group, so
 // testing just that range keeps NULL-free segments on the SIMD path.
-bool SegmentHasNoNulls(const bit_array_t &bits, size_t from, size_t to) {
+bool VectorizedWindowIterator::SegmentHasNoNulls(const bit_array_t &bits, size_t from, size_t to) {
   ut_a(from < to);
   const size_t first = from >> 3;
   if (first >= bits.size) return true;  // nothing recorded this far out
@@ -96,7 +77,7 @@ bool SegmentHasNoNulls(const bit_array_t &bits, size_t from, size_t to) {
 }
 
 /// Append one bit at index `rows` (growing the array to cover it).
-inline bool AppendBit(bit_array_t *bits, size_t rows, bool value) {
+bool VectorizedWindowIterator::AppendBit(bit_array_t *bits, size_t rows, bool value) {
   if (!bits->grow(rows + 1)) return false;
 
   if (value)
@@ -107,7 +88,7 @@ inline bool AppendBit(bit_array_t *bits, size_t rows, bool value) {
 }
 
 /// Drop the first `count` bits of a bit array, shifting the rest down.
-void EraseNullBitPrefix(bit_array_t *bits, size_t count, size_t rows) {
+void VectorizedWindowIterator::EraseNullBitPrefix(bit_array_t *bits, size_t count, size_t rows) {
   if (count == 0) return;
 
   const size_t remaining = rows - count;
@@ -124,7 +105,7 @@ void EraseNullBitPrefix(bit_array_t *bits, size_t count, size_t rows) {
 /// Integers wider than 32 bits can overflow an int64 accumulator, so only the
 /// narrow ones may take the SIMD reduction; the rest use the overflow-checked
 /// scalar accumulator.
-bool IsNarrowInteger(enum_field_types type) {
+bool VectorizedWindowIterator::IsNarrowInteger(enum_field_types type) {
   switch (type) {
     case MYSQL_TYPE_TINY:
     case MYSQL_TYPE_SHORT:
@@ -138,7 +119,7 @@ bool IsNarrowInteger(enum_field_types type) {
 
 // Argument types whose val_int()/val_real()/val_decimal() is lossless. Item_result
 // is too coarse: DATETIME(6) reports INT_RESULT but drops fractional seconds.
-bool IsNumericArgumentType(enum_field_types type, Item_result result_type) {
+bool VectorizedWindowIterator::IsNumericArgumentType(enum_field_types type, Item_result result_type) {
   switch (type) {
     case MYSQL_TYPE_TINY:
     case MYSQL_TYPE_SHORT:
@@ -159,7 +140,7 @@ bool IsNumericArgumentType(enum_field_types type, Item_result result_type) {
 
 // Frames evaluated in one pass: start at the partition head, end at the current row
 // or at the partition end.
-bool IsSupportedFrame(const PT_frame *frame) {
+bool VectorizedWindowIterator::IsSupportedFrame(const PT_frame *frame) {
   if (frame == nullptr || frame->m_from == nullptr || frame->m_to == nullptr) return false;
 
   if (frame->m_exclusion != nullptr) return false;
@@ -172,7 +153,7 @@ bool IsSupportedFrame(const PT_frame *frame) {
 }
 
 // Window functions the single-pass accumulators can evaluate exactly.
-bool IsSupportedWindowSum(const Item_sum *item) {
+bool VectorizedWindowIterator::IsSupportedWindowSum(const Item_sum *item) {
   if (item->has_with_distinct() || item->needs_partition_cardinality() || item->uses_only_one_row()) return false;
 
   for (uint arg_idx = 0; arg_idx < item->argument_count(); ++arg_idx) {
@@ -210,7 +191,6 @@ bool IsSupportedWindowSum(const Item_sum *item) {
       return false;
   }
 }
-}  // namespace
 
 // ArgColumn
 void VectorizedWindowIterator::ArgColumn::Clear() {

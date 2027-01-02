@@ -148,7 +148,7 @@ bool PlanningStatistics::LikeSelectivity(THD *thd, const Field *field, std::stri
   const auto *stats = table->get_column_stats(field->field_index());
   if (stats == nullptr) return false;
 
-  return stats->estimate_like_prefix_selectivity(prefix, true, selectivity);
+  return stats->estimate_like_literal_selectivity(*table, prefix, true, false, selectivity);
 }
 
 // Estimate a high-tail SUM predicate over a single base table. Use only
