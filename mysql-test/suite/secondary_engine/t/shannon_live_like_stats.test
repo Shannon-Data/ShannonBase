@@ -1,0 +1,62 @@
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF, cte_max_recursion_depth=100000, secondary_engine_cost_threshold=0;
+CREATE TABLE heavy(id INT PRIMARY KEY, g INT NOT NULL, v INT, s VARCHAR(16)) SECONDARY_ENGINE=rapid;
+INSERT INTO heavy WITH RECURSIVE seq(n) AS
+  (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<100000)
+  SELECT n,n%10,n%10,'old' FROM seq;
+ALTER TABLE heavy SECONDARY_LOAD;
+--let $live_rows = SELECT t.NROWS FROM performance_schema.rpd_tables t JOIN performance_schema.rpd_table_id i ON i.id=t.id WHERE i.schema_name=DATABASE() AND i.table_name='heavy'
+--let $ndv = SELECT COUNT(*)=2 FROM performance_schema.rpd_columns c JOIN performance_schema.rpd_column_id i ON c.table_id=i.table_id AND c.column_id=i.id JOIN performance_schema.rpd_table_id t ON i.table_id=t.id WHERE t.schema_name=DATABASE() AND t.table_name='heavy' AND i.column_name IN ('g','s') AND c.ndv
+--eval $live_rows
+UPDATE heavy SET g=IF(id%10=0,2,1), v=IF(id%2=0,NULL,7), s=IF(id%2=0,'new','novel');
+DELETE FROM heavy WHERE id>60000;
+INSERT INTO heavy SELECT id+100000,1,NULL,'new' FROM heavy WHERE id<=20000;
+# The forced count waits for propagation. A large column refresh runs asynchronously.
+SET optimizer_switch='hypergraph_optimizer=on', use_secondary_engine=FORCED;
+SELECT COUNT(*) FROM heavy;
+SET use_secondary_engine=OFF;
+--let $wait_condition = $ndv = 2
+--source include/wait_condition.inc
+--eval $live_rows
+UPDATE heavy SET g=3,v=9,s='last';
+SET use_secondary_engine=FORCED;
+SELECT COUNT(*) FROM heavy;
+SET use_secondary_engine=OFF;
+--let $wait_condition = $ndv = 1
+--source include/wait_condition.inc
+--eval $live_rows
+--let $counts = SELECT COUNT(*),SUM(s LIKE 'old%'),SUM(s LIKE 'last%') FROM heavy
+--eval $counts
+SET use_secondary_engine=FORCED;
+--eval $counts
+--let $contains = query_get_value(EXPLAIN FORMAT=TREE SELECT id FROM heavy WHERE s LIKE '%ast%', EXPLAIN, 1)
+--let $old = query_get_value(EXPLAIN FORMAT=TREE SELECT id FROM heavy WHERE s LIKE 'old%', EXPLAIN, 1)
+--let $last = query_get_value(EXPLAIN FORMAT=TREE SELECT id FROM heavy WHERE s LIKE 'last%', EXPLAIN, 1)
+SET use_secondary_engine=OFF;
+# Match only an actual row estimate. Missing estimates must fail the test.
+--eval SET @removed = SUBSTRING_INDEX(REGEXP_SUBSTR("$old",'rows=[0-9]+'),'=',-1)+0, @present = SUBSTRING_INDEX(REGEXP_SUBSTR("$last",'rows=[0-9]+'),'=',-1)+0
+# Laplace smoothing gives about 39 and 79960 rows. Allow one percent.
+SELECT @removed < 800 AS removed_prefix, @present BETWEEN 79200 AND 80000 AS current_prefix;
+--eval SELECT SUBSTRING_INDEX(REGEXP_SUBSTR("$contains",'rows=[0-9]+'),'=',-1)+0 BETWEEN 79200 AND 80000 AS current_substring
+ALTER TABLE heavy SECONDARY_UNLOAD;
+ALTER TABLE heavy SECONDARY_LOAD;
+SET use_secondary_engine=FORCED;
+--let $old = query_get_value(EXPLAIN FORMAT=TREE SELECT id FROM heavy WHERE s LIKE 'old%', EXPLAIN, 1)
+--let $last = query_get_value(EXPLAIN FORMAT=TREE SELECT id FROM heavy WHERE s LIKE 'last%', EXPLAIN, 1)
+SET use_secondary_engine=OFF;
+--eval SELECT ABS(@removed-SUBSTRING_INDEX(REGEXP_SUBSTR("$old",'rows=[0-9]+'),'=',-1)) < 800 AS removed_reload, ABS(@present-SUBSTRING_INDEX(REGEXP_SUBSTR("$last",'rows=[0-9]+'),'=',-1)) < 800 AS current_reload
+DELETE FROM heavy;
+SET use_secondary_engine=FORCED;
+SELECT COUNT(*) FROM heavy;
+SET use_secondary_engine=OFF;
+--eval $live_rows
+INSERT INTO heavy VALUES (1,1,1,'fresh'),(2,1,2,NULL);
+SET use_secondary_engine=FORCED;
+SELECT COUNT(*) FROM heavy;
+SET use_secondary_engine=OFF;
+--eval $live_rows
+DROP TABLE heavy;
+--enable_warnings
+--enable_query_log

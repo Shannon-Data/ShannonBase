@@ -1,0 +1,6 @@
+grp	small_sum	medium_sum	large_sum	wide_sum
+2	1.4	1.40	1.40	1.40
+3	0.1	0.12	0.12	0.12
+4	NULL	NULL	NULL	NULL
+serial_hash
+1

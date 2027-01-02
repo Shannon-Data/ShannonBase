@@ -1,0 +1,28 @@
+NROWS
+100000
+COUNT(*)
+80000
+NROWS
+80000
+COUNT(*)
+80000
+NROWS
+80000
+COUNT(*)	SUM(s LIKE 'old%')	SUM(s LIKE 'last%')
+80000	0	80000
+COUNT(*)	SUM(s LIKE 'old%')	SUM(s LIKE 'last%')
+80000	0	80000
+removed_prefix	current_prefix
+1	1
+current_substring
+1
+removed_reload	current_reload
+1	1
+COUNT(*)
+0
+NROWS
+0
+COUNT(*)
+2
+NROWS
+2

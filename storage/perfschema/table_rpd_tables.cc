@@ -119,6 +119,7 @@ table_rpd_tables::table_rpd_tables() : PFS_engine_table(&m_share, &m_pos), m_pos
   // into Rapid and belongs only in rpd_mirror.
   for (auto &info : ShannonBase::RpdMirror::Registry::snapshot()) {
     if (info.meta_info.load_status == ShannonBase::load_status_t::NOLOAD_RPDGSTABSTATE) continue;
+    info.meta_info.nrows = info.live_rows();
     m_tables.push_back(std::move(info));
   }
 }

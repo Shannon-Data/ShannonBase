@@ -149,13 +149,13 @@ BatchReadable *VectorizedFilterIterator::LocalLookupInput(TABLE *table) const {
   return m_simple_predicate.op == SimplePredicateOp::DATE_BETWEEN || m_expression.compiled() ? m_batch_source : nullptr;
 }
 
-namespace {
 // For bytewise single-byte collations, a full-width literal with no
 // trailing space is an exact prefix test even with PAD SPACE semantics.
 // Leave shorter strings, coercions and other collations to MySQL.
-bool SelectDictionaryPrefixes(Item *condition, BatchReadable *source, const std::pmr::vector<ColumnChunk> &chunks,
-                              size_t rows, const std::pmr::vector<uint32_t> &input,
-                              std::pmr::vector<uint32_t> &output) {
+bool VectorizedFilterIterator::SelectDictionaryPrefixes(Item *condition, BatchReadable *source,
+                                                        const std::pmr::vector<ColumnChunk> &chunks, size_t rows,
+                                                        const std::pmr::vector<uint32_t> &input,
+                                                        std::pmr::vector<uint32_t> &output) {
   auto *in = dynamic_cast<Item_func_in *>(condition);
   constexpr size_t max_literals = 8;
   if (!in || in->negated || in->argument_count() < 2 || in->argument_count() > max_literals + 1) return false;
@@ -220,7 +220,6 @@ bool SelectDictionaryPrefixes(Item *condition, BatchReadable *source, const std:
   }
   return false;
 }
-}  // namespace
 
 bool VectorizedFilterIterator::EvaluateDictionaryPredicateBatch(const std::pmr::vector<ColumnChunk> &chunks,
                                                                 size_t rows) {
@@ -1047,13 +1046,6 @@ int VectorizedFilterIterator::ReadSelectedBatch(std::pmr::vector<ColumnChunk> &c
     AllocationError("Rapid filter could not preserve its batch input or predicate");
   return result;
 }
-
-namespace {
-// Rows to observe before deciding whether the two-phase read pays off at all.
-// The size of the columns the first pass skips is measured over this sample and
-// turned into a break-even survival rate in ReadSelectedBatchImpl().
-constexpr size_t kLateDecisionRows{8192};
-}  // namespace
 
 bool VectorizedFilterIterator::HasDeferredColumn(const std::pmr::vector<ColumnChunk> &chunks) const {
   for (const auto &chunk : chunks) {

@@ -302,6 +302,8 @@ class ColumnStatistics : public MemoryObject {
 
   bool estimate_like_literal_selectivity(std::string_view literal, bool case_insensitive, bool contains,
                                          double *selectivity) const;
+  bool estimate_like_literal_selectivity(RpdTable &table, std::string_view literal, bool case_insensitive,
+                                         bool contains, double *selectivity) const;
 
   bool serialize(std::ostream &out) const;
   bool deserialize(std::istream &in);

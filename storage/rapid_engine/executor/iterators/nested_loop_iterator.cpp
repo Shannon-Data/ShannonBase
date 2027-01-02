@@ -910,6 +910,41 @@ std::unique_ptr<Parallel::LocalSourceState> NestedLoopSource::CreateLocalState(P
   return std::make_unique<LocalState>(this, context, std::move(outer_state));
 }
 
+size_t LookupKeySource::LocalStateBytes() const {
+  size_t bytes = LookupSource::kKeys * sizeof(uint64_t);
+  for (auto *field : m_fields)
+    bytes += sizeof(ColumnChunk) + LookupSource::kKeys * (Utils::Util::normalized_length(field) + 1);
+  return bytes;
+}
+
+Parallel::ParallelResultType LookupKeySource::Local::GetData(Parallel::ExecutionContext &context, DataChunk &chunk) {
+  using Result = Parallel::ParallelResultType;
+  const size_t begin = m_source.m_next.fetch_add(LookupSource::kKeys, std::memory_order_relaxed);
+  if (begin >= m_source.m_rows || context.Cancelled()) return Result::kFinished;
+  const size_t count = std::min(LookupSource::kKeys, m_source.m_rows - begin);
+  if (!chunk.Prepare(m_source.m_fields, LookupSource::kKeys)) {
+    context.Fail();
+    return Result::kFinished;
+  }
+  for (auto &out : chunk.columns) {
+    const auto &columns = m_source.m_columns;
+    const auto it = std::find_if(columns.begin(), columns.end(), [&](const ColumnChunk &input) {
+      return input.valid() && input.source_field() == out.source_field();
+    });
+    if (it == columns.end() || !out.append_range_from(*it, begin, count)) {
+      context.Fail();
+      return Result::kFinished;
+    }
+  }
+  for (size_t i = 0; i < count; ++i) chunk.ordinals.push_back(begin + i);
+  chunk.rows = count;
+  return Result::kHaveMoreOutput;
+}
+
+std::unique_ptr<Parallel::LocalSourceState> LookupKeySource::CreateLocalState(Parallel::ExecutionContext &) {
+  return std::make_unique<Local>(*this);
+}
+
 std::unique_ptr<Parallel::ParallelSource> BatchNestedLoop::CreateParallelSource(
     ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields) {
   if (m_serial_lookup) return {};
@@ -1007,7 +1042,36 @@ std::unique_ptr<Parallel::ParallelSource> BatchNestedLoop::CreateParallelSource(
     }
 
     auto outer = m_outer_batch->CreateParallelSource(memory, outer_fields);
-    if (!outer || outer->MaxThreads() < 2) return {};
+    if (!outer || outer->MaxThreads() < 2) {
+      if (m_inner_single_row || m_type != JoinType::INNER ||
+          !dynamic_cast<VectorizedNestedLoopIterator *>(m_outer_batch))
+        return {};
+      for (const auto &entry : m_outer_tables.tables())
+        if (entry.table->is_nullable()) return {};
+
+      // Leave the fetched batch in the serial cursor. An incomplete window,
+      // failed admission or worker retry resumes at its first row.
+      constexpr size_t limit = Parallel::ParallelSource::kBatchRows;
+      if (!Utils::Reserve(m_outer_nulls, limit)) return {};
+      for (auto &column : m_outer_chunks) {
+        if (column.valid() && (column.varlen_capable() || !column.grow(limit))) return {};
+      }
+      // The nested-loop child appends dense rows, possibly in batches
+      // smaller than our key window. All its tables are non-nullable.
+      while (m_outer_rows < limit && !m_outer_eof) {
+        size_t rows{0};
+        const int result = m_outer_batch->ReadBatch(m_outer_chunks, limit - m_outer_rows, rows);
+        if (result != 0 && result != HA_ERR_END_OF_FILE) {
+          if (!thd()->is_error()) my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid lookup key batch read failed");
+          return {};
+        }
+        m_outer_rows += rows;
+        m_outer_eof = result == HA_ERR_END_OF_FILE || rows == 0;
+      }
+      m_outer_nulls.resize(m_outer_rows, 0);
+      if (!m_outer_eof || m_outer_rows <= LookupSource::kKeys) return {};
+      outer = std::make_unique<LookupKeySource>(memory, outer_fields, m_outer_chunks, m_outer_rows);
+    }
 
     if (outer->MaxOrdinal() >= UINT64_MAX / SHANNON_KB) return {};
 

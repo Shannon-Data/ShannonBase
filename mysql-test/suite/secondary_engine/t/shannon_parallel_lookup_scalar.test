@@ -1,0 +1,58 @@
+# A small first join feeds a high-fanout index lookup and a scalar HAVING
+# subquery. The grouped join must not stage all expanded rows on the coordinator.
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF, cte_max_recursion_depth=100000;
+CREATE TABLE regions (id INT PRIMARY KEY, label CHAR(8) NOT NULL) SECONDARY_ENGINE=rapid;
+CREATE TABLE vendors (id INT PRIMARY KEY, region INT NOT NULL, KEY(region)) SECONDARY_ENGINE=rapid;
+CREATE TABLE offers (part INT NOT NULL, vendor INT NOT NULL, qty INT NOT NULL, price DECIMAL(15,2) NOT NULL,
+                      PRIMARY KEY(part,vendor), KEY(vendor)) SECONDARY_ENGINE=rapid;
+INSERT INTO regions WITH RECURSIVE seq(n) AS
+ (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<10)
+ SELECT n,CONCAT('r',n) FROM seq;
+INSERT INTO vendors WITH RECURSIVE seq(n) AS
+ (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<6000)
+ SELECT n,1+n%10 FROM seq;
+INSERT INTO offers WITH RECURSIVE seq(n) AS
+ (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<80000)
+ SELECT (n-1) DIV 4,1+n%6000,n%19,1+n%301 FROM seq;
+ALTER TABLE regions SECONDARY_LOAD;
+ALTER TABLE vendors SECONDARY_LOAD;
+ALTER TABLE offers SECONDARY_LOAD;
+SET optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED,secondary_engine_cost_threshold=0,
+    rapid_parallel_workers=4,optimizer_trace='enabled=on',optimizer_trace_max_mem_size=4194304;
+--let $query = SELECT part,SUM(price*qty) AS total FROM offers,vendors,regions WHERE vendor=vendors.id AND region=regions.id AND label='r3' GROUP BY part HAVING SUM(price*qty) > (SELECT SUM(price*qty)*0.0001 FROM offers,vendors,regions WHERE vendor=vendors.id AND region=regions.id AND label='r3') ORDER BY total DESC,part LIMIT 20
+--disable_result_log
+--eval $query
+--enable_result_log
+# The scalar subquery can also aggregate in parallel. Check the final
+# grouping and the number of rows delivered by its singleton join.
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel_join_statistics.output_rows') AS joined_rows,
+       JSON_VALUE(JSON_EXTRACT(TRACE,'$**.rapid_parallel_aggregate.buffered_rows'),'$[last]') AS buffered_rows,
+       JSON_VALUE(JSON_EXTRACT(TRACE,'$**.rapid_parallel_aggregate.local_spills'),'$[last]') AS spills
+ FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off';
+--let $assert_query = $query
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+# A worker retry must consume the prefetched keys exactly once.
+if (`SELECT VERSION() LIKE '%debug%'`)
+{
+  SET debug='+d,rapid_parallel_serial_retry';
+  --let $assert_query = $query
+  --let $assert_ordered = 1
+  --source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+  --disable_query_log
+  SET debug='-d,rapid_parallel_serial_retry';
+}
+SET optimizer_switch='hypergraph_optimizer=off';
+--let $assert_query = $query
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET use_secondary_engine=OFF;
+DROP TABLE offers,vendors,regions;
+--enable_warnings
+--enable_query_log

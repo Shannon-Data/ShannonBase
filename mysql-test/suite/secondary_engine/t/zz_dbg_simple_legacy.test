@@ -1,0 +1,17 @@
+--source include/have_debug.inc
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF;
+SET cte_max_recursion_depth=100000;
+CREATE TABLE distinct_rows (id INT PRIMARY KEY, g INT, k BIGINT, s VARCHAR(16) COLLATE utf8mb4_general_ci) SECONDARY_ENGINE=rapid;
+INSERT INTO distinct_rows WITH RECURSIVE seq AS (SELECT 1 n UNION ALL SELECT n+1 FROM seq WHERE n<90000)
+ SELECT n,MOD(n,3),IF(MOD(n,3)=0 OR MOD(n,7)=0,NULL,MOD(n,11)-5),IF(MOD(n,3)=0,NULL,IF(MOD(n,2)=0,'Alpha','alpha ')) FROM seq;
+ALTER TABLE distinct_rows SECONDARY_LOAD;
+SET optimizer_switch='hypergraph_optimizer=off',use_secondary_engine=FORCED,secondary_engine_cost_threshold=0,rapid_parallel_workers=4,optimizer_trace='enabled=on',optimizer_trace_max_mem_size=4194304;
+SELECT g,COUNT(DISTINCT k) AS n FROM distinct_rows GROUP BY g ORDER BY n DESC,g;
+SELECT TRACE FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off',use_secondary_engine=OFF;
+DROP TABLE distinct_rows;
+--enable_warnings
+--enable_query_log

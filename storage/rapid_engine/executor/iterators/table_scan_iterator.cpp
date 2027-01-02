@@ -52,22 +52,12 @@
 
 namespace ShannonBase {
 namespace Executor {
-namespace {
-// Latency band of the batch-size controller: growing below kFastBatchMs keeps the
-// doubled batch under kSlowBatchMs, so the controller cannot oscillate.
-constexpr double kSlowBatchMs{50.0};
-constexpr double kFastBatchMs{10.0};
-constexpr size_t kAdaptEvery{8};  // batches per decision
-constexpr double kEwmaAlpha{0.3};
-constexpr double kRowsCap{10000.0};
-
 // A batch of whole kernel blocks leaves no ragged tail block per fetch.
-inline size_t AlignBatchRows(size_t rows) {
+size_t VectorizedTableScanIterator::AlignBatchRows(size_t rows) {
   if (rows >= SHANNON_BATCH_NUM) return rows / SHANNON_BATCH_NUM * SHANNON_BATCH_NUM;
 
   return (rows + 3) & ~size_t(3);
 }
-}  // namespace
 
 VectorizedTableScanIterator::VectorizedTableScanIterator(THD *thd, TABLE *mtable, double expected_rows,
                                                          ha_rows *examined_rows,

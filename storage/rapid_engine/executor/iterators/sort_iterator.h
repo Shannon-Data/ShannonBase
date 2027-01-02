@@ -214,6 +214,9 @@ class VectorizedSortIterator final : public RowIterator, public BatchReadable {
   void EndPSIBatchModeIfStarted() override { m_source->EndPSIBatchModeIfStarted(); }
 
  private:
+  // Bytes Field::make_sort_key writes for this column, or 0 when it cannot key it.
+  static size_t KeyPartWidth(const Field *field);
+
   struct KeyPart {
     Field *field{nullptr};
     size_t width{0};  // bytes of make_sort_key output, NULL marker excluded

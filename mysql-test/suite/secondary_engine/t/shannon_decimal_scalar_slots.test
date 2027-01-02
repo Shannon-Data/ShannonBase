@@ -1,0 +1,35 @@
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF;
+CREATE TABLE scalar_slots(id INT PRIMARY KEY, g INT,
+  a DECIMAL(3,1), b DECIMAL(7,2), c DECIMAL(15,2), d DECIMAL(28,2))
+  SECONDARY_ENGINE=rapid;
+INSERT INTO scalar_slots VALUES
+  (1,1,5.2,5.23,5.23,12345678901234567890.23),
+  (2,1,-4.0,-4.03,-4.03,-12345678901234567889.03),
+  (3,2,NULL,NULL,NULL,NULL),
+  (4,2,0.0,0.02,0.02,0.02),
+  (5,3,NULL,NULL,NULL,NULL);
+ALTER TABLE scalar_slots SECONDARY_LOAD;
+SET optimizer_switch='hypergraph_optimizer=on',use_secondary_engine=FORCED,
+    secondary_engine_cost_threshold=0,rapid_parallel_workers=1,
+    optimizer_trace='enabled=on',optimizer_trace_max_mem_size=1048576;
+# CAST requires scalar evaluation of the arithmetic arguments. The hash
+# reducer still consumes native slots, including negative and NULL inputs.
+SELECT g+1 AS grp, SUM(a+CAST(0.1 AS DECIMAL(2,1))) AS small_sum,
+       SUM(b+CAST(0.1 AS DECIMAL(2,1))) AS medium_sum,
+       SUM(c+CAST(0.1 AS DECIMAL(2,1))) AS large_sum,
+       SUM(d+CAST(0.1 AS DECIMAL(2,1))) AS wide_sum
+FROM scalar_slots GROUP BY g+1 ORDER BY 1;
+SELECT REGEXP_LIKE(TRACE,'rapid_serial_aggregate') AS serial_hash
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off';
+--let $assert_query = SELECT g+1,SUM(c+CAST(0.1 AS DECIMAL(4,2))),AVG(d+CAST(0.1 AS DECIMAL(4,2))) FROM scalar_slots GROUP BY g+1 ORDER BY 1
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET use_secondary_engine=OFF;
+DROP TABLE scalar_slots;
+--enable_warnings
+--enable_query_log

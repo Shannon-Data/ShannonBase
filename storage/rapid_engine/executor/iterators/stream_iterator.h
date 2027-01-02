@@ -37,13 +37,12 @@
 namespace ShannonBase {
 namespace Executor {
 
-namespace detail {
-class VectorizedStreamIterator final : public RowIterator, public BatchReadable {
+class VectorizedStreamIteratorImpl final : public RowIterator, public BatchReadable {
  public:
   static bool CanVectorize(const Temp_table_param *param, TABLE *table, bool provide_rowid);
-  VectorizedStreamIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, Temp_table_param *param, TABLE *table,
-                           bool provide_rowid, JOIN *join, int ref_slice,
-                           const Prealloced_array<TABLE *, 4> &input_tables, size_t budget);
+  VectorizedStreamIteratorImpl(THD *thd, unique_ptr_destroy_only<RowIterator> source, Temp_table_param *param,
+                               TABLE *table, bool provide_rowid, JOIN *join, int ref_slice,
+                               const Prealloced_array<TABLE *, 4> &input_tables, size_t budget);
   bool Init() override;
   int Read() override;
   int ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) override;
@@ -69,6 +68,9 @@ class VectorizedStreamIterator final : public RowIterator, public BatchReadable 
     std::shared_ptr<Compress::Dictionary> dictionary;
     Item *literal{nullptr};
   };
+
+  static bool IsIntegerLiteral(Item *item, Field *target);
+  static bool FieldsEqual(Field *source, Field *target);
 
   int Error();
 
@@ -119,19 +121,20 @@ class ProjectionSource final : public Parallel::ParallelSource {
     std::unique_ptr<Parallel::LocalSourceState> m_child;
   };
 };
-}  // namespace detail
 
 class VectorizedStreamIterator final : public VectorizedRecordIterator {
  public:
-  static bool CanVectorize(const Temp_table_param *param, TABLE *table, bool provide_rowid);
   VectorizedStreamIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, Temp_table_param *param, TABLE *table,
                            bool provide_rowid, JOIN *join, int ref_slice,
                            const Prealloced_array<TABLE *, 4> &input_tables, size_t budget)
       : VectorizedRecordIterator(
             thd,
-            NewIterator<detail::VectorizedStreamIterator>(thd, thd->mem_root, std::move(source), param, table,
-                                                          provide_rowid, join, ref_slice, input_tables, budget / 2),
+            NewIterator<VectorizedStreamIteratorImpl>(thd, thd->mem_root, std::move(source), param, table,
+                                                      provide_rowid, join, ref_slice, input_tables, budget / 2),
             {table}, budget - budget / 2, -1.0, "stream") {}
+  static bool CanVectorize(const Temp_table_param *param, TABLE *table, bool provide_rowid) {
+    return VectorizedStreamIteratorImpl::CanVectorize(param, table, provide_rowid);
+  }
 };
 }  // namespace Executor
 }  // namespace ShannonBase

@@ -348,6 +348,23 @@ class ColumnChunk {
   }
 
  private:
+  template <typename T>
+  struct CopyTag {
+    using type = T;
+  };
+
+  static constexpr size_t kIntegerSumBatchRows{4096};
+  static int64_t ScaleFactor(uint scale);
+  static uint DecimalScale(Field *field);
+  static void Int64ToMyDecimal(int64_t value, uint scale, my_decimal *result);
+  static int128_t AbsAsInt128(int64_t value);
+  static bool Int64SumOverflowSafe(int64_t min_value, int64_t max_value, size_t count);
+  static void AddDecimal(my_decimal *total, const my_decimal &delta);
+  static uint8_t NativeDecimalWidth(const ColumnChunk &chunk);
+
+  static my_decimal ScalarSumAsDecimal(const ColumnChunk &chunk, size_t row_count);
+  static my_decimal IntegerSumAsDecimal(const ColumnChunk &chunk, size_t row_count);
+
   bool GatherRows(const uint32_t *selection, size_t count, size_t *bytes_moved);
   bool initialize_buffers();
 

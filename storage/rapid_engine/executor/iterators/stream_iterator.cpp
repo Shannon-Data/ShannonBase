@@ -44,23 +44,18 @@
 
 namespace ShannonBase {
 namespace Executor {
-
-namespace {
 // Non-null integer markers are introduced by NOT EXISTS decorrelation.
-bool IsIntegerLiteral(Item *item, Field *target) {
+bool VectorizedStreamIteratorImpl::IsIntegerLiteral(Item *item, Field *target) {
   return item->type() == Item::INT_ITEM && !item->is_nullable() && Utils::Util::is_integer(target->type()) &&
          Utils::Util::normalized_length(target) == target->pack_length();
 }
 
-bool fields_eq(Field *source, Field *target) {
+bool VectorizedStreamIteratorImpl::FieldsEqual(Field *source, Field *target) {
   return source != nullptr && target != nullptr && source != target && source->eq_def(target) &&
          source->decimals() == target->decimals() && source->field_length == target->field_length &&
          source->is_flag_set(UNSIGNED_FLAG) == target->is_flag_set(UNSIGNED_FLAG) && !Utils::Util::is_off_page(source);
 }
 
-}  // namespace
-
-namespace detail {
 size_t ProjectionSource::MaxThreads() const { return child->MaxThreads(); }
 
 uint64_t ProjectionSource::MaxOrdinal() const { return child->MaxOrdinal(); }
@@ -120,7 +115,7 @@ std::unique_ptr<Parallel::LocalSourceState> ProjectionSource::CreateLocalState(P
   return std::make_unique<LocalState>(this, context.memory, std::move(child_state));
 }
 
-bool VectorizedStreamIterator::CanVectorize(const Temp_table_param *param, TABLE *table, bool provide_rowid) {
+bool VectorizedStreamIteratorImpl::CanVectorize(const Temp_table_param *param, TABLE *table, bool provide_rowid) {
   if (param == nullptr || table == nullptr || provide_rowid || !param->copy_fields.empty() ||
       param->items_to_copy == nullptr)
     return false;
@@ -136,7 +131,7 @@ bool VectorizedStreamIterator::CanVectorize(const Temp_table_param *param, TABLE
     if (item->type() != Item::FIELD_ITEM) return false;
 
     Field *source = down_cast<Item_field *>(item)->field;
-    if (!fields_eq(source, copy.result_field()) || source->is_flag_set(NOT_SECONDARY_FLAG)) return false;
+    if (!FieldsEqual(source, copy.result_field()) || source->is_flag_set(NOT_SECONDARY_FLAG)) return false;
 
     if ((source->is_nullable() || source->table->is_nullable()) && !copy.result_field()->is_nullable()) return false;
 
@@ -163,10 +158,11 @@ bool VectorizedStreamIterator::CanVectorize(const Temp_table_param *param, TABLE
   return true;
 }
 
-VectorizedStreamIterator::VectorizedStreamIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source,
-                                                   Temp_table_param *param, TABLE *table, bool provide_rowid,
-                                                   JOIN *join, int ref_slice,
-                                                   const Prealloced_array<TABLE *, 4> &input_tables, size_t budget)
+VectorizedStreamIteratorImpl::VectorizedStreamIteratorImpl(THD *thd, unique_ptr_destroy_only<RowIterator> source,
+                                                           Temp_table_param *param, TABLE *table, bool provide_rowid,
+                                                           JOIN *join, int ref_slice,
+                                                           const Prealloced_array<TABLE *, 4> &input_tables,
+                                                           size_t budget)
     : RowIterator(thd),
       m_reservation(ResMgmt::reserve_query_memory(thd, ResMgmt::QueryMemoryOperator::kBatchTransport, budget)),
       m_memory(m_reservation.bytes()),
@@ -190,12 +186,12 @@ VectorizedStreamIterator::VectorizedStreamIterator(THD *thd, unique_ptr_destroy_
   }
 }
 
-int VectorizedStreamIterator::Error() {
+int VectorizedStreamIteratorImpl::Error() {
   my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Rapid stream could not preserve its columnar projection");
   return 1;
 }
 
-bool VectorizedStreamIterator::Init() {
+bool VectorizedStreamIteratorImpl::Init() {
   m_input.clear();
   m_bindings.clear();
   m_batch = nullptr;
@@ -264,7 +260,7 @@ bool VectorizedStreamIterator::Init() {
   return false;
 }
 
-std::unique_ptr<Parallel::ParallelSource> VectorizedStreamIterator::CreateParallelSource(
+std::unique_ptr<Parallel::ParallelSource> VectorizedStreamIteratorImpl::CreateParallelSource(
     ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields) {
   if (!m_batch || !m_batch->ParallelSource()) return {};
 
@@ -291,7 +287,7 @@ std::unique_ptr<Parallel::ParallelSource> VectorizedStreamIterator::CreateParall
   return source;
 }
 
-std::shared_ptr<Compress::Dictionary> VectorizedStreamIterator::Dictionary(const Field *field) const {
+std::shared_ptr<Compress::Dictionary> VectorizedStreamIteratorImpl::Dictionary(const Field *field) const {
   for (const auto &binding : m_bindings) {
     if (binding.target == field) return binding.dictionary;
   }
@@ -299,9 +295,9 @@ std::shared_ptr<Compress::Dictionary> VectorizedStreamIterator::Dictionary(const
   return {};
 }
 
-int VectorizedStreamIterator::Read() { return m_native.Read(); }
+int VectorizedStreamIteratorImpl::Read() { return m_native.Read(); }
 
-int VectorizedStreamIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) {
+int VectorizedStreamIteratorImpl::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity, size_t &rows) {
   rows = 0;
   auto report_batches = create_scope_guard([&] {
     if (rows != 0) RAPID_COUNT(query_vectorized_stream_batch_rows_total, rows);
@@ -376,19 +372,14 @@ int VectorizedStreamIterator::ReadBatch(std::pmr::vector<ColumnChunk> &chunks, s
 // BatchReadable contract: true means the tail could NOT be buffered and the caller
 // must fail the query. This inner source never buffers (its owner does), so being
 // called here is a bug and is reported as an error.
-bool VectorizedStreamIterator::PushbackBatchTail(const std::pmr::vector<ColumnChunk> &, size_t, size_t) {
+bool VectorizedStreamIteratorImpl::PushbackBatchTail(const std::pmr::vector<ColumnChunk> &, size_t, size_t) {
   return Error() != 0;
 }
 
-bool VectorizedStreamIterator::PreservesBatchNullRows() const { return true; }
+bool VectorizedStreamIteratorImpl::PreservesBatchNullRows() const { return true; }
 
-bool VectorizedStreamIterator::BatchNullRow(TABLE *table, size_t) const {
+bool VectorizedStreamIteratorImpl::BatchNullRow(TABLE *table, size_t) const {
   return table == m_table && m_table->has_null_row();
-}
-}  // namespace detail
-
-bool VectorizedStreamIterator::CanVectorize(const Temp_table_param *param, TABLE *table, bool provide_rowid) {
-  return detail::VectorizedStreamIterator::CanVectorize(param, table, provide_rowid);
 }
 }  // namespace Executor
 }  // namespace ShannonBase

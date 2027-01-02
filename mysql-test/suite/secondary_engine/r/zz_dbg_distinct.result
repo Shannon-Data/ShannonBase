@@ -1,0 +1,503 @@
+k	total
+4	3
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	NONE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	Using secondary engine Rapid. Use EXPLAIN FORMAT=TREE to show the plan.
+TRACE
+{
+  "steps": [
+    {
+      "join_preparation": {
+        "select#": 1,
+        "steps": [
+          {
+            "join_preparation": {
+              "select#": 2,
+              "steps": [
+                {
+                  "expanded_query": "/* select#2 */ select `dated_rows`.`k` AS `k`,count(`dated_rows`.`v`) AS `total` from `dated_rows` where ((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day))) group by `dated_rows`.`k`"
+                }
+              ]
+            }
+          },
+          {
+            "derived": {
+              "table": " `d`",
+              "select#": 2,
+              "materialized": true
+            }
+          },
+          {
+            "expanded_query": "/* select#1 */ select `d`.`k` AS `k`,`d`.`total` AS `total` from ((/* select#2 */ select `dated_rows`.`k` AS `k`,count(`dated_rows`.`v`) AS `total` from `dated_rows` where ((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day))) group by `dated_rows`.`k`) `d` join `dated_keys` `b` on((`d`.`k` = `b`.`k`))) order by `d`.`k`"
+          },
+          {
+            "transformations_to_nested_joins": {
+              "transformations": [
+                "JOIN_condition_to_WHERE",
+                "parenthesis_removal"
+              ],
+              "expanded_query": "/* select#1 */ select `d`.`k` AS `k`,`d`.`total` AS `total` from (/* select#2 */ select `dated_rows`.`k` AS `k`,count(`dated_rows`.`v`) AS `total` from `dated_rows` where ((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day))) group by `dated_rows`.`k`) `d` join `dated_keys` `b` where (`d`.`k` = `b`.`k`) order by `d`.`k`"
+            }
+          },
+          {
+            "condition_pushdown_to_derived": {
+              "table": " `d`",
+              "original_condition": "(`d`.`k` = `b`.`k`)",
+              "condition_to_push": null,
+              "remaining_condition": "(`d`.`k` = `b`.`k`)"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "join_optimization": {
+        "select#": 1,
+        "steps": [
+          {
+            "join_optimization": {
+              "select#": 2,
+              "steps": [
+                {
+                  "condition_processing": {
+                    "condition": "WHERE",
+                    "original_condition": "((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day)))",
+                    "steps": [
+                      {
+                        "transformation": "equality_propagation",
+                        "resulting_condition": "((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day)))"
+                      },
+                      {
+                        "transformation": "constant_propagation",
+                        "resulting_condition": "((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day)))"
+                      },
+                      {
+                        "transformation": "trivial_condition_removal",
+                        "resulting_condition": "((`dated_rows`.`dt` >= DATE'2024-02-29') and (`dated_rows`.`dt` < (DATE'2024-02-29' + interval 2 day)))"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "substitute_generated_columns": {
+                  }
+                },
+                [
+                  {
+                    "index": "PRIMARY",
+                    "usable": true,
+                    "key_parts": [
+                      "id"
+                    ]
+                  }
+                ],
+                {
+                  "chosen": false,
+                  "cause": "not_applicable_aggregate_function"
+                },
+                {
+                  "decision": "rapid_group",
+                  "ndv_groups": 9998
+                },
+                {
+                  "decision": "rapid_group",
+                  "ndv_groups": 9998
+                },
+                {
+                  "decision": "rapid_group",
+                  "ndv_groups": 9998
+                },
+                {
+                  "decision": "rapid_group",
+                  "ndv_groups": 9998
+                },
+                {
+                  "join_optimizer": [
+                    "Join list after simplification:",
+                    "* dated_rows  join_type=inner",
+                    "",
+                    " - fallback selectivity for (dated_rows.dt >= DATE'2024-02-29') = 0.3333",
+                    "Total eligibility set for (dated_rows.dt >= DATE'2024-02-29'): {dated_rows}",
+                    " - fallback selectivity for (dated_rows.dt < (DATE'2024-02-29' + interval 2 day)) = 0.3333",
+                    "Total eligibility set for (dated_rows.dt < (DATE'2024-02-29' + interval 2 day)): {dated_rows}",
+                    "",
+                    "Constructed hypergraph:",
+                    "digraph G {  # 0 edges",
+                    "}",
+                    "",
+                    "",
+                    "Functional dependencies (after pruning):",
+                    " - {dated_rows.id} -> dated_rows.k [always active]",
+                    "",
+                    "Interesting orders:",
+                    " - 1: group dated_rows.k",
+                    " - 2: dated_rows.k ASC [homogenized from other ordering]",
+                    "",
+                    "NFSM for interesting orders, before pruning:",
+                    "digraph G {",
+                    "  s0 [label=\"()\"]",
+                    "  s0 -> s2 [label=\"ordering 2\"]",
+                    "  s1 [label=\"{dated_rows.k}\", peripheries=2]",
+                    "  s2 [label=\"(dated_rows.k ASC)\"]",
+                    "  s2 -> s1 [label=\"&epsilon;\"]",
+                    "}",
+                    "",
+                    "NFSM for interesting orders, after pruning:",
+                    "digraph G {",
+                    "  s0 [label=\"()\"]",
+                    "  s0 -> s2 [label=\"ordering 2\"]",
+                    "  s1 [label=\"{dated_rows.k}\", peripheries=2]",
+                    "  s2 [label=\"(dated_rows.k ASC)\"]",
+                    "  s2 -> s1 [label=\"&epsilon;\"]",
+                    "}",
+                    "",
+                    "DFSM for interesting orders:",
+                    "digraph G {",
+                    "  s0 [label=< () >]",
+                    "  s0 -> s1 [label=\"ordering 2\"]",
+                    "  s1 [label=< <b>{dated_rows.k}</b>, (dated_rows.k ASC) >, peripheries=2]",
+                    "}",
+                    "",
+                    "Enumerating subplans:",
+                    "",
+                    "Found node dated_rows [rows=90000]",
+                    " - {TABLE_SCAN, cost=144, init_cost=0, rows=9998} is first alternative, keeping",
+                    " - current access paths for {dated_rows}: {TABLE_SCAN, cost=144, init_cost=0, rows=9998})",
+                    "",
+                    "Enumerated 1 subplans keeping a total of 1 access paths, got 1 candidate(s) to finalize:",
+                    "Adding final predicates",
+                    " - {FILTER, cost=324, init_cost=0, rows=9998} is first alternative, keeping",
+                    "Applying aggregation for GROUP BY",
+                    "",
+                    "Estimating row count for aggregation on 1 terms.",
+                    "Estimating 300.0 distinct values for field 'k' from table size.",
+                    "Estimating 1 distinct values for 0 non-field terms and 300 in total.",
+                    " - {AGGREGATE, cost=650, init_cost=610, rows=9998} [sort(1)] is first alternative, keeping",
+                    " - {AGGREGATE, cost=650, init_cost=610, rows=9998, order=1} [sort(2)] is better than previous {AGGREGATE, cost=650, init_cost=610, rows=9998}, replacing",
+                    "Final cost is 649.7."
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "condition_processing": {
+              "condition": "WHERE",
+              "original_condition": "(`d`.`k` = `b`.`k`)",
+              "steps": [
+                {
+                  "transformation": "equality_propagation",
+                  "resulting_condition": "multiple equal(`d`.`k`, `b`.`k`)"
+                },
+                {
+                  "transformation": "constant_propagation",
+                  "resulting_condition": "multiple equal(`d`.`k`, `b`.`k`)"
+                },
+                {
+                  "transformation": "trivial_condition_removal",
+                  "resulting_condition": "multiple equal(`d`.`k`, `b`.`k`)"
+                }
+              ]
+            }
+          },
+          {
+            "substitute_generated_columns": {
+            }
+          },
+          [
+            {
+              "index": "PRIMARY",
+              "usable": true,
+              "key_parts": [
+                "k"
+              ]
+            }
+          ],
+          {
+            "chosen": false,
+            "cause": "not_single_table"
+          },
+          [
+          ],
+          {
+            "chosen": false,
+            "cause": "not_single_table"
+          },
+          {
+            "decision": "rapid_widen_lookup",
+            "table": "dated_keys",
+            "outer_rows": 9998,
+            "table_rows": 2,
+            "lookup_cost": 0.0035,
+            "retained_bytes": 65592.2,
+            "parallel_build_bytes": 65672.2,
+            "spill_cost": 0,
+            "widened": 2.87336,
+            "probed": 134.973,
+            "do_widen": true
+          },
+          {
+            "decision": "rapid_reject_indexed_nested_loop",
+            "join_type": "inner",
+            "outer_rows": 9998
+          },
+          {
+            "decision": "rapid_widen_lookup",
+            "table": "dated_keys",
+            "outer_rows": 9998,
+            "table_rows": 2,
+            "lookup_cost": 0.0035,
+            "retained_bytes": 65592.2,
+            "parallel_build_bytes": 65672.2,
+            "spill_cost": 0,
+            "widened": 2.87336,
+            "probed": 134.973,
+            "do_widen": true
+          },
+          {
+            "decision": "rapid_reject_indexed_nested_loop",
+            "join_type": "inner",
+            "outer_rows": 9998
+          },
+          {
+            "join_optimizer": [
+              "Join list after simplification:",
+              "* b  join_type=inner",
+              "* d  join_type=inner",
+              "",
+              "Made this relational tree; WHERE condition is multiple equal(d.k, b.k):",
+              "* Inner join [companion set 0xADDR] (flattened)",
+              "  * d [companion set 0xADDR]",
+              "  * b [companion set 0xADDR]",
+              "",
+              "Pushing conditions down.",
+              "",
+              "After pushdown; remaining WHERE conditions are (none), table filters are (none):",
+              "* Inner join [companion set 0xADDR] (equijoin condition = (d.k = b.k))",
+              "  * d [companion set 0xADDR]",
+              "  * b [companion set 0xADDR]",
+              "",
+              "Companion set: 0xADDR:{{d.k, b.k}}",
+              "Selectivity of join (d.k = b.k):",
+              " - capping selectivity to 0.5 since index is unique",
+              " - used an index or a histogram for multiple equal(d.k, b.k), selectivity = 0.5",
+              " - capping selectivity to 0.5 since index is unique",
+              " - used an index or a histogram for multiple equal(d.k, b.k), selectivity = 0.5",
+              "",
+              "Constructed hypergraph:",
+              "digraph G {  # 1 edges",
+              "  d -> b [label=\"(d.k = b.k) (0.5)\",arrowhead=none]",
+              "}",
+              "",
+              "",
+              "Found sargable join condition (d.k = b.k) on b",
+              " - capping selectivity to 0.5 since index is unique",
+              " - used an index or a histogram for multiple equal(d.k, b.k), selectivity = 0.5",
+              " - capping selectivity to 0.5 since index is unique",
+              " - used an index or a histogram for multiple equal(d.k, b.k), selectivity = 0.5",
+              "",
+              "Functional dependencies (after pruning):",
+              " - d.k=b.k",
+              "",
+              "Interesting orders:",
+              " - 1: d.k ASC",
+              " - 2: b.k ASC [homogenized from other ordering]",
+              "",
+              "NFSM for interesting orders, before pruning:",
+              "digraph G {",
+              "  s0 [label=\"()\"]",
+              "  s0 -> s1 [label=\"ordering 1\"]",
+              "  s0 -> s2 [label=\"ordering 2\"]",
+              "  s1 [label=\"(d.k ASC)\", peripheries=2]",
+              "  s1 -> s2 [label=\"d.k=b.k\"]",
+              "  s2 [label=\"(b.k ASC)\"]",
+              "  s2 -> s1 [label=\"d.k=b.k\"]",
+              "}",
+              "",
+              "NFSM for interesting orders, after pruning:",
+              "digraph G {",
+              "  s0 [label=\"()\"]",
+              "  s0 -> s1 [label=\"ordering 1\"]",
+              "  s0 -> s2 [label=\"ordering 2\"]",
+              "  s1 [label=\"(d.k ASC)\", peripheries=2]",
+              "  s2 [label=\"(b.k ASC)\"]",
+              "  s2 -> s1 [label=\"d.k=b.k\"]",
+              "}",
+              "",
+              "DFSM for interesting orders:",
+              "digraph G {",
+              "  s0 [label=< () >]",
+              "  s0 -> s1 [label=\"ordering 1\"]",
+              "  s0 -> s2 [label=\"ordering 2\"]",
+              "  s1 [label=< <b>(d.k ASC)</b> >, peripheries=2]",
+              "  s2 [label=< (b.k ASC) >]",
+              "  s2 -> s3 [label=\"d.k=b.k\"]",
+              "  s3 [label=< <b>(d.k ASC)</b>, (b.k ASC) >, peripheries=2]",
+              "}",
+              "",
+              "Enumerating subplans:",
+              "",
+              "Found node b [rows=2]",
+              " - {TABLE_SCAN, cost=0.0112, init_cost=0, rows=2} is first alternative, keeping",
+              " - {SORT, cost=0.0192, init_cost=0.0192, rows=2, order=2} [sort(2)] is potential alternative, keeping",
+              " - {INDEX_SCAN, cost=0.0152, init_cost=0, rows=2, order=2} [PRIMARY] is better than 1 others, replacing them",
+              " - PRIMARY is applicable for ref access",
+              " - (d.k = b.k) is subsumed by ref access on b.k",
+              " - {EQ_REF, cost=0.0035, init_cost=0, rows=1, parm={d}, order=2} [PRIMARY] is potential alternative, keeping",
+              " - current access paths for {b}: {TABLE_SCAN, cost=0.0112, init_cost=0, rows=2}, {INDEX_SCAN, cost=0.0152, init_cost=0, rows=2, order=2}, {EQ_REF, cost=0.0035, init_cost=0, rows=1, parm={d}, order=2})",
+              "",
+              "Found node d [rows=9998]",
+              " - {MATERIALIZE, cost=700, init_cost=680, rescan_cost=20, rows=9998} is first alternative, keeping",
+              " - {SORT, cost=985, init_cost=985, rescan_cost=306, rows=9998, order=1} [sort(1)] is potential alternative, keeping",
+              " - current access paths for {d}: {MATERIALIZE, cost=700, init_cost=680, rescan_cost=20, rows=9998}, {SORT, cost=985, init_cost=985, rescan_cost=306, rows=9998, order=1})",
+              "",
+              "Found sets {d} and {b}, connected by condition (d.k = b.k)",
+              " - {HASH_JOIN, cost=703, init_cost=680, rescan_cost=23.1, rows=9998, join_order=(d,b)} is first alternative, keeping",
+              " - {NESTED_LOOP_JOIN, cost=912, init_cost=680, rescan_cost=232, rows=9998, join_order=(d,b)} is not better than existing path {HASH_JOIN, cost=703, init_cost=680, rescan_cost=23.1, rows=9998, join_order=(d,b)}, discarding",
+              " - {NESTED_LOOP_JOIN, cost=820, init_cost=680, rescan_cost=140, rows=9998, join_order=(b,d)} is not better than existing path {HASH_JOIN, cost=703, init_cost=680, rescan_cost=23.1, rows=9998, join_order=(d,b)}, discarding",
+              " - {HASH_JOIN, cost=989, init_cost=985, rescan_cost=309, rows=9998, join_order=(d,b)} is not better than existing path {HASH_JOIN, cost=703, init_cost=680, rescan_cost=23.1, rows=9998, join_order=(d,b)}, discarding",
+              " - {NESTED_LOOP_JOIN, cost=1197, init_cost=985, rescan_cost=518, rows=9998, join_order=(d,b), order=1} is potential alternative, keeping",
+              " - {NESTED_LOOP_JOIN, cost=1391, init_cost=985, rescan_cost=711, rows=9998, join_order=(b,d)} is not better than existing path {HASH_JOIN, cost=703, init_cost=680, rescan_cost=23.1, rows=9998, join_order=(d,b)}, discarding",
+              " - {HASH_JOIN, cost=703, init_cost=680, rescan_cost=23.1, rows=9998, join_order=(d,b)} is not better than existing path {HASH_JOIN, cost=703, init_cost=680, rescan_cost=23.1, rows=9998, join_order=(d,b)}, discarding",
+              " - {NESTED_LOOP_JOIN, cost=952, init_cost=680, rescan_cost=272, rows=9998, join_order=(d,b)} is not better than existing path {HASH_JOIN, cost=703, init_cost=680, rescan_cost=23.1, rows=9998, join_order=(d,b)}, discarding",
+              " - {NESTED_LOOP_JOIN, cost=820, init_cost=680, rescan_cost=140, rows=9998, join_order=(b,d), order=3} is better than 1 others, replacing them",
+              " - {HASH_JOIN, cost=989, init_cost=985, rescan_cost=309, rows=9998, join_order=(d,b)} is not better than existing path {HASH_JOIN, cost=703, init_cost=680, rescan_cost=23.1, rows=9998, join_order=(d,b)}, discarding",
+              " - {NESTED_LOOP_JOIN, cost=1237, init_cost=985, rescan_cost=558, rows=9998, join_order=(d,b), order=1} is not better than existing path {NESTED_LOOP_JOIN, cost=820, init_cost=680, rescan_cost=140, rows=9998, join_order=(b,d), order=3}, discarding",
+              " - {NESTED_LOOP_JOIN, cost=1391, init_cost=985, rescan_cost=711, rows=9998, join_order=(b,d), order=3} is not better than existing path {NESTED_LOOP_JOIN, cost=820, init_cost=680, rescan_cost=140, rows=9998, join_order=(b,d), order=3}, discarding",
+              " - current access paths for {d,b}: {HASH_JOIN, cost=703, init_cost=680, rescan_cost=23.1, rows=9998, join_order=(d,b)}, {NESTED_LOOP_JOIN, cost=820, init_cost=680, rescan_cost=140, rows=9998, join_order=(b,d), order=3})",
+              "",
+              "Enumerated 3 subplans keeping a total of 7 access paths, got 2 candidate(s) to finalize:",
+              "Adding final predicates",
+              " - {HASH_JOIN, cost=703, init_cost=680, rescan_cost=23.1, rows=9998, join_order=(d,b)} is first alternative, keeping",
+              " - capping selectivity to 0.5 since index is unique",
+              " - used an index or a histogram for multiple equal(d.k, b.k), selectivity = 0.5",
+              " - {NESTED_LOOP_JOIN, cost=3399, init_cost=3399, rows=9998, join_order=(b,d), order=3} is potential alternative, keeping",
+              "Applying sort for ORDER BY",
+              " - {SORT, cost=989, init_cost=989, rescan_cost=309, rows=9998} is first alternative, keeping",
+              " - {NESTED_LOOP_JOIN, cost=3399, init_cost=3399, rows=9998, join_order=(b,d), order=3} [sort elided] is potential alternative, keeping",
+              "Final cost is 988.5."
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "decision": "rapid_agg_plan",
+      "strategy": "hash",
+      "can_hash": true,
+      "grouping_sort": true,
+      "sorted_hash_join": false,
+      "prefer_sorted_dictionary": false,
+      "prefer_ordered_scan": false
+    },
+    {
+      "decision": "rapid_join_key_set_pushdown",
+      "group_field": "k",
+      "capture_field": "k",
+      "estimated_coverage": 6.68248e-05
+    },
+    {
+      "rapid_optimizer_rules": [
+        {
+          "rule": "PredicatePushDown",
+          "decisions": [
+            {
+              "decision": "rapid_predicate_pushdown",
+              "table": "dated_rows",
+              "input_predicates": 2,
+              "scan_can_enforce_predicates": true,
+              "pushed_predicates": 2,
+              "already_enforced_predicates": 0,
+              "unsafe_predicates": 0,
+              "residual_predicates": 0,
+              "external_predicates": 0,
+              "input_rows": 90000,
+              "scan_rows": 9801
+            }
+          ]
+        },
+        {
+          "rule": "StorageIndexPrune",
+          "decisions": [
+            {
+              "decision": "rapid_storage_index_prune",
+              "table": "b",
+              "cause": "no_predicates"
+            }
+          ]
+        },
+        {
+          "rule": "ProjectionPruning",
+          "decisions": [
+            {
+              "decision": "rapid_projection_pruning",
+              "table": "b",
+              "total_columns": 1,
+              "required_columns": 1,
+              "includes_mysql_read_set": true,
+              "input_cost": 0.0112,
+              "estimated_cost": 0.0112,
+              "chosen": "required_columns"
+            }
+          ]
+        },
+        {
+          "rule": "TopNPushDown",
+          "decisions": [
+          ]
+        },
+        {
+          "rule": "AggregationPushDown",
+          "decisions": [
+          ]
+        },
+        {
+          "rule": "JoinReOrder",
+          "decisions": [
+            {
+              "decision": "rapid_join_reorder",
+              "applied": false,
+              "cause": "plan_shape_not_eligible"
+            }
+          ]
+        },
+        {
+          "rule": "JoinAccessSelection",
+          "decisions": [
+          ]
+        },
+        {
+          "rule": "CostRefinement",
+          "decisions": [
+            {
+              "decision": "rapid_cost_refinement",
+              "source": "imcs_single_column_ndv",
+              "previous_groups": 9997,
+              "input_rows": 9801,
+              "estimated_groups": 9801,
+              "cost": 649.703
+            }
+          ]
+        }
+      ],
+      "rapid_parallel": {
+        "session_workers": 12,
+        "recommended_workers": 12,
+        "worker_limit": 12,
+        "isolation": "off",
+        "parallel_capable": "yes",
+        "candidates": [
+          {
+            "operator": "hash_join",
+            "parallel_capable": "yes",
+            "reason": "batch_pipeline"
+          },
+          {
+            "operator": "materialized_derived",
+            "parallel_capable": "yes",
+            "reason": "batch_pipeline"
+          }
+        ]
+      }
+    }
+  ]
+}

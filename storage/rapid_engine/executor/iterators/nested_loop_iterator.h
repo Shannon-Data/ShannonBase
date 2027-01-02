@@ -205,6 +205,37 @@ class NestedLoopSource final : public Parallel::ParallelSource {
   std::pmr::vector<ParallelJoinColumn> m_output_columns;
   size_t m_inner_rows{0};
 };
+
+// A small outer join may fit in a single batch even when its next index
+// lookup expands to many batches. Share only this immutable input window;
+// each worker still owns its ART cursor and gathers its own matches.
+class LookupKeySource final : public Parallel::ParallelSource {
+ public:
+  LookupKeySource(ResMgmt::BoundedMemoryResource *memory, const std::pmr::vector<Field *> &fields,
+                  const std::pmr::vector<ColumnChunk> &columns, size_t rows)
+      : m_fields(fields, memory), m_columns(columns), m_rows(rows) {}
+
+  size_t MaxThreads() const override { return (m_rows + LookupSource::kKeys - 1) / LookupSource::kKeys; }
+  uint64_t MaxOrdinal() const override { return m_rows - 1; }
+  size_t LocalStateBytes() const override;
+
+  class Local final : public Parallel::LocalSourceState {
+   public:
+    explicit Local(LookupKeySource &source) : m_source(source) {}
+    Parallel::ParallelResultType GetData(Parallel::ExecutionContext &context, DataChunk &chunk) override;
+
+   private:
+    LookupKeySource &m_source;
+  };
+
+  std::unique_ptr<Parallel::LocalSourceState> CreateLocalState(Parallel::ExecutionContext &context) override;
+
+ private:
+  std::pmr::vector<Field *> m_fields;
+  const std::pmr::vector<ColumnChunk> &m_columns;
+  size_t m_rows;
+  std::atomic<size_t> m_next{0};
+};
 }  // namespace detail
 
 // Batch-driven join; the record adapter materializes only at scalar consumers.

@@ -5,6 +5,8 @@ NULL	0
 private_distinct
 1
 buffered_rows
+0
+fallback_rows
 90000
 shared_sum
 1

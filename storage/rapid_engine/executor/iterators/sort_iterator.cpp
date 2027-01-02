@@ -55,9 +55,8 @@
 
 namespace ShannonBase {
 namespace Executor {
-namespace {
 // Bytes Field::make_sort_key writes for this column, or 0 when it cannot key it.
-size_t KeyPartWidth(const Field *field) {
+size_t VectorizedSortIterator::KeyPartWidth(const Field *field) {
   // BIT, JSON, the BLOB family and GEOMETRY have no byte-comparable image.
   const enum_field_types type = field->real_type();
   if (type == MYSQL_TYPE_BIT || type == MYSQL_TYPE_JSON || Utils::Util::is_blob(type)) return 0;
@@ -74,7 +73,6 @@ size_t KeyPartWidth(const Field *field) {
 
   return field->pack_length();
 }
-}  // namespace
 
 bool CanEncodeScalarKey(THD *thd, Item *item, bool fixed_width) {
   // Only expressions with stable scalar values can be re-evaluated on

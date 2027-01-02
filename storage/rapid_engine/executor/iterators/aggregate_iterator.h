@@ -75,6 +75,40 @@ namespace ShannonBase {
 enum class AggregateStrategy : uint8_t;
 
 namespace Executor {
+namespace detail {
+/**
+  Canonical byte encoding of a hash-aggregate GROUP BY row.
+
+  The row and batch input paths both serialize keys through this codec, and
+  spilled groups retain those bytes for rebuilding. Keeping the layout in one
+  class makes the byte-for-byte contract explicit.
+ */
+class HashGroupKeyCodec final {
+ public:
+  // Types whose packed image already is a canonical equality key.
+  static bool IsRawBytesType(enum_field_types type);
+  // Types the batch path can encode straight from its column chunk.
+  static bool IsBatchFieldType(enum_field_types type);
+  // Types that need Field::make_sort_key() to become collation-comparable bytes.
+  static bool NeedsSortKey(enum_field_types type);
+  // Upper bound on the bytes Field::make_sort_key() writes for `field`.
+  static size_t SortKeyLength(const Field *field);
+
+  static void AppendNullMarker(std::pmr::string *key, bool is_null);
+  // Encodes one non-NULL field value in the canonical layout.
+  static bool AppendValue(std::pmr::string *key, Field *field);
+  // Batch fast paths: encode a value already extracted from its column chunk.
+  static void AppendIntValue(std::pmr::string *key, enum_field_types type, longlong value);
+  static void AppendRawBytesValue(std::pmr::string *key, enum_field_types type, const uchar *data, size_t width);
+
+ private:
+  static void AppendTypeTag(std::pmr::string *key, enum_field_types type);
+  static void AppendInt(std::pmr::string *key, longlong value);
+  static void AppendDouble(std::pmr::string *key, double value);
+  static bool AppendSortKey(std::pmr::string *key, Field *field);
+};
+}  // namespace detail
+
 /**
   The argument of `item` when it is an aggregate whose value the vectorized
   aggregate can evaluate into a synthetic field -- SUM/AVG/COUNT over an
@@ -94,14 +128,6 @@ namespace Executor {
 Item *VectorizableAggregateValueExpr(Item_sum *item);
 // Shared planning/execution gate for bare string MIN/MAX arguments.
 bool VectorizableStringExtremum(Item_sum *item);
-
-/**
-  True when the vectorized hash aggregate can build a group key from a field of
-  this type. The executor owns the list because it owns the encoding
-  (BuildHashGroupKey()); the optimizer asks rather than keeping a second copy
-  that can drift out of step with it.
- */
-bool IsHashGroupKeyFieldType(enum_field_types type);
 
 /**
  * Vectorized counterpart of AggregateIterator. It keeps the SQL layer's
@@ -284,6 +310,12 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   // added from the query projection. Runtime accounting remains authoritative.
   static size_t HashGroupFixedBytes(size_t aggregate_count);
 
+  // True when the vectorized hash aggregate can build a group key from a field
+  // of this type. The executor owns the list because it owns the encoding
+  // (BuildHashGroupKey()); the optimizer asks rather than keeping a second copy
+  // that can drift out of step with it.
+  static bool IsHashGroupKeyFieldType(enum_field_types type);
+
  private:
   // True when every expression aggregate's base columns arrive in the batch, so the
   // argument chunk can be built here instead of materialising whole record images.
@@ -350,6 +382,9 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   String m_first_row_next_grp;
   int m_output_slice{-1};
 
+  // Unresolved entry of VectorizedGroupProcessor::AggregateInfo::batch_chunk_idx.
+  static constexpr size_t kInvalidChunkIndex{static_cast<size_t>(-1)};
+
   // Vectorization infrastructure
   struct VectorizedGroupProcessor {
     explicit VectorizedGroupProcessor(std::pmr::memory_resource *memory)
@@ -406,11 +441,11 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
       unsigned expression_scale{0};
       bool expression_batch_ready{false};
       bool vectorizable;
-      uint16_t source_field_table_index;                // Retained: for row-by-row path reference only,
-                                                        // no longer used in batch path addressing.
-      size_t field_index;                               // Index in column chunks / aggregate_infos
-      size_t batch_chunk_idx{static_cast<size_t>(-1)};  // Resolved index into m_batch_col_chunks
-                                                        // by SetupBatchChunks().
+      uint16_t source_field_table_index;           // Retained: for row-by-row path reference only,
+                                                   // no longer used in batch path addressing.
+      size_t field_index;                          // Index in column chunks / aggregate_infos
+      size_t batch_chunk_idx{kInvalidChunkIndex};  // Resolved index into m_batch_col_chunks
+                                                   // by SetupBatchChunks().
     };
 
     std::pmr::vector<AggregateInfo> aggregate_infos;
@@ -1241,6 +1276,14 @@ class VectorizedAggregateIterator final : public RowIterator, public ResMgmt::Ev
   int ProcessAvgAggregates(const std::pmr::vector<size_t> &avg_indices);
 
   // Utility methods
+  // Exact decimal scale of an arithmetic tree, or -1 when unknown. The free
+  // VectorizableAggregateValueExpr() gate shares this rule with the executor.
+  friend Item *VectorizableAggregateValueExpr(Item_sum *item);
+  static int ExactDecimalScale(const Item *item, int depth = 0);
+  static bool IsStorableArithmeticTree(const Item *item, int depth = 0);
+  template <class Transfer>
+  static bool TransferDecimal(my_decimal *value, bool write, Transfer &&transfer);
+
   bool IsSimpleAggregate(Item_sum *item) const;
   Field *GetPrimaryFieldForAggregate(Item_sum *item) const;
 

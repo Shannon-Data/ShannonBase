@@ -1,0 +1,4 @@
+Table	Op	Msg_type	Msg_text
+test.repeated_groups	analyze	status	OK
+parallel_build	resident_groups
+1	1

@@ -146,6 +146,8 @@ class Registry final {
 
     std::set<std::string> queried_partitions;
     rpd_table_meta_info_t meta_info;
+
+    uint64_t live_rows() const;
   };
 
   /// DDL CREATE TABLE (or SECONDARY_LOAD of an existing table): insert the entry,

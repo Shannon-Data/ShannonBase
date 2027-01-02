@@ -39,11 +39,9 @@
 
 namespace ShannonBase {
 namespace Executor {
-namespace {
 // int128 holds 38 decimal digits exactly. Wider DECIMAL columns are accepted and
 // the batches whose values do not fit are refused by DecodePackedToScaled().
-constexpr unsigned kMaxExactPrecision{38};
-bool Rescale(int128_t value, unsigned scale, int128_t *result) {
+bool VectorizedExpression::Rescale(int128_t value, unsigned scale, int128_t *result) {
   while (scale--) {
     if (SHANNON_MUL_OVERFLOW(value, int128_t{10}, &value)) return false;
   }
@@ -52,25 +50,23 @@ bool Rescale(int128_t value, unsigned scale, int128_t *result) {
   return true;
 }
 
-constexpr uint8_t kUnknownCode = 2;
-constexpr size_t kMaxCaseCodes = 1u << 16;
-
 // A dictionary condition is evaluated once per code on the coordinator.
-// logic is UNKNOWN_FUNC at the top level, or the enclosing condition's
-// COND_AND_FUNC/COND_OR_FUNC for a term of that condition.
-bool CaseCondition(Item *condition, Field **column, Item_func::Functype logic = Item_func::UNKNOWN_FUNC,
-                   std::pmr::vector<uint8_t> *mask = nullptr, const Compress::Dictionary *dictionary = nullptr) {
+// logic is kUnknown at the top level, or kAnd/kOr for a term of the
+// enclosing condition.
+bool VectorizedExpression::CaseCondition(Item *condition, Field **column, CaseLogic logic,
+                                         std::pmr::vector<uint8_t> *mask, const Compress::Dictionary *dictionary) {
   if (condition->type() == Item::COND_ITEM) {
     auto *logical = down_cast<Item_cond *>(condition);
     const auto type = logical->functype();
-    if (logic != Item_func::UNKNOWN_FUNC || (type != Item_func::COND_AND_FUNC && type != Item_func::COND_OR_FUNC))
+    if (logic != CaseLogic::kUnknown || (type != Item_func::COND_AND_FUNC && type != Item_func::COND_OR_FUNC))
       return false;
 
     const bool conjunction = type == Item_func::COND_AND_FUNC;
+    const CaseLogic term_logic = conjunction ? CaseLogic::kAnd : CaseLogic::kOr;
     if (mask) std::fill(mask->begin(), mask->end(), conjunction);
 
     for (Item &term : *logical->argument_list()) {
-      if (!CaseCondition(&term, column, type, mask, dictionary)) return false;
+      if (!CaseCondition(&term, column, term_logic, mask, dictionary)) return false;
     }
     return true;
   }
@@ -136,7 +132,7 @@ bool CaseCondition(Item *condition, Field **column, Item_func::Functype logic = 
                                                reinterpret_cast<const uchar *>(literal->ptr()), literal->length()) == 0;
       match = equal == (cmp->functype() == Item_func::EQ_FUNC);
     }
-    if (logic == Item_func::COND_AND_FUNC)
+    if (logic == CaseLogic::kAnd)
       (*mask)[id] &= match;
     else
       (*mask)[id] |= match;
@@ -146,7 +142,7 @@ bool CaseCondition(Item *condition, Field **column, Item_func::Functype logic = 
 
 // Both arms run before selection. Exclude conversions, division, integer
 // arithmetic and scale truncation that could warn on an unselected row.
-bool ExactCaseArm(Item *item, unsigned depth = 0) {
+bool VectorizedExpression::ExactCaseArm(Item *item, unsigned depth) {
   if (depth > 16 || item->unsigned_flag || item->decimal_precision() > kMaxExactPrecision) return false;
   if (item->type() == Item::INT_ITEM || item->type() == Item::DECIMAL_ITEM) return true;
   if (item->result_type() != DECIMAL_RESULT) return false;
@@ -161,7 +157,6 @@ bool ExactCaseArm(Item *item, unsigned depth = 0) {
                                                : std::max(args[0]->decimals, args[1]->decimals);
   return scale == item->decimals;
 }
-}  // namespace
 
 bool VectorizedExpression::SupportsCase(Item *expression) {
   auto *item = dynamic_cast<Item_func_case *>(expression);
@@ -195,7 +190,7 @@ bool VectorizedExpression::CompileDictionaryCase(Item *expression, const Compres
 
   Field *field = nullptr;
   auto *item = down_cast<Item_func_case *>(expression);
-  if (!CaseCondition(item->arguments()[0], &field, Item_func::UNKNOWN_FUNC, &m_case_mask, &dictionary) ||
+  if (!CaseCondition(item->arguments()[0], &field, CaseLogic::kUnknown, &m_case_mask, &dictionary) ||
       field != m_nodes.front().field) {
     m_case_mask.clear();
     return false;

@@ -32,6 +32,7 @@
 
 #include "sql-common/my_decimal.h"
 #include "sql/iterators/row_iterator.h"
+#include "sql/sql_optimizer.h"  // JOIN
 #include "storage/rapid_engine/executor/iterators/iterator.h"
 #include "storage/rapid_engine/resource_management/res_mgmt.h"
 
@@ -42,6 +43,7 @@ class JOIN;
 class TABLE;
 class Temp_table_param;
 class Window;
+class PT_frame;
 
 namespace ShannonBase {
 namespace ResMgmt {
@@ -84,6 +86,32 @@ class VectorizedWindowIterator final : public RowIterator {
   const VectorizedOperatorStats &stats() const { return m_stats; }
 
  private:
+  // Per-row argument and result helpers shared by the window evaluators.
+  static void SwitchSlice(JOIN *join, int slice_num) {
+    if (slice_num != -1 && !join->ref_items[slice_num].is_null()) join->set_ref_item_slice(slice_num);
+  }
+
+  // Keep the window iterator's existing SQL error code while naming the refused buffer.
+  static bool WindowAllocationError(const char *buffer) {
+    my_printf_error(ER_OUT_OF_RESOURCES, "%s", MYF(0), buffer);
+    return true;
+  }
+
+  /// Bit array layout shared with Utils::SIMD: bit set means NULL.
+  static bool GetNullBit(const bit_array_t &bits, size_t index) {
+    return Utils::Util::bit_array_get(const_cast<bit_array_t *>(&bits), index);
+  }
+
+  static void EraseNullBitPrefix(bit_array_t *bits, size_t count, size_t rows);
+  static bool AppendBit(bit_array_t *bits, size_t rows, bool value);
+
+  static bool SegmentHasNoNulls(const bit_array_t &bits, size_t from, size_t to);
+
+  static bool IsNarrowInteger(enum_field_types type);
+  static bool IsNumericArgumentType(enum_field_types type, Item_result result_type);
+  static bool IsSupportedFrame(const PT_frame *frame);
+  static bool IsSupportedWindowSum(const Item_sum *item);
+
   /// The window functions this operator evaluates natively.
   enum class WfKind : uint8_t { kRowNumber = 0, kRank, kDenseRank, kCount, kSum, kAvg, kMin, kMax };
 

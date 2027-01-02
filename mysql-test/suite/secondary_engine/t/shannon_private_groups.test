@@ -24,12 +24,20 @@ SELECT JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.workers') >= 2 AND
        JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.private_maps') = 'true' AND
        REGEXP_LIKE(TRACE,'rapid_parallel_distinct') AS private_distinct
   FROM information_schema.OPTIMIZER_TRACE;
-# A scalar subquery creates a serial join below a high-cardinality aggregate.
+# A singleton scalar build broadcasts directly to the grouped workers.
 --disable_result_log
 SELECT bucket,SUM(d*k) AS v FROM private_rows GROUP BY bucket
  HAVING SUM(d*k) > (SELECT SUM(v) FROM private_dim) ORDER BY v DESC,bucket LIMIT 30;
 --enable_result_log
 SELECT JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.buffered_rows') AS buffered_rows
+  FROM information_schema.OPTIMIZER_TRACE;
+# An empty build must retain the null-complemented rows via the buffered path.
+--disable_result_log
+SELECT p.bucket,SUM(p.d*p.k) AS v FROM private_rows p
+ LEFT JOIN (SELECT v FROM private_dim WHERE v<0 LIMIT 1) b ON TRUE
+ GROUP BY p.bucket ORDER BY v DESC,p.bucket LIMIT 30;
+--enable_result_log
+SELECT JSON_VALUE(TRACE,'$**.rapid_parallel_aggregate.buffered_rows') AS fallback_rows
   FROM information_schema.OPTIMIZER_TRACE;
 SET optimizer_trace='enabled=off';
 --let $assert_query = SELECT g,COUNT(DISTINCT s) AS n FROM private_rows GROUP BY g ORDER BY n DESC,g

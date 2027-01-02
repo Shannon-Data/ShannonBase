@@ -445,12 +445,20 @@ ColumnStatistics::PlanningSnapshot ColumnStatistics::planning_snapshot(RpdTable 
     if (m_live_snapshot && m_live_writes == writes && m_live_snapshot->counters.row_count == rows)
       return *m_live_snapshot;
   }
-  auto publish = [&](PlanningSnapshot result) -> PlanningSnapshot {
+  auto publish = [&](PlanningSnapshot result, StringStats *strings = nullptr) -> PlanningSnapshot {
     if (result.counters.row_count != rows || table.count_total_rows() != rows) return {};
     std::unique_lock lock(m_stats_mutex);
+    std::unique_lock sample_lock(m_string_mutex, std::defer_lock);
+    if (strings) sample_lock.lock();
     if (writes != m_basic_stats.row_count.load(std::memory_order_acquire)) return {};
     result.version = m_basic_stats.version.load(std::memory_order_acquire);
     m_live_snapshot = std::make_shared<PlanningSnapshot>(result);
+    // Publish the surviving sample with its NDV. Future inserts must sample
+    // against the surviving non-NULL population, including an empty one.
+    if (strings) {
+      m_string_stats->samples.swap(strings->samples);
+      m_string_stats->sample_seen = strings->sample_seen;
+    }
     m_live_writes = writes;
     return result;
   };
@@ -527,7 +535,7 @@ ColumnStatistics::PlanningSnapshot ColumnStatistics::planning_snapshot(RpdTable 
   }
 
   fresh.finalize();
-  return publish(fresh.snapshot_for_costing());
+  return publish(fresh.snapshot_for_costing(), fresh.m_string_stats.get());
 }
 
 uint64_t ColumnStatistics::non_null_count() const {
@@ -654,6 +662,18 @@ double ColumnStatistics::estimate_null_selectivity() const {
   // null_fraction is a plain double set in finalize(); no atomic needed.
   return m_basic_stats.null_fraction;
 }
+
+bool ColumnStatistics::estimate_like_literal_selectivity(RpdTable &table, std::string_view literal,
+                                                         bool case_insensitive, bool contains,
+                                                         double *selectivity) const {
+  // A LIKE predicate can be the first statistics request after propagation.
+  // Use the normal bounded refresh and fall back while a large rebuild is pending.
+  if (table.count_total_rows() != m_basic_stats.row_count.load(std::memory_order_acquire) &&
+      !planning_snapshot(table).counters.row_count)
+    return false;
+  return estimate_like_literal_selectivity(literal, case_insensitive, contains, selectivity);
+}
+
 bool ColumnStatistics::estimate_like_prefix_selectivity(std::string_view prefix, bool case_insensitive,
                                                         double *selectivity) const {
   return estimate_like_literal_selectivity(prefix, case_insensitive, false, selectivity);

@@ -308,9 +308,25 @@ inline bool EncodeScaledToPacked(int128_t value, unsigned precision, unsigned sc
   return magnitude == 0;
 }
 
-// Convert a scaled integer to my_decimal through its exact decimal text.
+// Convert a scaled integer to my_decimal, exactly.
 inline bool ScaledToMyDecimal(int128_t value, unsigned scale, my_decimal *result) {
   if (result == nullptr || scale > DECIMAL_MAX_SCALE) return false;
+
+  // Ordered aggregation can finish hundreds of thousands of short groups.
+  // Move the decimal point directly when the subtotal fits in a signed word.
+  // decimal_shift strips trailing zeros. Restore the declared scale in
+  // place so whole-valued subtotals need no text formatting or parsing.
+  if (value >= std::numeric_limits<int64_t>::min() && value <= std::numeric_limits<int64_t>::max()) {
+    my_decimal shifted;
+    if (int2my_decimal(E_DEC_OK, static_cast<int64_t>(value), false, &shifted) == E_DEC_OK &&
+        decimal_shift(&shifted, -static_cast<int>(scale)) == E_DEC_OK &&
+        (shifted.frac == static_cast<int>(scale) ||
+         (shifted.frac < static_cast<int>(scale) &&
+          decimal_round(&shifted, &shifted, static_cast<int>(scale), TRUNCATE) == E_DEC_OK))) {
+      *result = shifted;
+      return true;
+    }
+  }
 
   char text[DECIMAL_MAX_PRECISION + 4];
   char *end = text + sizeof(text), *cursor = end;
@@ -326,6 +342,14 @@ inline bool ScaledToMyDecimal(int128_t value, unsigned scale, my_decimal *result
   if (negative) *--cursor = '-';
 
   return str2my_decimal(E_DEC_FATAL_ERROR, cursor, end - cursor, &my_charset_bin, result) <= 1;
+}
+
+// Return-by-value form for callers that treat an unrepresentable value as
+// zero instead of propagating a conversion error.
+inline my_decimal ScaledToMyDecimalOrZero(int128_t value, unsigned scale) {
+  my_decimal result;
+  if (!ScaledToMyDecimal(value, scale, &result)) int2my_decimal(E_DEC_OK, 0, false, &result);
+  return result;
 }
 
 inline double ScaledToDouble(int128_t value, unsigned scale) {

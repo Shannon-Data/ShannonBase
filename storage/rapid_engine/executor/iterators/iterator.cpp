@@ -689,13 +689,6 @@ bool ColumnChunk::append_range_from(const ColumnChunk &source, size_t source_row
   return true;
 }
 
-namespace {
-template <typename T>
-struct CopyTag {
-  using type = T;
-};
-}  // namespace
-
 bool ColumnChunk::append_rows_from(const ColumnChunk &source, const uint32_t *rows, size_t count) {
   if (count == 0) return true;
 
@@ -894,7 +887,7 @@ bool ColumnChunk::GatherRows(const uint32_t *selection, size_t count, size_t *by
 /**
  * @brief 10^scale as int64_t, or 0 when it does not fit (scale >= 19).
  */
-static int64_t get_scale_factor(uint scale) {
+int64_t ColumnChunk::ScaleFactor(uint scale) {
   static const int64_t scale_factors[] = {
       1LL,                    // 10^0
       10LL,                   // 10^1
@@ -925,7 +918,7 @@ static int64_t get_scale_factor(uint scale) {
 /**
  * @brief Scale (decimal places) of a DECIMAL field, 0 otherwise.
  */
-static inline uint get_decimal_scale(Field *field) {
+uint ColumnChunk::DecimalScale(Field *field) {
   if (field && field->type() == MYSQL_TYPE_NEWDECIMAL) {
     // Field_new_decimal type provides decimals() information
     return field->decimals();
@@ -937,7 +930,7 @@ static inline uint get_decimal_scale(Field *field) {
 /**
  * @brief Convert a scaled int64_t back to my_decimal.
  */
-static void int64_to_my_decimal(int64_t val, uint scale, my_decimal *dec) {
+void ColumnChunk::Int64ToMyDecimal(int64_t val, uint scale, my_decimal *dec) {
   if (scale == 0) {
     // Simple case: no decimal places, direct conversion using MySQL API
     longlong2decimal(val, dec);
@@ -951,7 +944,7 @@ static void int64_to_my_decimal(int64_t val, uint scale, my_decimal *dec) {
   // Divide by scale_factor to restore original scale
   // Example: 12345 / 100 = 123.45 (with scale=2)
   my_decimal scale_factor_dec;
-  int64_t scale_factor = get_scale_factor(scale);
+  int64_t scale_factor = ScaleFactor(scale);
   if (scale_factor == 0) {
     // Unreachable while callers keep scale within int64; guard anyway so an
     // unrepresentable scale cannot become a division by zero.
@@ -965,45 +958,32 @@ static void int64_to_my_decimal(int64_t val, uint scale, my_decimal *dec) {
   decimal_div(&val_dec, &scale_factor_dec, dec, scale);
 }
 
-namespace {
-
-constexpr size_t kIntegerSumBatchRows{4096};
-
-inline int128_t abs_as_int128(int64_t value) {
+int128_t ColumnChunk::AbsAsInt128(int64_t value) {
   return value < 0 ? -static_cast<int128_t>(value) : static_cast<int128_t>(value);
 }
 
-inline bool int64_sum_overflow_safe(int64_t min_value, int64_t max_value, size_t count) {
-  const int128_t bound = std::max(abs_as_int128(min_value), abs_as_int128(max_value));
+bool ColumnChunk::Int64SumOverflowSafe(int64_t min_value, int64_t max_value, size_t count) {
+  const int128_t bound = std::max(AbsAsInt128(min_value), AbsAsInt128(max_value));
   return bound * static_cast<int128_t>(count) <= static_cast<int128_t>(std::numeric_limits<int64_t>::max());
 }
 
-inline void add_decimal(my_decimal *total, const my_decimal &delta) {
+void ColumnChunk::AddDecimal(my_decimal *total, const my_decimal &delta) {
   my_decimal result;
   my_decimal_add(E_DEC_FATAL_ERROR, &result, total, &delta);
   *total = result;
 }
 
-my_decimal decimal_from_scaled_int128(int128_t value, unsigned scale) {
-  my_decimal result;
-  if (!Utils::Decimal::ScaledToMyDecimal(value, scale, &result)) int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
-  return result;
-}
-
 // True when the chunk carries native scaled-decimal slots matching its field.
-bool native_decimal_width(const ColumnChunk &chunk, uint8_t *width) {
-  if (!chunk.holds_native_slots()) return false;
+uint8_t ColumnChunk::NativeDecimalWidth(const ColumnChunk &chunk) {
+  if (!chunk.holds_native_slots()) return 0;
 
   const uint8_t native_width = Utils::Decimal::WidthForField(chunk.source_field());
-  if (native_width == 0 || chunk.width() != native_width) return false;
+  if (native_width == 0 || chunk.width() != native_width) return 0;
 
-  *width = native_width;
-  return true;
+  return native_width;
 }
 
-}  // namespace
-
-static my_decimal scalar_sum_as_decimal(const ColumnChunk &chunk, size_t row_count) {
+my_decimal ColumnChunk::ScalarSumAsDecimal(const ColumnChunk &chunk, size_t row_count) {
   my_decimal total;
   int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &total);
 
@@ -1021,13 +1001,13 @@ static my_decimal scalar_sum_as_decimal(const ColumnChunk &chunk, size_t row_cou
     }
     my_decimal value;
     source_field->val_decimal(&value);
-    add_decimal(&total, value);
+    AddDecimal(&total, value);
   }
 
   return total;
 }
 
-static my_decimal sum_integer_chunk_as_decimal(const ColumnChunk &chunk, size_t row_count) {
+my_decimal ColumnChunk::IntegerSumAsDecimal(const ColumnChunk &chunk, size_t row_count) {
   my_decimal total;
   int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &total);
   if (row_count == 0 || !chunk.valid()) return total;
@@ -1035,7 +1015,7 @@ static my_decimal sum_integer_chunk_as_decimal(const ColumnChunk &chunk, size_t 
   Field *source_field = chunk.source_field();
   if (source_field == nullptr ||
       (source_field->type() != MYSQL_TYPE_LONG && source_field->type() != MYSQL_TYPE_LONGLONG))
-    return scalar_sum_as_decimal(chunk, row_count);
+    return ScalarSumAsDecimal(chunk, row_count);
 
   const size_t width = chunk.width();
   const uint8_t *null_mask = chunk.get_null_mask() ? chunk.get_null_mask()->data : nullptr;
@@ -1067,15 +1047,15 @@ static my_decimal sum_integer_chunk_as_decimal(const ColumnChunk &chunk, size_t 
 
       const int64_t batch_sum = Utils::SIMD::sum<int64_t>(widened.data(), nullptr, batch_rows);
       my_decimal delta;
-      int64_to_my_decimal(batch_sum, 0, &delta);
-      add_decimal(&total, delta);
+      Int64ToMyDecimal(batch_sum, 0, &delta);
+      AddDecimal(&total, delta);
     }
 
     return total;
   }
 
   if (source_field->type() != MYSQL_TYPE_LONGLONG || width != sizeof(int64_t))
-    return scalar_sum_as_decimal(chunk, row_count);
+    return ScalarSumAsDecimal(chunk, row_count);
 
   for (size_t offset = 0; offset < row_count; offset += kIntegerSumBatchRows) {
     const size_t batch_rows = std::min(kIntegerSumBatchRows, row_count - offset);
@@ -1100,14 +1080,14 @@ static my_decimal sum_integer_chunk_as_decimal(const ColumnChunk &chunk, size_t 
     } else {
       const int64_t min_value = Utils::SIMD::min<int64_t>(data, batch_mask, batch_rows);
       const int64_t max_value = Utils::SIMD::max<int64_t>(data, batch_mask, batch_rows);
-      simd_safe = int64_sum_overflow_safe(min_value, max_value, non_null);
+      simd_safe = Int64SumOverflowSafe(min_value, max_value, non_null);
     }
 
     if (simd_safe) {
       const int64_t batch_sum = Utils::SIMD::sum<int64_t>(data, batch_mask, batch_rows);
       my_decimal delta;
-      int64_to_my_decimal(batch_sum, 0, &delta);
-      add_decimal(&total, delta);
+      Int64ToMyDecimal(batch_sum, 0, &delta);
+      AddDecimal(&total, delta);
       continue;
     }
 
@@ -1124,7 +1104,7 @@ static my_decimal sum_integer_chunk_as_decimal(const ColumnChunk &chunk, size_t 
       }
       my_decimal value;
       source_field->val_decimal(&value);
-      add_decimal(&total, value);
+      AddDecimal(&total, value);
     }
   }
 
@@ -1133,7 +1113,7 @@ static my_decimal sum_integer_chunk_as_decimal(const ColumnChunk &chunk, size_t 
 
 template <>
 my_decimal ColumnChunk::genericSum<my_decimal>(size_t row_count) const {
-  return scalar_sum_as_decimal(*this, row_count);
+  return ScalarSumAsDecimal(*this, row_count);
 }
 
 template <>
@@ -1212,7 +1192,7 @@ my_decimal ColumnChunk::Sum<my_decimal>(size_t row_count) const {
   Field *source_field = this->source_field();
   if (source_field != nullptr &&
       (source_field->type() == MYSQL_TYPE_LONG || source_field->type() == MYSQL_TYPE_LONGLONG))
-    return sum_integer_chunk_as_decimal(*this, row_count);
+    return IntegerSumAsDecimal(*this, row_count);
 
   my_decimal result;
   if (row_count == 0 || !valid() || source_field == nullptr) {
@@ -1220,8 +1200,8 @@ my_decimal ColumnChunk::Sum<my_decimal>(size_t row_count) const {
     return result;
   }
 
-  uint8_t native_width{0};
-  if (native_decimal_width(*this, &native_width)) {
+  const uint8_t native_width = NativeDecimalWidth(*this);
+  if (native_width != 0) {
     int128_t sum{0};
     for (size_t i = 0; i < row_count; ++i) {
       if (nullable_fast(i)) continue;
@@ -1232,7 +1212,7 @@ my_decimal ColumnChunk::Sum<my_decimal>(size_t row_count) const {
       sum += value;
     }
 
-    return decimal_from_scaled_int128(sum, get_decimal_scale(source_field));
+    return Utils::Decimal::ScaledToMyDecimalOrZero(sum, DecimalScale(source_field));
   }
 
   return genericSum<my_decimal>(row_count);
@@ -1248,8 +1228,8 @@ my_decimal ColumnChunk::Min<my_decimal>(size_t row_count) const {
     return result;
   }
 
-  uint8_t native_width{0};
-  if (native_decimal_width(*this, &native_width)) {
+  const uint8_t native_width = NativeDecimalWidth(*this);
+  if (native_width != 0) {
     bool found{false};
     int128_t best{0};
     for (size_t i = 0; i < row_count; ++i) {
@@ -1267,7 +1247,7 @@ my_decimal ColumnChunk::Min<my_decimal>(size_t row_count) const {
     if (!found)
       int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
     else
-      result = decimal_from_scaled_int128(best, get_decimal_scale(source_field));
+      result = Utils::Decimal::ScaledToMyDecimalOrZero(best, DecimalScale(source_field));
     return result;
   }
 
@@ -1284,8 +1264,8 @@ my_decimal ColumnChunk::Max<my_decimal>(size_t row_count) const {
     return result;
   }
 
-  uint8_t native_width{0};
-  if (native_decimal_width(*this, &native_width)) {
+  const uint8_t native_width = NativeDecimalWidth(*this);
+  if (native_width != 0) {
     bool found{false};
     int128_t best{0};
     for (size_t i = 0; i < row_count; ++i) {
@@ -1303,7 +1283,7 @@ my_decimal ColumnChunk::Max<my_decimal>(size_t row_count) const {
     if (!found)
       int2my_decimal(E_DEC_FATAL_ERROR, 0, false, &result);
     else
-      result = decimal_from_scaled_int128(best, get_decimal_scale(source_field));
+      result = Utils::Decimal::ScaledToMyDecimalOrZero(best, DecimalScale(source_field));
     return result;
   }
 
