@@ -1,0 +1,30 @@
+SELECT COUNT(*) AS matched, SUM(acct) AS total
+FROM phone_prefix WHERE substr(phone,1,2) IN ('13','17','31');
+matched	total
+8	409.00
+SELECT REGEXP_LIKE(TRACE,'"rapid_predicate_pushdown"[^}]*"pushed_predicates":[[:space:]]*1[^}]*"residual_predicates":[[:space:]]*0') AS prefix_pushed
+FROM information_schema.OPTIMIZER_TRACE;
+prefix_pushed
+1
+SELECT id, (SELECT SUM(acct) FROM phone_prefix WHERE substr(phone,1,2) IN ('13','17')) AS subtotal
+FROM phone_prefix WHERE id=1;
+id	subtotal
+1	310.00
+SELECT COUNT(*) FROM (SELECT phone FROM phone_prefix WHERE substr(phone,1,2) IN ('13','17')) d;
+COUNT(*)
+6
+SET optimizer_trace='enabled=off';
+SELECT COUNT(*) AS short_literals, SUM(acct) AS total
+FROM phone_prefix WHERE substr(phone,1,2) IN ('1');
+short_literals	total
+1	40.00
+SET use_secondary_engine=OFF;
+CREATE TABLE phone_ci (
+id INT PRIMARY KEY,
+phone VARCHAR(15) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci
+) SECONDARY_ENGINE=rapid;
+INSERT INTO phone_ci VALUES (1,'13abc'),(2,'13xyz'),(3,'31abc'),(4,'99abc'),(5,NULL);
+ALTER TABLE phone_ci SECONDARY_LOAD;
+SET use_secondary_engine=FORCED;
+SET use_secondary_engine=OFF;
+DROP TABLE phone_ci, phone_prefix;

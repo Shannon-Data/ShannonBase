@@ -25,6 +25,7 @@
 */
 #include "storage/rapid_engine/imcs/storage0index.h"
 #include "storage/rapid_engine/imcs/imcu.h"
+#include "storage/rapid_engine/utils/utils.h"
 
 #include <limits.h>
 
@@ -161,6 +162,10 @@ bool StorageIndex::can_skip_simple_predicate(const Simple_Predicate *pred) const
   // Current string stats use binary byte order instead of MySQL collation;
   // DECIMAL and BIGINT zone maps pass through double and may lose ordering
   // precision. Keep those predicates as row filters until exact stats exist.
+  // Prefix membership compares a prefix, which the numeric and string
+  // min/max zone maps cannot decide; leave it to batch evaluation.
+  if (pred->prefix_length() > 0) return false;
+
   const auto col_type = pred->column_type.load(std::memory_order_acquire);
   const Field *field = pred->field_meta.load(std::memory_order_acquire);
   if (field != nullptr && field->is_unsigned()) return false;
@@ -187,7 +192,7 @@ bool StorageIndex::can_skip_simple_predicate(const Simple_Predicate *pred) const
         // value equals the target; otherwise min/max (which cover only
         // non-NULL values) cannot prove the IMCU is empty.
         double target = pred->value.as_double();
-        if (null_cnt == 0 && are_equal(min_val, max_val) && are_equal(min_val, target)) return true;
+        if (null_cnt == 0 && Utils::are_equal(min_val, max_val) && Utils::are_equal(min_val, target)) return true;
       } break;
       case PredicateOperator::GREATER_THAN: {
         // col > value: Can skip if max_val <= value (all values too small)

@@ -279,7 +279,15 @@ bool PreferOrderedAggregate(THD *thd, const JOIN *join, const AccessPath *input)
   // spill files. These records are uncompressed and written/read on disk.
   const double spill_byte_cost =
       RapidCostConstants::kSpillWriteReadPasses / RapidCostConstants::kIoBlockBytes * MySQLCostConstants::IO_BLOCK_READ;
-  const double art_row_cost = RapidCostConstants::kVectorCpuPerRow * RapidCostConstants::kArtBatchFetchFactor;
+  // An ordered scan of a secondary index follows secondary-key row ids and
+  // gathers rows scattered across IMCUs; a primary/clustered scan can be
+  // served as independent physical ranges. Charge the secondary walk its
+  // measured row-gather premium so ordered aggregation over a secondary key
+  // prefers the hash aggregate instead of streaming with scattered gathers,
+  // while primary-key ordered grouping remains eligible.
+  const bool clustered_scan = scan.idx >= 0 && static_cast<uint>(scan.idx) == table->s->primary_key;
+  const double art_row_cost = RapidCostConstants::kVectorCpuPerRow * RapidCostConstants::kArtBatchFetchFactor *
+                              (clustered_scan ? 1.0 : RapidCostConstants::kArtSecondaryOrderedFactor);
   // A hash aggregate must sort its output when the grouping order also
   // supplies ORDER BY. Price comparisons over groups, not input rows.
   const double sort_per_group = QueryOrderMayDependOnGroupingSort(join) && groups > 1

@@ -258,6 +258,11 @@ struct RapidCostConstants {
   // 1.0 because the row ids arrive in key order, so the fetch is scattered
   // across IMCUs rather than sequential.
   static constexpr double kArtBatchFetchFactor{1.5};
+  // Ordered grouping over a secondary index walks row ids in secondary-key
+  // order and gathers rows scattered across the column store. Charging that
+  // gather as a multiple of the clustered ordered-scan rate keeps the hash
+  // aggregate for secondary-key groupings.
+  static constexpr double kArtSecondaryOrderedFactor{2.0};
   // Ceiling on the share of a table an equality lookup is assumed to return,
   // so a bad/absent NDV cannot make an index lookup look like a full scan.
   static constexpr double kIndexLookupMaxSelectivity{0.1};

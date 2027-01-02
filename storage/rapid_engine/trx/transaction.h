@@ -42,6 +42,7 @@
 #include "storage/innobase/include/read0types.h"  //ReadView
 #include "storage/innobase/include/trx0trx.h"     // trx_t
 
+#include "storage/rapid_engine/include/rapid_config.h"
 #include "storage/rapid_engine/include/rapid_const.h"
 #include "storage/rapid_engine/include/rapid_types.h"
 #include "storage/rapid_engine/utils/utils.h"

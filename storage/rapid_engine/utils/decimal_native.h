@@ -70,26 +70,50 @@ inline bool Load(const uchar *slot, uint8_t width, int128_t *out) {
 
   switch (width) {
     case 2: {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      int16_t raw;
+      std::memcpy(&raw, slot, sizeof(raw));
+      *out = raw;
+#else
       const uint16_t raw = static_cast<uint16_t>(slot[0]) | (static_cast<uint16_t>(slot[1]) << 8);
       *out = static_cast<int16_t>(raw);
+#endif
       return true;
     }
     case 4: {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      int32_t raw;
+      std::memcpy(&raw, slot, sizeof(raw));
+      *out = raw;
+#else
       uint32_t raw{0};
       for (unsigned i = 0; i < 4; ++i) raw |= static_cast<uint32_t>(slot[i]) << (8 * i);
       *out = static_cast<int32_t>(raw);
+#endif
       return true;
     }
     case 8: {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      int64_t raw;
+      std::memcpy(&raw, slot, sizeof(raw));
+      *out = raw;
+#else
       uint64_t raw{0};
       for (unsigned i = 0; i < 8; ++i) raw |= static_cast<uint64_t>(slot[i]) << (8 * i);
       *out = static_cast<int64_t>(raw);
+#endif
       return true;
     }
     case 16: {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      int128_t raw;
+      std::memcpy(&raw, slot, sizeof(raw));
+      *out = raw;
+#else
       uint128_t raw{0};
       for (unsigned i = 0; i < 16; ++i) raw |= static_cast<uint128_t>(slot[i]) << (8 * i);
       *out = static_cast<int128_t>(raw);
+#endif
       return true;
     }
     default:
@@ -112,6 +136,12 @@ inline void Store(int128_t value, uint8_t width, uchar *slot) {
   if (slot == nullptr) return;
 
   const uint128_t bits = static_cast<uint128_t>(value);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  if (width <= sizeof(bits)) {
+    std::memcpy(slot, &bits, width);
+    return;
+  }
+#endif
   for (uint8_t i = 0; i < width; ++i) slot[i] = static_cast<uchar>(bits >> (8 * i));
 }
 

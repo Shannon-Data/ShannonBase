@@ -30,8 +30,10 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "field_types.h"          //for MYSQL_TYPE_XXX
 #include "include/my_alloc.h"     // MEM_ROOT
@@ -64,14 +66,12 @@ template <typename T, typename U, typename R>
 inline bool sub_overflow(T a, U b, R *r) {
   using C = typename std::common_type<T, U, R>::type;
   const C x = static_cast<C>(a), y = static_cast<C>(b);
-  if constexpr (std::is_signed<C>::value) {
-    if ((y > 0 && x < (std::numeric_limits<C>::min)() + y) || (y < 0 && x > (std::numeric_limits<C>::max)() + y))
-      return true;
-  } else if (x < y) {
-    return true;
+  // Unsigned subtraction preserves the low bits even when signed subtraction would overflow.
+  *r = static_cast<R>(static_cast<uint128_t>(x) - static_cast<uint128_t>(y));
+  if constexpr (std::numeric_limits<C>::is_signed) {
+    return (y > 0 && x < (std::numeric_limits<C>::min)() + y) || (y < 0 && x > (std::numeric_limits<C>::max)() + y);
   }
-  *r = static_cast<R>(x - y);
-  return false;
+  return x < y;
 }
 
 template <typename T, typename U, typename R>
@@ -592,6 +592,10 @@ using mysql_field_t = struct mysql_field_info {
 };
 
 using key_info_t = std::pair<uint, std::unique_ptr<uchar[]>>;
+
+// key_part_len, part name of key. such as composite index <keypart1, keypart2, ..., keypartn>
+// key_part_len, the field length of that key part. and the field name of that key part.
+using key_meta_t = std::pair<uint, std::vector<std::string>>;
 
 }  // namespace ShannonBase
 #endif  //__SHANNONBASE_RPD_TYPES_H__

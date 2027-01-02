@@ -1581,8 +1581,8 @@ static bool AppendPhysicalColumns(Rapid_scan_context &context, size_t start, con
     const CU *cu = context.proj_cus[i];
     const auto &chunk = target(i);
     if (!cu || !chunk.valid() || chunk.varlen_capable() || chunk.remaining() < count ||
-        chunk.width() != cu->get_normalized_length() || context.proj_null_masks[i] ||
-        cu->has_version_in_range(start, span) || (!context.packed_widths[i] && cu->is_bitpacked()))
+        chunk.width() != cu->get_normalized_length() || cu->has_version_in_range(start, span) ||
+        (!context.packed_widths[i] && cu->is_bitpacked()))
       return false;
 
     context.row_buffer[i] = context.packed_widths[i] ? context.packed_scratch[i].data() : cu->get_data_address(start);
@@ -1648,6 +1648,9 @@ static bool AppendPhysicalColumns(Rapid_scan_context &context, size_t start, con
         case 8:
           gather.template operator()<8>();
           break;
+        case 16:
+          gather.template operator()<16>();
+          break;
         default:
           gather.template operator()<0>();
       }
@@ -1656,8 +1659,21 @@ static bool AppendPhysicalColumns(Rapid_scan_context &context, size_t start, con
     auto *bits = chunk.mutable_null_mask_data();
     const size_t first = chunk.size();
     const size_t end = first + count;
+    const auto *nulls = context.proj_null_masks[i];
+    if (nulls && nulls->data && !offsets && ((first | start | count) & 7) == 0 && start + count <= nulls->rows) {
+      std::memcpy(bits + first / 8, nulls->data + start / 8, count / 8);
+      chunk.resize(end);
+      continue;
+    }
     if (first & 7) bits[first >> 3] &= static_cast<uint8_t>((1u << (first & 7)) - 1);
     std::memset(bits + (first + 7) / 8, 0, (end + 7) / 8 - (first + 7) / 8);
+    if (nulls && nulls->data) {
+      for (size_t j = 0; j < count; ++j) {
+        const size_t row = start + (offsets ? offsets[j] : j);
+        if (row < nulls->rows && Utils::Util::bit_array_get_fast(nulls->data, row))
+          bits[(first + j) >> 3] |= static_cast<uint8_t>(1u << ((first + j) & 7));
+      }
+    }
     chunk.resize(end);
   }
 

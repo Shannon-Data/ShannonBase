@@ -1,0 +1,41 @@
+# Ordered-group admission is observable: the selected path records its
+# workspace, and a refusal from an unusable worker setup records a reason.
+--source include/no_ps_protocol.inc
+--disable_query_log
+--disable_warnings
+SET use_secondary_engine=OFF, cte_max_recursion_depth=65536;
+CREATE TABLE ordered_trace (
+  g INT NOT NULL,
+  v DECIMAL(15,2) NOT NULL,
+  PRIMARY KEY(g)
+) SECONDARY_ENGINE=rapid;
+INSERT INTO ordered_trace WITH RECURSIVE seq(n) AS
+  (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<65536)
+  SELECT n,(n%19-9)*1.25 FROM seq;
+ALTER TABLE ordered_trace SECONDARY_LOAD;
+SET optimizer_switch='hypergraph_optimizer=on', secondary_engine_cost_threshold=0,
+    rapid_parallel_workers=4, use_secondary_engine=FORCED, optimizer_trace='enabled=on',
+    optimizer_trace_max_mem_size=4194304;
+--output $MYSQLTEST_VARDIR/tmp/ordered_trace.out
+SELECT g,SUM(v) FROM ordered_trace FORCE INDEX(PRIMARY) GROUP BY g ORDER BY g;
+SET optimizer_trace='enabled=off';
+--remove_file $MYSQLTEST_VARDIR/tmp/ordered_trace.out
+SELECT JSON_VALUE(TRACE,'$**.rapid_ordered_groups.workers') >= 2 AND
+       JSON_VALUE(TRACE,'$**.rapid_ordered_groups.workspace_bytes') > 0 AS ordered_workspace
+  FROM information_schema.OPTIMIZER_TRACE;
+SET rapid_parallel_workers=1, optimizer_trace='enabled=on';
+--output $MYSQLTEST_VARDIR/tmp/ordered_trace.out
+SELECT g,SUM(v) FROM ordered_trace FORCE INDEX(PRIMARY) GROUP BY g ORDER BY g;
+SET optimizer_trace='enabled=off';
+--remove_file $MYSQLTEST_VARDIR/tmp/ordered_trace.out
+SELECT JSON_VALUE(TRACE,'$**.rapid_ordered_groups_refused.reason') AS ordered_refusal
+  FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_switch='hypergraph_optimizer=off',rapid_parallel_workers=4;
+--let $assert_query = SELECT g,SUM(v) FROM ordered_trace FORCE INDEX(PRIMARY) GROUP BY g ORDER BY g
+--let $assert_ordered = 1
+--source suite/secondary_engine/include/assert_rapid_matches_innodb.inc
+--disable_query_log
+SET use_secondary_engine=OFF;
+DROP TABLE ordered_trace;
+--enable_warnings
+--enable_query_log

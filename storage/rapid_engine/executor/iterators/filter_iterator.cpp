@@ -581,6 +581,10 @@ bool VectorizedFilterIterator::FilterSource::Compile(Item *condition) {
 
 bool VectorizedFilterIterator::PushJoinKeysToScan(Parallel::ParallelSource *source, Field *key,
                                                   const RuntimeJoinKeySet &keys) {
+  // Storage predicate pushdown can remove the filter entirely. The scan
+  // already applies those predicates before gathering the selected rows.
+  if (auto *scan = dynamic_cast<Parallel::TableScanSource *>(source)) return scan->SetJoinKeys(key, keys, {});
+
   auto *filter = dynamic_cast<FilterSource *>(source);
   if (!filter || filter->programs.size() != 2) return false;
 

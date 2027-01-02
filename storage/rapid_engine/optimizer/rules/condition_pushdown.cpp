@@ -32,6 +32,7 @@
 #include "sql/item.h"
 #include "sql/item_cmpfunc.h"
 #include "sql/item_func.h"
+#include "sql/item_strfunc.h"
 #include "sql/item_sum.h"
 #include "sql/opt_trace.h"
 #include "sql/sql_class.h"
@@ -69,13 +70,71 @@ bool safe_scan_comparisons(const Imcs::Predicate &predicate, const TABLE *table)
   });
 }
 
+// Lower `substr(col, 1, N) IN ('ab', ...)` on a binary, single-byte string
+// column to one prefix membership predicate. The storage layer builds a single
+// dictionary mask for the whole list; only equal-length literals qualify, and
+// anything else stays with the SQL Filter.
+std::unique_ptr<Imcs::Predicate> scan_prefix_membership(const Item_func_in *in) {
+  constexpr uint kMaxPrefixEqualities = 8;
+  if (in->negated || in->argument_count() < 2 || in->argument_count() - 1 > kMaxPrefixEqualities) return nullptr;
+  Item *lhs = in->arguments()[0];
+  if (!lhs || lhs->type() != Item::FUNC_ITEM) return nullptr;
+  const auto *substr = dynamic_cast<const Item_func_substr *>(lhs);
+  if (!substr || substr->argument_count() != 3) return nullptr;
+
+  Item *target = substr->arguments()[0] ? substr->arguments()[0]->real_item() : nullptr;
+  if (!target || target->type() != Item::FIELD_ITEM) return nullptr;
+  Field *field = down_cast<Item_field *>(target)->field;
+  if (!field || field->table == nullptr || !ShannonBase::Utils::Util::is_string(field->type()) ||
+      ShannonBase::Utils::Util::is_off_page(field) || field->real_type() == MYSQL_TYPE_ENUM ||
+      field->real_type() == MYSQL_TYPE_SET)
+    return nullptr;
+
+  const enum_field_types type = field->type();
+  const CHARSET_INFO *charset = field->charset();
+  if (charset == nullptr || charset->mbmaxlen != 1 || !(charset->state & MY_CS_BINSORT)) return nullptr;
+  if (in->compare_collation() != charset) return nullptr;
+
+  Item *start_item = substr->arguments()[1];
+  Item *length_item = substr->arguments()[2];
+  if (!start_item || !length_item || !start_item->const_item() || !length_item->const_item() || start_item->is_null() ||
+      length_item->is_null())
+    return nullptr;
+
+  const longlong start = start_item->val_int();
+  const longlong prefix_length = length_item->val_int();
+  if (current_thd->is_error() || start != 1 || prefix_length <= 0 || prefix_length > 255) return nullptr;
+
+  std::vector<Imcs::PredicateValue> choices;
+  choices.reserve(in->argument_count() - 1);
+  for (uint i = 1; i < in->argument_count(); ++i) {
+    Item *arg = in->arguments()[i];
+    if (!arg || arg->type() != Item::STRING_ITEM || !arg->const_item() || arg->is_null()) return nullptr;
+    const auto value = Imcs::PredicateValue::build_from_item(current_thd, arg, type, field);
+    if (value.is_null() || value.type != Imcs::PredicateValueType::STRING ||
+        value.string_value.size() != static_cast<size_t>(prefix_length))
+      return nullptr;
+
+    // PAD SPACE can match a shorter substring to a space-padded literal.
+    // The scan compares exactly prefix_length bytes, so retain SQL evaluation.
+    if (charset->pad_attribute == PAD_SPACE && value.string_value.back() == ' ') return nullptr;
+
+    choices.push_back(value);
+  }
+  auto predicate = Imcs::make_predicate(field, field->field_index(), choices, false, type);
+  // An IN predicate otherwise leaves the scalar operand unused. Carry the
+  // prefix width there so the predicate layout stays unchanged.
+  predicate->value = Imcs::PredicateValue(static_cast<int64>(prefix_length));
+  return predicate;
+}
+
 // Lower short, homogeneous literal lists to the existing storage equality
 // kernels. Leave coercions, NULLs and negation to the original SQL expression.
 std::unique_ptr<Imcs::Predicate> scan_membership(const Item_func_in *in) {
   constexpr uint kMaxEqualities = 8;  // Bound the number of passes over each scan batch.
   if (in->negated || in->argument_count() < 2 || in->argument_count() - 1 > kMaxEqualities) return nullptr;
   Item *lhs = in->arguments()[0];
-  if (lhs->type() != Item::FIELD_ITEM) return nullptr;
+  if (lhs->type() != Item::FIELD_ITEM) return scan_prefix_membership(in);
   Field *field = down_cast<Item_field *>(lhs)->field;
   if (!field) return nullptr;
   const auto type = field->type();
@@ -229,6 +288,20 @@ Plan PredicatePushDown::push_down_recursive(Plan &node, std::vector<Item *> &pen
       std::vector<Item *> child_filters;
       node->children[0] = push_down_recursive(node->children[0], child_filters);
       node->children[0] = wrap_if_pending(std::move(node->children[0]), child_filters);
+      return wrap_if_pending(std::move(node), pending_filters);
+    } break;
+    case PlanNode::Type::MATERIALIZE_DERIVED: {
+      // The derived operand plan is an independent query block: push its own
+      // filters down, but never move an outer predicate across the
+      // materialization boundary. CTE operands keep their existing plan so
+      // shared CTE scans are not converted to scan-side filters here.
+      auto *derived = static_cast<MaterializeDerived *>(node.get());
+      for (auto &inner : derived->inner_plans) {
+        if (!inner) continue;
+        std::vector<Item *> inner_filters;
+        inner = push_down_recursive(inner, inner_filters);
+        inner = wrap_if_pending(std::move(inner), inner_filters);
+      }
       return wrap_if_pending(std::move(node), pending_filters);
     } break;
     case PlanNode::Type::SORT: {
